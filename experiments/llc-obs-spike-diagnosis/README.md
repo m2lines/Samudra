@@ -146,3 +146,28 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
 - 2026-11-25: tooling written and CPU-tested (`tests/test_spike_probe.py`).
   Waiting for Beta access to `ny_lz1955_multiscale`. `forecast_oscillation.py`
   is written against the export code and has not yet run on Jesse's bundle.
+- 2026-11-30: access granted. Run root
+  `/projects/ny/lz1955/multiscale/amerose/runs/spike-replay-20261130`; W&B is
+  disabled (no key on this account), so `metrics.jsonl` and `probe.jsonl` are the
+  record. All 21 window/arm forks pass `validate_fork` against the real parent
+  manifests. The `obs-4877` control (job 241078) reproduces the original
+  gradient norms and losses bit-for-bit over its first updates.
+- 2026-11-30, **tide check** (job 241103, `step0/tide-check.json`; four 30-day
+  hourly segments, Oct 2011, Jan, Apr, Jul 2012). The coarsened LLC store is
+  **not detided**:
+
+  | Variable | Low (< 0.5 cpd) | Diurnal | Semidiurnal | Sub-daily share at 6 h sampling |
+  | --- | --- | --- | --- | --- |
+  | Eta (SSH) | 0.06 | 0.19 | 0.74 | **0.94** |
+  | Theta, level 0 | 0.78 | 0.17 | 0.02 | 0.24 |
+  | U, level 0 | 0.60 | 0.17 | 0.12 | 0.45 |
+  | V, level 0 | 0.59 | 0.15 | 0.13 | 0.45 |
+
+  These are wet-area-weighted fractions of each cell's detrended variance within a
+  30-day segment. Eta is 88–99% sub-daily between 50°S and 70°N. Against DUACS
+  ADT, LLC Eta's RMSE is 0.61 m as a midnight snapshot, as used in training,
+  and 0.40 m as a daily mean. After removing each date's global offset and the
+  time-mean difference map, the RMSE is 0.45 m for the snapshot and 0.15 m for
+  the daily mean. So most of the LLC–ADT SSH mismatch is tides and other sub-daily
+  motion that ADT does not contain. Theta's sub-daily share (diurnal warming)
+  peaks at about 40% in the tropics.

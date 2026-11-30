@@ -28,7 +28,9 @@ def build(window: str, arm: str, run_root: Path, spec: dict) -> tuple[dict, dict
     cfg = copy.deepcopy(cfg)
     cfg["experiment"]["base_output_dir"] = str(run_root / window)
     cfg["experiment"]["name"] = arm
+    # metrics.jsonl and probe.jsonl are the record; W&B has no key on this account.
     cfg["experiment"]["wandb"].update(
+        mode="disabled",
         group=f"spike-replay-{window}",
         tags=["llc", "six-hour", "spike-replay", window, arm],
     )

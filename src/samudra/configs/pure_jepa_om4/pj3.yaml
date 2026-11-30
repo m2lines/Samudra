@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/PureJEPATrainConfig.json
+
+# PJ3: PJ1 with 72-step (1-year) BPTT windows.
+name: PJ3
+rollout_steps: 72
+data: !include data.yaml

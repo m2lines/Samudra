@@ -46,3 +46,13 @@ arms:
   lr-5e-5:
     learning_rate: 5.0e-5
     probe: {}
+  # Replication: the two arms that prevented the obs-4877 spike, on reseed-2's
+  # data order (which spiked at update 4423 in the reseed-2 arm).
+  reseed-2-beta2-0.95:
+    reseed: 2
+    adam_betas: [0.9, 0.95]
+    probe: {}
+  reseed-2-lr-5e-5:
+    reseed: 2
+    learning_rate: 5.0e-5
+    probe: {}

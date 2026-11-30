@@ -171,3 +171,29 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
   the daily mean. So most of the LLC–ADT SSH mismatch is tides and other sub-daily
   motion that ADT does not contain. Theta's sub-daily share (diurnal warming)
   peaks at about 40% in the tropics.
+- 2026-11-30, **forecast oscillation** (job 241105,
+  `step0/forecast-oscillation.jsonl`; #1037's 30-day exports, 8 LLC and 8 OBS
+  cases per checkpoint). The table gives the median within-day range (max minus
+  min of the four six-hour states, wet-area mean) at update 10,000, in physical
+  units:
+
+  | Model | Cases | SST day 1 → 15 → 30 (°C) | SSH day 1 → 15 → 30 (m) | LLC truth, SST / SSH |
+  | --- | --- | --- | --- | --- |
+  | Mixed | OBS | 1.46 → 1.76 → 2.76 | 0.14 → 0.26 → 0.59 | — |
+  | OBS-only | OBS | 1.74 → 2.52 → 5.03 | 0.14 → 0.25 → 0.69 | — |
+  | Mixed | LLC | 1.09 → 1.05 → 1.05 | 0.85 → 0.85 → 0.88 | 0.17 / 0.84 |
+  | OBS-only | LLC | 3.80 → 0.34 → 0.31 | 0.51 → 0.02 → 0.02 | 0.17 / 0.84 |
+
+  - **The growing daily cycle is not caused by LLC.** On OBS cases it appears in
+    the OBS-only model too, and grows faster there (the post-cooldown
+    `endpoint.pt` reaches 6.4 °C).
+  - **The SSH oscillation is dominated by the six-hour Nyquist frequency**,
+    2 cycles/day: the state alternates step to step. This holds in every latitude
+    band and is not inertial. In the mixed model, the SST peaks split between
+    1 and 2 cycles/day.
+  - **Why the loss cannot see it.** OBS is supervised only at every fourth step,
+    and both a period-2 alternation and a period-4 cycle return to the same
+    value at every fourth step. Both are invisible to the OBS loss, so nothing
+    stops them from growing.
+  - **The mixed model reproduces LLC's tidal SSH range** (0.85 against 0.84 m) but
+    overstates its SST range sixfold.

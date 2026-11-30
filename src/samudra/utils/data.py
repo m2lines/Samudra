@@ -135,6 +135,20 @@ class ChannelStatistics:
 REQUIRED_STATISTICS = ("means", "stds")
 
 
+def _open_statistic(
+    name: str, location: "ResolvedLocation", chunks: dict[str, int] | None
+) -> xr.Dataset:
+    try:
+        return location.open(chunks)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(
+            f"The {name} store {location} doesn't exist. Write it with `python -m "
+            "ocean_preprocessing.make_norm_datasets <data store> --statistics "
+            f"{name}` over the training interval (--start, --end), or set the "
+            f"source's data_{name}_location"
+        ) from error
+
+
 @dataclasses.dataclass(frozen=True)
 class SourceTree:
     """A source's data and its statistics, opened together as one DataTree.
@@ -175,7 +189,10 @@ class SourceTree:
         """Open the data store and one store per statistic."""
         return cls.from_datasets(
             data.open(chunks),
-            **{name: location.open(chunks) for name, location in statistics.items()},
+            **{
+                name: _open_statistic(name, location, chunks)
+                for name, location in statistics.items()
+            },
         )
 
     @property

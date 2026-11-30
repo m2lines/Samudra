@@ -58,7 +58,10 @@ Some losses and models need one more statistic: the *increment RMS*, each channe
 change over wet cells, written by `ocean_preprocessing.make_norm_datasets` beside the means and stds. The
 `normalized_delta` loss and the scaled residual head (`model.residual.scale: increment_rms`, below) divide
 increments by it. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
-`<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it.
+`<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it. To add
+the store beside an existing dataset without rewriting its means and stds, run
+`python -m ocean_preprocessing.make_norm_datasets <data store> --statistics increment_rms`, over the interval the means
+and stds were computed over (`--start`, `--end`; the command reads it from the means store when recorded there).
 
 Every one of these is a *location*, which can be written two ways:
 
@@ -110,16 +113,20 @@ options:
 model:
   residual:                # or true for the defaults; omit or false to predict full states
     scale: increment_rms   # default none: add the network output unscaled
-    anchor: chained        # default same_slot
+    anchor: chained        # unscaled heads only; default same_slot
 ```
 
 - `scale: increment_rms` multiplies the output by each channel's typical one-step change, so the network emits
-  unit-scale increments. It trains with the `normalized_delta` loss, and the two must be used together.
+  unit-scale increments. It trains with the `normalized_delta` loss, and each requires the other. A scaled head always
+  chains its outputs (below), since its scale is the size of one step.
 - `anchor` matters only with several output steps per call. `same_slot` adds output step k to input step k, so each
   output is a multi-step change. `chained` makes each output a one-step increment on the one before it.
 
-A checkpoint records its residual head's anchor and scale, and loading it into a model with a different head (or none)
-fails. So an eval config must set `model.residual` as training did and read the same increment RMS store.
+The `samudra_om4_delta_norm` presets train and evaluate this recipe: `samudra train samudra_om4_delta_norm/train.yaml`.
+
+A checkpoint records its residual head, and loading it into a model with a different head (or none) fails with the
+`model.residual` setting it was trained with. So an eval config must set `model.residual` as training did and read the
+same increment RMS store.
 
 `model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`, and omit both for
 `pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message. Checkpoints

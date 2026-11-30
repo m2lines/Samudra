@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -194,23 +195,32 @@ def test_increment_rms_is_wet_one_step_change_retaining_depth(flattened: bool) -
         np.testing.assert_allclose(rms.thetao, expected)
 
 
-def test_main_writes_every_statistic_with_provenance(tmp_path: Path, monkeypatch):
+def run_main(tmp_path: Path, monkeypatch, **kwargs) -> Mock:
+    """Run main on a four-step store in ``tmp_path``, computing in-process."""
     import dask.distributed
     from ocean_preprocessing import make_norm_datasets
 
     src = tmp_path / "OM4.zarr"
-    xr.Dataset(
-        {"zos": (("time", "y", "x"), np.arange(8.0).reshape(4, 1, 2))},
-        coords={"time": np.arange(4), "mask_0": (("y", "x"), [[True, True]])},
-    ).to_zarr(src, zarr_format=2)
+    if not src.exists():
+        xr.Dataset(
+            {"zos": (("time", "y", "x"), np.arange(8.0).reshape(4, 1, 2))},
+            coords={
+                "time": np.arange(4),
+                "mask_0": (("y", "x"), [[True, True]]),
+            },
+        ).to_zarr(src, zarr_format=2)
     client = Mock()
     client.compute.side_effect = lambda tasks, **kwargs: [t.compute() for t in tasks]
     monkeypatch.setattr(
         dask.distributed, "LocalCluster", lambda: Mock(get_client=lambda: client)
     )
     monkeypatch.setattr(make_norm_datasets, "get_git_url_hash", lambda: "hash")
+    make_norm_datasets.main(str(src), **kwargs)
+    return client
 
-    make_norm_datasets.main(str(src))
+
+def test_main_writes_every_statistic_with_provenance(tmp_path: Path, monkeypatch):
+    client = run_main(tmp_path, monkeypatch)
 
     client.compute.assert_called_once()
     for statistic in ("means", "stds", "increment_rms"):
@@ -218,3 +228,32 @@ def test_main_writes_every_statistic_with_provenance(tmp_path: Path, monkeypatch
             assert stats.attrs["m2lines/samudra_git_hash"] == "hash"
             assert {"m2lines/cli_args", "m2lines/date_created"} <= stats.attrs.keys()
             assert stats.zos.size == 1
+
+
+def test_one_statistic_is_added_over_the_means_interval(tmp_path: Path, monkeypatch):
+    run_main(tmp_path, monkeypatch, start=1, end=2)
+    means_before = (tmp_path / "OM4_means.zarr" / ".zattrs").read_text()
+    shutil.rmtree(tmp_path / "OM4_stds.zarr")
+
+    run_main(tmp_path, monkeypatch, statistics=["increment_rms"])
+
+    assert (tmp_path / "OM4_means.zarr" / ".zattrs").read_text() == means_before
+    assert not (tmp_path / "OM4_stds.zarr").exists()
+    with xr.open_zarr(tmp_path / "OM4_increment_rms.zarr") as rms:
+        assert rms.attrs["normalization_steps"] == 2
+    with pytest.raises(ValueError, match="the means were computed over"):
+        run_main(tmp_path, monkeypatch, start=0, statistics=["increment_rms"])
+
+
+def test_one_statistic_needs_an_interval_the_means_do_not_record(
+    tmp_path: Path, monkeypatch
+):
+    run_main(tmp_path, monkeypatch, statistics=["means"])
+    means = tmp_path / "OM4_means.zarr"
+    attrs = json.loads((means / ".zattrs").read_text())
+    del attrs["normalization_start"], attrs["normalization_end"]
+    (means / ".zattrs").write_text(json.dumps(attrs))
+    (means / ".zmetadata").unlink()
+
+    with pytest.raises(ValueError, match="pass --start and --end"):
+        run_main(tmp_path, monkeypatch, statistics=["increment_rms"])

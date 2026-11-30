@@ -11,6 +11,7 @@ in ``reference_loss`` below, is an unweighted masked MSE between ``d`` and
 """
 
 import pathlib
+import re
 
 import numpy as np
 import pytest
@@ -22,7 +23,7 @@ from pydantic import ValidationError
 
 from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.models.base import BaseModel
-from samudra.models.residual import ResidualHead
+from samudra.models.residual import ResidualHead, ResidualScale, default_anchor
 from samudra.train import Trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import ChannelStatistics
@@ -41,19 +42,28 @@ TRAINER_CASE = pytest.mark.parametrize(
 CPU_BACKEND = pytest.mark.parametrize("backend", ["cpu"], indirect=True)
 
 
-def residual_model(q: torch.Tensor, output_steps: int = 1) -> BaseModel:
+def residual_model(
+    q: torch.Tensor | None, output_steps: int = 1, n_channels: int = N
+) -> BaseModel:
+    """A model with a scaled head (q), an unscaled head (ones), or none."""
+    if q is None:
+        residual = None
+    else:
+        scale_kind: ResidualScale = "none" if bool((q == 1).all()) else "increment_rms"
+        residual = ResidualHead(
+            input_steps=2,
+            scale=q.repeat(output_steps),
+            anchor=default_anchor(scale_kind),
+            scale_kind=scale_kind,
+        )
     return BaseModel(
-        in_channels=2 * q.numel(),
-        out_channels=output_steps * q.numel(),
+        in_channels=2 * n_channels,
+        out_channels=output_steps * n_channels,
         input_steps=2,
         last_kernel_size=3,
         pad="circular",
         gradient_detach_interval=0,
-        residual=ResidualHead(
-            input_steps=2,
-            scale=q.repeat(output_steps),
-            anchor="chained" if output_steps > 1 else "same_slot",
-        ),
+        residual=residual,
     )
 
 
@@ -145,50 +155,29 @@ def test_zero_or_nan_increment_rms_fails_loudly(bad):
 def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
     q = torch.tensor([0.4, 0.026, 0.0016])
     path = tmp_path / "model.pt"
-    torch.save(residual_model(q, output_steps=2).state_dict(), path)
+    torch.save(residual_model(q).state_dict(), path)
     saved = torch.load(path)
 
-    residual_model(q, output_steps=2).load_state_dict(saved)
-
-    other_scale = residual_model(2 * q, output_steps=2)
-    with pytest.raises(ValueError, match="residual scale differs"):
-        other_scale.load_state_dict(saved)
-    other_anchor = residual_model(q, output_steps=2)
-    assert isinstance(other_anchor.residual, ResidualHead)
-    other_anchor.residual.anchor = "same_slot"
-    with pytest.raises(ValueError, match="anchor='chained'"):
-        other_anchor.load_state_dict(saved)
-    no_head = BaseModel(
-        in_channels=6,
-        out_channels=6,
-        input_steps=2,
-        last_kernel_size=3,
-        pad="circular",
-        gradient_detach_interval=0,
-    )
-    with pytest.raises(RuntimeError, match="residual._extra_state"):
-        no_head.load_state_dict(saved)
+    residual_model(q).load_state_dict(saved)
+    with pytest.raises(ValueError, match="increment RMS differs"):
+        residual_model(2 * q).load_state_dict(saved)
+    # Each mismatch names the setting the checkpoint needs.
+    needed = re.escape("set `model.residual: {scale: increment_rms}`")
+    with pytest.raises(ValueError, match=needed):
+        residual_model(torch.ones(N)).load_state_dict(saved)
+    with pytest.raises(ValueError, match=needed):
+        residual_model(None).load_state_dict(saved)
 
 
 def test_checkpoints_from_before_the_head_was_recorded_still_load():
     # Main's pred_residuals: true and false checkpoints have the same keys: no
     # residual state at all.
-    q = torch.tensor([0.4, 0.026, 0.0016])
-    no_head = BaseModel(
-        in_channels=6,
-        out_channels=3,
-        input_steps=2,
-        last_kernel_size=3,
-        pad="circular",
-        gradient_detach_interval=0,
-    )
-    legacy = no_head.state_dict()
+    legacy = residual_model(None).state_dict()
 
-    no_head.load_state_dict(legacy)
-    unscaled = residual_model(torch.ones_like(q))
-    unscaled.load_state_dict(legacy)
-    with pytest.raises(RuntimeError, match="residual._extra_state"):
-        residual_model(q).load_state_dict(legacy)
+    residual_model(None).load_state_dict(legacy)
+    residual_model(torch.ones(N)).load_state_dict(legacy)
+    with pytest.raises(ValueError, match="has no residual head"):
+        residual_model(torch.tensor([0.4, 0.026, 0.0016])).load_state_dict(legacy)
 
 
 def train_yaml(**changes) -> dict:
@@ -214,18 +203,22 @@ def train_yaml(**changes) -> dict:
 @pytest.mark.parametrize(
     "changes, match",
     [
-        ({"data__output_steps": 2}, "anchor='chained'"),
-        ({"top__data_stride": [1, 2]}, "data_stride == \\[1\\]"),
-        ({"residual__scale": "none"}, "go together"),
+        ({"residual__anchor": "same_slot"}, "always chains"),
+        ({"top__data_stride": [1, 2]}, "data_stride == [1]"),
+        ({"residual__scale": "none"}, "set `model.residual: {scale: increment_rms}`"),
+        ({"top__loss": "mse"}, "set `loss: {type: normalized_delta}`"),
     ],
 )
 def test_config_rejects_normalized_delta_it_cannot_train(changes, match):
     TrainConfig.model_validate(train_yaml())
-    with pytest.raises(ValidationError, match=match):
+    with pytest.raises(ValidationError, match=re.escape(match)):
         TrainConfig.model_validate(train_yaml(**changes))
-    # Chained anchoring keeps every output a one-step increment.
-    TrainConfig.model_validate(
-        train_yaml(data__output_steps=2, residual__anchor="chained")
+
+
+def test_a_scaled_head_chains_any_number_of_outputs():
+    config = TrainConfig.model_validate(train_yaml(data__output_steps=2))
+    assert config.model.residual == ResidualConfig(
+        scale="increment_rms", anchor="chained"
     )
 
 
@@ -280,9 +273,7 @@ def normalized_delta_config(
     write_increment_rms(tmp_path / "rms.zarr", channels[:kept], tau[:kept], over)
     source = train_config.data.sources[0]
     source.data_increment_rms_location = LocalLocation(path=tmp_path / "rms.zarr")
-    train_config.model.residual = ResidualConfig(
-        scale="increment_rms", anchor="chained" if output_steps > 1 else "same_slot"
-    )
+    train_config.model.residual = ResidualConfig(scale="increment_rms")
     train_config.loss = TrainConfig.model_validate(train_yaml()).loss
     return channels, torch.tensor(tau / stds, dtype=torch.float32)
 

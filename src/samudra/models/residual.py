@@ -12,6 +12,25 @@ from jaxtyping import Float
 from samudra.constants import Prognostic
 
 ResidualAnchor = Literal["same_slot", "chained"]
+ResidualScale = Literal["none", "increment_rms"]
+
+
+def default_anchor(scale_kind: ResidualScale) -> ResidualAnchor:
+    """A scaled head chains its outputs; q is the size of one step."""
+    return "chained" if scale_kind == "increment_rms" else "same_slot"
+
+
+def residual_config_yaml(anchor: ResidualAnchor, scale_kind: ResidualScale) -> str:
+    """The ``model.residual`` setting that builds a head, for error messages."""
+    options: dict[str, str] = {}
+    if scale_kind != "none":
+        options["scale"] = scale_kind
+    if anchor != default_anchor(scale_kind):
+        options["anchor"] = anchor
+    if not options:
+        return "`model.residual: true`"
+    spelled = ", ".join(f"{key}: {value}" for key, value in options.items())
+    return f"`model.residual: {{{spelled}}}`"
 
 
 class ResidualHead(torch.nn.Module):
@@ -24,13 +43,14 @@ class ResidualHead(torch.nn.Module):
     output, starting from the newest input: ``z1 = x[t] + d1``,
     ``z2 = z1 + d2``, with gradients flowing through ``z1``.
 
-    ``scale`` has one value per output channel. It comes from the data, like
-    the normalization statistics. The anchor and scale are saved with the
-    model's state, and loading a state saved with a different anchor or scale
-    raises, so a checkpoint can't be evaluated with a different head than it
-    was trained with. Checkpoints from before the head was recorded (trained
-    with ``pred_residuals: true``) load only into an unscaled, same-slot
-    head, the one that setting built.
+    ``scale`` has one value per output channel: ones when ``scale_kind`` is
+    ``none``, or q from the data, like the normalization statistics, when it
+    is ``increment_rms``. The head saves its anchor, scale kind and scale with
+    the model's state, and loading a state saved by a different head raises,
+    naming the ``model.residual`` setting the checkpoint was trained with.
+    Checkpoints from before the head was recorded (trained with
+    ``pred_residuals: true``) load only into the unscaled, same-slot head that
+    setting built.
     """
 
     def __init__(
@@ -39,41 +59,57 @@ class ResidualHead(torch.nn.Module):
         input_steps: int,
         scale: Float[torch.Tensor, " out_channel"],
         anchor: ResidualAnchor = "same_slot",
+        scale_kind: ResidualScale = "none",
     ) -> None:
         super().__init__()
+        if scale_kind == "none" and not bool((scale == 1).all()):
+            raise ValueError("An unscaled residual head needs a scale of ones")
         self.input_steps = input_steps
         self.anchor = anchor
+        self.scale_kind = scale_kind
         self.scale: torch.Tensor
         self.register_buffer("scale", scale.float(), persistent=False)
 
+    def describe(self) -> str:
+        return residual_config_yaml(self.anchor, self.scale_kind)
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
         key = f"{prefix}_extra_state"
-        if key not in state_dict and self._is_unrecorded_legacy_head():
+        if key not in state_dict:
+            if self.scale_kind != "none" or self.anchor != "same_slot":
+                raise ValueError(
+                    "This checkpoint has no residual head: it was trained without "
+                    "model.residual, or with pred_residuals: true before heads were "
+                    "recorded. Load it without model.residual, or with "
+                    f"`model.residual: true` for pred_residuals: true, not with "
+                    f"{self.describe()}"
+                )
             # load_state_dict passes a copy, so the caller's dict is unchanged.
             state_dict[key] = self.get_extra_state()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _is_unrecorded_legacy_head(self) -> bool:
-        return self.anchor == "same_slot" and bool((self.scale == 1).all())
-
     def get_extra_state(self) -> dict[str, Any]:
-        return {"anchor": self.anchor, "scale": self.scale.detach().cpu()}
+        return {
+            "anchor": self.anchor,
+            "scale_kind": self.scale_kind,
+            "scale": self.scale.detach().cpu(),
+        }
 
     def set_extra_state(self, state: dict[str, Any]) -> None:
-        if state["anchor"] != self.anchor:
+        trained_with = residual_config_yaml(state["anchor"], state["scale_kind"])
+        if (state["anchor"], state["scale_kind"]) != (self.anchor, self.scale_kind):
             raise ValueError(
-                f"The checkpoint's residual head has anchor={state['anchor']!r}, "
-                f"but this model's has anchor={self.anchor!r}: set "
-                "model.residual.anchor to match the training config"
+                f"This checkpoint was trained with {trained_with}, but this model "
+                f"was configured with {self.describe()}: set {trained_with}"
             )
         saved = state["scale"].to(self.scale)
         if saved.shape != self.scale.shape or not torch.allclose(
             saved, self.scale, rtol=1e-6, atol=0
         ):
             raise ValueError(
-                "The checkpoint's residual scale differs from this model's: set "
-                "model.residual.scale as in the training config, and read the "
-                "increment RMS store the model was trained with"
+                "This checkpoint's increment RMS differs from the data source's: "
+                "set the source's data_increment_rms_location to the store the "
+                "model was trained with"
             )
 
     def forward(self, prognostic: Prognostic, decoding: Prognostic) -> Prognostic:

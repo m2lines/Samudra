@@ -9,7 +9,7 @@ import logging
 import torch
 
 from samudra.constants import Boundary, Prognostic
-from samudra.models.residual import ResidualHead
+from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,18 @@ class BaseModel(torch.nn.Module):
         self.gradient_detach_interval = gradient_detach_interval
         # None predicts full states; a head predicts increments on the input.
         self.residual = residual
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        recorded = state_dict.get(f"{prefix}residual._extra_state")
+        if self.residual is None and recorded is not None:
+            trained_with = residual_config_yaml(
+                recorded["anchor"], recorded["scale_kind"]
+            )
+            raise ValueError(
+                f"This checkpoint was trained with {trained_with}, but this model "
+                f"has no residual head: set {trained_with}"
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _assemble_prediction(
         self, prognostic: Prognostic, decoding: Prognostic

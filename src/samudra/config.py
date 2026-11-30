@@ -59,7 +59,12 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import ResidualAnchor, ResidualHead
+from samudra.models.residual import (
+    ResidualAnchor,
+    ResidualHead,
+    ResidualScale,
+    default_anchor,
+)
 from samudra.post_train_eval import CheckpointSweep
 from samudra.utils.data import (
     CanonicalReader,
@@ -1063,7 +1068,7 @@ class ResidualConfig(BaseConfig):
     an anchor state chosen by ``anchor``.
     """
 
-    scale: Literal["none", "increment_rms"] = Field(
+    scale: ResidualScale = Field(
         default="none",
         description=(
             "'none' adds the network output unscaled. 'increment_rms' multiplies "
@@ -1082,9 +1087,27 @@ class ResidualConfig(BaseConfig):
             "2-in/2-out assembly), so with two outputs each one is a two-step "
             "change. 'chained' makes each output a one-step increment on the "
             "previous output, starting from the newest input: z1 = x[t] + d1, "
-            "z2 = z1 + d2. The two are identical for one output step."
+            "z2 = z1 + d2. The two are identical for one output step. Defaults "
+            "to 'same_slot' for an unscaled head; a scaled head always chains, "
+            "since q is the size of one step."
         ),
     )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def chain_scaled_heads(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "anchor" not in data:
+            data = {**data, "anchor": default_anchor(data.get("scale", "none"))}
+        return data
+
+    @pydantic.model_validator(mode="after")
+    def scaled_heads_chain(self) -> Self:
+        if self.anchor != default_anchor(self.scale) and self.needs_increment_rms:
+            raise ValueError(
+                "residual.scale='increment_rms' always chains its outputs, since q "
+                "is the size of one step: remove residual.anchor"
+            )
+        return self
 
     @property
     def needs_increment_rms(self) -> bool:
@@ -1093,20 +1116,11 @@ class ResidualConfig(BaseConfig):
     def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
         """Check the data suits this head, and request the statistics it needs.
 
-        q is the RMS of one stored step, so with ``increment_rms`` every output
-        must be a one-step increment: one output step or chained anchoring, and
-        no stride.
+        q is the RMS of one stored step, so with ``increment_rms`` every model
+        step must be one stored step: no stride.
         """
         if not self.needs_increment_rms:
             return
-        if data.output_steps != 1 and self.anchor != "chained":
-            # Same-slot anchoring makes each of several outputs a multi-step
-            # change, while q is the RMS of one step.
-            raise ValueError(
-                "residual.scale='increment_rms' with data.output_steps > 1 needs "
-                "residual.anchor='chained'; q is the RMS of a single step, got "
-                f"output_steps={data.output_steps}"
-            )
         if any(stride != 1 for stride in data_stride):
             # A stride of s makes each model step span s stored steps.
             raise ValueError(
@@ -1142,7 +1156,12 @@ class ResidualConfig(BaseConfig):
                 )
             # Channels are time-major, so q repeats for each output step.
             scale = q.repeat(out_channels // q.numel())
-        return ResidualHead(input_steps=input_steps, scale=scale, anchor=self.anchor)
+        return ResidualHead(
+            input_steps=input_steps,
+            scale=scale,
+            anchor=self.anchor,
+            scale_kind=self.scale,
+        )
 
 
 def _residual_flag(value: Any) -> Any:
@@ -1731,12 +1750,17 @@ class TrainConfig(TopLevelConfig):
             )
         residual = self.model.residual
         scaled = residual is not None and residual.needs_increment_rms
-        if isinstance(self.loss, NormalizedDeltaLossConfig) != scaled:
-            # Both use the same one-step scale q: the head emits increments in
-            # units of q, and the loss weights them by 1 / q**2.
+        # Both use the same one-step scale q: the head emits increments in
+        # units of q, and the loss weights them by 1 / q**2.
+        if isinstance(self.loss, NormalizedDeltaLossConfig) and not scaled:
             raise ValueError(
-                "The normalized_delta loss and model.residual.scale="
-                "'increment_rms' go together"
+                "The normalized_delta loss trains the scaled residual head: set "
+                "`model.residual: {scale: increment_rms}`"
+            )
+        if scaled and not isinstance(self.loss, NormalizedDeltaLossConfig):
+            raise ValueError(
+                "model.residual.scale='increment_rms' trains with the "
+                "normalized_delta loss: set `loss: {type: normalized_delta}`"
             )
         if residual is not None:
             residual.configure_data(self.data, self.data_stride)

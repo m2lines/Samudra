@@ -17,7 +17,7 @@ import argparse
 import datetime
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import xarray as xr
@@ -88,18 +88,60 @@ def increment_rms(fields: xr.Dataset) -> xr.Dataset:
     return ((change**2).mean(dims, skipna=True)) ** 0.5
 
 
+STATISTICS = ("means", "stds", "increment_rms")
+
+
+def recorded_interval(means_path: str) -> tuple[str, str] | None:
+    """The interval an existing means store records it was averaged over."""
+    try:
+        attrs = xr.open_zarr(means_path).attrs
+    except FileNotFoundError:
+        return None
+    if "normalization_start" not in attrs:
+        return None
+    return attrs["normalization_start"], attrs["normalization_end"]
+
+
 def main(
     src: str,
     write_retries: int = 5,
     *,
     start: str | None = None,
     end: str | None = None,
+    statistics: Sequence[str] = STATISTICS,
 ) -> None:
-    """Calculate and write normalization statistics for ``src``."""
+    """Calculate and write normalization statistics for ``src``.
+
+    ``statistics`` selects the stores to write, so one can be added beside
+    existing ones without rewriting them. Every store must cover the same
+    interval. Without the means, the interval defaults to the one the
+    existing means store records, and must be given when it records none.
+    """
     from dask.distributed import LocalCluster
 
     if write_retries < 0:
         raise ValueError("write_retries must be non-negative")
+    unknown = set(statistics).difference(STATISTICS)
+    if unknown or not statistics:
+        raise ValueError(f"statistics must be some of {STATISTICS}, got {statistics}")
+
+    path, base = os.path.dirname(src), os.path.basename(src)
+    ds_name, ds_ext = os.path.splitext(base)
+
+    def store_path(statistic: str) -> str:
+        return os.path.join(path, f"{ds_name}_{statistic}{ds_ext}")
+
+    recorded = None
+    if "means" not in statistics:
+        recorded = recorded_interval(store_path("means"))
+        if recorded is None and (start is None or end is None):
+            raise ValueError(
+                f"{store_path('means')} records no normalization interval: pass "
+                "--start and --end matching the interval the means and stds "
+                "were computed over"
+            )
+        if recorded is not None and start is None and end is None:
+            start, end = recorded
 
     client = LocalCluster().get_client()
     # This could be the OSN pod, it just has to be set via environment variable like so:
@@ -108,9 +150,6 @@ def main(
     # export AWS_ACCESS_KEY_ID=...
     # export AWS_SECRET_ACCESS_KEY=...
     # ```
-    path, base = os.path.dirname(src), os.path.basename(src)
-    ds_name, ds_ext = os.path.splitext(base)
-
     print(f"Reading Zarr dataset at {src=}.")
     ds = xr.open_zarr(src, chunks={})
 
@@ -118,11 +157,14 @@ def main(
         ds = ds.sel(time=slice(start, end))
     if not ds.sizes.get("time", 0):
         raise ValueError("Normalization interval selects no timestamps")
+    interval = (str(ds.time.values[0]), str(ds.time.values[-1]))
+    if recorded is not None and interval != recorded:
+        raise ValueError(
+            f"--start/--end select {interval}, but the means were computed over "
+            f"{recorded}: omit them to use the means' interval"
+        )
     ds = normalization_fields(ds)
     dims = [dim for dim in ("time", "y", "x") if dim in ds.dims]
-    print("Computing mean and std over wet space and time, retaining depth.")
-    ds_means = ds.mean(dims, skipna=True)
-    ds_stds = ds.std(dims, skipna=True)
     git_hash = get_git_url_hash()
     attrs = {
         # Provenance, as the pipeline records it on the data stores.
@@ -131,33 +173,31 @@ def main(
         "m2lines/date_created": datetime.datetime.now().isoformat(),
         "m2lines/cli_args": " ".join(sys.argv),
         "normalization_source": src,
-        "normalization_start": str(ds.time.values[0]),
-        "normalization_end": str(ds.time.values[-1]),
+        "normalization_start": interval[0],
+        "normalization_end": interval[1],
         "normalization_steps": ds.sizes["time"],
         "normalization_method": "population mean/std over finite wet-ocean samples",
     }
-    ds_means.attrs.update(attrs)
-    ds_stds.attrs.update(attrs)
-    print("Computing RMS one-step change over wet space and time, retaining depth.")
-    ds_increment_rms = increment_rms(ds)
-    ds_increment_rms.attrs.update(
-        attrs,
-        normalization_method="root-mean-square one-step change over finite "
-        "wet-ocean samples",
-        # Read by samudra, which rejects increment statistics averaged any
-        # other way (e.g. over the full grid with land counted as zero).
-        over="wet",
-    )
-
-    stores = {
-        os.path.join(path, f"{ds_name}_{statistic}{ds_ext}"): stats
-        for statistic, stats in (
-            ("means", ds_means),
-            ("stds", ds_stds),
-            ("increment_rms", ds_increment_rms),
+    computed: dict[str, xr.Dataset] = {}
+    if "means" in statistics:
+        computed["means"] = ds.mean(dims, skipna=True)
+    if "stds" in statistics:
+        computed["stds"] = ds.std(dims, skipna=True)
+    if "increment_rms" in statistics:
+        computed["increment_rms"] = increment_rms(ds)
+    for stats in computed.values():
+        stats.attrs.update(attrs)
+    if "increment_rms" in computed:
+        computed["increment_rms"].attrs.update(
+            normalization_method="root-mean-square one-step change over finite "
+            "wet-ocean samples",
+            # Read by samudra, which rejects increment statistics averaged any
+            # other way (e.g. over the full grid with land counted as zero).
+            over="wet",
         )
-    }
-    print(f"Writing {', '.join(map(repr, stores))}.")
+
+    stores = {store_path(statistic): stats for statistic, stats in computed.items()}
+    print(f"Computing and writing {', '.join(map(repr, stores))}.")
     # These stores are derived entirely from ``src``. Replace a partial store
     # left by an interrupted/requeued attempt so that restarting is safe.
     write_zarrs_with_retries(stores, client, write_retries)
@@ -180,9 +220,23 @@ def parse_args() -> argparse.Namespace:
         "--start", help="First training date to include (source calendar)"
     )
     parser.add_argument("--end", help="Last training date to include (source calendar)")
+    parser.add_argument(
+        "--statistics",
+        nargs="+",
+        choices=STATISTICS,
+        default=list(STATISTICS),
+        help="stores to write (default: all). Without means, the interval "
+        "defaults to the one the existing means store records",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    main(args.src, args.write_retries, start=args.start, end=args.end)
+    main(
+        args.src,
+        args.write_retries,
+        start=args.start,
+        end=args.end,
+        statistics=args.statistics,
+    )

@@ -1145,13 +1145,28 @@ class ResidualConfig(BaseConfig):
         return ResidualHead(input_steps=input_steps, scale=scale, anchor=self.anchor)
 
 
+def _residual_flag(value: Any) -> Any:
+    """Read ``residual: true`` as the default head and ``false`` as none."""
+    if value is True:
+        return ResidualConfig()
+    if value is False:
+        return None
+    return value
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
-    residual: ResidualConfig | None = Field(
+    residual: Annotated[
+        ResidualConfig | None,
+        pydantic.BeforeValidator(
+            _residual_flag, json_schema_input_type=ResidualConfig | bool | None
+        ),
+    ] = Field(
         default=None,
         description=(
-            "Predict each next state as an increment on the input. Omit to "
-            "predict full states; ``residual: {}`` adds the unscaled network "
-            "output to the newest input."
+            "Predict each next state as an increment on the input. Omit it, or "
+            "set it to false, to predict full states. ``residual: true`` adds "
+            "the unscaled network output to the newest input; a mapping sets "
+            "the ResidualConfig options."
         ),
     )
 
@@ -1161,7 +1176,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         if isinstance(data, dict) and "pred_residuals" in data:
             raise ValueError(
                 "model.pred_residuals was replaced by model.residual: use "
-                "`residual: {}` for `pred_residuals: true`, and omit both for "
+                "`residual: true` for `pred_residuals: true`, and omit both for "
                 "`pred_residuals: false`"
             )
         return data

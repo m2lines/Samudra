@@ -103,11 +103,12 @@ samudra viz   samudra_om4/viz.yaml   --data @data/om4_demo.yaml
 ## Residual prediction
 
 By default a model predicts each next state directly. With `model.residual`, it instead predicts an increment that is
-added to its input:
+added to its input. `residual: true` adds the network output, unscaled, to the newest input. A mapping sets the
+options:
 
 ```yaml
 model:
-  residual:                # omit to predict full states
+  residual:                # or true for the defaults; omit or false to predict full states
     scale: increment_rms   # default none: add the network output unscaled
     anchor: chained        # default same_slot
 ```
@@ -120,9 +121,10 @@ model:
 A checkpoint records its residual head's anchor and scale, and loading it into a model with a different head (or none)
 fails. So an eval config must set `model.residual` as training did and read the same increment RMS store.
 
-`model.residual` replaced `model.pred_residuals`: write `residual: {}` for `pred_residuals: true`, and omit both for
+`model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`, and omit both for
 `pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message. Checkpoints
-trained with `pred_residuals: true` don't load.
+trained before this change load as before: with `residual: true` if they were trained with `pred_residuals: true`, and
+without `model.residual` otherwise. They record no head, so loading can't check that choice.
 
 ## API Reference
 

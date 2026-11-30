@@ -170,6 +170,27 @@ def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
         no_head.load_state_dict(saved)
 
 
+def test_checkpoints_from_before_the_head_was_recorded_still_load():
+    # Main's pred_residuals: true and false checkpoints have the same keys: no
+    # residual state at all.
+    q = torch.tensor([0.4, 0.026, 0.0016])
+    no_head = BaseModel(
+        in_channels=6,
+        out_channels=3,
+        input_steps=2,
+        last_kernel_size=3,
+        pad="circular",
+        gradient_detach_interval=0,
+    )
+    legacy = no_head.state_dict()
+
+    no_head.load_state_dict(legacy)
+    unscaled = residual_model(torch.ones_like(q))
+    unscaled.load_state_dict(legacy)
+    with pytest.raises(RuntimeError, match="residual._extra_state"):
+        residual_model(q).load_state_dict(legacy)
+
+
 def train_yaml(**changes) -> dict:
     with open(TEST_CONFIGS_DIR / "train_default_2step.yaml") as f:
         raw = yaml.safe_load(f)

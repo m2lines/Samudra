@@ -28,7 +28,9 @@ class ResidualHead(torch.nn.Module):
     the normalization statistics. The anchor and scale are saved with the
     model's state, and loading a state saved with a different anchor or scale
     raises, so a checkpoint can't be evaluated with a different head than it
-    was trained with.
+    was trained with. Checkpoints from before the head was recorded (trained
+    with ``pred_residuals: true``) load only into an unscaled, same-slot
+    head, the one that setting built.
     """
 
     def __init__(
@@ -43,6 +45,16 @@ class ResidualHead(torch.nn.Module):
         self.anchor = anchor
         self.scale: torch.Tensor
         self.register_buffer("scale", scale.float(), persistent=False)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        key = f"{prefix}_extra_state"
+        if key not in state_dict and self._is_unrecorded_legacy_head():
+            # load_state_dict passes a copy, so the caller's dict is unchanged.
+            state_dict[key] = self.get_extra_state()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _is_unrecorded_legacy_head(self) -> bool:
+        return self.anchor == "same_slot" and bool((self.scale == 1).all())
 
     def get_extra_state(self) -> dict[str, Any]:
         return {"anchor": self.anchor, "scale": self.scale.detach().cpu()}

@@ -22,6 +22,7 @@ from samudra.config import (
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
     SamudraConfig,
@@ -661,6 +662,11 @@ def test_validation_loss_score_rejects_dynamic_weighting():
 def test_multi_source_preset_uses_one_step_rmse():
     cfg = TrainConfig.from_yaml_and_cli(["samudra_multi_om4/train.yaml"])
     assert cfg.validation_score == "one_step_rmse"
+
+
+@pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])
+def test_residual_flag_selects_the_default_head_or_none(flag, expected):
+    assert SamudraConfig.model_validate({"residual": flag}).residual == expected
 
 
 def test_pred_residuals_names_its_replacement():

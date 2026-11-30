@@ -197,3 +197,28 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
     stops them from growing.
   - **The mixed model reproduces LLC's tidal SSH range** (0.85 against 0.84 m) but
     overstates its SST range sixfold.
+- 2026-11-30, **`obs-4877` control (job 241078): the spike reproduces exactly.**
+  The gradient norm and validation score match the original bit-for-bit at all
+  1,000 updates, including 210.665 at update 4874 and 3745.197 at 4877
+  (`reproduction-split.json`).
+  - *Deviation from the pre-registered gate.* The logged training loss means
+    differ from the original by up to 2.2e-7 relative (about one float32 ulp). They
+    are detached all-reduced means, and the gradient norm, which would expose any
+    weight difference within a few updates, is exact. `check_reproduction.py` now
+    applies `--rtol` (still 0) to the gradient norm and validation score, and
+    `--logged-rtol` (1e-6 here) to the logged losses. The job shows FAILED only
+    because it ran the earlier zero-tolerance gate.
+  - **The whole batch degrades together.** From update 4872 the median example's
+    forecast loss is close to the worst example's (4872: 0.0057 against 0.0138;
+    4874: 1.98 against 2.50), so no single window triggers the spike.
+  - **The step size grows before the gradient does.** The evolution network's
+    relative update rises about tenfold over 4868–4873 (1.3e-3 → 1.3e-2), while
+    the gradient norm is still below the clip threshold (0.1 → 1.8). This is
+    what Adam does when correlated gradients outrun its slow second-moment estimate
+    (β₂ = 0.999).
+  - **No visible build-up in the rollout before the spike.** Through update 4870
+    the step-to-step SSH change is flat across the 12 steps (about 0.17–0.19
+    normalized). At 4874 it grows with step (0.26 → 0.81), and at 4877 from 0.8
+    to 20.
+  - The evolution network carries most of the gradient (4877: 3344 in its decoder
+    against 242 in the initializer's).

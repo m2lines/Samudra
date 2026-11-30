@@ -6,7 +6,7 @@
 # QOS allows a job under four GPUs (two-hour limit). The GPU is unused.
 #SBATCH --job-name=spike-tide-check
 #SBATCH --account=ny_lz1955_multiscale
-#SBATCH --partition=beta
+#SBATCH --partition=beta_test
 #SBATCH --qos=test
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1

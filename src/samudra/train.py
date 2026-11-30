@@ -44,6 +44,14 @@ from samudra.datasets import (
 )
 from samudra.models.base import BaseModel
 from samudra.post_train_eval import CheckpointSweep
+from samudra.replay import (
+    ReplayBatchSampler,
+    ReplayBuffer,
+    load_replay_buffer,
+    replay_buffer_path,
+    save_replay_buffer,
+    train_replay_batch,
+)
 from samudra.stepper import (
     TrainBatchOutput,
     ValBatchOutput,
@@ -55,6 +63,7 @@ from samudra.utils.data import BatchPreprocessor
 from samudra.utils.device import using_gpu
 from samudra.utils.distributed import (
     all_reduce_mean,
+    get_rank,
     get_world_size,
     is_main_process,
     set_seed,
@@ -276,6 +285,21 @@ class Trainer:
         else:
             self.start_epoch = 1
 
+        self.replay_cfg = cfg.replay
+        self.replay_buffer: ReplayBuffer | None = None
+        self.replay_sampler: ReplayBatchSampler | None = None
+        if self.replay_cfg is not None:
+            # Each rank owns a buffer and draws its own seeds and entries.
+            self.replay_buffer = ReplayBuffer(
+                self.replay_cfg.buffer_size, seed=self.rand_seed + get_rank()
+            )
+            if cfg.resume_ckpt_path is not None and not cfg.finetune:
+                load_replay_buffer(
+                    self.replay_buffer,
+                    replay_buffer_path(Path(cfg.resume_ckpt_path).parent, get_rank()),
+                    epoch=self.start_epoch - 1,
+                )
+
         # Modify DDP setup based on device
         if self.distributed is not None:
             self.model = nn.parallel.DistributedDataParallel(
@@ -321,7 +345,9 @@ class Trainer:
 
         # Add type annotations for samplers
         self.train_sampler: (
-            EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
+            EquivalenceGroupBatchSampler
+            | DistributedEquivalenceGroupBatchSampler
+            | ReplayBatchSampler
         )
         self.val_sampler: (
             EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
@@ -362,6 +388,13 @@ class Trainer:
             start_epoch_train_time = time.perf_counter()
             train_stats = self.train_one_epoch(epoch)
             end_epoch_train_time = time.perf_counter()
+            if self.replay_buffer is not None:
+                # Each rank saves its own buffer; only the latest copy is kept.
+                save_replay_buffer(
+                    self.replay_buffer,
+                    replay_buffer_path(self.nets_dir, get_rank()),
+                    epoch=epoch,
+                )
             val_stats = self.validate_one_epoch(epoch)
             end_epoch_val_time = time.perf_counter()
 
@@ -543,9 +576,17 @@ class Trainer:
             with self.train_progress.batch(
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
-                batch_output: TrainBatchOutput = train_batch(
-                    self.model, batch, self.loss_fn
-                )
+                if self.replay_sampler is not None:
+                    replay_plan = self.replay_sampler.plans[batch_index]
+                    batch_output: TrainBatchOutput = train_replay_batch(
+                        self.model,
+                        batch,
+                        self.replay_sampler.buffer,
+                        replay_plan,
+                        self.loss_fn,
+                    )
+                else:
+                    batch_output = train_batch(self.model, batch, self.loss_fn)
 
                 # Scale loss by this accumulation cycle's actual microbatch count.
                 scaled_loss = batch_output.loss / r
@@ -646,6 +687,9 @@ class Trainer:
 
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
+            if self.replay_sampler is not None:
+                leads = [cursor.lead for cursor in replay_plan.cursors]
+                metrics["train/batch/replay_mean_lead"] = sum(leads) / len(leads)
 
             self.wandb_logger.log(metrics, step=self.num_batches_seen)
 
@@ -673,6 +717,8 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
+            # For replay, ``batch`` still holds the truth initial state, so the
+            # single-step loss estimate starts from truth as in ordinary training.
             self._maybe_update_loss(batch_output, batch)
 
             self.profiler.after_batch(self.num_batches_seen)
@@ -1051,6 +1097,20 @@ class Trainer:
         self.train_sampler = train_batch_sampler
         self.val_sampler = val_batch_sampler
 
+        if self.replay_buffer is not None:
+            assert self.replay_cfg is not None
+            (windows,) = train_windows
+            self.replay_sampler = ReplayBatchSampler(
+                self.replay_buffer,
+                self.replay_cfg,
+                num_batches=self.replay_cfg.batches_per_epoch
+                or len(train_batch_sampler),
+                batch_size=self.batch_size,
+                num_windows=len(windows),
+                window_step=windows.output_steps * windows.stride,
+            )
+            self.train_sampler = self.replay_sampler
+
         worker_seed = self.rand_seed
         if self.distributed is not None:
             assert self.distributed.rank is not None
@@ -1058,7 +1118,7 @@ class Trainer:
 
         self.train_loader = self.data_loading.build_batch_loader(
             train_windows,
-            train_batch_sampler,
+            self.train_sampler,
             self.device,
             seed=worker_seed,
         )

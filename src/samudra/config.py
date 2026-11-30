@@ -5,6 +5,7 @@
 import abc
 import datetime
 from functools import cached_property, partial
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Self, assert_never
 
@@ -1456,6 +1457,63 @@ def build_loss_fn(
             assert_never(loss_cfg)
 
 
+class ReplayConfig(BaseConfig):
+    """Replay-buffer training: start rollouts from the model's own predictions.
+
+    Each training batch runs the usual ``steps``-step rollout, but from states
+    the model predicted on earlier batches instead of from truth. Gradients flow
+    through all steps unless ``model.gradient_detach_interval`` cuts them. One
+    lead step is one model step.
+    """
+
+    buffer_size: int = Field(
+        default=32,
+        ge=1,
+        description="Replay entries per rank. Must be at least batch_size.",
+    )
+    max_lead_steps: list[int] = Field(
+        default=[3, 5, 7],
+        description=(
+            "Curriculum of lead caps. An entry restarts from truth when it would "
+            "reach the cap, so inputs are at most cap - 1 model steps old."
+        ),
+    )
+    max_lead_transition: list[int] = Field(
+        default=[8, 16],
+        description="Epochs at which max_lead_steps advances to its next value.",
+    )
+    refresh_every_n_batches: int = Field(
+        default=16,
+        ge=1,
+        description=(
+            "Every this many batches, up to batch_size random entries that were "
+            "not in the batch restart from truth."
+        ),
+    )
+    batches_per_epoch: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Replay batches per rank per epoch. Null matches the ordinary "
+            "training sampler's batch count."
+        ),
+    )
+
+    @pydantic.model_validator(mode="after")
+    def validate_curriculum(self) -> Self:
+        if len(self.max_lead_transition) != len(self.max_lead_steps) - 1:
+            raise ValueError(
+                "replay.max_lead_transition needs one fewer entry than max_lead_steps"
+            )
+        if any(lead < 1 for lead in self.max_lead_steps):
+            raise ValueError("replay.max_lead_steps must be positive")
+        for name in ("max_lead_steps", "max_lead_transition"):
+            values = getattr(self, name)
+            if any(later <= earlier for earlier, later in pairwise(values)):
+                raise ValueError(f"replay.{name} must be strictly increasing")
+        return self
+
+
 class TrainConfig(TopLevelConfig):
     # Training parameters
     disk_mode: bool = True
@@ -1505,6 +1563,7 @@ class TrainConfig(TopLevelConfig):
     data_stride: list[int] = [1]
     steps: list[int] = [4]
     step_transition: list[int] = []
+    replay: ReplayConfig | None = None
     post_train_eval: "PostTrainEvalConfig | None" = None
 
     # Config components
@@ -1529,6 +1588,18 @@ class TrainConfig(TopLevelConfig):
                 raise ValueError(
                     "rollout_rmse checkpoint selection requires a single data source"
                 )
+        return self
+
+    @pydantic.model_validator(mode="after")
+    def validate_replay(self) -> Self:
+        if self.replay is None:
+            return self
+        if len(self.steps) != 1:
+            raise ValueError("replay needs a single rollout length in steps")
+        if len(self.data_stride) != 1 or len(self.data.sources) != 1:
+            raise ValueError("replay needs a single data source and data_stride")
+        if self.replay.buffer_size < self.batch_size:
+            raise ValueError("replay.buffer_size must be at least batch_size")
         return self
 
     def prepare_output_dirs(self) -> None:

@@ -247,3 +247,28 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
     the loss everywhere, and that feeds back. Which updates start this depends on
     the data order. On this view, `beta2-0.95` and `lr-5e-5` should help most, and
     `clip-0.3` little, since the trigger gradients are already below 0.35.
+- 2026-11-30, **`obs-4877` Stage 2** (jobs 241132–241135; `summarize_arms.py`).
+  Every arm resumes the control's weights and data order. The fix criterion
+  (pre-registered): no OBS forecast loss above 10× its trailing 50-update median,
+  and a final validation score no worse than the control's last pre-spike score
+  (0.0212).
+
+  | Arm | Max gradient norm | Forecast-loss violations | Validation at 5000 | Fixes? |
+  | --- | --- | --- | --- | --- |
+  | control | 3745 (4877) | 25 | 0.151 | — |
+  | `clip-0.3` | 19.7 (4874) | 24 | 0.060 | no; smaller burst, as predicted |
+  | `guard-5x` | — | 19 skipped | — | no; failed after 20 consecutive skips, as predicted |
+  | `beta2-0.95` | 1.7 (4047) | 0 | **0.0210** | **yes** |
+  | `lr-5e-5` | 0.08 | 0 | 0.0213 | spike prevented; misses the score condition by 0.0001 |
+
+  - `beta2-0.95` worked better than predicted: it prevented the spike rather
+    than only shortening it. Changing β₂ partway through training has a cost,
+    though. The next 50 updates have three gradient norms above 1, and the
+    score rises to 0.0271 at update 4100 before recovering by 4500.
+  - `clip-0.3` is identical to the control until update 4873, the first update
+    with a gradient norm above 0.3. Clipping from that point on reduces the damage
+    (0.151 → 0.060) but does not stop the runaway.
+  - With one data order per arm, a spike that doesn't happen could be luck:
+    reseed-1 didn't spike either. `reseed-2-beta2-0.95` and `reseed-2-lr-5e-5`
+    (jobs 241210, 241211) repeat the two successful arms on reseed-2's data order,
+    which spiked at update 4423.

@@ -57,8 +57,8 @@ sources:
 Some losses and models need one more statistic: the *increment RMS*, each channel's root-mean-square one-step
 change over wet cells, written by `ocean_preprocessing.make_norm_datasets` beside the means and stds. The
 `normalized_delta` loss and the scaled residual head (`model.residual.scale: increment_rms`, below) divide
-increments by it. A source reads it only when its config needs it, from `<stem>_increment_rms.zarr` by default or
-from `data_increment_rms_location` when set.
+increments by it. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
+`<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it.
 
 Every one of these is a *location*, which can be written two ways:
 
@@ -117,8 +117,12 @@ model:
 - `anchor` matters only with several output steps per call. `same_slot` adds output step k to input step k, so each
   output is a multi-step change. `chained` makes each output a one-step increment on the one before it.
 
+A checkpoint records its residual head's anchor and scale, and loading it into a model with a different head (or none)
+fails. So an eval config must set `model.residual` as training did and read the same increment RMS store.
+
 `model.residual` replaced `model.pred_residuals`: write `residual: {}` for `pred_residuals: true`, and omit both for
-`pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message.
+`pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message. Checkpoints
+trained with `pred_residuals: true` don't load.
 
 ## API Reference
 

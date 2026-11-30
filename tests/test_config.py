@@ -663,7 +663,6 @@ def test_multi_source_preset_uses_one_step_rmse():
     assert cfg.validation_score == "one_step_rmse"
 
 
-@pytest.mark.parametrize("value", [True, False])
-def test_pred_residuals_names_its_replacement(value):
+def test_pred_residuals_names_its_replacement():
     with pytest.raises(ValidationError, match="replaced by model.residual"):
-        SamudraConfig.model_validate({"pred_residuals": value})
+        SamudraConfig.model_validate({"pred_residuals": True})

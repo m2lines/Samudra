@@ -20,7 +20,7 @@ import xarray as xr
 import yaml
 from pydantic import ValidationError
 
-from samudra.config import ResidualConfig, TrainConfig
+from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.models.base import BaseModel
 from samudra.models.residual import ResidualHead
 from samudra.train import Trainer
@@ -142,23 +142,32 @@ def test_zero_or_nan_increment_rms_fails_loudly(bad):
         statistics.normalized_increment_rms()
 
 
-def test_residual_scale_is_a_data_statistic_not_checkpoint_state():
-    # Like the means and stds, the scale comes from the data source when the
-    # model is built, so a checkpoint never carries a stale copy of it.
-    model = residual_model(torch.tensor([0.4, 0.026, 0.0016]))
-    assert (
-        model.state_dict().keys()
-        == BaseModel(
-            in_channels=6,
-            out_channels=3,
-            input_steps=2,
-            last_kernel_size=3,
-            pad="circular",
-            gradient_detach_interval=0,
-        )
-        .state_dict()
-        .keys()
+def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
+    q = torch.tensor([0.4, 0.026, 0.0016])
+    path = tmp_path / "model.pt"
+    torch.save(residual_model(q, output_steps=2).state_dict(), path)
+    saved = torch.load(path)
+
+    residual_model(q, output_steps=2).load_state_dict(saved)
+
+    other_scale = residual_model(2 * q, output_steps=2)
+    with pytest.raises(ValueError, match="residual scale differs"):
+        other_scale.load_state_dict(saved)
+    other_anchor = residual_model(q, output_steps=2)
+    assert isinstance(other_anchor.residual, ResidualHead)
+    other_anchor.residual.anchor = "same_slot"
+    with pytest.raises(ValueError, match="anchor='chained'"):
+        other_anchor.load_state_dict(saved)
+    no_head = BaseModel(
+        in_channels=6,
+        out_channels=6,
+        input_steps=2,
+        last_kernel_size=3,
+        pad="circular",
+        gradient_detach_interval=0,
     )
+    with pytest.raises(RuntimeError, match="residual._extra_state"):
+        no_head.load_state_dict(saved)
 
 
 def train_yaml(**changes) -> dict:
@@ -212,6 +221,18 @@ def test_increment_rms_is_read_by_convention_only_when_needed():
     raw["loss"] = "mse"
     unneeded = TrainConfig.model_validate(raw).data.sources[0]
     assert "increment_rms" not in unneeded.statistic_locations()
+
+
+def test_llc_sources_reject_the_increment_rms():
+    source = LlcDataSourceConfig.model_validate(
+        {
+            "train_time": {"start": "2011-09-13T00:00Z", "end": "2011-09-13T01:00Z"},
+            "val_time": {"start": "2011-09-13T02:00Z", "end": "2011-09-13T03:00Z"},
+            "data_location": "data.zarr",
+        }
+    )
+    with pytest.raises(ValueError, match="LLC sources do not support"):
+        source.require_increment_rms()
 
 
 def write_increment_rms(path, channels, tau, over="wet") -> None:

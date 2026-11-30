@@ -14,32 +14,41 @@ training loss and scaled residual head divide increments by.
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
+import sys
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import xarray as xr
 
-from ocean_preprocessing.utils import zstd_encoding
+from ocean_preprocessing.utils import get_git_url_hash, zstd_encoding
 
 if TYPE_CHECKING:
     from dask.distributed import Client
 
 
-def write_zarr_with_retries(
-    ds: xr.Dataset,
-    path: str,
+def write_zarrs_with_retries(
+    stores: Mapping[str, xr.Dataset],
     client: Client,
     write_retries: int,
 ) -> None:
-    """Write a derived dataset, retrying failed Dask tasks in place."""
-    delayed = ds.to_zarr(
-        path,
-        mode="w",
-        zarr_format=2,
-        consolidated=True,
-        encoding=zstd_encoding(ds),
-        compute=False,
-    )
+    """Write derived datasets in one computation, retrying failed Dask tasks.
+
+    Computing the stores together lets Dask share the tasks they have in
+    common, so a source they are all derived from is read once.
+    """
+    delayed = [
+        ds.to_zarr(
+            path,
+            mode="w",
+            zarr_format=2,
+            consolidated=True,
+            encoding=zstd_encoding(ds),
+            compute=False,
+        )
+        for path, ds in stores.items()
+    ]
     client.compute(delayed, retries=write_retries, sync=True)
 
 
@@ -114,7 +123,13 @@ def main(
     print("Computing mean and std over wet space and time, retaining depth.")
     ds_means = ds.mean(dims, skipna=True)
     ds_stds = ds.std(dims, skipna=True)
+    git_hash = get_git_url_hash()
     attrs = {
+        # Provenance, as the pipeline records it on the data stores.
+        "m2lines/ocean_emulators_git_hash": git_hash,
+        "m2lines/samudra_git_hash": git_hash,
+        "m2lines/date_created": datetime.datetime.now().isoformat(),
+        "m2lines/cli_args": " ".join(sys.argv),
         "normalization_source": src,
         "normalization_start": str(ds.time.values[0]),
         "normalization_end": str(ds.time.values[-1]),
@@ -134,17 +149,18 @@ def main(
         over="wet",
     )
 
-    mean_path = os.path.join(path, f"{ds_name}_means{ds_ext}")
-    print(f"Writing mean Zarr to {mean_path!r}.")
+    stores = {
+        os.path.join(path, f"{ds_name}_{statistic}{ds_ext}"): stats
+        for statistic, stats in (
+            ("means", ds_means),
+            ("stds", ds_stds),
+            ("increment_rms", ds_increment_rms),
+        )
+    }
+    print(f"Writing {', '.join(map(repr, stores))}.")
     # These stores are derived entirely from ``src``. Replace a partial store
     # left by an interrupted/requeued attempt so that restarting is safe.
-    write_zarr_with_retries(ds_means, mean_path, client, write_retries)
-    stds_path = os.path.join(path, f"{ds_name}_stds{ds_ext}")
-    print(f"Writing std Zarr to {stds_path!r}.")
-    write_zarr_with_retries(ds_stds, stds_path, client, write_retries)
-    increment_rms_path = os.path.join(path, f"{ds_name}_increment_rms{ds_ext}")
-    print(f"Writing increment RMS Zarr to {increment_rms_path!r}.")
-    write_zarr_with_retries(ds_increment_rms, increment_rms_path, client, write_retries)
+    write_zarrs_with_retries(stores, client, write_retries)
 
     print("done.")
 

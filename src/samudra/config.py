@@ -661,6 +661,8 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
 
     def default_statistic_location(self, statistic: str) -> Location:
         # The LLC producer embeds *_mean and *_std arrays in the data store.
+        if statistic not in ("means", "stds"):
+            raise ValueError(f"LLC sources do not support the {statistic} statistic")
         return self.data_location
 
     def canonicalize_datasets(

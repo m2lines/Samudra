@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795648348208,
+  "lastUpdate": 1796080421470,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14163,6 +14163,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.41209757076335335",
             "extra": "mean: 17.847656673799985 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "4a2d5073486f4dd7b2bf065a3de6ee2d184624a4",
+          "message": "Default observation training to Adam β₂ = 0.95 (#1049)\n\nObservation training (`samudra train-obs`) now uses AdamW with β₂ = 0.95\ninstead of PyTorch's 0.999, set by a new `adam_betas` config field. This\nshould stop the validation-loss spikes in the LLC + observation runs\n(#1037). In replays from the checkpoints before each spike, β₂ = 0.95\nprevented the spike on every spiking data order and ended at or below\nthe pre-spike validation score. The OM4 `Trainer` is unchanged. Written\nby Claude (Opus 5.5) through Claude Code.\n\n<details>\n<summary>Evidence, scope, and testing</summary>\n\n## Why\n\nEach spike started the same way. Adam's relative step for the evolution\nnetwork grew about tenfold over about five updates, while the gradient\nnorm was still 0.1–0.35, below the clip threshold of 1. With β₂ = 0.999\nAdam averages squared gradients over about 1,000 updates, so it lags\nbehind a run of correlated gradients. The overshoot raises the loss\nacross the whole batch, and the feedback runs away. The observation\nrollout's 12-step error amplification showed no build-up beforehand, so\nthe trigger is the optimizer, not a slow drift in the weights.\n\nThe replays resume #1037's milestone checkpoints. Each control replays\nthe original run bit-exactly through its spike. Each intervention\nchanges only the optimizer recipe. All values below are validation\n`obs/normalized_rmse/channel_mean`.\n\n| Window, data order | Pre-spike score | No change | β₂ = 0.95 | lr =\n5e-5 | clip 0.3 |\n| --- | --- | --- | --- | --- | --- |\n| obs-only, original (spike at update 4877) | 0.0212 | 0.151 |\n**0.0210** | 0.0213 | 0.060 (still spikes) |\n| obs-only, reseed 2 (spike at 4423) | 0.0216 | 0.030 after 0.124 |\n**0.0210** | 0.0213 | — |\n| mixed, original (spike at 6676) | 0.0267 | 0.072 | **0.0263** | 0.0263\n| 0.0264 |\n\nI chose β₂ = 0.95 over a lower learning rate because it fixes all three\nwindows at the current learning rate. In these replays β₂ was switched\npartway through training, and validation was briefly worse for about\n300–400 updates. A run that starts with 0.95 has no switch.\n\nThese are local replays of a few hundred to a thousand updates. A full\ntraining run with β₂ = 0.95 is starting on Beta now to check the fix\nholds across a whole run, and to see what it costs in skill. The full\nanalysis is in `experiments/llc-obs-spike-diagnosis/README.md` on\n`experiment/llc-obs-spike-diagnosis`.\n\n## Scope\n\n- `ObservationTrainConfig.adam_betas`, default (0.9, 0.95), validated to\nlie in [0, 1), and passed to AdamW. The bundled\n`observations/train.yaml` states it explicitly.\n- The betas are part of `scientific_config()`, so the recipe manifest\nchanges. Resuming a pre-change run with this code already fails on the\ncode hash. Resuming any run with different betas fails rather than\nsilently keeping the checkpoint's betas, which\n`Optimizer.load_state_dict` would otherwise restore.\n- The OM4 `Trainer` (`src/samudra/train.py`) still builds Adam with\nPyTorch's defaults. Nothing suggests it has the same problem (5-day\nsteps, no stride-4 supervision), and changing it would confound OM4\ncomparisons now in flight.\n\n## Testing\n\n- `tests/test_observation_config.py`:\n  - Betas outside [0, 1) are rejected.\n  - Changing the betas changes the scientific identity.\n- The checkpointed optimizer carries the configured betas. This fails if\n`train.py` doesn't pass them.\n- `uv run pytest tests/test_observation_config.py\ntests/test_cli_observations.py tests/test_config.py\ntests/test_observation_training_properties.py`: 87 passed.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWn1R8Hizqi8orbwMxw\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T22:47:53Z",
+          "tree_id": "953aa8a5cc4bda06c81be60ada8764a8f987dac2",
+          "url": "https://github.com/m2lines/Samudra/commit/4a2d5073486f4dd7b2bf065a3de6ee2d184624a4"
+        },
+        "date": 1796080419479,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0042508478207426,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003997579834188741",
+            "extra": "mean: 995.7671454000092 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33453049063701806,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005633568926679141",
+            "extra": "mean: 2.989264141800004 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05656987440936704,
+            "unit": "iter/sec",
+            "range": "stddev: 0.4438145604179581",
+            "extra": "mean: 17.677253316199984 sec\nrounds: 5"
           }
         ]
       }

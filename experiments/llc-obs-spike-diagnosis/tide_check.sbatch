@@ -2,17 +2,18 @@
 # SPDX-FileCopyrightText: 2026 Samudra Authors
 # SPDX-License-Identifier: Apache-2.0
 # Usage: SPIKE_RUN_ROOT=... SPIKE_CODE=... sbatch tide_check.sbatch
-# Step 0 tide check on one GPU slot (Beta has no CPU partition); the GPU is unused.
+# Step 0 tide check on one GPU slot: Beta has no CPU partition, and only the test
+# QOS allows a job under four GPUs (two-hour limit). The GPU is unused.
 #SBATCH --job-name=spike-tide-check
 #SBATCH --account=ny_lz1955_multiscale
 #SBATCH --partition=beta
-#SBATCH --qos=standard
+#SBATCH --qos=test
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=32
 #SBATCH --gres=gpu:1
 #SBATCH --mem=240G
-#SBATCH --time=03:00:00
+#SBATCH --time=02:00:00
 set -euo pipefail
 : "${SPIKE_RUN_ROOT:?}" "${SPIKE_CODE:?Extracted git archive of the replay commit}"
 data=/projects/ny/lz1955/multiscale/jrusak/data

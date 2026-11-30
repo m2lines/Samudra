@@ -222,3 +222,28 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
     to 20.
   - The evolution network carries most of the gradient (4877: 3344 in `evolution.net.1`
     against at most 242 in any initializer group).
+- 2026-11-30, **`obs-4877` reseeds (jobs 241106, 241107) and stability
+  (job 241147).** Prediction 2 fails both ways: the spike depends on data order,
+  but no single batch triggers it.
+
+  | Arm | Spike | Validation score before → after |
+  | --- | --- | --- |
+  | control (original data order) | updates 4873–4877 (gradient norm 3745) | 0.0212 → 0.148 |
+  | reseed-1 | none through 5000 (gradient norm ≤ 0.13) | 0.0220 → 0.0211 |
+  | reseed-2 | update 4423 (gradient norm 30) | 0.0216 → 0.124 |
+
+  - **Reseed-2 has the same signature as the control.** Over 4419–4423 the
+    evolution network's relative update grows from 7e-4 to 1.1e-2 while the
+    gradient norm is still 0.13–0.35, below the clip threshold. Then the whole
+    batch degrades together (4423: median example 0.183 against worst 0.186).
+  - **Prediction 3 fails.** The stability measures stay flat before the
+    spike. The observation task's 12-step propagator norm is 3.8–4.4 at every
+    snapshot from update 4450 to 4850, and the LLC task's, on the same weights,
+    is 1.4–1.5. There is no build-up.
+  - **Revised working hypothesis.** The observation rollout is persistently less
+    stable than the LLC rollout: its worst direction is amplified about three
+    times as much over 12 steps. A run of correlated gradients makes Adam's step
+    outgrow its slow second-moment estimate (β₂ = 0.999), the overshoot raises
+    the loss everywhere, and that feeds back. Which updates start this depends on
+    the data order. On this view, `beta2-0.95` and `lr-5e-5` should help most, and
+    `clip-0.3` little, since the trigger gradients are already below 0.35.

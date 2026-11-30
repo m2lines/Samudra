@@ -40,7 +40,7 @@ def example():
         ),
         history_steps=29,
         forcing_mode="shared_era5",
-        tasks=("llc", "observation"),
+        domains=("llc", "observation"),
         activation_checkpointing=False,
     )
     model = cfg.build(LLC_STATE_NAMES)
@@ -53,7 +53,7 @@ def example():
         mask=mask,
         surface=surface,
         validity=validity,
-        atmosphere=torch.randn(1, 41, 8, 4, 8),
+        forcing=torch.randn(1, 41, 8, 4, 8),
         contexts=torch.randn(1, 41, 5, 4, 8),
         initial_fields=fields[:, 27:29],
         target_fields=fields[:, 29:],
@@ -156,11 +156,11 @@ def test_29_frame_model_copies_only_observed_final_surface_slots():
     sample["validity"][:, :29:4] = sample["mask"][[102, 204]]
     forecast, states = model.forecast(
         sample["surface"],
-        sample["atmosphere"],
+        sample["forcing"],
         sample["contexts"],
         sample["mask"],
         sample["validity"],
-        "observation",
+        domain="observation",
     )
     assert forecast.shape == (1, 12, 205, 4, 8)
     available = sample["validity"][:, 27:29]
@@ -168,8 +168,8 @@ def test_29_frame_model_copies_only_observed_final_surface_slots():
         states[:, :, [102, 204]][available], sample["surface"][:, 27:29][available]
     )
     assert not available[:, 0].any() and available[:, 1].any()
-    with pytest.raises(ValueError, match="Task must"):
-        model.forcing(sample["atmosphere"], "om4-family")
+    with pytest.raises(ValueError, match="Domain must"):
+        model.encode_forcing(sample["forcing"], "om4-family")
 
 
 def test_experimental_model_and_task_presets():
@@ -185,7 +185,7 @@ def test_experimental_model_and_task_presets():
     assert config.evolution_backbone is not None
     assert config.initializer_backbone.ch_width == [280, 380, 480, 520]
     assert config.evolution_backbone.ch_width == [280, 380, 480, 520]
-    assert config.tasks == ("llc", "observation")
+    assert config.domains == ("llc", "observation")
 
 
 def test_monthly_trainer_rejects_six_hour_model_before_opening_archives():

@@ -16,6 +16,7 @@ from samudra.datasets import InferenceDataset, TorchTrainDataset, TrainingWindow
 from samudra.utils.data import (
     CanonicalReadRequest,
     CanonicalSource,
+    SourceTree,
     XarrayCanonicalReader,
 )
 from tests.conftest import TEST_DATA_LAYOUT, canonicalize_mock_om4
@@ -201,7 +202,7 @@ def test_read_request_owns_immutable_integer_indices() -> None:
     assert not request.time_indices.flags.writeable
 
 
-def test_source_factory_installs_reader_without_mutating_input() -> None:
+def test_source_time_slice_does_not_mutate_input() -> None:
     source, _ = _equivalent_om4_sources()
     data, means, stds = source._xarray_datasets_for_testing()
     selected_time = Om4TimeConfig(
@@ -214,10 +215,7 @@ def test_source_factory_installs_reader_without_mutating_input() -> None:
         data_layout=source.data_layout,
         prognostic_var_names=["so_0", "so_2", "zos"],
         boundary_var_names=["hfds"],
-        reader_factory=lambda source: XarrayCanonicalReader.from_source_data(
-            source
-        ).slice_time(selected_time),
-    )
+    ).slice_time(selected_time)
 
     assert source.time.size == 8
     assert built.time.size == 2
@@ -319,15 +317,12 @@ def test_compact_om4_reads_each_requested_chunk_once(
         depth_chunk=depth_chunk,
     )
     assert reads == []  # Construction must not load prognostic data.
-    assert isinstance(compact.reader, XarrayCanonicalReader)
-    assert "so" in compact.reader.data and "so_0" not in compact.reader.data
-    assert (compact.reader.data.so.chunks is not None) == dask_chunks
     assert compact.metadata == flat.metadata
     assert compact.coordinates().keys() == flat.coordinates().keys()
     period = Om4TimeConfig(start=JulianDate("2000-01-02"), end=JulianDate("2000-01-07"))
     flat, compact = flat.slice_time(period), compact.slice_time(period)
     indices = np.array([[2, 0], [2, 5]], dtype=np.int64)
-    channels = ("so_2", "hfds", "so_0", "zos", "so_2", "hfds")
+    channels = ("so_2", "hfds", "so_0", "zos")
     actual = compact.read(indices, channels)
     np.testing.assert_array_equal(actual, flat.read(indices, channels))
     expected = sorted(
@@ -340,28 +335,46 @@ def test_compact_om4_reads_each_requested_chunk_once(
     np.testing.assert_array_equal(compact.read(indices, channels), actual)
     assert sorted(reads) == expected  # No request-spanning cache or hidden load.
 
+    assert isinstance(compact.reader, XarrayCanonicalReader)
+    assert "so" in compact.reader.data and "so_0" not in compact.reader.data
+    assert (compact.reader.data.so.chunks is not None) == dask_chunks
 
-def test_compact_source_factory_receives_arrays_without_a_reader(tmp_path):
-    from samudra.utils.data import XarraySourceData
 
-    _, source = _equivalent_om4_sources(tmp_path, dask_chunks=False)
-    assert isinstance(source.reader, XarrayCanonicalReader)
-    seen = []
+@pytest.mark.parametrize("channel", ["so_2", "hfds"])
+def test_read_and_statistics_reject_duplicate_channels(channel):
+    channels = (channel, "so_0", channel)
+    with pytest.raises(ValueError, match="channel names must be unique"):
+        CanonicalReadRequest(np.array([1, 1]), channels)
+    for source in _equivalent_om4_sources():
+        with pytest.raises(ValueError, match="channel names must be unique"):
+            source.read(np.array([1, 1]), channels)
+        with pytest.raises(ValueError, match="channel names must be unique"):
+            source.statistics(channels)
 
-    def build_reader(arrays):
-        assert type(arrays) is XarraySourceData
-        assert "so" in arrays.data and "so_0" not in arrays.data
-        assert arrays.data.so.chunks is None
-        seen.append(arrays.channels)
-        return XarrayCanonicalReader.from_source_data(arrays)
 
-    CanonicalSource.from_datasets(
-        source.reader.data,
-        source.reader.means,
-        source.reader.stds,
-        data_layout=source.data_layout,
-        prognostic_var_names=["so_0", "so_2", "zos"],
-        boundary_var_names=["hfds"],
-        reader_factory=build_reader,
+def test_source_tree_requires_means_and_stds() -> None:
+    data = xr.Dataset({"zos": ("time", [0.0, 1.0])})
+    with pytest.raises(ValueError, match="missing statistics: \\['stds'\\]"):
+        SourceTree.from_datasets(data, means=xr.Dataset({"zos": 0.5}))
+
+
+def test_source_tree_rejects_statistics_on_another_grid() -> None:
+    # A statistic built for different depth levels must not be paired with
+    # this data: the tree checks shared coordinates across all nodes.
+    data = xr.Dataset({"thetao": ("lev", [1.0, 2.0])}, coords={"lev": [2.5, 10.0]})
+    means = xr.Dataset({"thetao": ("lev", [1.0, 2.0])}, coords={"lev": [2.5, 22.5]})
+    with pytest.raises(ValueError, match="align"):
+        SourceTree.from_datasets(data, means=means, stds=means)
+
+
+def test_source_tree_statistics_keep_their_shared_index_coordinates() -> None:
+    # The tree stores a shared index (here lev) once, on the data; a statistic
+    # must still expose it, but not coordinates of dimensions it lacks.
+    data = xr.Dataset(
+        {"thetao": (("time", "lev"), [[1.0, 2.0]])},
+        coords={"time": [0], "lev": [2.5, 10.0]},
     )
-    assert seen == [source.channels]
+    means = xr.Dataset({"thetao": ("lev", [1.0, 2.0])}, coords={"lev": [2.5, 10.0]})
+    tree = SourceTree.from_datasets(data, means=means, stds=means)
+    assert list(tree.means.coords) == ["lev"]
+    xr.testing.assert_identical(tree.means, means)

@@ -318,7 +318,7 @@ def test_replay_objective_forecast_does_not_read_auxiliary_ocean_state():
     surface = torch.randn(1, 19 + steps, 2, height, width)
     sample: baseline.ForecastSample = dict(
         surface=surface,
-        atmosphere=torch.randn(1, 19 + steps, 8, height, width),
+        forcing=torch.randn(1, 19 + steps, 8, height, width),
         contexts=context[None, None].expand(1, 19 + steps, -1, -1, -1),
         mask=mask,
         validity=torch.ones_like(surface, dtype=torch.bool),
@@ -373,7 +373,7 @@ def test_annual_driver_initializes_once_and_never_reads_future_ocean():
         raw_surface=torch.zeros(1, 73, 2, 1, 1),
         monthly_targets=torch.zeros(1, 12, 28, 1, 1),
         surface=surface,
-        atmosphere=torch.zeros(1, 92, 8, 1, 1),
+        forcing=torch.zeros(1, 92, 8, 1, 1),
         contexts=torch.zeros(1, 92, 5, 1, 1),
         validity=torch.isfinite(surface),
     )
@@ -394,15 +394,16 @@ def test_annual_driver_initializes_once_and_never_reads_future_ocean():
             self.initializations = 0
             self.steps = 0
 
-        def initialize(self, surface, atmosphere, context, mask, validity):
+        def initialize(self, surface, forcing, context, mask, validity, *, domain):
+            assert domain == "observation"
             self.initializations += 1
             assert surface.shape[1] == 19 and torch.isfinite(surface).all()
             return torch.zeros(1, 2, 77, 1, 1)
 
-        def continue_forecast(self, states, atmosphere, context, mask, start_lead):
-            assert start_lead == self.steps + 1
+        def continue_forecast(self, states, forcing, context, mask, *, domain):
+            assert domain == "observation"
             assert torch.all(states[:, -1] == self.steps)
-            assert atmosphere.shape[1] == context.shape[1] == 1
+            assert forcing.shape[1] == context.shape[1] == 1
             self.steps += 1
             predicted = states[:, -1:] + 1
             return predicted, torch.cat((states[:, -1:], predicted), dim=1)
@@ -462,6 +463,28 @@ def test_configured_accumulation_controls_real_training_exposure(
     assert all(r["train/obs/replay"] == accumulation - fresh for r in updates)
 
 
+def test_signal_during_an_update_saves_that_update_before_exiting(
+    monkeypatch, tmp_path
+):
+    # The signal handler can flip the flag between any two reads of it. Whatever
+    # the loop sees, it must not exit without checkpointing the finished update.
+    cfg = small_recipe(monkeypatch, "obs", save_freq=100)
+    reads = iter([False, True])
+    state = make_state(cfg)
+    baseline.train(
+        cfg,
+        state,
+        cast(baseline.Sources, TinySources()),
+        tmp_path,
+        {"mix": "obs"},
+        validate,
+        lambda record: None,
+        stopping=lambda: next(reads, True),
+    )
+    saved = torch.load(tmp_path / "ckpt.pt", weights_only=False)
+    assert saved["updates"] == state.updates
+
+
 def test_no_replay_has_eight_fresh_examples_and_empty_pools(monkeypatch, tmp_path):
     cfg = small_recipe(monkeypatch, fresh_examples=8)
     state = make_state(cfg)
@@ -512,14 +535,16 @@ def test_fork_only_changes_budget_and_does_not_mutate_parent(monkeypatch, tmp_pa
     with pytest.raises(ValueError, match="manifest differs"):
         child.restore(parent_path, {"config": changed.scientific_config()}, fork=True)
     state.in_post_training = True
-    state.save(tmp_path / "cooled.pt", manifest)
-    with pytest.raises(ValueError, match="uncooled"):
+    state.save(tmp_path / "post-trained.pt", manifest)
+    with pytest.raises(ValueError, match="main-phase checkpoint"):
         child.restore(
-            tmp_path / "cooled.pt", {"config": continued.scientific_config()}, fork=True
+            tmp_path / "post-trained.pt",
+            {"config": continued.scientific_config()},
+            fork=True,
         )
 
 
-def test_uncooled_fork_continuation_matches_uninterrupted_main(monkeypatch, tmp_path):
+def test_main_phase_fork_continuation_matches_uninterrupted_main(monkeypatch, tmp_path):
     short = small_recipe(monkeypatch)
     long = short.model_copy(
         update={"main_updates": 16, "milestone_updates": [8, 12, 16]}

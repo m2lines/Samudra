@@ -85,6 +85,6 @@ initializer_backbone:
   up_sampling_block: zonally_periodic_upsample
 output_kernel_size: 3
 history_steps: 29
-tasks:
+domains:
 - llc
 - observation

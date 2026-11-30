@@ -5,7 +5,7 @@
 import dataclasses
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, final, runtime_checkable
@@ -18,6 +18,7 @@ from jaxtyping import Bool, Int
 
 if TYPE_CHECKING:
     from samudra.config import TimeConfig
+    from samudra.utils.location import ResolvedLocation
 
 from samudra.constants import (
     BatchTimeSeriesOutput,
@@ -77,20 +78,24 @@ class CanonicalReadRequest:
     ``time_indices`` are positions in the reader's current time slice. Their shape
     defines the leading dimensions of the returned planes. Keeping this core
     request to NumPy makes it usable by Python and native readers without importing
-    xarray concepts into the boundary.
+    xarray concepts into the boundary. Channel names must be unique; time indices
+    may repeat.
     """
 
     time_indices: TimeIndices
     channels: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        channels = tuple(self.channels)
+        if len(channels) != len(set(channels)):
+            raise ValueError("Canonical channel names must be unique")
         indices = np.asarray(self.time_indices)
         if not np.issubdtype(indices.dtype, np.integer):
             raise TypeError("Canonical time indices must be integers")
         immutable_indices = indices.astype(np.int64, copy=True)
         immutable_indices.setflags(write=False)
         object.__setattr__(self, "time_indices", immutable_indices)
-        object.__setattr__(self, "channels", tuple(self.channels))
+        object.__setattr__(self, "channels", channels)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,8 +106,94 @@ class ChannelStatistics:
     std: np.ndarray
 
 
+REQUIRED_STATISTICS = ("means", "stds")
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceTree:
+    """A source's data and its statistics, opened together as one DataTree.
+
+    The root node holds the data. Each child node holds one statistic of that
+    data (``means`` and ``stds``, which every source has, and any optional
+    ones), with one variable per field like the data's. The stores stay
+    separate on disk; the tree only groups them, and xarray checks that every
+    node agrees with the data on shared dimensions and coordinates.
+
+    A source config opens and canonicalizes its tree; the canonical reader is
+    then built from the tree's data and statistics as before.
+    """
+
+    tree: xr.DataTree
+
+    def __post_init__(self) -> None:
+        missing = set(REQUIRED_STATISTICS).difference(self.tree.children)
+        if missing:
+            raise ValueError(f"Source tree is missing statistics: {sorted(missing)}")
+
+    @classmethod
+    def from_datasets(cls, data: xr.Dataset, **statistics: xr.Dataset) -> Self:
+        """Group in-memory datasets; each keyword names one statistic."""
+        return cls(
+            xr.DataTree.from_dict(
+                {"/": data, **{f"/{name}": ds for name, ds in statistics.items()}}
+            )
+        )
+
+    @classmethod
+    def open(
+        cls,
+        data: "ResolvedLocation",
+        statistics: Mapping[str, "ResolvedLocation"],
+        chunks: dict[str, int] | None,
+    ) -> Self:
+        """Open the data store and one store per statistic."""
+        return cls.from_datasets(
+            data.open(chunks),
+            **{name: location.open(chunks) for name, location in statistics.items()},
+        )
+
+    @property
+    def data(self) -> xr.Dataset:
+        return self.tree.to_dataset(inherit=False)
+
+    @property
+    def statistic_names(self) -> tuple[str, ...]:
+        return tuple(self.tree.children)
+
+    def statistic(self, name: str) -> xr.Dataset:
+        if name not in self.tree.children:
+            raise KeyError(
+                f"No {name!r} statistics; this source has {list(self.tree.children)}"
+            )
+        # A child shares the root's index coordinates (e.g. ``lev``) rather
+        # than storing its own copy, so inherit them, but keep only those on
+        # this statistic's own dimensions: means carry no time or lat/lon.
+        dataset = self.tree.children[name].to_dataset(inherit=True)
+        own_dims = {dim for var in dataset.data_vars.values() for dim in var.dims}
+        foreign = [
+            coord
+            for coord, value in dataset.coords.items()
+            if not set(value.dims) <= own_dims
+        ]
+        return dataset.drop_vars(foreign)
+
+    @property
+    def means(self) -> xr.Dataset:
+        return self.statistic("means")
+
+    @property
+    def stds(self) -> xr.Dataset:
+        return self.statistic("stds")
+
+    def statistics(self) -> dict[str, xr.Dataset]:
+        return {name: self.statistic(name) for name in self.statistic_names}
+
+
 class CanonicalReader(Protocol):
-    """Canonical channel, coordinate, statistics and read semantics."""
+    """Canonical channel, coordinate, statistics and read semantics.
+
+    Read and statistics requests require unique channel names in the desired order.
+    """
 
     @property
     def channels(self) -> tuple[str, ...]: ...
@@ -151,31 +242,54 @@ class BulkCanonicalReader(CanonicalReader, Protocol):
 
 
 @dataclasses.dataclass(frozen=True)
-class XarraySourceData:
-    """Prepared source arrays and canonical metadata, before choosing a reader.
-
-    Coordinates and masks are normalized, but data may retain compact ``lev``
-    arrays. Means and standard deviations contain one scalar per channel.
-    """
+class XarrayCanonicalReader:
+    """Canonical reads over flat channels or compact depth arrays."""
 
     data: xr.Dataset
     means: xr.Dataset
     stds: xr.Dataset
     channels: tuple[str, ...]
 
+    @classmethod
+    def from_datasets(
+        cls,
+        data: xr.Dataset,
+        means: xr.Dataset,
+        stds: xr.Dataset,
+        channels: tuple[str, ...],
+    ) -> Self:
+        """Validate prepared arrays and align statistics to canonical channels."""
+        for dataset in (data, means, stds):
+            level_channels = [
+                name
+                for name in channels
+                if name in dataset and "lev" in dataset[name].dims
+            ]
+            if level_channels:
+                raise ValueError(
+                    "Canonical channels cannot expose a 'lev' dimension: "
+                    f"{level_channels}"
+                )
+        missing_data = set(channels).difference(_channel_variables(data))
+        missing_means = set(channels).difference(means.data_vars)
+        missing_stds = set(channels).difference(stds.data_vars)
+        if missing_data or missing_means or missing_stds:
+            raise ValueError(
+                "Canonical channels are missing: "
+                f"data={sorted(missing_data)}, means={sorted(missing_means)}, "
+                f"stds={sorted(missing_stds)}"
+            )
+        return cls(data, means[list(channels)], stds[list(channels)], channels)
+
+    @classmethod
+    def from_source_tree(cls, source: SourceTree, channels: tuple[str, ...]) -> Self:
+        """Read a canonical source tree's data, means and stds."""
+        return cls.from_datasets(source.data, source.means, source.stds, channels)
+
     @cached_property
     def channel_variables(self) -> dict[str, tuple[str, int | None]]:
         variables = _channel_variables(self.data)
         return {channel: variables[channel] for channel in self.channels}
-
-
-@dataclasses.dataclass(frozen=True)
-class XarrayCanonicalReader(XarraySourceData):
-    """Canonical reads over flat channels or compact depth arrays."""
-
-    @classmethod
-    def from_source_data(cls, source: XarraySourceData) -> Self:
-        return cls(source.data, source.means, source.stds, source.channels)
 
     @property
     def time(self) -> xr.DataArray:
@@ -189,6 +303,8 @@ class XarrayCanonicalReader(XarraySourceData):
         )
 
     def statistics(self, channels: tuple[str, ...]) -> ChannelStatistics:
+        if len(channels) != len(set(channels)):
+            raise ValueError("Canonical channel names must be unique")
         self._validate_channels(channels)
         return ChannelStatistics(
             _flatten(self.means[list(channels)]),
@@ -223,20 +339,14 @@ class XarrayCanonicalReader(XarraySourceData):
                 groups[name].append((position, level))
 
         def read_flat() -> np.ndarray:
-            unique_channels = list(dict.fromkeys(flat_channels))
-            values = (
-                self.data[unique_channels]
+            return (
+                self.data[flat_channels]
                 .isel(time=index)
                 .to_array(dim="channel")
                 .transpose(*index_dims, "channel", "lat", "lon")
                 .to_numpy()
                 .astype(np.float32, copy=False)
             )
-            if len(unique_channels) != len(flat_channels):
-                values = values[
-                    ..., [unique_channels.index(name) for name in flat_channels], :, :
-                ]
-            return values
 
         # Preserve combined graph execution for callers that explicitly opened
         # Dask-backed flat fields, including derived forcing variables.
@@ -255,7 +365,7 @@ class XarrayCanonicalReader(XarraySourceData):
         if flat_channels:
             output[..., flat_positions, :, :] = read_flat()
         for name, selections in groups.items():
-            levels = list(dict.fromkeys(level for _, level in selections))
+            levels = [level for _, level in selections]
             # One orthogonal selection per compact array lets the backend read
             # each touched physical chunk once, including multi-time chunks.
             # Do not introduce Dask or materialize unrequested times/levels.
@@ -265,8 +375,8 @@ class XarrayCanonicalReader(XarraySourceData):
                 .transpose(*index_dims, "lev", "lat", "lon")
                 .to_numpy()
             )
-            for position, level in selections:
-                output[..., position, :, :] = values[..., levels.index(level), :, :]
+            for level_index, (position, _) in enumerate(selections):
+                output[..., position, :, :] = values[..., level_index, :, :]
         return output
 
     def coordinates(self) -> Mapping[str, xr.DataArray]:
@@ -438,46 +548,11 @@ class CanonicalSource:
         prognostic_var_names: PrognosticVarNames,
         boundary_var_names: BoundaryVarNames,
         name: str = "CanonicalSource",
-        reader_factory: Callable[[XarraySourceData], CanonicalReader] | None = None,
     ) -> Self:
-        """Build a reader from prepared flat or compact arrays and channel statistics."""
+        """Construct a Python source from prepared flat or compact arrays."""
         channels = tuple(dict.fromkeys((*prognostic_var_names, *boundary_var_names)))
-        for dataset in (data, means, stds):
-            level_channels = [
-                name
-                for name in channels
-                if name in dataset and "lev" in dataset[name].dims
-            ]
-            if level_channels:
-                raise ValueError(
-                    "Canonical channels cannot expose a 'lev' dimension: "
-                    f"{level_channels}"
-                )
-        masks = extract_wet_mask(
-            data,
-            prognostic_var_names,
-            boundary_var_names,
-        )
-
-        missing_data = set(channels).difference(_channel_variables(data))
-        missing_means = set(channels).difference(means.data_vars)
-        missing_stds = set(channels).difference(stds.data_vars)
-        if missing_data or missing_means or missing_stds:
-            raise ValueError(
-                "Canonical channels are missing: "
-                f"data={sorted(missing_data)}, means={sorted(missing_means)}, "
-                f"stds={sorted(missing_stds)}"
-            )
-
-        source_data = XarraySourceData(
-            data=data,
-            means=means[list(channels)],
-            stds=stds[list(channels)],
-            channels=channels,
-        )
-        reader = (reader_factory or XarrayCanonicalReader.from_source_data)(source_data)
-        if reader.channels != channels:
-            raise ValueError("Reader factory changed the canonical channel order")
+        reader = XarrayCanonicalReader.from_datasets(data, means, stds, channels)
+        masks = extract_wet_mask(data, prognostic_var_names, boundary_var_names)
         return cls(name=name, _reader=reader, masks=masks, data_layout=data_layout)
 
 

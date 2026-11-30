@@ -236,7 +236,7 @@ class SnapshotSources(Sources):
         result: ForecastSample = dict(
             surface=self.obs.tensor(surface)[None],
             validity=torch.as_tensor(validity, device=self.obs.device)[None],
-            atmosphere=self.obs.tensor(atmosphere)[None],
+            forcing=self.obs.tensor(atmosphere)[None],
             contexts=self.obs.tensor(
                 context_planes(self.obs.grid["lat"], self.obs.grid["lon"], times)
             )[None],
@@ -278,11 +278,11 @@ class SnapshotSources(Sources):
                 with autocast(device.type == "cuda", torch.bfloat16):
                     prediction, _ = model.forecast(
                         sample["surface"],
-                        sample["atmosphere"],
+                        sample["forcing"],
                         sample["contexts"],
                         sample["mask"],
                         sample["validity"],
-                        "llc" if source == "llc" else "observation",
+                        domain="llc" if source == "llc" else "observation",
                     )
                 target = (
                     sample["target_fields"]

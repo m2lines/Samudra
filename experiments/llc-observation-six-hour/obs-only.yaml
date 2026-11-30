@@ -131,7 +131,7 @@ model:
     up_sampling_block: zonally_periodic_upsample
   output_kernel_size: 3
   history_steps: 29
-  tasks:
+  domains:
   - llc
   - observation
 prefetch_enabled: true
@@ -141,7 +141,7 @@ replay:
 resume_ckpt_path: null
 save_freq: 100
 stop_after: null
-update_prefetch: true
+engine: pipeline
 validation_freq: 100
 validation_origin: '2013-11-01'
 weight_decay: 0.01

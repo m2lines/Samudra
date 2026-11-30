@@ -11,7 +11,7 @@ from pydantic import Field, model_validator
 from samudra.config import ExperimentConfig, RustDataLoadingConfig, TrainBackendConfig
 from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.models.surface_initialized import SurfaceInitializedConfig
-from samudra.observations.constants import HISTORY_STEPS, MODEL_TASKS
+from samudra.observations.constants import DOMAINS, HISTORY_STEPS
 from samudra.observations.snapshot import SnapshotTaskConfig
 from samudra.utils.location import LocalLocation, Location, UnresolvedLocation
 from samudra.utils.schedule import LinearCooldownSchedulerConfig, SchedulerConfig
@@ -76,7 +76,7 @@ class ObservationTrainConfig(TopLevelConfig):
 
     Update counts and cadence count optimizer steps. One microbatch is a monthly
     source window; gradient_accumulation_steps sets the global effective batch
-    size, divided across ranks when update_prefetch enables distributed training.
+    size, divided across ranks when the pipeline engine trains distributed.
     """
 
     experiment: ExperimentConfig
@@ -111,7 +111,11 @@ class ObservationTrainConfig(TopLevelConfig):
     loss: ObservationLossConfig = ObservationLossConfig()
     milestone_updates: list[int] = Field(default_factory=list)
     measure_timing: bool = False
-    update_prefetch: bool = False
+    engine: Literal["sequential", "pipeline"] = Field(
+        default="sequential",
+        description="sequential: one process, no prefetch. pipeline: prefetches "
+        "the next update in the background and supports DDP.",
+    )
     prefetch_enabled: bool = True
     backend: TrainBackendConfig = "auto"
     debug: bool = False
@@ -122,7 +126,7 @@ class ObservationTrainConfig(TopLevelConfig):
     @model_validator(mode="after")
     def validate_recipe(self) -> Self:
         if self.snapshot is None and (
-            self.model.history_steps != HISTORY_STEPS or self.model.tasks != MODEL_TASKS
+            self.model.history_steps != HISTORY_STEPS or self.model.domains != DOMAINS
         ):
             raise ValueError(
                 "The monthly observation trainer requires its 19-frame history and "
@@ -135,22 +139,31 @@ class ObservationTrainConfig(TopLevelConfig):
         if self.snapshot is not None:
             if (
                 self.model.history_steps != self.snapshot.history_steps
-                or self.model.tasks != ("llc", "observation")
+                or self.model.domains != ("llc", "observation")
                 or self.model.forcing_mode != "shared_era5"
                 or self.fresh_examples != self.gradient_accumulation_steps
                 or self.loss.monthly_ts != 0
-                or not self.update_prefetch
+                or self.engine != "pipeline"
                 or self.data.loading is not None
                 or self.data.snapshots is None
                 or self.data.llc is None
             ):
                 raise ValueError(
-                    "Snapshot recipe requires matching history/tasks, shared ERA5, all-fresh prefetch, no monthly loss, and prepared snapshots"
+                    "Snapshot recipe requires matching history/domains, shared ERA5, the pipeline engine, no monthly loss, and prepared snapshots"
                 )
         if (self.data.native_om4 is None) != (
             self.data.native_om4_proof_sha256 is None
         ):
             raise ValueError("Packed OM4 requires both a cache and its proof checksum")
+        # Unused caches would still enter the run manifest, as if they were read.
+        if self.data.native_om4 is not None and self.data.loading is None:
+            raise ValueError(
+                "Packed OM4 is read only by Rust loading; set data.loading"
+            )
+        if (
+            self.data.era5_cache is not None or self.data.era5_proof_sha256 is not None
+        ) and self.model.forcing_mode != "shared_era5":
+            raise ValueError("data.era5_cache is used only by forcing_mode shared_era5")
         if self.data.loading is not None:
             if self.data.loading.prefetch_batches != 1:
                 raise ValueError(
@@ -184,7 +197,7 @@ class ObservationTrainConfig(TopLevelConfig):
                     "Scheduler final_lr must not exceed its phase learning rate"
                 )
         if self.resume_ckpt_path and self.fork_ckpt_path:
-            raise ValueError("Specify resume or an uncooled main checkpoint fork")
+            raise ValueError("Specify resume or a fork from a main-phase checkpoint")
         if any(i < 1 or i > self.main_updates for i in self.milestone_updates):
             raise ValueError("Milestones must lie within the main trajectory")
         if self.model.forcing_mode == "shared_era5":
@@ -246,6 +259,7 @@ class ObservationTrainConfig(TopLevelConfig):
                 "resume_ckpt_path",
                 "fork_ckpt_path",
                 "stop_after",
+                "save_freq",
                 "measure_timing",
                 "prefetch_enabled",
             },

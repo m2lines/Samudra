@@ -24,15 +24,15 @@ from samudra.config import UNetBackboneConfig
 from samudra.config_base import BaseConfig
 from samudra.observations.constants import (
     CONTEXT_CHANNELS,
+    DOMAINS,
     GEOMETRY_CHANNELS,
     HISTORY_STEPS,
     MODEL_FORCING_CHANNELS,
-    MODEL_TASKS,
     OBSERVATION_FORCING_CHANNELS,
     SPHERICAL_COORDINATE_CHANNELS,
     STATE_HISTORY_STEPS,
     SURFACE_NAMES,
-    ModelTask,
+    Domain,
 )
 
 SurfaceHistory = Float[Tensor, "batch time surface height width"]
@@ -43,12 +43,20 @@ ContextHistory = Float[Tensor, "batch time context height width"]
 WetMask = Bool[Tensor, "channels height width"]
 PhysicalStates = Float[Tensor, "batch state_history channels height width"]
 Predictions = Float[Tensor, "batch time channels height width"]
+ForcingMode = Literal["per_source", "shared_era5"]
 Padding = Literal["circular", "constant", "reflect", "replicate"]
 
 # Unit-sphere neighbor distances at one degree are approximately 0.017. Scaling
 # by 100 gives order-one spacing inputs alongside the other geometry features.
 GEOMETRY_DISTANCE_SCALE = 100.0
-ERA5_ADAPTER_WIDTH = 32
+ERA5_ENCODER_WIDTH = 32
+# Forcing channels each domain supplies, before its encoder maps them to the
+# model's wind stress and surface heat-flux channels.
+DOMAIN_FORCING_CHANNELS: dict[Domain, int] = {
+    "observation": OBSERVATION_FORCING_CHANNELS,
+    "om4-family": MODEL_FORCING_CHANNELS,
+    "llc": MODEL_FORCING_CHANNELS,
+}
 OperationArgs = ParamSpec("OperationArgs")
 
 
@@ -73,16 +81,16 @@ class SurfaceInitializedConfig(BaseConfig):
     pad: Padding = "circular"
     initializer_backbone: UNetBackboneConfig | None = None
     evolution_backbone: UNetBackboneConfig | None = None
-    forcing_mode: Literal["native", "shared_era5"] = "native"
+    forcing_mode: ForcingMode = "per_source"
     output_kernel_size: Literal[1, 3] = 1
     activation_checkpointing: bool = True
     history_steps: int = Field(default=HISTORY_STEPS, ge=STATE_HISTORY_STEPS)
-    tasks: tuple[ModelTask, ...] = MODEL_TASKS
+    domains: tuple[Domain, ...] = DOMAINS
 
     @model_validator(mode="after")
     def valid_backbone(self) -> Self:
-        if not self.tasks or len(set(self.tasks)) != len(self.tasks):
-            raise ValueError("Task adapters must be nonempty and unique")
+        if not self.domains or len(set(self.domains)) != len(self.domains):
+            raise ValueError("Domain adapters must be nonempty and unique")
         for cfg in (self.backbone, self.initializer_backbone, self.evolution_backbone):
             if cfg is None:
                 continue
@@ -107,7 +115,7 @@ class SurfaceInitializedConfig(BaseConfig):
             output_kernel_size=self.output_kernel_size,
             activation_checkpointing=self.activation_checkpointing,
             history_steps=self.history_steps,
-            tasks=self.tasks,
+            domains=self.domains,
         )
 
 
@@ -149,19 +157,17 @@ def make_unet(
     return nn.Sequential(backbone, head)
 
 
-def identity_adapters(
-    channels: int, tasks: Sequence[ModelTask] = MODEL_TASKS
-) -> nn.ModuleDict:
-    """Create one identity channel projection per model task."""
+def identity_adapters(channels: int, domains: Sequence[Domain]) -> nn.ModuleDict:
+    """Create one identity channel projection per input domain."""
     # Identity adapters must not perturb the backbone initialization RNG.
     with torch.random.fork_rng(devices=[]):
         adapters = nn.ModuleDict()
-        for task in tasks:
+        for domain in domains:
             layer = nn.Conv2d(channels, channels, 1)
             nn.init.dirac_(layer.weight)
             assert layer.bias is not None
             nn.init.zeros_(layer.bias)
-            adapters[task] = layer
+            adapters[domain] = layer
     return adapters
 
 
@@ -212,7 +218,7 @@ class HistoryInitializer(nn.Module):
         forcing_channels: int = MODEL_FORCING_CHANNELS,
         kernel_size: int = 1,
         history_steps: int = HISTORY_STEPS,
-        tasks: Sequence[ModelTask] = MODEL_TASKS,
+        domains: Sequence[Domain] = DOMAINS,
     ) -> None:
         super().__init__()
         self.history = history_steps
@@ -224,7 +230,7 @@ class HistoryInitializer(nn.Module):
         self.net = make_unet(
             inputs, STATE_HISTORY_STEPS * self.channels, backbone, pad, kernel_size
         )
-        self.input_adapters = identity_adapters(inputs, tasks)
+        self.input_adapters = identity_adapters(inputs, domains)
 
     def forward(
         self,
@@ -232,8 +238,8 @@ class HistoryInitializer(nn.Module):
         past_forcing: ForcingHistory,
         context: Context,
         mask: WetMask,
-        input_mask: SurfaceValidity | None = None,
-        task: ModelTask = "observation",
+        input_mask: SurfaceValidity | None,
+        domain: Domain,
     ) -> PhysicalStates:
         surface = surface[:, -self.history :]
         if surface.ndim != 5 or surface.shape[1:3] != (
@@ -260,7 +266,7 @@ class HistoryInitializer(nn.Module):
             ),
             1,
         )
-        result = self.net(self.input_adapters[task](inputs)).float()
+        result = self.net(self.input_adapters[domain](inputs)).float()
         result = result.reshape(b, STATE_HISTORY_STEPS, self.channels, h, w)
         # Copy measured wet surfaces; infer missing surfaces.
         result[:, :, self.surface] = torch.where(
@@ -287,27 +293,29 @@ class Evolution(nn.Module):
         self.geometry = nn.Conv2d(GEOMETRY_CHANNELS, inputs, 1, bias=False)
         nn.init.zeros_(self.geometry.weight)
         self.net = make_unet(inputs, channels, backbone, pad, kernel_size)
-        # Input adapters are attached after the atmospheric forcing adapter.
+        # Input adapters are attached after the forcing encoders are built.
 
     def forward(
         self,
         states: PhysicalStates,
-        forcing: ForcingHistory,
+        forcing: Float[Tensor, "batch forcing height width"],
         context: Context,
         mask: WetMask,
-        lead: int,
-        task: ModelTask = "observation",
+        domain: Domain,
     ) -> Float[Tensor, "batch channels height width"]:
-        inputs = torch.cat((states.flatten(1, 2), context, forcing[:, lead - 1]), 1)
-        inputs = self.input_adapters[task](inputs)
+        inputs = torch.cat((states.flatten(1, 2), context, forcing), 1)
+        inputs = self.input_adapters[domain](inputs)
         inputs = inputs + self.geometry(geometry_planes(context, mask))
         return self.net(inputs).float() * mask
 
 
 class SurfaceInitializedModel(nn.Module):
-    """Surface-initialized model; OM4 and CM4 share the ``om4-family`` adapter."""
+    """Surface-initialized model with per-domain encoders around a shared core.
 
-    adapter: nn.Module
+    Each input domain has its own forcing encoder and input adapters; the
+    initializer and evolution networks are shared. OM4 and CM4 share the
+    ``om4-family`` domain.
+    """
 
     def __init__(
         self,
@@ -318,10 +326,10 @@ class SurfaceInitializedModel(nn.Module):
         activation_checkpointing: bool = True,
         initializer_backbone: UNetBackboneConfig | None = None,
         evolution_backbone: UNetBackboneConfig | None = None,
-        forcing_mode: Literal["native", "shared_era5"] = "native",
+        forcing_mode: ForcingMode = "per_source",
         output_kernel_size: Literal[1, 3] = 1,
         history_steps: int = HISTORY_STEPS,
-        tasks: tuple[ModelTask, ...] = MODEL_TASKS,
+        domains: tuple[Domain, ...] = DOMAINS,
     ) -> None:
         super().__init__()
         self.names = tuple(names)
@@ -334,12 +342,14 @@ class SurfaceInitializedModel(nn.Module):
             forcing_mode=forcing_mode,
             output_kernel_size=output_kernel_size,
             history_steps=history_steps,
-            tasks=tasks,
+            domains=domains,
         )
         self.history_steps = config.history_steps
-        self.tasks = config.tasks
+        self.domains = config.domains
         self.forcing_mode = forcing_mode
-        forcing_channels = (
+        # Channels of forcing the networks take: model wind stress and heat flux,
+        # or the eight ERA5 fields when every domain shares ERA5 forcing.
+        self.forcing_channels = (
             OBSERVATION_FORCING_CHANNELS
             if forcing_mode == "shared_era5"
             else MODEL_FORCING_CHANNELS
@@ -355,33 +365,41 @@ class SurfaceInitializedModel(nn.Module):
                 names,
                 initializer_backbone or config.backbone,
                 config.pad,
-                forcing_channels,
+                self.forcing_channels,
                 output_kernel_size,
                 history_steps,
-                tasks,
+                domains,
             )
         self.evolution = Evolution(
             len(names),
             evolution_backbone or config.backbone,
             config.pad,
-            forcing_channels,
+            self.forcing_channels,
             output_kernel_size,
         )
+        # In per-source mode, ERA5 fields are mapped to model forcing, starting at zero
+        # forcing; model-family forcing passes through. In shared-ERA5 mode every
+        # domain supplies ERA5 fields and both encoders pass them through.
+        era5: nn.Module
         if forcing_mode == "shared_era5":
-            self.adapter = nn.Identity()
+            era5 = nn.Identity()
         else:
-            self.adapter = nn.Sequential(
-                nn.Conv2d(OBSERVATION_FORCING_CHANNELS, ERA5_ADAPTER_WIDTH, 1),
+            era5 = nn.Sequential(
+                nn.Conv2d(OBSERVATION_FORCING_CHANNELS, ERA5_ENCODER_WIDTH, 1),
                 nn.GELU(),
-                nn.Conv2d(ERA5_ADAPTER_WIDTH, MODEL_FORCING_CHANNELS, 1),
+                nn.Conv2d(ERA5_ENCODER_WIDTH, MODEL_FORCING_CHANNELS, 1),
             )
-            final = self.adapter[-1]
+            final = era5[-1]
             assert isinstance(final, nn.Conv2d) and final.bias is not None
             nn.init.zeros_(final.weight)
             nn.init.zeros_(final.bias)
+        # Every non-observation domain (OM4/CM4, LLC) supplies model forcing as is.
+        self.forcing_encoders = nn.ModuleDict(
+            {d: era5 if d == "observation" else nn.Identity() for d in domains}
+        )
         self.evolution.input_adapters = identity_adapters(
-            STATE_HISTORY_STEPS * len(names) + CONTEXT_CHANNELS + forcing_channels,
-            tasks,
+            STATE_HISTORY_STEPS * len(names) + CONTEXT_CHANNELS + self.forcing_channels,
+            domains,
         )
         self.activation_checkpointing = activation_checkpointing
 
@@ -399,48 +417,40 @@ class SurfaceInitializedModel(nn.Module):
             )
         return function(*args, **kwargs)
 
-    def adapt(self, atmosphere: ForcingHistory) -> ForcingHistory:
-        """Map ERA5 channels to model wind stress and surface heat-flux channels."""
-        if self.forcing_mode == "shared_era5":
-            return atmosphere
-        b, t, _, h, w = atmosphere.shape
-        return self.adapter(
-            atmosphere.reshape(b * t, OBSERVATION_FORCING_CHANNELS, h, w)
-        ).reshape(b, t, MODEL_FORCING_CHANNELS, h, w)
-
-    def forcing(self, values: ForcingHistory, task: ModelTask) -> ForcingHistory:
-        if task not in self.tasks:
-            raise ValueError(f"Task must be one of {self.tasks}")
+    def encode_forcing(self, forcing: ForcingHistory, domain: Domain) -> ForcingHistory:
+        """Map a domain's forcing to the forcing channels the networks take."""
+        if domain not in self.domains:
+            raise ValueError(f"Domain must be one of {self.domains}")
         expected = (
             OBSERVATION_FORCING_CHANNELS
-            if task == "observation" or self.forcing_mode == "shared_era5"
-            else MODEL_FORCING_CHANNELS
+            if self.forcing_mode == "shared_era5"
+            else DOMAIN_FORCING_CHANNELS[domain]
         )
-        if values.ndim != 5 or values.shape[2] != expected:
-            raise ValueError(f"{task} forcing requires {expected} channels")
-        return (
-            self.adapt(values)
-            if task == "observation" and self.forcing_mode == "native"
-            else values
-        )
+        if forcing.ndim != 5 or forcing.shape[2] != expected:
+            raise ValueError(f"{domain} forcing requires {expected} channels")
+        b, t, _, h, w = forcing.shape
+        return self.forcing_encoders[domain](
+            forcing.reshape(b * t, expected, h, w)
+        ).reshape(b, t, self.forcing_channels, h, w)
 
     def initialize(
         self,
         surface: SurfaceHistory,
-        atmosphere: ForcingHistory,
+        forcing: ForcingHistory,
         context: Context,
         mask: WetMask,
         validity: SurfaceValidity,
-        task: ModelTask = "observation",
+        *,
+        domain: Domain,
     ) -> PhysicalStates:
         return self.call(
             self.initializer,
             surface,
-            self.forcing(atmosphere, task),
+            self.encode_forcing(forcing, domain),
             context,
             mask,
             validity,
-            task,
+            domain,
         )
 
     def continue_forecast(
@@ -449,17 +459,15 @@ class SurfaceInitializedModel(nn.Module):
         forcing: ForcingHistory,
         contexts: ContextHistory,
         mask: WetMask,
-        start_lead: int = 1,
-        task: ModelTask = "observation",
+        *,
+        domain: Domain,
     ) -> ForecastContinuation:
         """Continue cached states and return predictions plus the final state pair.
 
-        ``start_lead`` is the absolute first output lead (one-based processor
-        steps). The loader supplies forcing and context for that lead onward.
-        The caller owns detaching the final state pair before saving for replay.
+        The step is time-invariant: the caller supplies forcing and context for
+        each future step and owns lead-time bookkeeping. It also owns detaching
+        the final state pair before saving it for replay.
         """
-        if start_lead < 1 or int(start_lead) != start_lead:
-            raise ValueError("start_lead must be a positive integer")
         if states.ndim != 5 or states.shape[1:3] != (
             STATE_HISTORY_STEPS,
             len(self.names),
@@ -469,17 +477,16 @@ class SurfaceInitializedModel(nn.Module):
             raise ValueError("Future forcing and context frames must align")
         if forcing.shape[1] == 0:
             raise ValueError("A continuation needs at least one future step")
-        forcing = self.forcing(forcing, task)
+        forcing = self.encode_forcing(forcing, domain)
         predictions: list[Tensor] = []
         for step in range(forcing.shape[1]):
             predicted = self.call(
                 self.evolution,
                 states,
-                forcing[:, step : step + 1],
+                forcing[:, step],
                 contexts[:, step],
                 mask,
-                1,
-                task,
+                domain,
             )
             predictions.append(predicted)
             states = torch.stack((states[:, -1], predicted), 1)
@@ -488,54 +495,27 @@ class SurfaceInitializedModel(nn.Module):
     def forecast(
         self,
         surface: SurfaceHistory,
-        atmosphere: ForcingHistory,
+        forcing: ForcingHistory,
         contexts: ContextHistory,
         mask: WetMask,
         validity: SurfaceValidity,
-        task: ModelTask = "observation",
+        *,
+        domain: Domain,
     ) -> InitializedForecast:
         history = self.history_steps
         initial = self.initialize(
             surface[:, :history],
-            atmosphere[:, :history],
+            forcing[:, :history],
             contexts[:, history - 1],
             mask,
             validity[:, :history],
-            task,
+            domain=domain,
         )
         predictions, _ = self.continue_forecast(
             initial,
-            atmosphere[:, history:],
+            forcing[:, history:],
             contexts[:, history:],
             mask,
-            task=task,
+            domain=domain,
         )
         return InitializedForecast(predictions, initial)
-
-    def reconstruct_month(
-        self,
-        surface: SurfaceHistory,
-        atmosphere: ForcingHistory,
-        contexts: ContextHistory,
-        mask: WetMask,
-        validity: SurfaceValidity,
-        month_weights: Sequence[float] | Tensor,
-    ) -> Float[Tensor, "batch channels height width"]:
-        """Weighted monthly interior reconstruction from contemporaneous history."""
-        if len(month_weights) == 0:
-            raise ValueError("Monthly reconstruction needs at least one weight")
-        history = self.history_steps
-        mean: Tensor | None = None
-        for step, weight in enumerate(month_weights):
-            end = history + 1 + step
-            initial = self.initialize(
-                surface[:, end - history : end],
-                atmosphere[:, end - history : end],
-                contexts[:, end - 1],
-                mask,
-                validity[:, end - history : end],
-            )
-            value = initial[:, -1] * weight
-            mean = value if mean is None else mean + value
-        assert mean is not None
-        return mean

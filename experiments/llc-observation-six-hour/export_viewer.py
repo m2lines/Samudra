@@ -228,16 +228,16 @@ class Export:
             record["llc_" + kind] = self.save(f"{case}/llc-{kind}.npy", values)
             record["llc_" + kind + "_times"] = actual.astype(str).tolist()
             record["llc_" + kind + "_exact"] = exact.tolist()
-        task = "llc" if source == "llc" else "observation"
+        domain = "llc" if source == "llc" else "observation"
         mask = self.data.mask.to(device)
         with autocast(device.type == "cuda", torch.bfloat16):
             initial = model.initialize(
                 sample["surface"][:, :29].to(device),
-                sample["atmosphere"][:, :29].to(device),
+                sample["forcing"][:, :29].to(device),
                 sample["contexts"][:, 28].to(device),
                 mask,
                 sample["validity"][:, :29].to(device),
-                task,
+                domain=domain,
             )
         initial_physical = physical(initial[0], self.mean, self.std, self.wet)
         # Targets above are never passed to initialization or recurrence.
@@ -264,7 +264,7 @@ class Export:
             )[None]
             with autocast(device.type == "cuda", torch.bfloat16):
                 predicted, states = model.continue_forecast(
-                    states, atmosphere, contexts, mask, start_lead=index + 1, task=task
+                    states, atmosphere, contexts, mask, domain=domain
                 )
             raw = physical(predicted[0, 0], self.mean, self.std, self.wet)
             if not np.isfinite(raw[self.wet]).all():

@@ -188,8 +188,9 @@ sbatch --nodes=1 --gres=gpu:rtx6000:1 --cpus-per-task=16 --mem=64G \
 ```
 
 Set the container and site-specific resource settings as for other Samudra runs.
-The legacy sequential path requires one process. Set `update_prefetch: true`
-for DDP with a global example count divisible by the number of ranks. Resume
+`engine` selects the training loop. The default, `sequential`, runs in one
+process. `pipeline` prefetches the next update in the background and supports
+DDP, with a global example count divisible by the number of ranks. Resume
 requires the same world size. On Torch RTX6000 nodes, export
 `NCCL_P2P_DISABLE=1` and `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`, including
 the corresponding `APPTAINERENV_` variables; see [Torch guidance](../../../docs/torch.md#nccl-gotcha-on-rtx6000-nodes).
@@ -207,25 +208,26 @@ The following code stays local for now:
 
 | Local code | Why sharing it needs more work |
 | --- | --- |
-| Source loading and monthly training loop | `Trainer` consumes epoch-based dense-field loaders; observations combine daily surface data, monthly profiles and detached replay states. |
-| Checkpoint payload and resume | Replay pools, original ages, source exposure and sampling RNG need to be saved together. `Trainer` owns its checkpoint format internally. Rank zero owns sample planning and replay pools; checkpoints include per-rank RNG and pending plans. |
-| Annual validation orchestration | Existing aggregators expect dense fields at a common cadence. The observation evaluator shares the spatial RMSE kernel and implements the cadence reductions locally. |
-| Optimizer construction | `Trainer` constructs Adam inline. This path constructs AdamW; both use the shared scheduler configs. |
-| W&B run identity setup | `WandBLogger.setup_run` requires a `DataBundle` and the standard trainer's checkpoint keys. Logging and run lifecycle use the shared logger. |
+| Source loading and the monthly training loop | `Trainer` consumes epoch-based loaders of dense fields. Observation training combines daily surface data, monthly profiles and detached replay states. |
+| Checkpoint payload and resume | Replay pools, their original ages, source exposure counts and the sampling RNG must be saved together, but `Trainer` owns its checkpoint format. Rank zero owns sample planning and the replay pools; checkpoints also hold each rank's RNG and pending plans. |
+| Annual validation | Existing aggregators expect dense fields at one cadence. The observation evaluator reuses the spatial RMSE kernel but does its own time reductions. |
+| Optimizer construction | `Trainer` builds Adam inline; this path builds AdamW. Both use the shared scheduler configs. |
+| W&B run setup | `WandBLogger.setup_run` needs a `DataBundle` and the standard trainer's checkpoint keys. Logging and the run lifecycle use the shared logger. |
 
-Tests cover config loading/overrides, source exposure, replay, exact resume,
-calendar gaps, normalization and annual scoring. The default model matches the parameter layout and seeded initialization of the
+Tests cover config loading and overrides, source exposure, replay, exact resume,
+calendar gaps, normalization and annual scoring. The default model matches the
+parameter layout and seeded initialization of the
 [U-global prototype](https://github.com/m2lines/Samudra/blob/d67e0b523ea651b55447dc3a7a9b0010ffcae35f/src/samudra/models/surface_initialized.py).
 
 ## Full deterministic model
 
 The [mixed large preset](../configs/observations/deterministic_mixed_large.yaml)
 contains the full Samudra evolution and initializer U-Nets, direct eight-field
-ERA5 conditioning, source-separated replay, and observation-only cooldown.
+ERA5 conditioning, source-separated replay, and observation-only post-training.
 It alternates OM4 and observation updates for 4,000 updates, then runs 1,000
-observation-only cooldown updates. The global batch is eight monthly windows:
+observation-only post-training updates. The global batch is eight monthly windows:
 four ranks accumulate two examples each, normally four fresh and four replayed.
-The preset enables the Rust readers and one-update asynchronous prefetch.
+The preset enables the Rust readers and the `pipeline` engine.
 
 Install the Rust extra (`uv sync --extra rust`) and prepare the observation
 archives and normalization as above. The daily product names are `sst`, `adt`,
@@ -266,13 +268,14 @@ Here `CONFIG` is your configured small-initializer base, and the output director
 receives five YAML files. Train each generated config with the observation
 entrypoint.
 For a selected screen config, `python -m samudra.observations.campaign CONFIG OUTPUT
---winner` generates continuation from the uncooled 4k checkpoint to 16k total main
-updates and separate 1k cooldown branches at 8k and 12k. The screen supplies the
-4k cooldown; the main continuation ends with the 16k cooldown. These branches
-preserve optimizer, replay and RNG state without cooling the continuing trajectory.
+--winner` generates a continuation of the main phase from the 4k checkpoint to 16k
+total main updates, and separate 1k post-training branches at 8k and 12k. The
+screen supplies post-training at 4k; the main continuation ends with post-training
+at 16k. These branches preserve optimizer, replay and RNG state without
+post-training the continuing main trajectory.
 The generator derives checkpoint paths from the selected config's output directory.
 Run the main continuation first so it writes `main-8000.pt` and `main-12000.pt`,
-then run the two generated cooldown configs from those checkpoints.
+then run the two generated post-training configs from those checkpoints.
 
 Use `python -m samudra.observations.campaign CONFIG OUTPUT --qualification`
 to generate short configs for `python -m samudra.observations.qualify CONFIG`.
@@ -284,9 +287,7 @@ are required by the implementation.
 The harness uses normalization policy v3: observed channels use observation
 statistics and unobserved channels use OM4 statistics. Rebuild normalization with
 `prepare_observation_normalization.py --om4` before starting a new run. Checkpoints produced with policy v2 require their original code and data;
-this branch does not convert them. The
-[four-to-two-rank migration script](../../../scripts/migrate_observation_checkpoint.py)
-is restricted to its recorded legacy runtime.
+this branch does not convert them.
 
 The harness uses the configuration fields `pretrain_mix`, `post_training_updates`,
 `post_training_scheduler` and `post_training_learning_rate`. The deterministic

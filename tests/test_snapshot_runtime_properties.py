@@ -83,7 +83,7 @@ def snapshot_sources(tmp_path, monkeypatch):
             ch_width=[4], dilation=[1], n_layers=[1], core_block=BlockConfig()
         ),
         history_steps=29,
-        tasks=("llc", "observation"),
+        domains=("llc", "observation"),
         forcing_mode="shared_era5",
     )
     cfg = ObservationTrainConfig.model_validate(
@@ -100,7 +100,7 @@ def snapshot_sources(tmp_path, monkeypatch):
             pretrain_mix="llc-obs",
             fresh_examples=8,
             post_training_updates=0,
-            update_prefetch=True,
+            engine="pipeline",
             loss={"monthly_ts": 0},
         )
     )
@@ -162,7 +162,7 @@ def test_native_state_reads_preserve_all_depths_and_recurrent_times(snapshot_sou
         / np.timedelta64(1, "h"),
         dtype=torch.float32,
     )
-    torch.testing.assert_close(sample["atmosphere"][0, :, 0, 0, 0], expected_hours)
+    torch.testing.assert_close(sample["forcing"][0, :, 0, 0, 0], expected_hours)
 
 
 def test_daily_obs_slots_are_sparse_and_forcing_retains_six_hour_phase(
@@ -179,7 +179,7 @@ def test_daily_obs_slots_are_sparse_and_forcing_retains_six_hour_phase(
         / np.timedelta64(1, "h"),
         dtype=torch.float32,
     )
-    torch.testing.assert_close(sample["atmosphere"][0, :, 0, 0, 0], expected_hours)
+    torch.testing.assert_close(sample["forcing"][0, :, 0, 0, 0], expected_hours)
     torch.testing.assert_close(
         sample["surface"][0, availability, 0, 0, 0], expected_hours[availability]
     )

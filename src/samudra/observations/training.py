@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +29,16 @@ from samudra.observations.constants import (
     MAX_REPLAY_MONTHS,
     STEP_DAYS,
     SURFACE_CHANNELS,
-    ModelTask,
+    Domain,
 )
 from samudra.observations.evaluate import AnnualObservationEvaluator
 from samudra.observations.intervals import replay_month
-from samudra.observations.losses import balanced_loss, completion_loss, corrupt_sample
+from samudra.observations.losses import (
+    balanced_loss,
+    completion_loss,
+    corrupt_sample,
+    reconstruct_month,
+)
 from samudra.observations.model_data import ContinuationLayout, ModelMonths
 from samudra.observations.replay import ReplayEntry, states_at
 from samudra.observations.sample_types import ForecastSample, ObservationSample
@@ -117,7 +122,7 @@ class Sources:
             "initial_fields": fields[:, INITIAL_STATE_START:HISTORY_STEPS],
             "target_fields": fields[:, HISTORY_STEPS:],
             "surface": fields[:, :, SURFACE_CHANNELS],
-            "atmosphere": raw["forcing"],
+            "forcing": raw["forcing"],
             "month_weights": raw["weights"],
             "validity": raw["mask"][SURFACE_CHANNELS]
             .bool()
@@ -170,7 +175,7 @@ def objective(
             seed,
             data.task,
         )
-    task: ModelTask = "observation" if source == "obs" else "om4-family"
+    domain: Domain = "observation" if source == "obs" else "om4-family"
     loss_weights = weights or ObservationLossConfig()
     auxiliary = corrupt_sample(auxiliary, seed)
     if source != "obs":
@@ -188,23 +193,22 @@ def objective(
         )
     args = (
         auxiliary["surface"],
-        auxiliary["atmosphere"],
+        auxiliary["forcing"],
         auxiliary["contexts"],
         auxiliary["mask"],
         auxiliary["validity"],
     )
     if cached is None:
-        prediction, initial = model.forecast(*args, task=task)
+        prediction, initial = model.forecast(*args, domain=domain)
         replay_initial = initial
     else:
         replay_initial = cached.detach().to(data.device)
         prediction, _ = model.continue_forecast(
             replay_initial,
-            sample["atmosphere"][:, HISTORY_STEPS:],
+            sample["forcing"][:, HISTORY_STEPS:],
             sample["contexts"][:, HISTORY_STEPS:],
             sample["mask"],
-            start_lead=sample["start_lead"] + 1,
-            task=task,
+            domain=domain,
         )
         initial = model.initialize(
             args[0][:, :HISTORY_STEPS],
@@ -212,7 +216,7 @@ def objective(
             args[2][:, LAST_HISTORY_STEP],
             args[3],
             args[4][:, :HISTORY_STEPS],
-            task,
+            domain=domain,
         )
     parts = {
         "completion": completion_loss(
@@ -224,7 +228,7 @@ def objective(
     }
     if source == "obs":
         parts.update(data.forecast_losses(prediction, sample))
-        reconstructed = model.reconstruct_month(*args, auxiliary["month_weights"])
+        reconstructed = reconstruct_month(model, *args, auxiliary["month_weights"])
         parts["reconstruction"] = data.interior_loss(reconstructed, auxiliary)
         forecast = sum(
             getattr(loss_weights, name) * parts[name]
@@ -270,22 +274,23 @@ def annual_metrics(
     with autocast(torch.device(data.device).type == "cuda", torch.bfloat16):
         states = model.initialize(
             trajectory["surface"][:, :HISTORY_STEPS],
-            trajectory["atmosphere"][:, :HISTORY_STEPS],
+            trajectory["forcing"][:, :HISTORY_STEPS],
             trajectory["contexts"][:, LAST_HISTORY_STEP],
             data.mask,
             trajectory["validity"][:, :HISTORY_STEPS],
+            domain="observation",
         )
         for step in range(FORECAST_STEPS):
             prediction, states = model.continue_forecast(
                 states,
-                trajectory["atmosphere"][
+                trajectory["forcing"][
                     :, HISTORY_STEPS + step : HISTORY_STEPS + step + 1
                 ],
                 trajectory["contexts"][
                     :, HISTORY_STEPS + step : HISTORY_STEPS + step + 1
                 ],
                 data.mask,
-                start_lead=step + 1,
+                domain="observation",
             )
             evaluator.record(data.physical(prediction)[:, 0])
     return evaluator.result()
@@ -304,7 +309,7 @@ def train(
     stopping: Callable[[], bool] = lambda: False,
 ) -> None:
     """The complete scientific sequence is visible and editable here."""
-    if cfg.update_prefetch:
+    if cfg.engine == "pipeline":
         from samudra.observations.pipeline import train as train_pipeline
 
         train_pipeline(
@@ -459,9 +464,12 @@ def train(
             state.save(output / f"main-{state.updates}.pt", manifest)
         if state.updates == cfg.main_updates:
             state.save(output / "main.pt", manifest)
-        if state.updates % cfg.save_freq == 0 or state.updates == limit or stopping():
+        # Read the signal once: a stop observed after the save check would exit
+        # without saving the update that just finished.
+        stop = stopping()
+        if state.updates % cfg.save_freq == 0 or state.updates == limit or stop:
             state.save(checkpoints.latest_checkpoint_path, manifest)
-        if stopping():
+        if stop:
             break
     if state.updates == total:
         state.save(output / "endpoint.pt", manifest)
@@ -475,10 +483,24 @@ def digest(path: str | Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_normalization(directory: Path) -> None:
-    """Read back fitted samples; a saved manifest alone is not proof."""
+def verify_normalization(directory: Path, training_samples: Sequence[Path]) -> None:
+    """Read back fitted samples; a saved manifest alone is not proof.
+
+    The proof must cover the training samples this run reads, not only the
+    archive it was fitted on, which configuration may place elsewhere.
+    """
     proof = json.loads((directory / "normalization.json").read_text())
     validate_normalization_policy(proof)
+    unfitted = sorted(
+        str(path.resolve())
+        for path in training_samples
+        if str(path.resolve()) not in proof["sha256"]
+    )
+    if unfitted:
+        raise ValueError(
+            f"Normalization was not fitted on {len(unfitted)} training samples, "
+            f"e.g. {unfitted[0]}"
+        )
     for path, expected in proof["sha256"].items():
         if digest(path) != expected:
             raise ValueError(f"Normalization input changed: {path}")
@@ -514,7 +536,7 @@ def run_manifest(
         return snapshot_manifest(args)
     package = Path(__file__).resolve().parents[1]
     normalization = data.normalization
-    verify_normalization(normalization)
+    verify_normalization(normalization, sources.paths)
     files = [data.root / "grid.npz"] + [
         normalization / n for n in ("normalization.json", "statistics.npz")
     ]

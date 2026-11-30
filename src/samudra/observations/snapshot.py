@@ -18,7 +18,7 @@ from pydantic import Field
 
 from samudra.config_base import BaseConfig
 from samudra.models.surface_initialized import SurfaceInitializedModel
-from samudra.observations.constants import MODEL_VARIABLES, SURFACE_NAMES, ModelTask
+from samudra.observations.constants import MODEL_VARIABLES, SURFACE_NAMES, Domain
 from samudra.observations.losses import structured_visibility
 from samudra.observations.sample_types import ForecastSample
 
@@ -159,7 +159,7 @@ def snapshot_objective(
     if sample["surface"].shape != sample["validity"].shape:
         raise ValueError("Surface availability must match surface frames")
     if (
-        sample["atmosphere"].shape[1] != sample["surface"].shape[1]
+        sample["forcing"].shape[1] != sample["surface"].shape[1]
         or sample["contexts"].shape[1] != sample["surface"].shape[1]
     ):
         raise ValueError("Forcing and contexts must span the complete window")
@@ -169,21 +169,21 @@ def snapshot_objective(
     available = sample["validity"].bool() & sample["mask"][surface_indices].bool()
     visible = structured_visibility(available[:, :history], seed)
     inputs = torch.where(visible, sample["surface"][:, :history], 0)
-    model_task: ModelTask = "observation" if source == "obs" else "llc"
+    domain: Domain = "observation" if source == "obs" else "llc"
     initial = model.initialize(
         inputs,
-        sample["atmosphere"][:, :history],
+        sample["forcing"][:, :history],
         sample["contexts"][:, history - 1],
         sample["mask"],
         visible,
-        model_task,
+        domain=domain,
     )
     prediction, final = model.continue_forecast(
         initial,
-        sample["atmosphere"][:, history:],
+        sample["forcing"][:, history:],
         sample["contexts"][:, history:],
         sample["mask"],
-        task=model_task,
+        domain=domain,
     )
     area = wet_area * sample["mask"].bool()
     parts = {

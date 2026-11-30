@@ -211,7 +211,7 @@ The following code stays local for now:
 | Source loading and the monthly training loop | `Trainer` consumes epoch-based loaders of dense fields. Observation training combines daily surface data, monthly profiles and detached replay states. |
 | Checkpoint payload and resume | Replay pools, their original ages, source exposure counts and the sampling RNG must be saved together, but `Trainer` owns its checkpoint format. Rank zero owns sample planning and the replay pools; checkpoints also hold each rank's RNG and pending plans. |
 | Annual validation | Existing aggregators expect dense fields at one cadence. The observation evaluator reuses the spatial RMSE kernel but does its own time reductions. |
-| Optimizer construction | `Trainer` builds Adam inline; this path builds AdamW. Both use the shared scheduler configs. |
+| Optimizer construction | `Trainer` builds Adam inline with PyTorch's default betas; this path builds AdamW with `adam_betas`, default (0.9, 0.95). Both use the shared scheduler configs. |
 | W&B run setup | `WandBLogger.setup_run` needs a `DataBundle` and the standard trainer's checkpoint keys. Logging and the run lifecycle use the shared logger. |
 
 Tests cover config loading and overrides, source exposure, replay, exact resume,

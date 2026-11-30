@@ -27,6 +27,8 @@ post_training_scheduler:
   final_lr: 0.000001
 weight_decay: 0.01
 gradient_clip: 1.0
+# Faster second-moment tracking than PyTorch's 0.999; see ObservationTrainConfig.
+adam_betas: [0.9, 0.95]
 validation_freq: 250
 save_freq: 25
 replay:

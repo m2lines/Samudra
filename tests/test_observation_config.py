@@ -96,7 +96,11 @@ def test_scientific_identity_ignores_stop_controls_but_tracks_recipe(tmp_path):
         }
     )
     assert altered.scientific_config() == cfg.scientific_config()
-    for field, value in (("main_updates", 20), ("learning_rate", 0.0002)):
+    for field, value in (
+        ("main_updates", 20),
+        ("learning_rate", 0.0002),
+        ("adam_betas", (0.9, 0.999)),
+    ):
         changed = ObservationTrainConfig.model_validate(
             cfg.model_dump() | {field: value}
         )
@@ -116,6 +120,7 @@ def test_scientific_identity_ignores_stop_controls_but_tracks_recipe(tmp_path):
         {"post_training_learning_rate": 1e-8},
         {"scheduler": {"type": "linear_cooldown", "final_lr": 0.1}},
         {"batch_size": 2},
+        {"adam_betas": (0.9, 1.0)},
     ],
 )
 def test_invalid_recipes_fail_before_loading_data(tmp_path, override):
@@ -233,6 +238,7 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
     checkpoints = CheckpointPaths(cfg.experiment.nets_dir)
     first = torch.load(checkpoints.latest_checkpoint_path, weights_only=False)
     assert first["updates"] == 1
+    assert first["optimizer"]["param_groups"][0]["betas"] == cfg.adam_betas
     assert (cfg.experiment.output_dir / "config.yaml").exists()
     assert (cfg.experiment.output_dir / "metrics.jsonl").exists()
     cfg.stop_after = None

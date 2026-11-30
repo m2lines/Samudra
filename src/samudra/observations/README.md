@@ -86,6 +86,14 @@ their phase's update budget. Post-training starts at `post_training_learning_rat
 or at `learning_rate` if that is unset. Scheduler state is saved and resumed with
 the optimizer.
 
+`adam_betas` defaults to (0.9, 0.95), not PyTorch's (0.9, 0.999). With 0.999 the
+LLC + observation runs in #1037 had loss spikes: Adam's step grew about tenfold
+over a few updates while the gradient was still below the clip threshold. Replays
+from the checkpoints before each spike showed that β₂ = 0.95 prevents them
+(`experiments/llc-obs-spike-diagnosis/` on `experiment/llc-obs-spike-diagnosis`).
+A resumed run must keep the betas it started with: they are part of the recipe
+manifest.
+
 ### Outputs and resuming
 
 A run writes to `experiment.base_output_dir/experiment.name`. That directory holds
@@ -207,7 +215,7 @@ The following code stays local for now:
 | Source loading and the monthly training loop | `Trainer` consumes epoch-based loaders of dense fields. Observation training combines daily surface data, monthly profiles and detached replay states. |
 | Checkpoint payload and resume | Replay pools, their original ages, source exposure counts and the sampling RNG must be saved together, but `Trainer` owns its checkpoint format. Replay across ranks would also need each rank to own its entries. |
 | Annual validation | Existing aggregators expect dense fields at one cadence. The observation evaluator reuses the spatial RMSE kernel but does its own time reductions. |
-| Optimizer construction | `Trainer` builds Adam inline; this path builds AdamW. Both use the shared scheduler configs. |
+| Optimizer construction | `Trainer` builds Adam inline with PyTorch's default betas; this path builds AdamW with `adam_betas`, default (0.9, 0.95). Both use the shared scheduler configs. |
 | W&B run setup | `WandBLogger.setup_run` needs a `DataBundle` and the standard trainer's checkpoint keys. Logging and the run lifecycle use the shared logger. |
 
 Tests cover config loading and overrides, source exposure, replay, exact resume,

@@ -75,6 +75,12 @@ class ObservationTrainConfig(TopLevelConfig):
     post_training_learning_rate: float | None = Field(default=None, gt=0)
     weight_decay: float = Field(default=0.01, ge=0)
     gradient_clip: float = Field(default=1.0, gt=0)
+    # β₂ = 0.95 rather than PyTorch's 0.999. In replays of the LLC + observation
+    # runs (#1037), every loss spike began with Adam's step growing about tenfold
+    # while the gradient norm stayed below the clip threshold: the slow
+    # second-moment estimate lagged a run of correlated gradients. β₂ = 0.95
+    # prevented the spike on each spiking replay without losing validation skill.
+    adam_betas: tuple[float, float] = (0.9, 0.95)
     save_freq: int = Field(
         default=25, ge=1, description="Optimizer updates between saves"
     )
@@ -92,6 +98,8 @@ class ObservationTrainConfig(TopLevelConfig):
     def validate_recipe(self) -> Self:
         if self.fresh_examples > self.gradient_accumulation_steps:
             raise ValueError("fresh_examples exceeds gradient_accumulation_steps")
+        if not all(0 <= beta < 1 for beta in self.adam_betas):
+            raise ValueError("Adam betas must lie in [0, 1)")
         for scheduler, rate in (
             (self.scheduler, self.learning_rate),
             (

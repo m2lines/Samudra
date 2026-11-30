@@ -321,3 +321,53 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
   second-moment tracking (β₂ = 0.95) or a smaller step (lr = 5e-5) removes it.
   This is still a local replay result. Whether β₂ = 0.95 holds from scratch, and
   what it costs in skill, needs from-scratch runs.
+
+## Tides in the LLC targets: why only LLC, and what would fix it
+
+The tide check above found that the coarsened LLC SSH (`Eta`) is 94% sub-daily
+variance, mostly semidiurnal tides. This section asks whether OM4 or CM4 has
+the same problem, and what kind of fix it needs.
+
+**LLC4320 is unusual: it is forced by tides.** MITgcm's LLC4320 run includes the
+astronomical tidal potential, so its SSH and currents carry barotropic and
+internal tides. Its output is hourly snapshots, and the coarsened store keeps
+them as snapshots (`docs/llc.md`: "a larger stride selects spaced snapshots
+without temporal averaging"). Coarsening to 1° removes small scales, not fast
+time scales, and barotropic tides are large-scale, so they survive coarsening
+intact.
+
+**OM4 and CM4 do not have this problem, for two independent reasons.**
+
+1. OM4p25, which is also CM4's ocean, has no astronomical tidal forcing. Tides
+   enter only through a parameterization of tidal mixing, which changes the mean
+   state but makes no tidal oscillation.
+2. Our OM4 and CM4 stores hold 5-day means (`data/AGENTS.md`), which would average
+   out any semidiurnal or diurnal signal anyway. The OM4 snapshot archive
+   (`raw/om4_5daily_snapshots.zarr`) has no tides to sample either.
+
+**The observations are filtered too.** DUACS ADT has the barotropic tide and the
+high-frequency atmospheric response removed. The daily SST products are daily
+fields, so they carry no diurnal warming cycle. So in the mixed runs, the LLC
+task trains the shared evolution network on a 6-hourly SSH that is mostly tide,
+while the OBS task asks for a field with no tide. That works against the
+question of whether LLC transfers to observations.
+
+**It is a data-engineering fix, made once in the store, not in the model.** The
+coarsened store is hourly, and both temporal filtering and spatial coarsening
+are linear, so filtering the 1° store gives nearly the same result as filtering
+at native resolution. Two options:
+
+- *Low-pass filter* each surface field with a standard tidal filter, such as a
+  Godin filter (24, 24 and 25-hour running means in sequence) or a 25-hour mean,
+  then sample every 6 hours. This removes tides and the diurnal cycle, which
+  matches what the observations contain. It also removes near-inertial motion
+  poleward of about 30°.
+- *Harmonic detiding*, fitting the main tidal constituents (M2, S2, N2, K1, O1 and
+  others) at each cell over the 14 months and subtracting them. This keeps the
+  diurnal heating cycle and inertial motion, which the observations don't have.
+
+For matching observations, the low-pass filter is the better default. The tide
+check's result supports it: once the datum is removed, LLC's daily mean is
+within 0.15 m RMSE of ADT, against 0.45 m for the midnight snapshot. The filtered
+store should be a new versioned Zarr v2 store beside the existing one, so earlier
+runs stay reproducible.

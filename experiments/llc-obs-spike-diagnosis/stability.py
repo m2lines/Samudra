@@ -40,6 +40,55 @@ def wet_norm(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return torch.where(mask, values, 0).square().sum().sqrt()
 
 
+def propagator(model, initial, forcing, contexts, mask, task):
+    """Linearized rollout from the initial state pair, one step at a time.
+
+    Returns ``push(v)``, the tangent of every predicted state for a tangent ``v``
+    of the initial pair, and ``pull(c)``, the cotangent of the initial pair for a
+    cotangent ``c`` of the final state. A single vjp through all 12 steps keeps
+    every step's activations and exceeds a GB200's memory in float32; chaining
+    one-step maps keeps one step's activations at a time.
+    """
+    steps = forcing.shape[1]
+
+    def step(k):
+        def advance(pair):
+            return model.continue_forecast(
+                pair,
+                forcing[:, k : k + 1],
+                contexts[:, k : k + 1],
+                mask,
+                start_lead=k + 1,
+                task=task,
+            ).states
+
+        return advance
+
+    pairs = [initial]
+    with torch.no_grad():
+        for k in range(steps - 1):
+            pairs.append(step(k)(pairs[-1]))
+
+    def push(vector):
+        tangents = []
+        for k in range(steps):
+            _, vector = jvp(step(k), (pairs[k],), (vector,))
+            vector = vector.detach()
+            tangents.append(vector[:, -1])
+        return torch.stack(tangents, 1)
+
+    def pull(cotangent):
+        pair = torch.zeros_like(initial)
+        pair[:, -1] = cotangent
+        for k in reversed(range(steps)):
+            _, pullback = vjp(step(k), pairs[k])
+            (pair,) = pullback(pair)
+            pair = pair.detach()
+        return pair
+
+    return push, pull
+
+
 def window_stability(model, sample, task, mask, *, seed, iterations):
     model.eval()
     with torch.no_grad():
@@ -51,21 +100,20 @@ def window_stability(model, sample, task, mask, *, seed, iterations):
             sample["validity"][:, :29],
             task,
         ).float()
-    forcing = sample["atmosphere"][:, 29:]
-    contexts = sample["contexts"][:, 29:]
-
-    def rollout(states):
-        predictions, _ = model.continue_forecast(
-            states, forcing, contexts, mask, task=task
-        )
-        return predictions
+    push, pull = propagator(
+        model,
+        initial,
+        sample["atmosphere"][:, 29:],
+        sample["contexts"][:, 29:],
+        mask,
+        task,
+    )
 
     generator = torch.Generator(device=initial.device).manual_seed(seed)
     direction = torch.randn(initial.shape, generator=generator, device=initial.device)
     direction = torch.where(mask, direction, 0)
     direction = direction / wet_norm(direction, mask)
-    _, tangent = jvp(rollout, (initial,), (direction,))
-    tangent = tangent.detach()
+    tangent = push(direction)
     surface_mask = mask[SURFACE]
     growth = [float(wet_norm(tangent[:, k], mask)) for k in range(tangent.shape[1])]
     surface_initial = float(wet_norm(direction[:, :, SURFACE], surface_mask))
@@ -74,15 +122,10 @@ def window_stability(model, sample, task, mask, *, seed, iterations):
         for k in range(tangent.shape[1])
     ]
 
-    def final(states):
-        return rollout(states)[:, -1]
-
     vector, sigma = direction, float("nan")
     for _ in range(iterations):
-        _, forward = jvp(final, (initial,), (vector,))
-        _, pullback = vjp(final, initial)
-        (back,) = pullback(torch.where(mask, forward, 0))
-        back = torch.where(mask, back, 0)
+        forward = push(vector)[:, -1]
+        back = torch.where(mask, pull(torch.where(mask, forward, 0)), 0)
         sigma = float(wet_norm(back, mask)) ** 0.5
         vector = back / wet_norm(back, mask)
     return {

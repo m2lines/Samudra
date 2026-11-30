@@ -186,3 +186,41 @@ def test_fork_permits_only_listed_differences(tmp_path):
     changed["code_sha256"]["models/surface_initialized.py"] = "edited"
     with pytest.raises(ValueError, match="Code differs beyond the probe"):
         FORK["validate_fork"](parent, changed)
+
+
+STABILITY = runpy.run_path(
+    str(
+        Path(__file__).resolve().parents[1]
+        / "experiments/llc-obs-spike-diagnosis/stability.py"
+    )
+)
+
+
+def test_stepwise_propagator_matches_the_full_rollout(tmp_path):
+    """The memory-light chain is the rollout's Jacobian and its exact transpose."""
+    from torch.func import jvp
+
+    cfg = configure(archive(tmp_path))
+    sources = SnapshotSources(cfg, torch.device("cpu"))
+    source = sources.names[0]
+    origin = int(sources.origins[source, "validation"][0])
+    sample = sources.load(source, origin)
+    task = "llc" if source == "llc" else "observation"
+    mask = sources.obs.mask
+    torch.manual_seed(5)
+    model = cfg.model.build(LLC_STATE_NAMES).eval()
+    initial = torch.randn(1, 2, len(LLC_STATE_NAMES), *mask.shape[-2:])
+    forcing, contexts = sample["atmosphere"][:, 29:], sample["contexts"][:, 29:]
+    push, pull = STABILITY["propagator"](model, initial, forcing, contexts, mask, task)
+    vector, cotangent = torch.randn_like(initial), torch.randn_like(initial[:, 0])
+
+    def rollout(states):
+        return model.continue_forecast(
+            states, forcing, contexts, mask, task=task
+        ).predictions
+
+    _, full = jvp(rollout, (initial,), (vector,))
+    torch.testing.assert_close(push(vector), full, rtol=1e-5, atol=1e-6)
+    left = (pull(cotangent) * vector).sum()
+    right = (cotangent * push(vector)[:, -1]).sum()
+    torch.testing.assert_close(left, right, rtol=1e-4, atol=1e-6)

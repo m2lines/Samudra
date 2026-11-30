@@ -220,5 +220,5 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
     the step-to-step SSH change is flat across the 12 steps (about 0.17–0.19
     normalized). At 4874 it grows with step (0.26 → 0.81), and at 4877 from 0.8
     to 20.
-  - The evolution network carries most of the gradient (4877: 3344 in its decoder
-    against 242 in the initializer's).
+  - The evolution network carries most of the gradient (4877: 3344 in `evolution.net.1`
+    against at most 242 in any initializer group).

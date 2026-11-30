@@ -86,14 +86,6 @@ their phase's update budget. Post-training starts at `post_training_learning_rat
 or at `learning_rate` if that is unset. Scheduler state is saved and resumed with
 the optimizer.
 
-`adam_betas` defaults to (0.9, 0.95), not PyTorch's (0.9, 0.999). With 0.999 the
-LLC + observation runs in #1037 had loss spikes: Adam's step grew about tenfold
-over a few updates while the gradient was still below the clip threshold. Replays
-from the checkpoints before each spike showed that β₂ = 0.95 prevents them
-(`experiments/llc-obs-spike-diagnosis/` on `experiment/llc-obs-spike-diagnosis`).
-A resumed run must keep the betas it started with: they are part of the recipe
-manifest.
-
 ### Outputs and resuming
 
 A run writes to `experiment.base_output_dir/experiment.name`. That directory holds

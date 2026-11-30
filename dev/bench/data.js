@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796080540582,
+  "lastUpdate": 1796080543101,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -28515,6 +28515,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.03464178700452603",
             "extra": "mean: 12.041452126400008 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f1aa328454d51184727d18a31cca2d3756ee7d59",
+          "message": "Save run configs as plain YAML so they reload (#1050)\n\nTraining writes its config to `config.yaml` in each run's output\ndirectory, and `docs/config.md` says you can pass that file back to\n`samudra train` to reproduce the run. That fails when the config uses a\nstructured local location. This PR makes `save_yaml` write plain YAML so\nthe saved file reloads, and gives the config date types value equality\nso a reloaded config compares equal to the original. Written by Claude\nOpus 5.5 (Claude Code).\n\n<details>\n<summary>Bug, repro, fix, and verification</summary>\n\n### Bug\n\nA *structured local location* is a data location written as `{type:\nlocal, path: /abs/path}` rather than a path string relative to\n`data_root`. It is parsed into `LocalLocation`\n(`src/samudra/utils/location.py`), whose `path` is a `pathlib.Path`.\n\n`TopLevelConfig.save_yaml` in `src/samudra/config_base.py` called\n`yaml.dump(self.model_dump(), f)`. Pydantic's default (Python-mode)\n`model_dump()` keeps `Path` objects, so PyYAML wrote them as\n`!!python/object/apply:pathlib.PosixPath` tags. `from_yaml_and_cli`\nreads YAML with the safe loader, which rejects those tags:\n\n```\nConstructorError: could not determine a constructor for the tag\n'tag:yaml.org,2002:python/object/apply:pathlib.PosixPath'\n```\n\nI found this while trying the `normalized_delta` loss PR (#1043). Its\nincrement RMS store often has to be given as an explicit absolute\nlocation, so the saved run config could not be reloaded.\n\n### Repro (on `main`)\n\n```python\nimport tempfile, pathlib\nfrom samudra.config import TrainConfig\nfrom samudra.utils.location import LocalLocation\n\nc = TrainConfig.from_yaml_and_cli([\"samudra_om4/train.yaml\"])\nc.data.sources[0].data_location = LocalLocation(path=pathlib.Path(\"/scratch/om4/OM4.zarr\"))\np = pathlib.Path(tempfile.mkdtemp()) / \"config.yaml\"\nc.save_yaml(p)\nTrainConfig.from_yaml_and_cli([str(p)])  # raises ConstructorError\n```\n\n### Fix\n\n1. `save_yaml` now writes `yaml.safe_dump(self.model_dump(mode=\"json\"),\nf)`. JSON mode turns paths, dates, and the other field types into\nstrings, numbers, lists, and dicts. `safe_dump` raises if a Python-only\nobject ever gets through, instead of writing a file the loader can't\nread. `ObservationTrainConfig.save_yaml` already worked this way.\n2. `JulianDate` (OM4 dates) and `NoLeapDate` (CM4 dates) in\n`src/samudra/config.py` compared by object identity, so two configs\nholding the same dates were never equal, even when both were loaded from\nthe same file. They now compare and hash by their underlying `cftime`\ndatetime. Without this, a test can't assert that a reloaded config\nequals the original.\n\n### Verified\n\nFor each case, I saved the config with `save_yaml`, reloaded it with\n`from_yaml_and_cli`, and checked `reloaded == original` and that the\nfile had no `!!python` tags:\n\n- Every shipped `*/train.yaml` preset (including\n`observations/train.yaml` through `ObservationTrainConfig`), as shipped\nand with structured `LocalLocation` data and means locations.\n- Every shipped `*/eval.yaml` preset, both ways.\n- Every shipped `*/viz.yaml` preset (`VizConfig` also uses `save_yaml`).\n- `samudra_om4/train.yaml` with `--data @data/cm4.yaml` (CM4 source,\n`NoLeapDate` dates) and with an `S3Location`.\n\nThese cover Julian and no-leap dates, LLC `np.datetime64` timestamps,\nenums and literals, tuples, and `data_stride` lists.\n\n### Test\n\n\n`tests/test_config.py::test_saved_train_config_reloads_to_an_equal_config`\nsets a structured local location on `samudra_om4/train.yaml`, saves it,\nreloads it, and asserts the result is equal. It fails if either half of\nthe fix is reverted. The CPU suite (`pytest -m \"not manual and not\ncuda\"`) passes locally.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkxtY1ezR6h1ZHw7JS\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-11-30T22:51:59Z",
+          "tree_id": "a677c0f8e8215087614062a167064857c996f32b",
+          "url": "https://github.com/m2lines/Samudra/commit/f1aa328454d51184727d18a31cca2d3756ee7d59"
+        },
+        "date": 1796080542688,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9982531884899246,
+            "unit": "iter/sec",
+            "range": "stddev: 0.001592720973903187",
+            "extra": "mean: 1.0017498681999881 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33592191026410156,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007030053516838935",
+            "extra": "mean: 2.976882333200001 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0825853140762214,
+            "unit": "iter/sec",
+            "range": "stddev: 0.023619575339538013",
+            "extra": "mean: 12.1086904032 sec\nrounds: 5"
           }
         ]
       }

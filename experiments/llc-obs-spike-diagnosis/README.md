@@ -272,3 +272,52 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
     reseed-1 didn't spike either. `reseed-2-beta2-0.95` and `reseed-2-lr-5e-5`
     (jobs 241210, 241211) repeat the two successful arms on reseed-2's data order,
     which spiked at update 4423.
+- 2026-11-30, **replications and the `mixed-6676` window** (jobs 241109,
+  241175–241178, 241210, 241211; stability jobs 241170, 241171).
+
+  On `obs-4877`, both successful arms also prevent the spike on reseed-2's data
+  order, which spiked at update 4423. Its last pre-spike score is 0.0216.
+
+  | Arm (reseed-2 data order) | Max gradient norm | Forecast-loss violations | Validation at 5000 | Fixes? |
+  | --- | --- | --- | --- | --- |
+  | reseed-2 (no intervention) | 29.9 (4428) | 25 | 0.0298, after 0.124 at 4500 | — |
+  | `reseed-2-beta2-0.95` | 1.6 (4039) | 0 | **0.0210** | **yes** |
+  | `reseed-2-lr-5e-5` | 0.09 | 0 | **0.0213** | **yes** |
+
+  The β₂ switch has the same transient as on the original order (0.0252 at
+  update 4100, recovered by 4400). So on `obs-4877`, two of three data orders
+  spike, and β₂ = 0.95 and lr = 5e-5 each prevent the spike on both of them.
+
+  On `mixed-6676`, only the original data order spikes (reseed-1 and reseed-2
+  stay below gradient norm 0.55), and the spike is milder (gradient norm 6.4).
+  The control's last pre-spike score is 0.0267.
+
+  | Arm | Max gradient norm | Forecast-loss violations | Validation at 6800 | Fixes? |
+  | --- | --- | --- | --- | --- |
+  | control | 6.37 (6676) | 21 | 0.0723 | — |
+  | reseed-1 / reseed-2 | 0.51 / 0.54 | 0 / 0 | 0.0264 / 0.0263 | (no spike) |
+  | `clip-0.3` | 0.53 | 0 | 0.0264 | yes |
+  | `guard-5x` | — | 19 skipped | — | no; failed after 20 consecutive skips |
+  | `beta2-0.95` | 0.62 | 0 | 0.0263 | yes |
+  | `lr-5e-5` | 0.34 | 0 | 0.0263 | yes |
+
+  With one spiking order out of three, each prevented spike here is weak
+  evidence on its own. `clip-0.3` works in this window because the mixed burst
+  is small. It did not work on `obs-4877`.
+
+  **Stability, `mixed-6676` control.** The 12-step propagator norms are much
+  larger than the OBS-only model's and vary between the three windows at each
+  snapshot. The OBS task's is 8–19, and the LLC task's is 27–72 on the same
+  weights. Neither trends upward over updates 6050–6650, so prediction 3 fails
+  here too. Right after both spikes the propagator collapses (OBS-only, update
+  4900: 0.1; mixed, update 6700: 3.6), then recovers within about 100 updates.
+
+  **What this changes.** The mixed model's OBS propagator norm is two to four
+  times the OBS-only model's, yet its spike was much milder. So the size of the
+  rollout's amplification does not predict a spike's severity, and the "less
+  stable OBS rollout" part of the working hypothesis is not supported. What
+  holds in all three spikes is the optimizer signature: the relative step grows
+  about tenfold while the gradient is still below the clip threshold. Faster
+  second-moment tracking (β₂ = 0.95) or a smaller step (lr = 5e-5) removes it.
+  This is still a local replay result. Whether β₂ = 0.95 holds from scratch, and
+  what it costs in skill, needs from-scratch runs.

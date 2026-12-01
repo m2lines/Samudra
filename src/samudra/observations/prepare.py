@@ -87,6 +87,9 @@ def prepare(args: argparse.Namespace) -> None:
         regridding,
         vertical_grid,
     )
+    from ocean_preprocessing.obs_preprocessing.quality_control import (  # type: ignore[import-not-found]
+        QUALITY_CONTROL_ATTR,
+    )
 
     target_depth = vertical_grid.OM4_DEPTH_LEVELS[:OBSERVED_DEPTHS]
 
@@ -100,6 +103,12 @@ def prepare(args: argparse.Namespace) -> None:
     product, variables = names[args.product]
     source = Path(args.source) / (product + ".zarr")
     ds = xr.open_zarr(source, chunks=None)
+    if args.product == "iap" and QUALITY_CONTROL_ATTR not in ds.attrs:
+        raise ValueError(
+            f"{source} predates the mask on physically impossible IAP values "
+            "(https://github.com/m2lines/Samudra/issues/1053). Rebuild it with "
+            "`python -m ocean_preprocessing.obs_preprocessing prepare argo_iap`."
+        )
     source_geometry = ds
     source_grid_path = getattr(args, "source_grid", None)
     if source_grid_path is not None:

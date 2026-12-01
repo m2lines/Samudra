@@ -133,6 +133,14 @@ class JulianDate:
     def __str__(self) -> str:
         return self.datetime.strftime("%Y-%m-%d")
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, JulianDate):
+            return NotImplemented
+        return self.datetime == other.datetime
+
+    def __hash__(self) -> int:
+        return hash(self.datetime)
+
 
 def _julian_date_validator(value: str | JulianDate) -> JulianDate:
     return JulianDate(value) if isinstance(value, str) else value
@@ -156,6 +164,14 @@ class NoLeapDate:
 
     def __str__(self) -> str:
         return self.datetime.strftime("%Y-%m-%d")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, NoLeapDate):
+            return NotImplemented
+        return self.datetime == other.datetime
+
+    def __hash__(self) -> int:
+        return hash(self.datetime)
 
 
 def _no_leap_date_validator(value: str | NoLeapDate) -> NoLeapDate:

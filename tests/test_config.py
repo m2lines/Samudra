@@ -621,6 +621,23 @@ def test_shipped_train_presets_load(preset: pathlib.Path):
     TrainConfig.from_yaml_and_cli([str(preset)])
 
 
+def test_saved_train_config_reloads_to_an_equal_config(tmp_path):
+    """Training saves its config so the run can be reproduced from it.
+
+    A structured local location holds a `pathlib.Path`, which must not be
+    written as a Python-specific YAML tag that the loader rejects.
+    """
+    cfg = TrainConfig.from_yaml_and_cli(["samudra_om4/train.yaml"])
+    cfg.data.sources[0].data_location = LocalLocation(
+        path=pathlib.Path("/scratch/om4/OM4.zarr")
+    )
+    path = tmp_path / "config.yaml"
+
+    cfg.save_yaml(path)
+
+    assert TrainConfig.from_yaml_and_cli([str(path)]) == cfg
+
+
 def test_rust_loading_rejects_derived_channels_before_opening_data(
     tmp_path, monkeypatch
 ):

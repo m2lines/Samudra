@@ -262,10 +262,11 @@ class NormalizedDeltaLoss:
 
     With ``q`` the per-channel RMS one-step change over wet cells, in
     normalized units, the network's increment ``d`` satisfies
-    ``x[t+1] = x[t] + q * d`` (``model.residual.scale: increment_rms``), and the loss is the
-    MSE between ``d`` and ``(label - x[t]) / q``. Because ``q`` is fixed, that
-    equals a state-space MSE with per-channel weights ``1 / q**2``, which is
-    how it is applied here: to the per-channel MSE of the assembled state.
+    ``x[t+1] = x[t] + q * d`` (``model.residual.scale: increment_rms``), and
+    the loss is the wet-cell MSE between ``d`` and ``(label - x[t]) / q``.
+    Because ``q`` is fixed, that equals a state-space MSE with per-channel
+    weights ``1 / q**2``, which is how it is applied here: to the default
+    ``mse`` of the assembled state.
     Every channel then counts in units of its own typical change, so slowly
     changing fields (deep temperature) are not drowned out by fast ones
     (velocities). No cap and no rescaling of the weights.

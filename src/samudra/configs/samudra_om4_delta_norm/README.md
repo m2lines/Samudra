@@ -31,3 +31,7 @@ samudra eval samudra_om4_delta_norm/eval.yaml --experiment.data_root <data_root>
 
 Besides the loss and residual head, it differs from `samudra_om4` as #984 did: one output step per call, an 8-step
 training rollout, batch norm, and float32 instead of bfloat16.
+
+It differs from #984 in one way: #984 averaged each channel's loss over the whole grid, land included (the reduction
+`loss: legacy_mse` keeps), while this preset averages over wet cells, like the default `mse`. Channels with more land,
+the deep levels, weigh more than they did in #984.

@@ -6,8 +6,8 @@
 The network emits a normalized delta ``d`` and the state is ``x[t] + q * d``,
 with ``q = tau / sigma`` per channel. ``tau`` is a normalization statistic of
 the data source, like the means and stds. The reference objective, written out
-in ``reference_loss`` below, is an unweighted masked MSE between ``d`` and
-``(label - x[t]) / q``.
+in ``reference_loss`` below, is an unweighted MSE over wet cells between ``d``
+and ``(label - x[t]) / q``.
 """
 
 import pathlib
@@ -67,11 +67,17 @@ def residual_model(
     )
 
 
+def wet_mse(d, target, wet):
+    """Per-channel MSE over wet cells, like the default ``mse``."""
+    squared = F.mse_loss(d * wet, target * wet, reduction="none")
+    return squared.sum(dim=(0, 2, 3)) / (wet.sum(dim=(1, 2)) * d.shape[0])
+
+
 def reference_loss(anchor, d, label, wet, q):
     """Masked MSE between d and the true normalized delta, one head."""
     q = q.view(1, -1, 1, 1)
     target = torch.where(wet, (label - anchor) / q, 0.0)
-    return F.mse_loss(d * wet, target * wet, reduction="none").mean(dim=(0, 2, 3))
+    return wet_mse(d, target, wet)
 
 
 def test_matches_the_reference_normalized_delta_objective():
@@ -131,7 +137,7 @@ def test_chained_two_heads_match_the_two_head_objective():
         torch.cat(((label[:, :N] - anchor) / qv, (label[:, N:] - z1) / qv), dim=1),
         0.0,
     )
-    ref = F.mse_loss(d_ref * wet2, target * wet2, reduction="none").mean(dim=(0, 2, 3))
+    ref = wet_mse(d_ref, target, wet2)
     ref.sum().backward()
 
     torch.testing.assert_close(ours, ref, rtol=1e-5, atol=1e-7)

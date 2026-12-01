@@ -8,7 +8,7 @@ SPDX-License-Identifier: CC-BY-4.0
 
 Samudra's observation pipeline (#955) uses IAP's gridded ocean temperature and salinity as monthly targets. It reads the 0.5° monthly product that IAP publishes in its `CZ16_v0` folders. This report shows the product contains values seawater can't have, and gives the evidence that they are errors in the product. Examples are water at −11 °C and salinity of 55 g/kg. It also shows that IAP's maintained 1° products don't have the worst of them, and sketches what Samudra should do.
 
-This is an experiment record, not code to merge. The scripts are in `scripts/`; the figures are attached to the GitHub issue that links here. Written by Claude Code (Claude Opus 5.5).
+This is an experiment record, not code to merge. Discussion is in issue #1053. The scripts are in `scripts/`. Written by Claude Code (Claude Opus 5.5).
 
 ## Background
 
@@ -58,7 +58,9 @@ The two kinds behave differently, so the report treats them separately.
 - They cover the Arctic and the Southern Ocean, in many columns in most months.
 - 41,083 columns have only small mismatches in some month.
 
-*Figure 1 (in the issue; `plot_errors.py`). A, B: in how many months each column has a value more than 1 °C below freezing (A), or only 0.1–1 °C below (B), on a log scale. C: James Bay surface temperature minus the freezing point, June 1994. Water along the coast reads −9 to −10.9 °C next to cells at +1 to +2.6 °C, and the coldest value is −11.4 °C at 5 m. D: the highest absolute salinity in each column of the Laptev Sea, March 2000, reaching 55.0 g/kg by the Lena delta.*
+![Figure 1](https://github.com/user-attachments/assets/c7a9208f-d11b-4865-8ab2-891581102f51)
+
+*Figure 1 (`plot_errors.py`). A, B: in how many months each column has a value more than 1 °C below freezing (A), or only 0.1–1 °C below (B), on a log scale. C: James Bay surface temperature minus the freezing point, June 1994. Water along the coast reads −9 to −10.9 °C next to cells at +1 to +2.6 °C, and the coldest value is −11.4 °C at 5 m. D: the highest absolute salinity in each column of the Laptev Sea, March 2000, reaching 55.0 g/kg by the Lena delta.*
 
 ### Salinity far above any sea's
 
@@ -104,9 +106,16 @@ IAP's server also carries maintained 1° products: IAPv3 (`CZ16_v3_IAP_Temperatu
 | IAPv3 1° | −1.42 °C | 279 | −4.11 °C |
 | IAPv4.2 1° | −1.44 °C | 673 | −4.83 °C |
 
-The salinity comparison (CZ16_v0 0.5° against salinity v2.2, Laptev Sea, March 2000) is pending: IAP's server is slow to serve the v2.2 files.
+| Product, March 2000 | Laptev Sea, saltiest | Values above 42.5, global | Saltiest, global |
+| --- | --- | --- | --- |
+| CZ16_v0 0.5° (Samudra's) | 55.0 g/kg | 64 | 55.0 g/kg |
+| salinity v2.2 1° | 36.7 g/kg | 2 | 44.2 g/kg |
 
-*Figure 2 (in the issue; `compare_versions.py`). James Bay surface temperature, June 1994, in each of IAP's products.*
+Salinity v2.2 removes the Laptev Sea error. Both of its values above 42.5 are at the Amazon mouth (1.5–2.5°N, 48°W), where CZ16_v0 also reads 50.8 g/kg in February 1999. A fresh river plume reading as hypersaline in two products suggests a shared problem in IAP's mapping at that coast. The v2.2 absolute-salinity files store `_FillValue` as the bytes `b'999'`, which xarray doesn't decode, so `compare_versions.py` masks 999 by hand.
+
+![Figure 2](https://github.com/user-attachments/assets/a146f423-0251-44f0-9817-022a4e2312a6)
+
+*Figure 2 (`compare_versions.py`). James Bay surface temperature, June 1994, in each of IAP's temperature products. The salinity row (Laptev Sea, March 2000) is in [this comment](https://github.com/m2lines/Samudra/issues/1053#issuecomment-7296716870).*
 
 The newer products remove the James Bay error, but they aren't clean. IAPv4.2 still has 673 values below −2.5 °C in June 1994, as cold as −4.8 °C, mostly at the surface of the East Siberian Sea (70–80°N, 150–180°E). Switching products would shrink the problem but not remove the need for a check.
 

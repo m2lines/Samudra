@@ -22,6 +22,7 @@ import argparse
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import matplotlib
+import numpy as np
 import xarray as xr
 
 matplotlib.use("Agg")
@@ -53,6 +54,9 @@ def load(path):
     ds = xr.open_dataset(path, decode_times=False)
     name = max((v for v in ds.data_vars if ds[v].ndim >= 3), key=lambda v: ds[v].size)
     a = ds[name].squeeze()
+    # IAP marks missing values with 999. Salinity v2.2 (absolute) stores its
+    # _FillValue as the bytes b"999", which xarray doesn't decode, so mask it here.
+    a = a.where(a != 999)
     lat = next(d for d in a.dims if "lat" in str(d).lower())
     lon = next(d for d in a.dims if "lon" in str(d).lower())
     depth = next(d for d in a.dims if d not in (lat, lon))
@@ -114,9 +118,9 @@ def main():
         }
     )
     fig = plt.figure(
-        figsize=(4 * columns + 1.2, 3.5 * len(rows)), constrained_layout=True
+        figsize=(4 * columns + 1.6, 3.6 * len(rows)), constrained_layout=True
     )
-    grid = fig.add_gridspec(len(rows), columns)
+    subfigs = np.atleast_1d(fig.subfigures(len(rows), 1))
     land = cfeature.NaturalEarthFeature(
         "physical",
         "land",
@@ -134,7 +138,7 @@ def main():
             field = (
                 box(a, region).isel(depth=0) if is_temp else box(a, region).max("depth")
             )
-            ax = fig.add_subplot(grid[r, c], projection=PC)
+            ax = subfigs[r].add_subplot(1, columns, c + 1, projection=PC)
             if is_temp:
                 mesh = ax.pcolormesh(
                     field.lon,
@@ -171,7 +175,7 @@ def main():
             )
         else:
             text = "March 2000 column maximum\nabsolute salinity (g/kg)"
-        fig.colorbar(mesh, ax=axes, shrink=0.9, label=text)
+        subfigs[r].colorbar(mesh, ax=axes, shrink=0.9, label=text)
     fig.savefig(args.out, dpi=130)
     print("wrote", args.out)
 

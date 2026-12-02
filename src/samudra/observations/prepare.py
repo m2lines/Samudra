@@ -107,7 +107,8 @@ def prepare(args: argparse.Namespace) -> None:
         raise ValueError(
             f"{source} predates the mask on physically impossible IAP values "
             "(https://github.com/m2lines/Samudra/issues/1053). Rebuild it with "
-            "`python -m ocean_preprocessing.obs_preprocessing prepare argo_iap`."
+            "`python -m ocean_preprocessing.obs_preprocessing prepare argo_iap "
+            "--raw_root=<raw> --output_root=<dir>`."
         )
     source_geometry = ds
     source_grid_path = getattr(args, "source_grid", None)

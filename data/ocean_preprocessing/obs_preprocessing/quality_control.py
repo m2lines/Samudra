@@ -8,8 +8,9 @@ IAP's CZ16 0.5° product holds some values that seawater can't have (#1053):
 water several degrees below its freezing point, and salinities far above any
 sea's at the mouths of the Amazon, Nile, Lena and Ob. They come from IAP's
 mapping near coasts, river mouths and sea ice, not from our processing. The
-store builder removes them so that training targets, normalization statistics
-and the ocean heat content metric never see them.
+store builder removes them, so anything built from a masked store (training
+targets, normalization statistics, the ocean heat content reference) never sees
+them. Stores record the rule in `QUALITY_CONTROL_ATTR`.
 
 A cell fails if either of these holds:
 
@@ -43,7 +44,8 @@ GLOBAL_SALINITY_LIMIT = 41.0  # practical salinity, Argo test 6
 MEDITERRANEAN_SALINITY_LIMIT = 40.0  # practical salinity, Argo test 7
 # Argo test 7's Mediterranean polygon, as (longitude east, latitude north).
 MEDITERRANEAN = [(-6, 30), (40, 30), (35, 40), (20, 42), (15, 50), (-5, 40)]
-PERSIAN_GULF = {"lat": (23.0, 31.0), "lon": (47.0, 57.0)}
+# Ends at the Strait of Hormuz (56.5E), leaving the Gulf of Oman at the global limit.
+PERSIAN_GULF = {"lat": (23.0, 31.0), "lon": (47.0, 56.5)}
 
 DESCRIPTION = (
     "IAP cells set to missing in both temperature and salinity where the "
@@ -110,15 +112,23 @@ def unphysical(
 def mask_unphysical(ds: xr.Dataset, depth_name: str) -> xr.Dataset:
     """Set failing cells of `temp` and `salt` to missing, and record the rule.
 
-    Works lazily on dask-backed variables, one chunk at a time.
+    Works lazily on dask-backed variables, one month at a time.
     """
+    depth = ds[depth_name]
+    if depth_name not in ds.coords or not (np.diff(depth.values) > 0).all():
+        raise ValueError(
+            f"IAP depth {depth_name!r} needs a coordinate in metres, increasing "
+            "downward, to compute pressure"
+        )
     core = [depth_name, "lat", "lon"]
+    if ds.chunks:
+        ds = ds.chunk({name: -1 for name in core})
     bad = xr.apply_ufunc(
         unphysical,
         ds["temp"],
         ds["salt"],
         kwargs={
-            "depth": ds[depth_name].values,
+            "depth": depth.values,
             "lat": ds["lat"].values,
             "lon": ds["lon"].values,
         },

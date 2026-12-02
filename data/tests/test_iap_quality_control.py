@@ -34,6 +34,7 @@ def test_temperature_fails_only_beyond_the_margin_below_freezing():
     [
         (35.0, 330.0, 41.0),  # North Atlantic
         (32.0, 31.0, 40.0),  # off the Nile delta, inside Argo's Mediterranean
+        (36.0, 356.0, 40.0),  # Alboran Sea, west of the prime meridian
         (43.0, 34.0, 41.0),  # Black Sea, outside Argo's Mediterranean
         (27.0, 51.0, np.inf),  # Persian Gulf
     ],
@@ -49,6 +50,14 @@ def test_practical_salinity_limit_by_region(lat, lon, limit):
 
     expected = [False, np.isfinite(limit)]
     np.testing.assert_array_equal(bad[:, :, 0, 0], np.array([expected, expected]).T)
+
+
+def test_salinity_limit_is_laid_out_lat_by_lon():
+    limit = quality_control.salinity_limit(
+        np.array([27.0, 32.0, 35.0]), np.array([31.0, 51.0])
+    )
+
+    np.testing.assert_array_equal(limit, [[41, np.inf], [40, 41], [40, 41]])
 
 
 def test_store_masks_both_fields_of_a_failing_cell_and_keeps_the_rest(tmp_path):

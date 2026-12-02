@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796174056383,
+  "lastUpdate": 1796174063363,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -28605,6 +28605,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.023619575339538013",
             "extra": "mean: 12.1086904032 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "60ee58e19fd98ec2278bacc78f79d7fa53a9f224",
+          "message": "Property tests for the observation data path (#1044)\n\nAdds property tests for the data side of #955 (observation preparation),\nusing `samudra.invariants` and metamorphic relations. #1014 covers\n#955's model and training code; this covers coarsening, IAP heat content\nand salinity, ERA5 daily binning, depth interpolation and five-day\nassembly. All 10 properties pass at 1,000 examples, and each caught the\nplausible bug planted for it (11 of 11). No code bugs turned up.\nChecking the real data turned up three questions about its definitions,\nand a live audit of the produced archive found non-physical IAP values\npassing through. Details below. I'm Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>Properties, planted bugs, and data findings</summary>\n\n## Properties\n\nEvery oracle is exact: the products are synthetic, and where a test runs\n`prepare`, the source and target grids are the same, so the remap is the\nidentity.\n\n`data/tests/test_observation_regrid_properties.py` covers\n`FiniteCoverageRemap` with xESMF, on grids that don't nest and fields\nwith arbitrary gaps:\n\n| Property | Oracle |\n| --- | --- |\n| Conserves the integral of what was observed | sum of mean × coverage ×\narea equals the area integral of the finite sources\n(`conservation.integral_preserved`) |\n| Weights don't depend on the values | `remap(a v + b) = a remap(v) +\nb`, with the same coverage and missing cells; no new extremes\n(`conservation.no_new_extremes`) |\n| Doesn't depend on where the source puts its seam | the same ocean on a\n0–360 grid (OISST) and on a −180–180 grid (DUACS) remaps alike |\n\n`data/tests/test_observation_prepare_properties.py`:\n\n| Property | Oracle |\n| --- | --- |\n| IAP heat content | each band (0–700 m, 700–2000 m) holds ρ₀ c_p ∫T dz\nfor a profile linear in depth, using `samudra.metrics`' constants, and\nis missing unless every IAP level in the band is observed |\n| IAP salinity | each cell is TEOS-10 practical salinity at that cell's\nown latitude, longitude and pressure |\n| ERA5 daily binning | daily flux × 86,400 s equals the day's\nhour-ending accumulations, (D 00:00, D+1 00:00]; states average D 00:00\nto 23:00 |\n| Depth interpolation | exact for linear profiles on the OM4 centres it\nbrackets; missing outside the observed range; a missing level spoils\nonly the centres between its neighbours |\n| Five-day means | a field linear in time averages to its value at the\nstored midpoint, in fresh samples, annual trajectories and replay months\n|\n| Missing days | a NaN day blanks its own product in every window\ncontaining it, and nothing else |\n| OM4 layers | `vertical_grid`'s nominal layers tile the interfaces the\npublished stores use (`geometry.layer_thickness`) |\n\nThe xESMF tests skip in the plain data job and run in `Data Tests with\nxESMF`. The new tests add about 10 s to the xESMF job at 40 examples.\n\n## Planted bugs\n\nTo check that each property can fail, I planted 11 plausible bugs one at\na time, as single source substitutions. The properties caught all 11:\n- remap coverage renormalized to the finite area;\n- remap mean not divided by coverage;\n- depth interpolation bridging a gap;\n- heat-content layers placed above each level, not centred on it;\n- partial columns kept in a heat-content band;\n- latitude and longitude swapped in the salinity conversion;\n- salinity converted at surface pressure;\n- ERA5 accumulations binned like states, an hour early;\n- precipitation left in metres;\n- five-day midpoints stamped on a whole day;\n- five-day means that skip missing days.\n\nNone of them is a bug we've actually had, so none goes in a fault\ncatalog. The heat-content property started with a uniform column, which\ncan't tell where each level's layer is, so the layer-placement bug\nsurvived. With a linear profile, the midpoint layers integrate exactly\n(0.0007 m equivalent depth error), and layers placed above each level\nerr by 20 m and 52 m.\n\n## Data findings\n\nThese came from checking real data on the DTN: the prepared daily\narchive in `/scratch/jr7309/deterministic-obs-v2` (read-only),\n`argo-iap.zarr`, and OM4 v2026-09. Synthetic tests can't catch them, so\nI haven't filed issues. Should any become one?\n\n1. **Observed SSH and OM4 `zos` have different references.** The\nprepared DUACS ADT has an area mean of +0.41 m in 1993, rising to +0.45\nm in 2009, which is global sea-level rise of about 2.8 mm/yr. OM4's\n`zos` has an area mean of zero (`budgets.zos_mean_zero`). Nothing in\n#955 removes the global mean, and every source shares the observed SSH\nnormalization. So SSH targets from observations sit about 0.43 m above\nthose from OM4 and CM4, with a trend the models lack.\n2. **IAP's coordinates look like cell edges, not centres.**\n`argo-iap.zarr` has 360 latitudes from −89.5 to 90.0 and longitudes from\n0.5 to 360.0. IAP preparation needs `--source-grid` with cell bounds,\nand nothing checks that each centre lies inside its cell. Bounds built\naround these values would put cells a quarter cell (about 28 km) north\nand east of where they belong, or past the pole.\n3. **IAP temperature may be in-situ, not potential.** Salinity is\nsettled: IAP is about 0.17 above OM4 at every depth, and after #955's\nabsolute-to-practical conversion the difference is ±0.005 below 500 m,\nso the conversion is right. Temperature isn't converted. IAP is\n0.06–0.09 °C warmer than OM4 below 500 m with no clear depth trend, and\ntreating it as in-situ leaves a −0.01 to −0.05 °C trend instead. OM4's\nown deep bias is the same size, so the comparison can't decide. The IAP\nproduct description would.\n\n## Live audit of the produced archive\n\nOn the DTN, a read-only script checked every stage of\n`/scratch/jr7309/deterministic-obs-v2` (daily shards, IAP months,\nmonthly samples, normalization) against invariants. It sampled\n1993–2014, and 1975–2014 for ERA5.\n\nWhat passed:\n- Every daily shard and IAP month is present.\n- Values are finite exactly where coverage is at least 0.9.\n- SST stays within −1.8 to 35.8 °C.\n- ERA5 dewpoint never exceeds air temperature, and its fields stay in\nphysical ranges.\n- Air over the ocean averages 1.8 K cooler than the sea surface.\n- IAP heat content matches its profiles: worst monthly median 0.07 °C\nfor 0–700 m and 0.02 °C for 700–2000 m.\n- Stored monthly samples equal what the archive rebuilds from the daily\nshards.\n- **DUACS geostrophic currents balance the gradient of DUACS ADT:**\ncorrelation 0.98–0.99 and slope 0.88–0.91 in both components, at 15–60°\nlatitude, from 1995 to 2012. So there's no sign flip, swapped component\nor row offset.\n\nWhat failed:\n- **The SSH reference** (finding 1): area-mean ADT is +0.41 m in 1993\nand +0.48 m in 2014, a trend of +2.6 mm/yr, and the normalization's SSH\nmean is +0.44 m.\n- **4. Non-physical IAP values pass through.** 1.4 million cell-values,\nabout 0.6% of IAP's, are more than 0.1 °C below freezing. Twelve have\nsalinity above 42.5. Both come from the IAP source, not from the\npipeline. Raw IAP has −9 to −10.6 °C at the surface in James Bay in June\n1994, next to +1 °C cells, and absolute salinity of 49–53 in the Laptev\nSea near the Lena delta in March 2000. Preparation has no physical QC,\nso these become training targets.\n\nThe tiny negative ERA5 accumulations (about −10⁻⁴ W m⁻² and −10⁻⁹ kg m⁻²\ns⁻¹) are packing round-off, not a bug.\n\n## Testing\n\n- Data suite: 129 passed without xESMF and 152 with it (each the\nprevious count plus the new tests).\n- The new properties pass at the soak budget (1,000 examples), in 4\nminutes.\n- Pre-commit passes. I skipped `validate-schemas` locally because the\ndisk was full; this PR touches no configs.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWoc4zZjrU3jvQMs3nv\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T00:46:28Z",
+          "tree_id": "0f0a1f986b2b686cae969c054d1e91c4869998e7",
+          "url": "https://github.com/m2lines/Samudra/commit/60ee58e19fd98ec2278bacc78f79d7fa53a9f224"
+        },
+        "date": 1796174062973,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9936680633089824,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002859923766368483",
+            "extra": "mean: 1.0063722856000141 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33251814081513187,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022423786203867955",
+            "extra": "mean: 3.007354719200009 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08185789433114084,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0492803271970095",
+            "extra": "mean: 12.21629273719999 sec\nrounds: 5"
           }
         ]
       }

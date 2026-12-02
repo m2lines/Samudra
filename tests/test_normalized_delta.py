@@ -248,6 +248,13 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
     residual_model(None, output_steps=2).load_state_dict(legacy)
     with pytest.raises(ValueError, match="records no residual head"):
         residual_model(torch.ones(N), output_steps=2).load_state_dict(legacy)
+    # The Δ-norm experiment branches saved q as a residual_scale buffer.
+    experiment = residual_model(None).state_dict()
+    del experiment["_extra_state"]
+    experiment["residual_scale"] = Q
+    for scale in (None, Q):
+        with pytest.raises(ValueError, match="Δ-norm experiment branches"):
+            residual_model(scale).load_state_dict(experiment)
 
 
 def train_yaml(**changes) -> dict:
@@ -362,6 +369,8 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
 @CPU_BACKEND
 @TRAINER_CASE
 def test_increment_rms_missing_a_channel_fails_loudly(train_config, tmp_path):
-    scaled_head_config(train_config, tmp_path, drop=1)
-    with MultitonScope(), pytest.raises(ValueError, match="No increment RMS"):
+    channels, _ = scaled_head_config(train_config, tmp_path, drop=1)
+    # The error names the channel the store lacks.
+    missing = re.escape("No increment RMS") + ".*" + re.escape(f"lacks {channels[-1]}")
+    with MultitonScope(), pytest.raises(ValueError, match=missing):
         Trainer(train_config)

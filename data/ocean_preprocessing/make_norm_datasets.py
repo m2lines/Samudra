@@ -98,8 +98,9 @@ def kept_interval(
 
     None when none of them exist, or when they record no interval and
     ``start`` and ``end`` are given (stores written before intervals were
-    recorded). Raises when they record different intervals, or record none
-    and the interval is not given.
+    recorded). Raises when they record different intervals, or when any
+    records none and the interval is not given: the recorded interval can't
+    vouch for a store that doesn't record one.
     """
     recorded: dict[tuple[str, str], list[str]] = {}
     unrecorded: list[str] = []
@@ -118,15 +119,13 @@ def kept_interval(
             f"The existing stores record different intervals, {recorded}: "
             "rewrite every statistic together"
         )
-    if recorded:
-        return next(iter(recorded))
     if unrecorded and (start is None or end is None):
         raise ValueError(
             f"{', '.join(unrecorded)} record no normalization interval: pass "
             "--start and --end matching the interval they were computed over, "
             "or rewrite every statistic together"
         )
-    return None
+    return next(iter(recorded), None)
 
 
 def main(
@@ -142,7 +141,7 @@ def main(
     ``statistics`` selects the stores to write, so one can be added beside
     existing ones without rewriting them. Every store must cover the same
     interval, so the existing stores that are not rewritten fix it: it
-    defaults to the interval they record, must be given when they record
+    defaults to the interval they record, must be given when any records
     none, and can change only when every statistic is rewritten together.
     """
     from dask.distributed import LocalCluster
@@ -213,6 +212,8 @@ def main(
         computed["increment_rms"].attrs.update(
             normalization_method="root-mean-square one-step change over finite "
             "wet-ocean samples",
+            # The RMS averages the increments between the steps, one fewer.
+            normalization_steps=ds.sizes["time"] - 1,
             # Read by samudra, which rejects increment statistics averaged any
             # other way (e.g. over the full grid with land counted as zero).
             over="wet",

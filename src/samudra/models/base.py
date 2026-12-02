@@ -69,6 +69,12 @@ class BaseModel(torch.nn.Module):
         """
         marker_key = f"{prefix}_extra_state"
         head_key = f"{prefix}residual._extra_state"
+        if f"{prefix}residual_scale" in state_dict:
+            raise ValueError(
+                "This checkpoint saved its residual scale as residual_scale, as "
+                "the Δ-norm experiment branches did; this version can't load it. "
+                "Evaluate it with the code it was trained with"
+            )
         if marker_key not in state_dict:
             if head_key not in state_dict and self.residual is not None:
                 head = self.residual

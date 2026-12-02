@@ -104,12 +104,14 @@ class ChannelStatistics:
 
     ``increment_rms`` is each channel's RMS one-step change over wet cells, in
     physical units. Only sources that read an increment RMS store have it,
-    and only when the store covers every requested channel.
+    and only when the store covers every requested channel; otherwise
+    ``increment_rms_missing`` names the channels the store lacks.
     """
 
     mean: np.ndarray
     std: np.ndarray
     increment_rms: np.ndarray | None = None
+    increment_rms_missing: tuple[str, ...] = ()
 
     def normalized_increment_rms(self) -> np.ndarray:
         """Typical one-step change per channel in normalized units, ``tau / sigma``.
@@ -118,9 +120,14 @@ class ChannelStatistics:
         scaled residual head takes its scale from here.
         """
         if self.increment_rms is None:
+            missing = (
+                f"; its store lacks {', '.join(self.increment_rms_missing)}"
+                if self.increment_rms_missing
+                else ""
+            )
             raise ValueError(
                 "No increment RMS for these channels: the source needs a "
-                "data_increment_rms_location whose store covers every channel"
+                f"data_increment_rms_location whose store covers every channel{missing}"
             )
         scale = self.increment_rms.astype(np.float64) / self.std.astype(np.float64)
         if not np.isfinite(scale).all() or (scale <= 0).any():
@@ -366,14 +373,18 @@ class XarrayCanonicalReader:
             raise ValueError("Canonical channel names must be unique")
         self._validate_channels(channels)
         increment_rms = None
-        if self.increment_rms is not None and set(channels).issubset(
-            self.increment_rms.data_vars
-        ):
-            increment_rms = _flatten(self.increment_rms[list(channels)])
+        missing: tuple[str, ...] = ()
+        if self.increment_rms is not None:
+            missing = tuple(
+                c for c in channels if c not in self.increment_rms.data_vars
+            )
+            if not missing:
+                increment_rms = _flatten(self.increment_rms[list(channels)])
         return ChannelStatistics(
             _flatten(self.means[list(channels)]),
             _flatten(self.stds[list(channels)]),
             increment_rms,
+            missing,
         )
 
     @property

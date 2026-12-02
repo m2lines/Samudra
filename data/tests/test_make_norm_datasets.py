@@ -240,7 +240,7 @@ def test_one_statistic_is_added_over_the_means_interval(tmp_path: Path, monkeypa
     assert (tmp_path / "OM4_means.zarr" / ".zattrs").read_text() == means_before
     assert not (tmp_path / "OM4_stds.zarr").exists()
     with xr.open_zarr(tmp_path / "OM4_increment_rms.zarr") as rms:
-        assert rms.attrs["normalization_steps"] == 2
+        assert rms.attrs["normalization_steps"] == 1  # one increment
 
 
 @pytest.mark.parametrize("statistics", [["increment_rms"], ["means", "stds"]])
@@ -253,10 +253,11 @@ def test_a_partial_rewrite_cannot_change_the_interval(
         run_main(tmp_path, monkeypatch, start=0, end=3, statistics=statistics)
 
 
-def test_one_statistic_needs_an_interval_the_means_do_not_record(
+def test_one_statistic_needs_an_interval_a_kept_store_does_not_record(
     tmp_path: Path, monkeypatch
 ):
-    run_main(tmp_path, monkeypatch, statistics=["means"])
+    # The stds record an interval, but it can't vouch for the means.
+    run_main(tmp_path, monkeypatch, start=1, end=2, statistics=["means", "stds"])
     means = tmp_path / "OM4_means.zarr"
     attrs = json.loads((means / ".zattrs").read_text())
     del attrs["normalization_start"], attrs["normalization_end"]

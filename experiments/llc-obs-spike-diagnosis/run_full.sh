@@ -25,8 +25,8 @@ base, root, name, out = sys.argv[1:]
 cfg = yaml.safe_load(Path("experiments/llc-observation-six-hour", base).read_text())
 cfg["experiment"]["base_output_dir"] = root
 cfg["experiment"]["name"] = name
-# metrics.jsonl and probe.jsonl are the record; W&B has no key on this account.
-cfg["experiment"]["wandb"].update(mode="disabled", tags=["llc", "six-hour", "beta2-0.95", name])
+# W&B (key in ~/.netrc on Beta since 2026-12-02) mirrors metrics.jsonl, which stays the record.
+cfg["experiment"]["wandb"].update(mode="online", tags=["llc", "six-hour", "beta2-0.95", name])
 cfg["adam_betas"] = [0.9, 0.95]  # The only recipe change from #1037.
 cfg["milestone_updates"] = [2000, 4000, 6000, 8000, 10000]
 cfg["probe"] = {}  # Read-only per-update step-size and rollout records.

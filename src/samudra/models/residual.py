@@ -48,9 +48,8 @@ class ResidualHead(torch.nn.Module):
     is ``increment_rms``. The head saves its anchor, scale kind and scale with
     the model's state, and loading a state saved by a different head raises,
     naming the ``model.residual`` setting the checkpoint was trained with.
-    Checkpoints from before the head was recorded (trained with
-    ``pred_residuals: true``) load only into the unscaled, same-slot head that
-    setting built.
+    ``BaseModel`` handles checkpoints with no head, or from before heads were
+    recorded.
     """
 
     def __init__(
@@ -72,21 +71,6 @@ class ResidualHead(torch.nn.Module):
 
     def describe(self) -> str:
         return residual_config_yaml(self.anchor, self.scale_kind)
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
-        key = f"{prefix}_extra_state"
-        if key not in state_dict:
-            if self.scale_kind != "none" or self.anchor != "same_slot":
-                raise ValueError(
-                    "This checkpoint has no residual head: it was trained without "
-                    "model.residual, or with pred_residuals: true before heads were "
-                    "recorded. Load it without model.residual, or with "
-                    f"`model.residual: true` for pred_residuals: true, not with "
-                    f"{self.describe()}"
-                )
-            # load_state_dict passes a copy, so the caller's dict is unchanged.
-            state_dict[key] = self.get_extra_state()
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def get_extra_state(self) -> dict[str, Any]:
         return {

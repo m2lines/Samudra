@@ -174,11 +174,17 @@ def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
     with pytest.raises(ValueError, match=needed):
         residual_model(None).load_state_dict(saved)
 
+    direct = residual_model(None).state_dict()
+    residual_model(None).load_state_dict(direct)
+    with pytest.raises(ValueError, match="remove model.residual"):
+        residual_model(torch.ones(N)).load_state_dict(direct)
+
 
 def test_checkpoints_from_before_the_head_was_recorded_still_load():
     # Main's pred_residuals: true and false checkpoints have the same keys: no
     # residual state at all.
     legacy = residual_model(None).state_dict()
+    del legacy["_extra_state"]
 
     residual_model(None).load_state_dict(legacy)
     residual_model(torch.ones(N)).load_state_dict(legacy)

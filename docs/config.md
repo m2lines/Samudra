@@ -124,8 +124,8 @@ model:
 
 The `samudra_om4_delta_norm` presets train and evaluate this recipe: `samudra train samudra_om4_delta_norm/train.yaml`.
 
-A checkpoint records its residual head, and loading it into a model with a different head (or none) fails with the
-`model.residual` setting it was trained with. So an eval config must set `model.residual` as training did and read the
+A checkpoint records its residual head, or that it has none. Loading it into a model with a different head, or with a
+head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config must set `model.residual` as training did and read the
 same increment RMS store.
 
 `model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`, and omit both for

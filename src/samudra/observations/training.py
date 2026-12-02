@@ -454,6 +454,8 @@ def train(
             if score < state.best_score:
                 state.best_score = score
                 state.save(checkpoints.best_validation_checkpoint_path, manifest)
+            for name in state.improved_selections(metrics, cfg.selection_checkpoints):
+                state.save(output / f"best_{name}_validation_ckpt.pt", manifest)
             if cfg.measure_timing:
                 metrics["timing/validation_seconds"] = (
                     time.perf_counter() - validation_started

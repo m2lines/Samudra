@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Observation training config, composed from Samudra's existing config types."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -132,6 +133,10 @@ class ObservationTrainConfig(TopLevelConfig):
     adam_betas: tuple[float, float] = (0.9, 0.999)
     loss_guard: LossGuardConfig | None = None
     probe: ProbeConfig | None = None
+    # Extra best-so-far checkpoints, keyed by name: best_<name>_validation_ckpt.pt
+    # keeps the averaged weights with the lowest value of that validation metric,
+    # for example an LLC score when the run is selected on observations.
+    selection_checkpoints: dict[str, str] = Field(default_factory=dict)
     save_freq: int = Field(
         default=25, ge=1, description="Optimizer updates between saves"
     )
@@ -160,6 +165,9 @@ class ObservationTrainConfig(TopLevelConfig):
                 "The monthly observation trainer requires its 19-frame history and "
                 "OM4/observation adapters; snapshot tasks need their own sampling path"
             )
+        for name in self.selection_checkpoints:
+            if not re.fullmatch(r"[a-z0-9-]+", name):
+                raise ValueError(f"Selection checkpoint name {name!r} is not a slug")
         if not set(MIXES[self.post_training_mix]) <= set(MIXES[self.pretrain_mix]):
             raise ValueError("post_training_mix may only use pretraining sources")
         if self.snapshot is None and "llc" in MIXES[self.pretrain_mix]:
@@ -291,6 +299,8 @@ class ObservationTrainConfig(TopLevelConfig):
                 "prefetch_enabled",
                 # Read-only; tests/test_spike_probe.py checks it changes no weight.
                 "probe",
+                # Chooses which weights to keep; never changes training.
+                "selection_checkpoints",
             },
         )
         values["seed"] = self.experiment.rand_seed

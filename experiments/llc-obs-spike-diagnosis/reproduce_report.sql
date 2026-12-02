@@ -83,7 +83,7 @@ GROUP BY method
 ORDER BY all_subsurface;
 
 -- 6. LLC surface fields the model sees, against persistence (beta 0.95 mixed run,
---    update 10,000): by lead, and the mean over leads.
+--    update 10,000), by lead; the report quotes the mean over the three leads.
 SELECT regexp_extract(metric, '^snapshot_val/llc/([a-z]+)/', 1) AS method,
        regexp_extract(metric, '/(\d+h)/', 1) AS lead,
        regexp_extract(metric, '/\d+h/([a-z0-9_]+)/', 1) AS field,

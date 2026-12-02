@@ -13,6 +13,8 @@ except for the differences listed here, and each one is recorded in
   on and no intervention is configured. On GPU, the replay control has to
   reproduce the W&B record of the original run before any counterfactual counts.
 - Config may differ in the interventions (``INTERVENTIONS``) and in save cadence.
+  Post-training interventions take effect when a fork from the last main-phase
+  checkpoint (``main-<main_updates>.pt``) enters post-training.
   Config keys the parent predates must hold their neutral defaults, unless they
   are interventions. The planned duration (``DURATION``) may differ only when the
   whole replay lies in the child's constant-LR main phase, where it cannot affect
@@ -52,13 +54,20 @@ ALLOWED_CODE = frozenset(
     }
 )
 INTERVENTIONS = frozenset(
-    {"gradient_clip", "adam_betas", "learning_rate", "loss_guard"}
+    {
+        "gradient_clip",
+        "adam_betas",
+        "learning_rate",
+        "loss_guard",
+        "post_training_learning_rate",
+        "post_training_mix",
+    }
 )
 OPERATIONAL = frozenset({"save_freq", "milestone_updates"})
 DURATION = frozenset(
     {"main_updates", "post_training_updates", "post_training_scheduler"}
 )
-NEUTRAL = {"adam_betas": [0.9, 0.999], "loss_guard": None}
+NEUTRAL = {"adam_betas": [0.9, 0.999], "loss_guard": None, "post_training_mix": "obs"}
 
 
 def sha256(path: Path) -> str:

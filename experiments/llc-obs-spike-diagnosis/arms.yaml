@@ -23,6 +23,21 @@ windows:
     parent: llc-obs-six-hour-20261120/outputs/llc-obs-six-hour-v1/saved_nets/main-2000.pt
     original_metrics: llc-obs-six-hour-long-20261120/outputs/llc-obs-six-hour-long/metrics.jsonl
     stop_after: 3400
+  # β₂ = 0.95 mixed run (beta2-full-20261130): fork at the end of the main phase
+  # and rerun only the OBS-only post-training phase, which erases LLC skill.
+  post-10000:
+    base: ../llc-observation-six-hour/long-mixed.yaml
+    overrides: {adam_betas: [0.9, 0.95]}
+    parent: /projects/ny/lz1955/multiscale/amerose/runs/beta2-full-20261130/mixed-beta2/saved_nets/main-10000.pt
+    original_metrics: /projects/ny/lz1955/multiscale/amerose/runs/beta2-full-20261130/mixed-beta2/metrics.jsonl
+    stop_after: 11000
+  # The same fork, stopped early: checks that the fork reproduces post-training.
+  post-10000-check:
+    base: ../llc-observation-six-hour/long-mixed.yaml
+    overrides: {adam_betas: [0.9, 0.95]}
+    parent: /projects/ny/lz1955/multiscale/amerose/runs/beta2-full-20261130/mixed-beta2/saved_nets/main-10000.pt
+    original_metrics: /projects/ny/lz1955/multiscale/amerose/runs/beta2-full-20261130/mixed-beta2/metrics.jsonl
+    stop_after: 10200
 arms:
   # Stage 1: reproduce, then vary only the data order.
   control:
@@ -55,4 +70,20 @@ arms:
   reseed-2-lr-5e-5:
     reseed: 2
     learning_rate: 5.0e-5
+    probe: {}
+  # Post-training (window post-10000): one change each against the β₂ = 0.95 run.
+  # post-control runs on post-10000-check only.
+  post-control:
+    probe: {}
+  post-lr-1e-5:
+    post_training_learning_rate: 1.0e-5
+    probe: {}
+  post-lr-3e-5:
+    post_training_learning_rate: 3.0e-5
+    probe: {}
+  post-llc-rehearsal:
+    post_training_mix: llc-3obs
+    probe: {}
+  post-beta2-0.999:
+    adam_betas: [0.9, 0.999]
     probe: {}

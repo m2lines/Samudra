@@ -16,7 +16,15 @@ import yaml
 from samudra.observations.config import ObservationTrainConfig
 
 HERE = Path(__file__).resolve().parent
-RECIPE_KEYS = {"gradient_clip", "adam_betas", "learning_rate", "loss_guard", "probe"}
+RECIPE_KEYS = {
+    "gradient_clip",
+    "adam_betas",
+    "learning_rate",
+    "loss_guard",
+    "probe",
+    "post_training_learning_rate",
+    "post_training_mix",
+}
 
 
 def build(window: str, arm: str, run_root: Path, spec: dict) -> tuple[dict, dict]:
@@ -36,6 +44,8 @@ def build(window: str, arm: str, run_root: Path, spec: dict) -> tuple[dict, dict
     )
     cfg["stop_after"] = win["stop_after"]
     cfg["milestone_updates"] = []
+    # Settings the parent run used that differ from the base recipe.
+    cfg.update(win.get("overrides", {}))
     cfg.update({k: v for k, v in recipe.items() if k in RECIPE_KEYS})
     ObservationTrainConfig.model_validate(cfg)  # Fail before any allocation.
     jesse = Path(spec["jesse"])

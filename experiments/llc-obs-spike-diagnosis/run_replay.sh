@@ -23,7 +23,7 @@ if [[ ! -f "$arm_dir/lineage.json" ]]; then
 fi
 "$python" -m torch.distributed.run --standalone --nproc_per_node=4 \
   -m samudra.observations.train "$arm_dir/train.yaml"
-if [[ "$arm" == control ]]; then
+if [[ "$arm" == control || "$arm" == post-control ]]; then
   original=$("$python" -c "import json;print(json.load(open('$arm_dir/arm.json'))['original_metrics'])")
   "$python" "$here/check_reproduction.py" --replay "$arm_dir/metrics.jsonl" --original "$original" \
     | tee "$arm_dir/reproduction.json"

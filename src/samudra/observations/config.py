@@ -19,11 +19,13 @@ from samudra.utils.schedule import LinearCooldownSchedulerConfig, SchedulerConfi
 MIXES = {
     "obs": ("obs",),
     "llc-obs": ("llc", "obs"),
+    # Post-training rehearsal: one LLC update for every three OBS updates.
+    "llc-3obs": ("llc", "obs", "obs", "obs"),
     "om4-obs": ("obs", "om4"),
     "om4-cm4-obs": ("obs", "om4", "obs", "cm4"),
     "om4-cm4": ("om4", "cm4"),
 }
-Mix = Literal["obs", "om4-obs", "om4-cm4-obs", "om4-cm4", "llc-obs"]
+Mix = Literal["obs", "om4-obs", "om4-cm4-obs", "om4-cm4", "llc-obs", "llc-3obs"]
 
 
 class ObservationDataConfig(BaseConfig):
@@ -123,6 +125,8 @@ class ObservationTrainConfig(TopLevelConfig):
     scheduler: SchedulerConfig | None = None
     post_training_scheduler: SchedulerConfig | None = None
     post_training_learning_rate: float | None = Field(default=None, gt=0)
+    # Sources cycled during post-training; "obs" specializes to observations.
+    post_training_mix: Mix = "obs"
     weight_decay: float = Field(default=0.01, ge=0)
     gradient_clip: float = Field(default=1.0, gt=0)
     adam_betas: tuple[float, float] = (0.9, 0.999)
@@ -156,8 +160,10 @@ class ObservationTrainConfig(TopLevelConfig):
                 "The monthly observation trainer requires its 19-frame history and "
                 "OM4/observation adapters; snapshot tasks need their own sampling path"
             )
-        if self.snapshot is None and self.pretrain_mix == "llc-obs":
-            raise ValueError("The llc-obs source mix requires snapshot training")
+        if not set(MIXES[self.post_training_mix]) <= set(MIXES[self.pretrain_mix]):
+            raise ValueError("post_training_mix may only use pretraining sources")
+        if self.snapshot is None and "llc" in MIXES[self.pretrain_mix]:
+            raise ValueError("LLC source mixes require snapshot training")
         if self.snapshot is not None and self.pretrain_mix not in ("llc-obs", "obs"):
             raise ValueError("Snapshot training supports llc-obs or obs source mixes")
         if self.snapshot is not None:
@@ -254,8 +260,11 @@ class ObservationTrainConfig(TopLevelConfig):
     def source_at(self, update: int) -> str:
         if not 0 <= update < self.total_updates:
             raise ValueError("Update outside the training plan")
+        if update >= self.main_updates:
+            cycle = MIXES[self.post_training_mix]
+            return cycle[(update - self.main_updates) % len(cycle)]
         cycle = MIXES[self.pretrain_mix]
-        return "obs" if update >= self.main_updates else cycle[update % len(cycle)]
+        return cycle[update % len(cycle)]
 
     def prepare_output_dirs(self) -> None:
         self.experiment.nets_dir.mkdir(parents=True, exist_ok=True)

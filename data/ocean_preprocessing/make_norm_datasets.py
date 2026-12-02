@@ -91,15 +91,42 @@ def increment_rms(fields: xr.Dataset) -> xr.Dataset:
 STATISTICS = ("means", "stds", "increment_rms")
 
 
-def recorded_interval(means_path: str) -> tuple[str, str] | None:
-    """The interval an existing means store records it was averaged over."""
-    try:
-        attrs = xr.open_zarr(means_path).attrs
-    except FileNotFoundError:
-        return None
-    if "normalization_start" not in attrs:
-        return None
-    return attrs["normalization_start"], attrs["normalization_end"]
+def kept_interval(
+    paths: Sequence[str], start: str | None, end: str | None
+) -> tuple[str, str] | None:
+    """The interval that stores at ``paths``, which are not rewritten, fix.
+
+    None when none of them exist, or when they record no interval and
+    ``start`` and ``end`` are given (stores written before intervals were
+    recorded). Raises when they record different intervals, or record none
+    and the interval is not given.
+    """
+    recorded: dict[tuple[str, str], list[str]] = {}
+    unrecorded: list[str] = []
+    for path in paths:
+        try:
+            attrs = xr.open_zarr(path).attrs
+        except FileNotFoundError:
+            continue
+        if "normalization_start" in attrs:
+            interval = (attrs["normalization_start"], attrs["normalization_end"])
+            recorded.setdefault(interval, []).append(path)
+        else:
+            unrecorded.append(path)
+    if len(recorded) > 1:
+        raise ValueError(
+            f"The existing stores record different intervals, {recorded}: "
+            "rewrite every statistic together"
+        )
+    if recorded:
+        return next(iter(recorded))
+    if unrecorded and (start is None or end is None):
+        raise ValueError(
+            f"{', '.join(unrecorded)} record no normalization interval: pass "
+            "--start and --end matching the interval they were computed over, "
+            "or rewrite every statistic together"
+        )
+    return None
 
 
 def main(
@@ -114,8 +141,9 @@ def main(
 
     ``statistics`` selects the stores to write, so one can be added beside
     existing ones without rewriting them. Every store must cover the same
-    interval. Without the means, the interval defaults to the one the
-    existing means store records, and must be given when it records none.
+    interval, so the existing stores that are not rewritten fix it: it
+    defaults to the interval they record, must be given when they record
+    none, and can change only when every statistic is rewritten together.
     """
     from dask.distributed import LocalCluster
 
@@ -131,17 +159,10 @@ def main(
     def store_path(statistic: str) -> str:
         return os.path.join(path, f"{ds_name}_{statistic}{ds_ext}")
 
-    recorded = None
-    if "means" not in statistics:
-        recorded = recorded_interval(store_path("means"))
-        if recorded is None and (start is None or end is None):
-            raise ValueError(
-                f"{store_path('means')} records no normalization interval: pass "
-                "--start and --end matching the interval the means and stds "
-                "were computed over"
-            )
-        if recorded is not None and start is None and end is None:
-            start, end = recorded
+    kept = [store_path(s) for s in STATISTICS if s not in statistics]
+    recorded = kept_interval(kept, start, end)
+    if recorded is not None and start is None and end is None:
+        start, end = recorded
 
     client = LocalCluster().get_client()
     # This could be the OSN pod, it just has to be set via environment variable like so:
@@ -160,8 +181,9 @@ def main(
     interval = (str(ds.time.values[0]), str(ds.time.values[-1]))
     if recorded is not None and interval != recorded:
         raise ValueError(
-            f"--start/--end select {interval}, but the means were computed over "
-            f"{recorded}: omit them to use the means' interval"
+            f"--start/--end select {interval}, but {', '.join(kept)} were "
+            f"computed over {recorded}: omit them to use that interval, or "
+            "rewrite every statistic together"
         )
     ds = normalization_fields(ds)
     dims = [dim for dim in ("time", "y", "x") if dim in ds.dims]
@@ -225,8 +247,8 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         choices=STATISTICS,
         default=list(STATISTICS),
-        help="stores to write (default: all). Without means, the interval "
-        "defaults to the one the existing means store records",
+        help="stores to write (default: all). The interval defaults to the one "
+        "the existing stores that are not rewritten record, and must match it",
     )
     return parser.parse_args()
 

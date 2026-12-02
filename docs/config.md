@@ -61,7 +61,7 @@ increments by it. A source reads it from `data_increment_rms_location` when that
 `<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it. To add
 the store beside an existing dataset without rewriting its means and stds, run
 `python -m ocean_preprocessing.make_norm_datasets <data store> --statistics increment_rms`, over the interval the means
-and stds were computed over (`--start`, `--end`; the command reads it from the means store when recorded there).
+and stds were computed over (`--start`, `--end`; the command reads it from those stores when they record it).
 
 Every one of these is a *location*, which can be written two ways:
 

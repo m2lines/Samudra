@@ -241,8 +241,16 @@ def test_one_statistic_is_added_over_the_means_interval(tmp_path: Path, monkeypa
     assert not (tmp_path / "OM4_stds.zarr").exists()
     with xr.open_zarr(tmp_path / "OM4_increment_rms.zarr") as rms:
         assert rms.attrs["normalization_steps"] == 2
-    with pytest.raises(ValueError, match="the means were computed over"):
-        run_main(tmp_path, monkeypatch, start=0, statistics=["increment_rms"])
+
+
+@pytest.mark.parametrize("statistics", [["increment_rms"], ["means", "stds"]])
+def test_a_partial_rewrite_cannot_change_the_interval(
+    tmp_path: Path, monkeypatch, statistics: list[str]
+):
+    run_main(tmp_path, monkeypatch, start=1, end=2)
+
+    with pytest.raises(ValueError, match="were computed over"):
+        run_main(tmp_path, monkeypatch, start=0, end=3, statistics=statistics)
 
 
 def test_one_statistic_needs_an_interval_the_means_do_not_record(

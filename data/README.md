@@ -71,8 +71,9 @@ python -m ocean_preprocessing.make_norm_datasets ./om4_onedeg/OM4.zarr \
 ```
 
 `--statistics` writes only the named stores, e.g. `--statistics increment_rms` to add the increment RMS beside
-existing means and stds without rewriting them. The stores must share an interval: without the means, the command
-defaults to the interval the means store records, and requires `--start` and `--end` when it records none.
+existing means and stds without rewriting them. The stores must share an interval, so the existing stores that aren't
+rewritten fix it: the command defaults to the interval they record, requires `--start` and `--end` when they record
+none, and refuses a different interval unless every statistic is rewritten together.
 
 `python -m ocean_preprocessing` provides `om4`, `cm4`, and `basin_masks`
 subcommands. Normalization is a sibling module entrypoint, and virtualization a
@@ -245,8 +246,9 @@ python -m ocean_preprocessing.make_norm_datasets ./om4_onedeg/OM4.zarr \
 ```
 
 `--statistics` writes only the named stores, e.g. `--statistics increment_rms` to add the increment RMS beside
-existing means and stds without rewriting them. The stores must share an interval: without the means, the command
-defaults to the interval the means store records, and requires `--start` and `--end` when it records none.
+existing means and stds without rewriting them. The stores must share an interval, so the existing stores that aren't
+rewritten fix it: the command defaults to the interval they record, requires `--start` and `--end` when they record
+none, and refuses a different interval unless every statistic is rewritten together.
 
 The command writes `OM4_means.zarr`, `OM4_stds.zarr` and `OM4_increment_rms.zarr`
 beside `OM4.zarr`. It computes unweighted population means and standard deviations

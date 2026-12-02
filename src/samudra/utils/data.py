@@ -115,8 +115,7 @@ class ChannelStatistics:
         """Typical one-step change per channel in normalized units, ``tau / sigma``.
 
         ``tau`` is the increment RMS and ``sigma`` the normalization std. The
-        ``normalized_delta`` loss and the scaled residual head both take their
-        scale from here.
+        scaled residual head takes its scale from here.
         """
         if self.increment_rms is None:
             raise ValueError(

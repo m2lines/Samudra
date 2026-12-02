@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Samudra Authors
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The normalized_delta loss and scaled residual head.
+"""The scaled residual head and the loss in its units (the Δ-norm recipe).
 
 The network emits a normalized delta ``d`` and the state is ``x[t] + q * d``,
 with ``q = tau / sigma`` per channel. ``tau`` is a normalization statistic of
-the data source, like the means and stds. The reference objective, written out
-in ``reference_loss`` below, is an unweighted MSE over wet cells between ``d``
-and ``(label - x[t]) / q``.
+the data source, like the means and stds. The loss compares ``d`` with the
+label in the same units, ``(label - x[t]) / q``; the reference objective,
+written out in ``reference_loss`` below, is the default wet-cell MSE of the
+two.
 """
 
 import pathlib
@@ -22,28 +23,46 @@ import yaml
 from pydantic import ValidationError
 
 from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
+from samudra.datasets import ModelBatch
 from samudra.models.base import BaseModel
-from samudra.models.residual import ResidualHead, ResidualScale, default_anchor
+from samudra.models.residual import ResidualHead, ResidualScale
+from samudra.stepper import train_batch, validate_batch
 from samudra.train import Trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.location import LocalLocation, sibling_location
-from samudra.utils.loss import NormalizedDeltaLoss
+from samudra.utils.loss import loss_fn_from_metric
 from samudra.utils.multiton import MultitonScope
 
 TEST_CONFIGS_DIR = pathlib.Path(__file__).parent / "configs"
 B, H, W = 3, 6, 8
 N = 3  # channels
+Q = torch.tensor([0.4, 0.026, 0.0016])  # velocity-, SST- and deep-like
 TRAINER_CASE = pytest.mark.parametrize(
     "data_source,config_name",
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
 CPU_BACKEND = pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+mse = loss_fn_from_metric("mse")
+
+
+class ConstantModel(BaseModel):
+    """Emits a fixed network output, so its loss can be computed by hand."""
+
+    def __init__(self, output: torch.Tensor | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.output = output
+
+    def forward_once(self, prognostic, boundary, ctx):
+        return self.output
 
 
 def residual_model(
-    q: torch.Tensor | None, output_steps: int = 1, n_channels: int = N
+    q: torch.Tensor | None,
+    output_steps: int = 1,
+    n_channels: int = N,
+    output: torch.Tensor | None = None,
 ) -> BaseModel:
     """A model with a scaled head (q), an unscaled head (ones), or none."""
     if q is None:
@@ -51,12 +70,10 @@ def residual_model(
     else:
         scale_kind: ResidualScale = "none" if bool((q == 1).all()) else "increment_rms"
         residual = ResidualHead(
-            input_steps=2,
-            scale=q.repeat(output_steps),
-            anchor=default_anchor(scale_kind),
-            scale_kind=scale_kind,
+            scale=q, output_steps=output_steps, scale_kind=scale_kind
         )
-    return BaseModel(
+    return ConstantModel(
+        output,
         in_channels=2 * n_channels,
         out_channels=output_steps * n_channels,
         input_steps=2,
@@ -80,38 +97,39 @@ def reference_loss(anchor, d, label, wet, q):
     return wet_mse(d, target, wet)
 
 
+def grid(wet: torch.Tensor) -> BatchGrid:
+    lat, lon = torch.linspace(-80, 80, H), torch.linspace(0, 359, W)
+    return BatchGrid(wet, (lat, lon), (lat, lon))
+
+
 def test_matches_the_reference_normalized_delta_objective():
-    q = torch.tensor([0.4, 0.026, 0.0016])  # velocity-, SST- and deep-like
-    loss_fn = NormalizedDeltaLoss(increment_rms=q, device=torch.device("cpu"))
-    model = residual_model(q)
+    model = residual_model(Q)
 
     g = torch.Generator().manual_seed(0)
     wet = torch.rand(N, H, W, generator=g) > 0.3  # some land
     prev, anchor, label = (torch.randn(B, N, H, W, generator=g) * wet for _ in range(3))
     raw = torch.randn(B, N, H, W, generator=g)
 
-    lat, lon = torch.linspace(-80, 80, H), torch.linspace(0, 359, W)
     d_ours = raw.clone().requires_grad_()
+    prognostic = torch.cat((prev, anchor), dim=1)
     # forward_once zeroes land before assembly.
-    pred = model._assemble_prediction(
-        torch.cat((prev, anchor), dim=1), torch.where(wet, d_ours, 0.0)
-    )
-    ours = loss_fn(pred, label, BatchGrid(wet, (lat, lon), (lat, lon)))
+    pred = model._assemble_prediction(prognostic, torch.where(wet, d_ours, 0.0))
+    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
     ours.sum().backward()
 
     d_ref = raw.clone().requires_grad_()
-    ref = reference_loss(anchor, d_ref, label, wet, q)
+    ref = reference_loss(anchor, d_ref, label, wet, Q)
     ref.sum().backward()
 
-    torch.testing.assert_close(ours, ref, rtol=1e-5, atol=1e-7)
-    torch.testing.assert_close(d_ours.grad, d_ref.grad, rtol=1e-5, atol=1e-9)
+    # Recovering d from x[t] + q d loses float32 precision, by about the
+    # rounding of x[t] divided by the smallest q.
+    torch.testing.assert_close(ours, ref, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(d_ours.grad, d_ref.grad, rtol=1e-4, atol=1e-6)
 
 
 def test_chained_two_heads_match_the_two_head_objective():
     """2-in/2-out: z1 = x[t] + q d1, z2 = z1 + q d2, gradients through z1."""
-    q = torch.tensor([0.4, 0.026, 0.0016])
-    loss_fn = NormalizedDeltaLoss(increment_rms=q, device=torch.device("cpu"))
-    model = residual_model(q, output_steps=2)
+    model = residual_model(Q, output_steps=2)
 
     g = torch.Generator().manual_seed(1)
     wet = torch.rand(N, H, W, generator=g) > 0.3
@@ -120,17 +138,15 @@ def test_chained_two_heads_match_the_two_head_objective():
     label = torch.randn(B, 2 * N, H, W, generator=g) * wet2
     raw = torch.randn(B, 2 * N, H, W, generator=g)
 
-    lat, lon = torch.linspace(-80, 80, H), torch.linspace(0, 359, W)
     d_ours = raw.clone().requires_grad_()
-    pred = model._assemble_prediction(
-        torch.cat((prev, anchor), dim=1), torch.where(wet2, d_ours, 0.0)
-    )
-    ours = loss_fn(pred, label, BatchGrid(wet2, (lat, lon), (lat, lon)))
+    prognostic = torch.cat((prev, anchor), dim=1)
+    pred = model._assemble_prediction(prognostic, torch.where(wet2, d_ours, 0.0))
+    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
     ours.sum().backward()
 
     # The second head's target is measured from the first head's prediction.
     d_ref = raw.clone().requires_grad_()
-    qv = q.view(1, -1, 1, 1)
+    qv = Q.view(1, -1, 1, 1)
     z1 = torch.where(wet, anchor + qv * d_ref[:, :N], 0.0)
     target = torch.where(
         wet2,
@@ -140,17 +156,52 @@ def test_chained_two_heads_match_the_two_head_objective():
     ref = wet_mse(d_ref, target, wet2)
     ref.sum().backward()
 
-    torch.testing.assert_close(ours, ref, rtol=1e-5, atol=1e-7)
-    # The two forms divide by q in different places; float32 rounding,
-    # amplified by 1/q for the smallest q, differs by up to ~1e-4 relative.
+    torch.testing.assert_close(ours, ref, rtol=1e-4, atol=1e-6)
     torch.testing.assert_close(d_ours.grad, d_ref.grad, rtol=1e-4, atol=1e-6)
+
+
+def one_step_batch(prognostic, label, wet) -> ModelBatch:
+    batch = ModelBatch(grid(wet))
+    batch.append(prognostic, torch.zeros(B, 1, H, W), label)
+    return batch
+
+
+def test_training_and_validation_losses_compare_increments_in_units_of_q():
+    g = torch.Generator().manual_seed(2)
+    wet = torch.rand(N, H, W, generator=g) > 0.3
+    prognostic = torch.randn(B, 2 * N, H, W, generator=g) * torch.cat((wet, wet))
+    label = torch.randn(B, N, H, W, generator=g) * wet
+    d = torch.randn(B, N, H, W, generator=g) * wet
+    model = residual_model(Q, output=d)
+    batch = one_step_batch(prognostic, label, wet)
+
+    expected = reference_loss(prognostic[:, N:], d, label, wet, Q).mean()
+    trained = train_batch(model, batch, mse).loss
+    validated = validate_batch(model, batch, mse).loss
+    torch.testing.assert_close(trained, expected, rtol=1e-4, atol=0)
+    torch.testing.assert_close(validated, expected, rtol=1e-4, atol=0)
+
+
+def test_an_unscaled_head_trains_any_loss_as_on_states():
+    g = torch.Generator().manual_seed(3)
+    wet = torch.rand(N, H, W, generator=g) > 0.3
+    prognostic = torch.randn(B, 2 * N, H, W, generator=g)
+    label = torch.randn(B, 2 * N, H, W, generator=g)
+    d = torch.randn(B, 2 * N, H, W, generator=g)
+    model = residual_model(torch.ones(N), output_steps=2)
+    pred = model._assemble_prediction(prognostic, d)
+
+    mae = loss_fn_from_metric("mae")
+    wet2 = grid(torch.cat((wet, wet)))
+    torch.testing.assert_close(
+        mae(*model.loss_coordinates(prognostic, pred, label), wet2),
+        mae(pred, label, wet2),
+    )
 
 
 @pytest.mark.parametrize("bad", [0.0, float("nan")])
 def test_zero_or_nan_increment_rms_fails_loudly(bad):
     q = torch.tensor([0.4, bad, 0.0016])
-    with pytest.raises(ValueError, match="positive, finite"):
-        NormalizedDeltaLoss(increment_rms=q, device=torch.device("cpu"))
     statistics = ChannelStatistics(
         mean=np.zeros(N), std=np.ones(N), increment_rms=q.numpy()
     )
@@ -159,7 +210,7 @@ def test_zero_or_nan_increment_rms_fails_loudly(bad):
 
 
 def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
-    q = torch.tensor([0.4, 0.026, 0.0016])
+    q = Q
     path = tmp_path / "model.pt"
     torch.save(residual_model(q).state_dict(), path)
     saved = torch.load(path)
@@ -188,8 +239,15 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
 
     residual_model(None).load_state_dict(legacy)
     residual_model(torch.ones(N)).load_state_dict(legacy)
-    with pytest.raises(ValueError, match="has no residual head"):
-        residual_model(torch.tensor([0.4, 0.026, 0.0016])).load_state_dict(legacy)
+    with pytest.raises(ValueError, match="records no residual head"):
+        residual_model(Q).load_state_dict(legacy)
+    # pred_residuals: true added each of several outputs to the input in the
+    # same slot, not to the step before, so those checkpoints can't load.
+    legacy = residual_model(None, output_steps=2).state_dict()
+    del legacy["_extra_state"]
+    residual_model(None, output_steps=2).load_state_dict(legacy)
+    with pytest.raises(ValueError, match="records no residual head"):
+        residual_model(torch.ones(N), output_steps=2).load_state_dict(legacy)
 
 
 def train_yaml(**changes) -> dict:
@@ -197,7 +255,6 @@ def train_yaml(**changes) -> dict:
         raw = yaml.safe_load(f)
     raw["data"].update(input_steps=2, output_steps=1)
     raw["model"]["residual"] = {"scale": "increment_rms"}
-    raw["loss"] = {"type": "normalized_delta"}
     raw["data"]["sources"][0]["data_increment_rms_location"] = "rms.zarr"
     for key, value in changes.items():
         section, field = key.split("__")
@@ -212,26 +269,10 @@ def train_yaml(**changes) -> dict:
     return raw
 
 
-@pytest.mark.parametrize(
-    "changes, match",
-    [
-        ({"residual__anchor": "same_slot"}, "always chains"),
-        ({"top__data_stride": [1, 2]}, "data_stride == [1]"),
-        ({"residual__scale": "none"}, "set `model.residual: {scale: increment_rms}`"),
-        ({"top__loss": "mse"}, "set `loss: {type: normalized_delta}`"),
-    ],
-)
-def test_config_rejects_normalized_delta_it_cannot_train(changes, match):
+def test_a_scaled_head_needs_every_model_step_to_be_one_stored_step():
     TrainConfig.model_validate(train_yaml())
-    with pytest.raises(ValidationError, match=re.escape(match)):
-        TrainConfig.model_validate(train_yaml(**changes))
-
-
-def test_a_scaled_head_chains_any_number_of_outputs():
-    config = TrainConfig.model_validate(train_yaml(data__output_steps=2))
-    assert config.model.residual == ResidualConfig(
-        scale="increment_rms", anchor="chained"
-    )
+    with pytest.raises(ValidationError, match=re.escape("data_stride == [1]")):
+        TrainConfig.model_validate(train_yaml(top__data_stride=[1, 2]))
 
 
 def test_increment_rms_is_read_by_convention_only_when_needed():
@@ -244,7 +285,6 @@ def test_increment_rms_is_read_by_convention_only_when_needed():
     # A config that does not use it never opens a store that may not exist.
     raw = train_yaml(source__data_increment_rms_location=None)
     del raw["model"]["residual"]
-    raw["loss"] = "mse"
     unneeded = TrainConfig.model_validate(raw).data.sources[0]
     assert "increment_rms" not in unneeded.statistic_locations()
 
@@ -268,10 +308,8 @@ def write_increment_rms(path, channels, tau, over="wet") -> None:
     stats.to_zarr(path)
 
 
-def normalized_delta_config(
-    train_config, tmp_path, *, over="wet", drop=0, output_steps=1
-):
-    """Switch a 2-input test config to normalized_delta with known tau."""
+def scaled_head_config(train_config, tmp_path, *, over="wet", drop=0, output_steps=1):
+    """Switch a 2-input test config to the scaled head with known tau."""
     train_config.data.input_steps = 2
     train_config.data.output_steps = output_steps
     train_config.data.loading.num_workers = 0
@@ -286,29 +324,22 @@ def normalized_delta_config(
     source = train_config.data.sources[0]
     source.data_increment_rms_location = LocalLocation(path=tmp_path / "rms.zarr")
     train_config.model.residual = ResidualConfig(scale="increment_rms")
-    train_config.loss = TrainConfig.model_validate(train_yaml()).loss
     return channels, torch.tensor(tau / stds, dtype=torch.float32)
 
 
 @CPU_BACKEND
 @TRAINER_CASE
 @pytest.mark.parametrize("output_steps", [1, 2], ids=["2in1out", "2in2out_chained"])
-def test_trainer_takes_one_scale_from_the_source_and_trains(
+def test_trainer_takes_the_scale_from_the_source_and_trains(
     train_config, tmp_path, output_steps
 ):
-    channels, q = normalized_delta_config(
-        train_config, tmp_path, output_steps=output_steps
-    )
+    channels, q = scaled_head_config(train_config, tmp_path, output_steps=output_steps)
     with MultitonScope():
         trainer = Trainer(train_config)
         residual = trainer.model.residual
         assert isinstance(residual, ResidualHead)
-        torch.testing.assert_close(residual.scale, q.repeat(output_steps))
-        assert isinstance(trainer.loss_fn, NormalizedDeltaLoss)
-        torch.testing.assert_close(
-            trainer.loss_fn.loss_scale_per_channel(),
-            q.double().square().reciprocal().float(),
-        )
+        torch.testing.assert_close(residual.scale, q)
+        assert residual.output_steps == output_steps
         trainer.init_data_loaders(cur_step=train_config.steps[0])
         logs = trainer.train_one_epoch(epoch=1)
 
@@ -323,7 +354,7 @@ def test_trainer_takes_one_scale_from_the_source_and_trains(
 def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, over):
     # A full-grid RMS (land counted as zero) is smaller by sqrt(wet fraction)
     # per level; a run given one would train normally with wrong weights.
-    normalized_delta_config(train_config, tmp_path, over=over)
+    scaled_head_config(train_config, tmp_path, over=over)
     with MultitonScope(), pytest.raises(ValueError, match="over='wet'"):
         Trainer(train_config)
 
@@ -331,6 +362,6 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
 @CPU_BACKEND
 @TRAINER_CASE
 def test_increment_rms_missing_a_channel_fails_loudly(train_config, tmp_path):
-    normalized_delta_config(train_config, tmp_path, drop=1)
+    scaled_head_config(train_config, tmp_path, drop=1)
     with MultitonScope(), pytest.raises(ValueError, match="No increment RMS"):
         Trainer(train_config)

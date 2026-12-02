@@ -7,8 +7,8 @@
 """Create *_means.zarr, *_stds.zarr and *_increment_rms.zarr from a dataset.
 
 The increment RMS is each field's root-mean-square one-step change over wet
-cells: the typical size of a five-day increment, which the ``normalized_delta``
-training loss and scaled residual head divide increments by.
+cells: the typical size of a five-day increment, which the scaled residual
+head measures increments in.
 """
 
 from __future__ import annotations

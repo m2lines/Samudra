@@ -4,8 +4,8 @@
 
 # yaml-language-server: $schema=../schemas/TrainConfig.json
 
-# Δ-norm 2→1: the normalized_delta loss with the scaled residual head, two
-# input steps and one output step. See README.md.
+# Δ-norm 2→1: the scaled residual head, two input steps and one output step.
+# See README.md.
 debug: false
 disk_mode: true
 save_freq: 5
@@ -19,10 +19,9 @@ batch_size: 4
 learning_rate: 0.0006
 gradient_accumulation_steps: 1
 scheduler: { type: cosine }
-# Weights each channel's increment by 1 / q**2, where q is its RMS one-step
-# change in normalized units. Read from OM4_increment_rms.zarr beside the data.
-loss:
-  type: normalized_delta
+# With the scaled residual head (model.yaml), the loss compares increments in
+# units of q, each channel's RMS one-step change.
+loss: mse
 finetune: false
 resume_ckpt_path: null
 data_stride: [1]

@@ -6,13 +6,13 @@ SPDX-License-Identifier: CC-BY-4.0
 
 # Samudra OM4 Δ-norm 2→1
 
-The Samudra UNet trained with the `normalized_delta` loss, two input steps and one output step: the recipe of
+The Samudra UNet with a scaled residual head, two input steps and one output step: the Δ-norm recipe of
 [#984](https://github.com/m2lines/Samudra/pull/984), whose results are in
 [#1007](https://github.com/m2lines/Samudra/pull/1007).
 
 The network predicts each channel's next five-day change in units of q, that channel's typical one-step change. The
-model adds q times its output to the newest input (`model.residual: {scale: increment_rms}`), and the loss weights
-each channel by 1/q², so every channel's increment counts equally. q comes from `OM4_increment_rms.zarr` beside the
+model adds q times its output to the newest input (`model.residual: {scale: increment_rms}`), and the loss compares
+the network's output with the true increment in the same units, so every channel's increment counts equally. q comes from `OM4_increment_rms.zarr` beside the
 data, which `ocean_preprocessing.make_norm_datasets` writes. To add it beside an existing dataset without rewriting
 its means and stds:
 

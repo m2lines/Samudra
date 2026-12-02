@@ -59,12 +59,7 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import (
-    ResidualAnchor,
-    ResidualHead,
-    ResidualScale,
-    default_anchor,
-)
+from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
 from samudra.utils.data import (
     CanonicalReader,
@@ -95,7 +90,6 @@ from samudra.utils.loss import (
     GradientLoss,
     LossFnWithContext,
     LossMetric,
-    NormalizedDeltaLoss,
     loss_fn_from_metric,
 )
 from samudra.utils.profiler import Profiler
@@ -313,9 +307,9 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             "Location of the per-channel RMS one-step change over wet cells, "
             "written with the means and stds by "
             "``ocean_preprocessing.make_norm_datasets``. Read only when set. A "
-            "training or eval config whose loss or model needs it "
-            "(``normalized_delta``, ``model.residual.scale: increment_rms``) sets it by the "
-            "naming convention when unset: for OM4 and CM4, "
+            "training or eval config whose model needs it "
+            "(``model.residual.scale: increment_rms``) sets it by the naming "
+            "convention when unset: for OM4 and CM4, "
             "``<stem>_increment_rms.zarr`` beside the data; " + LOCATION_DOCS
         ),
     )
@@ -1078,52 +1072,27 @@ class UNetBackboneConfig(BaseConfig):
 
 
 class ResidualConfig(BaseConfig):
-    """Predict each next state as an increment on the input, not the state itself.
+    """Predict each next state as one-step increments on the input, not the state.
 
-    The network's output is multiplied by a per-channel ``scale`` and added to
-    an anchor state chosen by ``anchor``.
+    Each output step is the network's output, times a per-variable ``scale``,
+    added to the step before it, starting from the newest input. The loss
+    compares the network's outputs with the label in the same units, so with
+    ``scale: increment_rms`` every variable's increment counts in units of its
+    own typical change.
     """
 
     scale: ResidualScale = Field(
         default="none",
         description=(
-            "'none' adds the network output unscaled. 'increment_rms' multiplies "
-            "it by each channel's typical one-step change in normalized units, "
-            "q = tau / sigma, from the data source's increment RMS store "
-            "(GraphCast-style residual scaling), so the network emits unit-scale "
-            "increments. Like the means and stds, q comes from the data, not the "
-            "checkpoint. Trains with the normalized_delta loss."
+            "'none' adds the network output unscaled, and the loss is the same "
+            "as on states. 'increment_rms' multiplies it by each variable's "
+            "typical one-step change in normalized units, q = tau / sigma, from "
+            "the data source's increment RMS store (GraphCast-style residual "
+            "scaling), so the network emits unit-scale increments and the loss "
+            "compares increments in units of q (the Δ-norm recipe). Like the "
+            "means and stds, q comes from the data, not the checkpoint."
         ),
     )
-    anchor: ResidualAnchor = Field(
-        default="same_slot",
-        description=(
-            "How outputs are anchored when the model emits several steps per "
-            "call. 'same_slot' adds output step k to input step k (the legacy "
-            "2-in/2-out assembly), so with two outputs each one is a two-step "
-            "change. 'chained' makes each output a one-step increment on the "
-            "previous output, starting from the newest input: z1 = x[t] + d1, "
-            "z2 = z1 + d2. The two are identical for one output step. Defaults "
-            "to 'same_slot' for an unscaled head; a scaled head always chains, "
-            "since q is the size of one step."
-        ),
-    )
-
-    @pydantic.model_validator(mode="before")
-    @classmethod
-    def chain_scaled_heads(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "anchor" not in data:
-            data = {**data, "anchor": default_anchor(data.get("scale", "none"))}
-        return data
-
-    @pydantic.model_validator(mode="after")
-    def scaled_heads_chain(self) -> Self:
-        if self.anchor != default_anchor(self.scale) and self.needs_increment_rms:
-            raise ValueError(
-                "residual.scale='increment_rms' always chains its outputs, since q "
-                "is the size of one step: remove residual.anchor"
-            )
-        return self
 
     @property
     def needs_increment_rms(self) -> bool:
@@ -1153,30 +1122,30 @@ class ResidualConfig(BaseConfig):
     def build(
         self,
         *,
+        prog_channels: int,
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
     ) -> ResidualHead:
+        n_var, remainder = divmod(prog_channels, input_steps)
+        if remainder or out_channels % n_var:
+            raise ValueError(
+                f"Got {prog_channels} input and {out_channels} output channels for "
+                f"{input_steps} input steps: not whole steps of the same variables"
+            )
         if not self.needs_increment_rms:
-            scale = torch.ones(out_channels)
+            scale = torch.ones(n_var)
         else:
             if statistics is None:
                 raise ValueError(
                     "residual.scale='increment_rms' needs the data source's "
                     "prognostic statistics"
                 )
-            q = torch.from_numpy(statistics.normalized_increment_rms()).float()
-            if out_channels % q.numel():
-                raise ValueError(
-                    f"Got {q.numel()} scales for {out_channels} output channels"
-                )
-            # Channels are time-major, so q repeats for each output step.
-            scale = q.repeat(out_channels // q.numel())
+            scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
+            if scale.numel() != n_var:
+                raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
         return ResidualHead(
-            input_steps=input_steps,
-            scale=scale,
-            anchor=self.anchor,
-            scale_kind=self.scale,
+            scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
         )
 
 
@@ -1218,6 +1187,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
     def _build_residual(
         self,
+        prog_channels: int,
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
@@ -1225,7 +1195,10 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         if self.residual is None:
             return None
         return self.residual.build(
-            out_channels=out_channels, input_steps=input_steps, statistics=statistics
+            prog_channels=prog_channels,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            statistics=statistics,
         )
 
     last_kernel_size: int = 3
@@ -1295,7 +1268,9 @@ class SamudraConfig(BaseModelConfig):
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            residual=self._build_residual(out_channels, input_steps, statistics),
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             unet=self.unet.build(
@@ -1384,7 +1359,9 @@ class SamudraMultiConfig(BaseModelConfig):
         return SamudraMulti(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            residual=self._build_residual(out_channels, input_steps, statistics),
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             encoder=encoder,
@@ -1460,7 +1437,9 @@ class SamudraMiniConfig(BaseModelConfig):
         return SamudraMini(
             in_channels=in_channels,
             out_channels=out_channels,
-            residual=self._build_residual(out_channels, input_steps, statistics),
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             input_embedding_dim=self.embedding_dim,
@@ -1636,31 +1615,7 @@ class GradientLossConfig(pydantic.BaseModel):
     )
 
 
-class NormalizedDeltaLossConfig(pydantic.BaseModel):
-    """MSE on normalized deltas: one-step increments in units of their typical size.
-
-    A *normalized delta* is a channel's one-step change, ``x[t+1] - x[t]``,
-    divided by that channel's typical one-step change. Here the typical change
-    is ``tau``, the RMS one-step change over wet cells during the training
-    period, in physical units. In the normalized units the model works in, it
-    is ``q = tau / sigma``, where ``sigma`` is the channel's normalization
-    std. With ``model.residual.scale: increment_rms``, the network predicts the normalized
-    delta ``d`` and the next state is ``x[t+1] = x[t] + q * d``.
-
-    The loss is the MSE between ``d`` and the true normalized delta
-    ``(label - x[t]) / q``, so every channel counts in units of its own
-    typical change: slowly changing fields such as deep temperature are not
-    drowned out by fast ones such as velocities. Because ``q`` is fixed, this
-    equals a state-space MSE with per-channel weights ``1 / q**2``, which is
-    how it is implemented. The weights are not capped or rescaled.
-    ``tau`` comes from the data source's increment RMS store
-    (``<stem>_increment_rms.zarr`` beside the data by default), written with the means and stds by ``ocean_preprocessing.make_norm_datasets``.
-    """
-
-    type: Literal["normalized_delta"] = "normalized_delta"
-
-
-Loss = LossMetric | DynamicLossConfig | GradientLossConfig | NormalizedDeltaLossConfig
+Loss = LossMetric | DynamicLossConfig | GradientLossConfig
 
 
 def build_loss_fn(
@@ -1668,8 +1623,6 @@ def build_loss_fn(
     device: torch.device,
     num_channels: int,
     pad_mode: str,
-    *,
-    statistics: ChannelStatistics | None = None,
 ) -> LossFnWithContext:
     match loss_cfg:
         case str():
@@ -1682,13 +1635,6 @@ def build_loss_fn(
                 device=device,
                 num_channels=num_channels,
             )
-        case NormalizedDeltaLossConfig():
-            if statistics is None:
-                raise ValueError("normalized_delta needs the prognostic statistics")
-            q = torch.from_numpy(statistics.normalized_increment_rms())
-            if q.numel() != num_channels:
-                raise ValueError(f"Got {q.numel()} scales for {num_channels} channels")
-            return NormalizedDeltaLoss(increment_rms=q, device=device)
         case GradientLossConfig(metric=metric, alpha=alpha):
             loss_fn = loss_fn_from_metric(metric)
             return GradientLoss(
@@ -1764,21 +1710,7 @@ class TrainConfig(TopLevelConfig):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
-        residual = self.model.residual
-        scaled = residual is not None and residual.needs_increment_rms
-        # Both use the same one-step scale q: the head emits increments in
-        # units of q, and the loss weights them by 1 / q**2.
-        if isinstance(self.loss, NormalizedDeltaLossConfig) and not scaled:
-            raise ValueError(
-                "The normalized_delta loss trains the scaled residual head: set "
-                "`model.residual: {scale: increment_rms}`"
-            )
-        if scaled and not isinstance(self.loss, NormalizedDeltaLossConfig):
-            raise ValueError(
-                "model.residual.scale='increment_rms' trains with the "
-                "normalized_delta loss: set `loss: {type: normalized_delta}`"
-            )
-        if residual is not None:
+        if (residual := self.model.residual) is not None:
             residual.configure_data(self.data, self.data_stride)
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:

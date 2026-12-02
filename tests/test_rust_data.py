@@ -1412,7 +1412,7 @@ def test_native_bulk_reads_use_positions_in_the_current_time_slice(
 
 def test_rust_source_serves_the_increment_rms(flat_om4_source, tmp_path):
     # The native reader serves statistics through its xarray reader, so the
-    # normalized_delta scale is the same whichever loader reads the planes.
+    # residual head's scale is the same whichever loader reads the planes.
     tau = {"thetao_0": 0.25, "hfds": 0.5}
     rms = xr.Dataset({name: xr.DataArray(value) for name, value in tau.items()})
     rms.attrs["over"] = "wet"

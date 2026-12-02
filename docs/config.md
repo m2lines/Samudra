@@ -54,10 +54,9 @@ sources:
     data_stds_location: stds.nc
 ```
 
-Some losses and models need one more statistic: the *increment RMS*, each channel's root-mean-square one-step
-change over wet cells, written by `ocean_preprocessing.make_norm_datasets` beside the means and stds. The
-`normalized_delta` loss and the scaled residual head (`model.residual.scale: increment_rms`, below) divide
-increments by it. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
+The scaled residual head (`model.residual.scale: increment_rms`, below) needs one more statistic: the *increment
+RMS*, each channel's root-mean-square one-step change over wet cells, written by `ocean_preprocessing.make_norm_datasets`
+beside the means and stds. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
 `<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it. To add
 the store beside an existing dataset without rewriting its means and stds, run
 `python -m ocean_preprocessing.make_norm_datasets <data store> --statistics increment_rms`, over the interval the means
@@ -105,33 +104,35 @@ samudra viz   samudra_om4/viz.yaml   --data @data/om4_demo.yaml
 
 ## Residual prediction
 
-By default a model predicts each next state directly. With `model.residual`, it instead predicts an increment that is
-added to its input. `residual: true` adds the network output, unscaled, to the newest input. A mapping sets the
-options:
+By default a model predicts each next state directly. With `model.residual`, it instead predicts one-step increments:
+the first output step is added to the newest input, and each later one to the step before it. `residual: true` adds
+the network output unscaled. `scale: increment_rms` multiplies it by each channel's typical one-step change, q, so the
+network emits unit-scale increments:
 
 ```yaml
 model:
-  residual:                # or true for the defaults; omit or false to predict full states
+  residual:                # or true for an unscaled head; omit or false to predict full states
     scale: increment_rms   # default none: add the network output unscaled
-    anchor: chained        # unscaled heads only; default same_slot
 ```
 
-- `scale: increment_rms` multiplies the output by each channel's typical one-step change, so the network emits
-  unit-scale increments. It trains with the `normalized_delta` loss, and each requires the other. A scaled head always
-  chains its outputs (below), since its scale is the size of one step.
-- `anchor` matters only with several output steps per call. `same_slot` adds output step k to input step k, so each
-  output is a multi-step change. `chained` makes each output a one-step increment on the one before it.
+The loss compares the network's outputs with the label in the same units: the increment from the step before, divided
+by q. So with `scale: increment_rms`, every channel's error counts in units of its own typical change, and slowly
+changing fields such as deep temperature are not drowned out by fast ones such as velocities. This is the Δ-norm
+recipe, and it works with any loss (`mse`, `mae`, `dynamic`, …). Validation loss uses the same units. For an unscaled
+head the loss equals the loss on states, since the error is the same.
 
 The `samudra_om4_delta_norm` presets train and evaluate this recipe: `samudra train samudra_om4_delta_norm/train.yaml`.
 
 A checkpoint records its residual head, or that it has none. Loading it into a model with a different head, or with a
-head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config must set `model.residual` as training did and read the
-same increment RMS store.
+head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config
+must set `model.residual` as training did and read the same increment RMS store.
 
 `model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`, and omit both for
 `pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message. Checkpoints
-trained before this change load as before: with `residual: true` if they were trained with `pred_residuals: true`, and
-without `model.residual` otherwise. They record no head, so loading can't check that choice.
+trained before this change load without `model.residual` if they were trained without `pred_residuals`. Those trained
+with `pred_residuals: true` and one output step per call load with `residual: true`. They record no head, so loading
+can't check that choice. With several output steps, `pred_residuals: true` added each output to the input in the same
+slot rather than to the step before, so those checkpoints don't load with `model.residual`.
 
 ## API Reference
 

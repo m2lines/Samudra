@@ -5,7 +5,8 @@
 # yaml-language-server: $schema=../schemas/SamudraConfig.json
 
 checkpointing: all
-# Predict each next state as q times the network output plus the newest input.
+# Predict each next state as q times the network output plus the newest input,
+# and compute the loss on those outputs: the Δ-norm recipe.
 residual:
   scale: increment_rms
 last_kernel_size: 3

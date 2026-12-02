@@ -97,4 +97,4 @@ jobs:
         with:
           workspaces: rust/loader
       - run: uv sync --locked --dev --extra rust
-      - run: uv run --locked pytest tests/test_rust_data.py -m "not manual and not cuda" -q
+      - run: uv run --locked pytest tests/test_rust_data.py tests/test_observation_native.py -m "not manual and not cuda" -q

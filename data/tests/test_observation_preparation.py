@@ -12,7 +12,10 @@ import pandas as pd
 import pytest
 import xarray as xr
 import zarr
-from ocean_preprocessing.obs_preprocessing.quality_control import QUALITY_CONTROL_ATTR
+from ocean_preprocessing.obs_preprocessing.quality_control import (
+    DESCRIPTION,
+    QUALITY_CONTROL_ATTR,
+)
 from ocean_preprocessing.vertical_grid import OM4_DEPTH_LEVELS
 
 from tests import requires_xesmf
@@ -127,8 +130,8 @@ def test_grid_daily_and_months_entrypoints_in_data_environment(tmp_path):
     )
     with pytest.raises(subprocess.CalledProcessError) as unmasked:
         run_preparation(*iap_arguments)
-    assert "predates the mask" in unmasked.value.stderr
-    iap.attrs[QUALITY_CONTROL_ATTR] = "test"
+    assert "wasn't built with the current mask" in unmasked.value.stderr
+    iap.attrs[QUALITY_CONTROL_ATTR] = DESCRIPTION
     iap.to_zarr(products / "argo-iap.zarr", mode="w", consolidated=True)
     run_preparation(*iap_arguments)
     with np.load(output / "daily/iap/2013/2013-10.npz") as shard:

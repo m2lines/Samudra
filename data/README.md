@@ -309,10 +309,11 @@ makes these products reusable across runs. That store is public, so the prepare 
 The ARGO-IAP store is the one product whose values we change. IAP's gridded fields include values seawater can't have,
 such as water 10 °C below freezing in James Bay and 55 g/kg salinity at the mouth of the Lena (#1053). The builder sets
 a cell to missing in both temperature and salinity when the temperature is more than 1 °C below the TEOS-10 freezing
-point, or the practical salinity exceeds Argo's real-time range limits (41; 40 in the Mediterranean; none in the
-Persian Gulf, whose real coastal water exceeds 45). `ocean_preprocessing/obs_preprocessing/quality_control.py` gives
-the sources. The store records the rule in its `m2lines/quality_control` attribute. The observation-training
-preparation (`samudra.observations.prepare`) refuses an IAP store without it.
+point (taken at practical salinity 41 where salinity is missing), the practical salinity exceeds Argo's real-time
+range limits (41; 40 in the Mediterranean; none in the Persian Gulf, whose real coastal water exceeds 45), or the
+salinity is negative. `ocean_preprocessing/obs_preprocessing/quality_control.py` gives the sources. The store records
+the rule in its `m2lines/quality_control` attribute. The observation-training preparation
+(`samudra.observations.prepare`) refuses an IAP store whose attribute doesn't match the current rule.
 
 <details>
 

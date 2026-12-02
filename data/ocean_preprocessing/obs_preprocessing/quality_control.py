@@ -12,19 +12,23 @@ store builder removes them, so anything built from a masked store (training
 targets, normalization statistics, the ocean heat content reference) never sees
 them. Stores record the rule in `QUALITY_CONTROL_ATTR`.
 
-A cell fails if either of these holds:
+A cell fails if any of these holds:
 
 1. Its temperature is more than `FREEZING_MARGIN` below the TEOS-10 freezing
    point of air-free seawater at the cell's absolute salinity and pressure.
    Real seawater supercools by at most a few hundredths of a degree (Skogseth,
    Nilsen & Smedsrud 2009, J. Glaciology 55(189)), so a 1 °C margin flags only
    gross errors. Mismatches of 0.1-1 °C, which may be mapping noise, are kept.
+   Where salinity is missing, the check uses the freezing point at
+   `GLOBAL_SALINITY_LIMIT`, the lowest that any checked salinity allows outside
+   the Persian Gulf, whose water is never near freezing.
 2. Its practical salinity is above Argo's real-time range limit (Argo Quality
    Control Manual for CTD and Trajectory Data v3.9, tests 6 and 7,
    doi:10.13155/33951): 41 globally and 40 in the Mediterranean, inside
    Argo's polygon. Argo's Red Sea limit is also 41. The Persian Gulf has no upper
    limit: its real coastal water exceeds 45 (ESSD 16, 1703, 2024), and Argo's
    floats don't sample it.
+3. Its salinity is negative.
 
 A failing cell loses both its temperature and its salinity. Both come from the
 same mapping, and the freezing check depends on the salinity. Masking keeps the
@@ -50,10 +54,12 @@ PERSIAN_GULF = {"lat": (23.0, 31.0), "lon": (47.0, 56.5)}
 DESCRIPTION = (
     "IAP cells set to missing in both temperature and salinity where the "
     f"temperature is more than {FREEZING_MARGIN} degC below the TEOS-10 freezing "
-    "point at the cell's absolute salinity and pressure, or the practical "
+    "point at the cell's absolute salinity and pressure (at practical salinity "
+    f"{GLOBAL_SALINITY_LIMIT} where salinity is missing), the practical "
     f"salinity exceeds {GLOBAL_SALINITY_LIMIT} ({MEDITERRANEAN_SALINITY_LIMIT} in "
     "Argo's Mediterranean polygon; no limit in the Persian Gulf, "
-    f"lat {PERSIAN_GULF['lat']}, lon {PERSIAN_GULF['lon']}). "
+    f"lat {PERSIAN_GULF['lat']}, lon {PERSIAN_GULF['lon']}), or the salinity "
+    "is negative. "
     "See https://github.com/m2lines/Samudra/issues/1053."
 )
 
@@ -88,7 +94,7 @@ def unphysical(
     lat: np.ndarray,
     lon: np.ndarray,
 ) -> np.ndarray:
-    """Which cells fail either check.
+    """Which cells fail any check.
 
     Args:
         temp: Temperature (°C), shape (..., depth, lat, lon).
@@ -99,14 +105,22 @@ def unphysical(
 
     Returns:
         A boolean array shaped like `temp`. A missing value never fails a check
-        by itself; it only can't contribute to one.
+        by itself.
     """
     pressure = gsw.p_from_z(-depth[:, None, None], lat[None, :, None])
-    practical = gsw.SP_from_SA(salt, pressure, lon[None, None, :], lat[None, :, None])
+    lon3, lat3 = lon[None, None, :], lat[None, :, None]
+    practical = gsw.SP_from_SA(salt, pressure, lon3, lat3)
+    saltiest = gsw.SA_from_SP(GLOBAL_SALINITY_LIMIT, pressure, lon3, lat3)
+    freezing = np.where(
+        np.isnan(salt),
+        gsw.t_freezing(saltiest, pressure, 0),
+        gsw.t_freezing(salt, pressure, 0),
+    )
     with np.errstate(invalid="ignore"):
-        too_cold = temp < gsw.t_freezing(salt, pressure, 0) - FREEZING_MARGIN
+        too_cold = temp < freezing - FREEZING_MARGIN
         too_salty = practical > salinity_limit(lat, lon)
-    return too_cold | too_salty
+        negative = salt < 0
+    return too_cold | too_salty | negative
 
 
 def mask_unphysical(ds: xr.Dataset, depth_name: str) -> xr.Dataset:
@@ -121,8 +135,10 @@ def mask_unphysical(ds: xr.Dataset, depth_name: str) -> xr.Dataset:
             "downward, to compute pressure"
         )
     core = [depth_name, "lat", "lon"]
-    if ds.chunks:
-        ds = ds.chunk({name: -1 for name in core})
+    # `Dataset.chunks` raises when temp and salt are chunked differently, as
+    # they may be: each comes from its own files.
+    if any(ds[name].chunks for name in ("temp", "salt")):
+        ds = ds.chunk({name: -1 for name in core}).unify_chunks()
     bad = xr.apply_ufunc(
         unphysical,
         ds["temp"],

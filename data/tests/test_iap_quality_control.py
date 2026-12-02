@@ -29,6 +29,30 @@ def test_temperature_fails_only_beyond_the_margin_below_freezing():
     np.testing.assert_array_equal(bad[..., 0, 0], [[False, False], [True, True]])
 
 
+def test_temperature_without_salinity_fails_beyond_the_margin_below_the_saltiest_freezing_point():
+    lat, lon = np.array([75.0]), np.array([120.0])
+    pressure = gsw.p_from_z(-DEPTH, 75.0)
+    saltiest = gsw.SA_from_SP(
+        quality_control.GLOBAL_SALINITY_LIMIT, pressure, 120.0, 75.0
+    )
+    freezing = gsw.t_freezing(saltiest, pressure, 0)
+    temp = np.stack([freezing - 0.99, freezing - 1.01])[:, :, None, None]
+
+    bad = quality_control.unphysical(temp, np.full_like(temp, np.nan), DEPTH, lat, lon)
+
+    np.testing.assert_array_equal(bad[..., 0, 0], [[False, False], [True, True]])
+
+
+def test_negative_salinity_fails():
+    salt = np.array([0.0, -0.01])[:, None, None, None] * np.ones((2, 2, 1, 1))
+
+    bad = quality_control.unphysical(
+        np.full_like(salt, 5.0), salt, DEPTH, np.array([10.0]), np.array([120.0])
+    )
+
+    np.testing.assert_array_equal(bad[..., 0, 0], [[False, False], [True, True]])
+
+
 @pytest.mark.parametrize(
     ("lat", "lon", "limit"),
     [
@@ -58,6 +82,26 @@ def test_salinity_limit_is_laid_out_lat_by_lon():
     )
 
     np.testing.assert_array_equal(limit, [[41, np.inf], [40, 41], [40, 41]])
+
+
+def test_mask_accepts_temperature_and_salinity_chunked_differently():
+    lat, lon = np.array([10.0, 75.0]), np.array([120.0, 330.0])
+    temp = np.full((2, DEPTH.size, 2, 2), 4.0)
+    temp[1, 0, 1, 0] = -11.0
+    ds = xr.Dataset(
+        {
+            "temp": (("time", "depth", "lat", "lon"), temp),
+            "salt": (("time", "depth", "lat", "lon"), np.full_like(temp, 35.0)),
+        },
+        coords={"depth": DEPTH, "lat": lat, "lon": lon},
+    )
+    chunked = ds.assign(
+        temp=ds.temp.chunk({"time": 1, "lat": 1}), salt=ds.salt.chunk({"lon": 1})
+    )
+
+    masked = quality_control.mask_unphysical(chunked, "depth").compute()
+
+    xr.testing.assert_identical(masked, quality_control.mask_unphysical(ds, "depth"))
 
 
 def test_store_masks_both_fields_of_a_failing_cell_and_keeps_the_rest(tmp_path):

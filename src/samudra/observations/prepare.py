@@ -88,6 +88,7 @@ def prepare(args: argparse.Namespace) -> None:
         vertical_grid,
     )
     from ocean_preprocessing.obs_preprocessing.quality_control import (  # type: ignore[import-not-found]
+        DESCRIPTION,
         QUALITY_CONTROL_ATTR,
     )
 
@@ -103,10 +104,11 @@ def prepare(args: argparse.Namespace) -> None:
     product, variables = names[args.product]
     source = Path(args.source) / (product + ".zarr")
     ds = xr.open_zarr(source, chunks=None)
-    if args.product == "iap" and QUALITY_CONTROL_ATTR not in ds.attrs:
+    if args.product == "iap" and ds.attrs.get(QUALITY_CONTROL_ATTR) != DESCRIPTION:
         raise ValueError(
-            f"{source} predates the mask on physically impossible IAP values "
-            "(https://github.com/m2lines/Samudra/issues/1053). Rebuild it with "
+            f"{source} wasn't built with the current mask on physically impossible "
+            "IAP values (https://github.com/m2lines/Samudra/issues/1053). It records "
+            f"{ds.attrs.get(QUALITY_CONTROL_ATTR)!r}. Rebuild it with "
             "`python -m ocean_preprocessing.obs_preprocessing prepare argo_iap "
             "--raw_root=<raw> --output_root=<dir>`."
         )

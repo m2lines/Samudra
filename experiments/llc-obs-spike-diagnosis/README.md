@@ -322,6 +322,70 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
   This is still a local replay result. Whether β₂ = 0.95 holds from scratch, and
   what it costs in skill, needs from-scratch runs.
 
+- **2026-12-01, from-scratch mixed run with β₂ = 0.95.** Beta job 241328
+  (`run_full.sh long-mixed.yaml mixed-beta2`, code 629e59a34, seed 1729) trained
+  #1037's long mixed recipe with only `adam_betas` changed. Run root:
+  `/projects/ny/lz1955/multiscale/amerose/runs/beta2-full-20261130`.
+  The OBS validation score is the logged
+  `snapshot_val/obs/normalized_rmse/channel_mean` (lower is better; persistence
+  scores 0.0254).
+
+  | Update | #1037 mixed (β₂ = 0.999) | β₂ = 0.95 |
+  | --- | --- | --- |
+  | 3,300 → 3,400 | 0.032 → **0.085** | 0.0288 → 0.0285 |
+  | 6,600 → 6,800 | 0.027 → **0.072** | 0.0245 → 0.0243 |
+  | 8,300 → 8,400 | 0.0260 → 0.0258 | 0.0262 → **0.031** |
+  | 10,000 | 0.0246 | 0.0228 |
+  | 11,000 (final) | 0.0230 | **0.0205** |
+
+  Neither original spike recurs. One smaller event remains: at updates
+  8,284–8,304 the OBS forecast loss rose about 20× and the gradient norm reached
+  1.4. Validation rose 32% and recovered within about 300 updates, against
+  +165% and about 1,000 updates for the original spikes. By the
+  pre-registered rule (no OBS forecast loss above 10× its trailing median) the
+  run still fails, with 4 violations against the original's 39. β₂ = 0.95 makes
+  spikes rarer and smaller but does not remove them. This is one seed.
+  The matching OBS-only run (job 242005, `long-obs-only.yaml`, run
+  `obs-only-beta2`) is queued.
+
+- **2026-12-01, LLC validation against fair baselines.** Both mixed runs score
+  worse than persistence on LLC (channel mean 0.41–0.50 against 0.24), but that
+  baseline copies the true 205-field initial state, while the model sees only
+  surface SST and SSH history and must infer everything else.
+  [`fair_llc_baselines.py`](fair_llc_baselines.py) (job 242050) rescores both
+  runs from their logged per-channel errors. It recomputes baselines on the same
+  8 validation origins, and its recomputed persistence matches the logged values.
+  Channel-mean normalized RMSE over the 24, 48 and 72 h leads:
+
+  | Below the surface (200 channels) | T | S | u / v | All |
+  | --- | --- | --- | --- | --- |
+  | Persistence (unfair) | 0.025 | 0.023 | 0.40 / 0.49 | 0.234 |
+  | Annual mean of the training year | 0.151 | 0.132 | 0.87 / 0.96 | 0.528 |
+  | Same season one year earlier (±15 days) | 0.141 | 0.159 | 0.96 / 1.08 | 0.585 |
+  | β₂ = 0.95, update 10,000 | 0.109 | 0.140 | 0.66 / 0.63 | 0.382 |
+  | #1037 mixed, update 10,000 | 0.109 | 0.140 | 0.63 / 0.60 | 0.369 |
+  | β₂ = 0.95, update 11,000 | 0.225 | 0.377 | 0.70 / 0.72 | 0.504 |
+  | #1037 mixed, update 11,000 | 0.127 | 0.168 | 0.68 / 0.66 | 0.410 |
+
+  At the end of mixed training the subsurface beats the fair baselines by about
+  30%. Three problems remain:
+
+  1. **The OBS-only post-training phase erases LLC skill**, much more with
+     β₂ = 0.95. That phase resets the learning rate to its base value and trains
+     only on OBS. Afterwards salinity and temperature are worse than the
+     climatology baselines. Use `main-10000.pt` for LLC skill.
+  2. **Subsurface velocity degrades all through mixed training** (u at level 10,
+     24 h: 0.52 at update 2,000, 0.57 at 10,000), while the LLC training forecast
+     loss falls fourfold (0.10 → 0.024 median, updates 1,000 → 9,000). Training
+     has one year of LLC, and validation is the next autumn. This looks like
+     overfitting of the high-frequency part of the flow.
+  3. **The model's LLC SST is about 4× worse than persistence**, although SST is
+     an input (0.073–0.083 against 0.015–0.029 at update 10,000). The error is
+     nearly flat across leads, as is deep temperature's, so it is present at
+     initialization rather than growing with the forecast. On LLC SSH the model
+     beats persistence about 2× (0.28 against 0.59), and on OBS SST it ties
+     persistence at 24 h and beats it at 48–72 h.
+
 ## Tides in the LLC targets: why only LLC, and what would fix it
 
 The tide check above found that the coarsened LLC SSH (`Eta`) is 94% sub-daily

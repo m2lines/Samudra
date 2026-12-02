@@ -1158,13 +1158,18 @@ def _residual_flag(value: Any) -> Any:
     return value
 
 
+# ``model.residual``: a ResidualConfig, ``true`` for its defaults, or
+# ``false``/omitted for no residual head.
+ResidualSetting = Annotated[
+    ResidualConfig | None,
+    pydantic.BeforeValidator(
+        _residual_flag, json_schema_input_type=ResidualConfig | bool | None
+    ),
+]
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
-    residual: Annotated[
-        ResidualConfig | None,
-        pydantic.BeforeValidator(
-            _residual_flag, json_schema_input_type=ResidualConfig | bool | None
-        ),
-    ] = Field(
+    residual: ResidualSetting = Field(
         default=None,
         description=(
             "Predict each next state as an increment on the input. Omit it, or "

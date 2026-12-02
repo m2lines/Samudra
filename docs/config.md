@@ -121,8 +121,6 @@ changing fields such as deep temperature are not drowned out by fast ones such a
 recipe, and it works with any loss (`mse`, `mae`, `dynamic`, …). Validation loss uses the same units. For an unscaled
 head the loss equals the loss on states, since the error is the same.
 
-The `samudra_om4_delta_norm` presets train and evaluate this recipe: `samudra train samudra_om4_delta_norm/train.yaml`.
-
 A checkpoint records its residual head, or that it has none. Loading it into a model with a different head, or with a
 head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config
 must set `model.residual` as training did and read the same increment RMS store.

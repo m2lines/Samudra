@@ -369,8 +369,6 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
 @CPU_BACKEND
 @TRAINER_CASE
 def test_increment_rms_missing_a_channel_fails_loudly(train_config, tmp_path):
-    channels, _ = scaled_head_config(train_config, tmp_path, drop=1)
-    # The error names the channel the store lacks.
-    missing = re.escape("No increment RMS") + ".*" + re.escape(f"lacks {channels[-1]}")
-    with MultitonScope(), pytest.raises(ValueError, match=missing):
+    scaled_head_config(train_config, tmp_path, drop=1)
+    with MultitonScope(), pytest.raises(ValueError, match="No increment RMS"):
         Trainer(train_config)

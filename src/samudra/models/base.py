@@ -9,6 +9,7 @@ import logging
 import torch
 
 from samudra.constants import Boundary, Prognostic
+from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
@@ -31,10 +32,10 @@ class BaseModel(torch.nn.Module):
         in_channels,
         out_channels,
         input_steps,
-        pred_residuals,
         last_kernel_size,
         pad,
         gradient_detach_interval: int,
+        residual: ResidualHead | None = None,
     ) -> None:
         super().__init__()
         assert last_kernel_size % 2 != 0, "Cannot use even kernel sizes!"
@@ -42,22 +43,89 @@ class BaseModel(torch.nn.Module):
         self.out_channels = out_channels
         self.N_pad = int((last_kernel_size - 1) / 2)
         self.pad: str = pad
-        self.pred_residuals = pred_residuals
         if input_steps < 1:
             raise ValueError(f"input_steps must be positive, got {input_steps}")
         self.input_steps = input_steps
         self.gradient_detach_interval = gradient_detach_interval
+        # None predicts full states; a head predicts increments on the input.
+        self.residual = residual
+
+    def get_extra_state(self) -> dict[str, bool]:
+        # Whether the model predicts increments; the head records which head.
+        return {"residual_head": self.residual is not None}
+
+    def set_extra_state(self, state: dict[str, bool]) -> None:
+        # Checked in _load_from_state_dict, which also sees the head's record.
+        pass
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        """Reject a checkpoint trained with a different residual setting.
+
+        Checkpoints from before models recorded their head (main's, trained
+        with or without ``pred_residuals: true``) have the same keys, so they
+        load without a head, or into an unscaled head with one output step,
+        where it matches the head ``pred_residuals: true`` built. That head
+        added each of several output steps to the input in the same slot.
+        """
+        marker_key = f"{prefix}_extra_state"
+        head_key = f"{prefix}residual._extra_state"
+        if f"{prefix}residual_scale" in state_dict:
+            raise ValueError(
+                "This checkpoint saved its residual scale as residual_scale, as "
+                "the Δ-norm experiment branches did; this version can't load it. "
+                "Evaluate it with the code it was trained with"
+            )
+        if marker_key not in state_dict:
+            if head_key not in state_dict and self.residual is not None:
+                head = self.residual
+                if head.scale_kind != "none" or head.output_steps != 1:
+                    raise ValueError(
+                        "This checkpoint records no residual head: it was trained "
+                        "without model.residual, or with pred_residuals: true "
+                        "before heads were recorded. Load it without "
+                        "model.residual, or with `model.residual: true` and one "
+                        "output step for pred_residuals: true, not with "
+                        f"{head.describe()} and {head.output_steps} output steps"
+                    )
+                state_dict[head_key] = head.get_extra_state()
+            # load_state_dict passes a copy, so the caller's dict is unchanged.
+            state_dict[marker_key] = {"residual_head": head_key in state_dict}
+        trained_with_head = state_dict[marker_key]["residual_head"]
+        if trained_with_head and self.residual is None:
+            trained_with = residual_config_yaml(state_dict[head_key]["scale_kind"])
+            raise ValueError(
+                f"This checkpoint was trained with {trained_with}, but this model "
+                f"has no residual head: set {trained_with}"
+            )
+        if not trained_with_head and self.residual is not None:
+            raise ValueError(
+                "This checkpoint was trained without model.residual, but this "
+                f"model was configured with {self.residual.describe()}: remove "
+                "model.residual"
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def loss_coordinates(
+        self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic
+    ) -> tuple[Prognostic, Prognostic]:
+        """The prediction and label in the units the network predicts.
+
+        These are the residual head's increments, or the states themselves
+        without a head. Training and validation losses compare these.
+        """
+        if self.residual is None:
+            return prediction, label
+        return (
+            self.residual.increments(prognostic, prediction, prediction),
+            self.residual.increments(prognostic, prediction, label),
+        )
 
     def _assemble_prediction(
         self, prognostic: Prognostic, decoding: Prognostic
     ) -> Prognostic:
-        if not self.pred_residuals:
+        if self.residual is None:
             return decoding
-        # Anchor each predicted timestep to the corresponding most-recent input
-        # timestep. For 2-in/1-out this is x[t]; for the legacy 2-in/2-out case
-        # this remains the original elementwise, same-slot residual assembly.
-        residual_base = prognostic[:, -self.out_channels :]
-        return residual_base + decoding
+        return self.residual(prognostic, decoding)
 
     def _advance_prognostic_history(
         self, prognostic: Prognostic, prediction: Prognostic
@@ -91,16 +159,10 @@ class BaseModel(torch.nn.Module):
             pred = self._assemble_prediction(prog_tensor, decodings)
 
             if loss_fn is not None:
-                if step == 0:
-                    loss = loss_fn(
-                        pred,
-                        batch.get_label(step),
-                    )
-                else:
-                    loss += loss_fn(
-                        pred,
-                        batch.get_label(step),
-                    )
+                step_loss = loss_fn(
+                    *self.loss_coordinates(prog_tensor, pred, batch.get_label(step))
+                )
+                loss = step_loss if step == 0 else loss + step_loss
 
             outputs.append(pred)
             prog_tensor = self._advance_prognostic_history(prog_tensor, pred)

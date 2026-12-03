@@ -4,9 +4,10 @@
 
 import abc
 import datetime
+from collections.abc import Sequence
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, Self, assert_never
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
 
 import cftime
 import numpy as np
@@ -58,10 +59,12 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
+from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
+    ChannelStatistics,
     DataBundle,
     SourceSplits,
     SourceTree,
@@ -298,6 +301,18 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             "beside the data); " + LOCATION_DOCS
         ),
     )
+    data_increment_rms_location: Location | None = Field(
+        default=None,
+        description=(
+            "Location of the per-channel RMS one-step change over wet cells, "
+            "written with the means and stds by "
+            "``ocean_preprocessing.make_norm_datasets``. Read only when set. A "
+            "training or eval config whose model needs it "
+            "(``model.residual.scale: increment_rms``) sets it by the naming "
+            "convention when unset: for OM4 and CM4, "
+            "``<stem>_increment_rms.zarr`` beside the data; " + LOCATION_DOCS
+        ),
+    )
 
     @abc.abstractmethod
     def build_layout(self) -> DataLayout:
@@ -317,12 +332,21 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             self.data_stds_location = self.default_statistic_location("stds")
         return self
 
+    def require_increment_rms(self) -> None:
+        """Read the increment RMS, from the naming convention unless configured."""
+        if self.data_increment_rms_location is None:
+            self.data_increment_rms_location = self.default_statistic_location(
+                "increment_rms"
+            )
+
     def statistic_locations(self) -> dict[str, Location]:
         """The store of each statistic, by statistic name."""
         locations = {"means": self.data_means_location, "stds": self.data_stds_location}
         unset = [name for name, location in locations.items() if location is None]
         if unset:
             raise ValueError(f"Statistics locations are unset: {unset}")
+        if self.data_increment_rms_location is not None:
+            locations["increment_rms"] = self.data_increment_rms_location
         return {name: location for name, location in locations.items() if location}
 
     @abc.abstractmethod
@@ -385,9 +409,38 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             data_layout=self.build_layout(),
         )
         chunks: dict[str, int] | None = {} if turn_on_dask else None
-        source_tree, data_layout = self.canonicalize_datasets(
-            SourceTree.open(resolved_data_location, resolved_statistics, chunks)
-        )
+        opened = SourceTree.open(resolved_data_location, resolved_statistics, chunks)
+        if "increment_rms" in opened.statistic_names:
+            over = opened.statistic("increment_rms").attrs.get("over")
+            # An RMS averaged over the full grid with land counted as zero is
+            # smaller by sqrt(wet fraction) per level, and would train normally
+            # with wrong channel weights.
+            if over != "wet":
+                raise ValueError(
+                    f"Increment RMS dataset {resolved_statistics['increment_rms']} "
+                    f"has over={over!r}, but it must be the RMS over wet cells "
+                    "(over='wet'), as ocean_preprocessing.make_norm_datasets "
+                    "writes it"
+                )
+            # q = tau / sigma mixes two stores, so they must share an interval.
+            # Stores from before intervals were recorded can't be checked.
+            rms_interval, stds_interval = (
+                (attrs.get("normalization_start"), attrs.get("normalization_end"))
+                for attrs in (
+                    opened.statistic("increment_rms").attrs,
+                    opened.statistic("stds").attrs,
+                )
+            )
+            if None not in rms_interval + stds_interval and (
+                rms_interval != stds_interval
+            ):
+                raise ValueError(
+                    f"Increment RMS dataset {resolved_statistics['increment_rms']} "
+                    f"was computed over {rms_interval}, but the stds over "
+                    f"{stds_interval}: compute both over one interval, as "
+                    "ocean_preprocessing.make_norm_datasets does"
+                )
+        source_tree, data_layout = self.canonicalize_datasets(opened)
         data = source_tree.data
         channels = tuple(
             dict.fromkeys(
@@ -641,6 +694,8 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
 
     def default_statistic_location(self, statistic: str) -> Location:
         # The LLC producer embeds *_mean and *_std arrays in the data store.
+        if statistic not in ("means", "stds"):
+            raise ValueError(f"LLC sources do not support the {statistic} statistic")
         return self.data_location
 
     def canonicalize_datasets(
@@ -1034,8 +1089,143 @@ class UNetBackboneConfig(BaseConfig):
         )
 
 
+class ResidualConfig(BaseConfig):
+    """Predict each next state as one-step increments on the input, not the state.
+
+    Each output step is the network's output, times a per-variable ``scale``,
+    added to the step before it, starting from the newest input. The loss
+    compares the network's outputs with the label in the same units, so with
+    ``scale: increment_rms`` every variable's increment counts in units of its
+    own typical change.
+    """
+
+    scale: ResidualScale = Field(
+        default="none",
+        description=(
+            "'none' adds the network output unscaled, and the loss is the same "
+            "as on states. 'increment_rms' multiplies it by each variable's "
+            "typical one-step change in normalized units, q = tau / sigma, from "
+            "the data source's increment RMS store (GraphCast-style residual "
+            "scaling), so the network emits unit-scale increments and the loss "
+            "compares increments in units of q (the Δ-norm recipe). Like the "
+            "means and stds, q comes from the data, not the checkpoint."
+        ),
+    )
+
+    @property
+    def needs_increment_rms(self) -> bool:
+        return self.scale == "increment_rms"
+
+    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
+        """Check the data suits this head, and request the statistics it needs.
+
+        q is the RMS of one stored step, so with ``increment_rms`` every model
+        step must be one stored step: no stride.
+        """
+        if not self.needs_increment_rms:
+            return
+        if any(stride != 1 for stride in data_stride):
+            # A stride of s makes each model step span s stored steps.
+            raise ValueError(
+                "residual.scale='increment_rms' needs data_stride == [1]; q is the "
+                f"RMS of a single step, got data_stride={list(data_stride)}"
+            )
+        if len(data.sources) != 1:
+            raise ValueError(
+                "residual.scale='increment_rms' is defined for a single data "
+                "source's normalization"
+            )
+        data.sources[0].require_increment_rms()
+
+    def build(
+        self,
+        *,
+        prog_channels: int,
+        out_channels: int,
+        input_steps: int,
+        statistics: ChannelStatistics | None,
+    ) -> ResidualHead:
+        n_var, remainder = divmod(prog_channels, input_steps)
+        if not n_var or remainder or out_channels % n_var:
+            raise ValueError(
+                f"Got {prog_channels} input and {out_channels} output channels for "
+                f"{input_steps} input steps: not whole steps of the same variables"
+            )
+        if not self.needs_increment_rms:
+            scale = torch.ones(n_var)
+        else:
+            if statistics is None:
+                raise ValueError(
+                    "residual.scale='increment_rms' needs the data source's "
+                    "prognostic statistics"
+                )
+            scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
+            if scale.numel() != n_var:
+                raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
+        return ResidualHead(
+            scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
+        )
+
+
+def _residual_flag(value: Any) -> Any:
+    """Read ``residual: true`` as the default head and ``false`` as none."""
+    if value is True:
+        return ResidualConfig()
+    if value is False:
+        return None
+    return value
+
+
+# ``model.residual``: a ResidualConfig, ``true`` for its defaults, or
+# ``false``/omitted for no residual head.
+ResidualSetting = Annotated[
+    ResidualConfig | None,
+    pydantic.BeforeValidator(
+        _residual_flag, json_schema_input_type=ResidualConfig | bool | None
+    ),
+]
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
-    pred_residuals: bool = False
+    residual: ResidualSetting = Field(
+        default=None,
+        description=(
+            "Predict each next state as an increment on the input. Omit it, or "
+            "set it to false, to predict full states. ``residual: true`` adds "
+            "the unscaled network output to the newest input; a mapping sets "
+            "the ResidualConfig options."
+        ),
+    )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def reject_pred_residuals(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "pred_residuals" not in data:
+            return data
+        # Saved run configs spell out the old default; it means no head.
+        if data["pred_residuals"] is False:
+            return {k: v for k, v in data.items() if k != "pred_residuals"}
+        raise ValueError(
+            "model.pred_residuals was replaced by model.residual: use "
+            "`residual: true` for `pred_residuals: true`"
+        )
+
+    def _build_residual(
+        self,
+        prog_channels: int,
+        out_channels: int,
+        input_steps: int,
+        statistics: ChannelStatistics | None,
+    ) -> ResidualHead | None:
+        if self.residual is None:
+            return None
+        return self.residual.build(
+            prog_channels=prog_channels,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            statistics=statistics,
+        )
+
     last_kernel_size: int = 3
     pad: str = "circular"
 
@@ -1067,6 +1257,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> BaseModel:
         pass
 
@@ -1089,6 +1280,7 @@ class SamudraConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> Samudra:
         if len(grid_sizes) != 1:
             raise ValueError(
@@ -1102,7 +1294,9 @@ class SamudraConfig(BaseModelConfig):
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             unet=self.unet.build(
@@ -1147,6 +1341,7 @@ class SamudraMultiConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> SamudraMulti:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
@@ -1190,7 +1385,9 @@ class SamudraMultiConfig(BaseModelConfig):
         return SamudraMulti(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             encoder=encoder,
@@ -1241,6 +1438,7 @@ class SamudraMiniConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> SamudraMini:
         if self.add_3d_coordinates:
             raise ValueError(
@@ -1265,7 +1463,9 @@ class SamudraMiniConfig(BaseModelConfig):
         return SamudraMini(
             in_channels=in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             input_embedding_dim=self.embedding_dim,
@@ -1536,6 +1736,8 @@ class TrainConfig(TopLevelConfig):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
+        if (residual := self.model.residual) is not None:
+            residual.configure_data(self.data, self.data_stride)
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:
                 raise ValueError(
@@ -1711,6 +1913,12 @@ class EvalConfig(TopLevelConfig):
             "Present means enabled; omit to skip the phase."
         ),
     )
+
+    @pydantic.model_validator(mode="after")
+    def _residual_head_fits_the_data(self) -> Self:
+        if self.model.residual is not None:
+            self.model.residual.configure_data(self.data, data_stride=(1,))
+        return self
 
     @pydantic.model_validator(mode="after")
     def _observations_need_a_saved_rollout(self) -> Self:

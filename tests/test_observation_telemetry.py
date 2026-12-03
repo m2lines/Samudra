@@ -27,6 +27,24 @@ def test_model_digest_supports_scalar_parameters_and_buffers():
     assert model_digest(model) != original
 
 
+def test_model_digest_covers_extra_state():
+    class Recorded(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.recorded = {"kind": "scaled", "scale": torch.ones(2)}
+
+        def get_extra_state(self) -> dict:
+            return self.recorded
+
+        def set_extra_state(self, state: dict) -> None:
+            self.recorded = state
+
+    model = Recorded()
+    original = model_digest(model)
+    model.recorded["scale"] = torch.full((2,), 2.0)
+    assert model_digest(model) != original
+
+
 def test_cuda_uuid_is_normalized_and_missing_telemetry_is_rejected(monkeypatch):
     value = UUID("e1b80137-1ed0-11a5-6680-0c69f8437c1a")
     expected = f"GPU-{value}"

@@ -166,7 +166,9 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
         assert checkpoint["train_progress"]["optimizer_steps"] == 4
         assert np.isfinite(checkpoint["best_validation_score"])
         assert all(
-            torch.isfinite(value).all() for value in checkpoint["model"].values()
+            torch.isfinite(value).all()
+            for value in checkpoint["model"].values()
+            if isinstance(value, torch.Tensor)  # not the residual setting
         )
         assert any(
             not torch.equal(initial, checkpoint["model"][name])

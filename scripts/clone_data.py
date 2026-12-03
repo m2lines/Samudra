@@ -66,6 +66,7 @@ def main(args: argparse.Namespace) -> None:
         ("OM4", "zarr"),
         ("OM4_means", "zarr"),
         ("OM4_stds", "zarr"),
+        ("OM4_increment_rms", "zarr"),
     ]:
         dest = os.path.join(args.dest, name)
         source = source_store(args.source or DEFAULT_DATA_ROOT, name)

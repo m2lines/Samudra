@@ -30,9 +30,13 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 
 **Ask first**
 
-* Before training or evaluating a model, or implementing a significnat feature, please provide a sketch of what you plan to do. Ask before launching SkyPilot or Slurm jobs, or changing significant parts of the codebase.
+* Before training or evaluating a model, or implementing a significant feature, please provide a sketch of what you plan to do. Ask before launching SkyPilot or Slurm jobs, or changing significant parts of the codebase.
 * Never delete or overwrite existing data in the public OSN bucket without asking. Writing new objects is fine when the
   developer asks for it.
+* Reuse only an existing, human-authenticated SSH connection to a configured host. For example, run
+  `ssh -o ControlMaster=no -o ProxyCommand=false beta` to use `beta`'s configured `ControlPath`. The failing proxy
+  prevents a new connection if the control socket is missing or stale, including if it disappears after a socket check.
+  If reuse fails, ask the user to restore the connection. Only humans may authenticate to remote servers.
 
 **Repository hygiene**
 

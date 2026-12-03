@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796327189047,
+  "lastUpdate": 1796337332186,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14343,6 +14343,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.4993806559747352",
             "extra": "mean: 18.43800864839998 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "24092e36cd995d7323a0df9076276a8b3daabcfa",
+          "message": "HPC SSH agent instructions. (#1061)\n\nPrecautions to prevent agents from (accidentally) getting us banned from\nHPC cluster servers.\n\n---------\n\nCo-authored-by: fomo-bot <266121006+fomo-bot@users.noreply.github.com>",
+          "timestamp": "2026-12-03T22:08:22Z",
+          "tree_id": "5962ebc99a668de62a6196d58c029edf9667a3df",
+          "url": "https://github.com/m2lines/Samudra/commit/24092e36cd995d7323a0df9076276a8b3daabcfa"
+        },
+        "date": 1796337330142,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0162727930960225,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0014822881051325374",
+            "extra": "mean: 983.9877706000095 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3411040632007635,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00416908859289384",
+            "extra": "mean: 2.9316566640000135 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.057275089441176326,
+            "unit": "iter/sec",
+            "range": "stddev: 0.3807773550051302",
+            "extra": "mean: 17.459597352999992 sec\nrounds: 5"
           }
         ]
       }

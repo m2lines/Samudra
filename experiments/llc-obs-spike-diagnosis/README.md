@@ -371,8 +371,8 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
   30%. Three problems remain:
 
   1. **The OBS-only post-training phase erases LLC skill**, much more with
-     β₂ = 0.95. That phase resets the learning rate to its base value and trains
-     only on OBS. Afterwards salinity and temperature are worse than the
+     β₂ = 0.95. That phase trains only on OBS; its learning rate cools linearly
+     from 1e-4 to 1e-6 (there is no jump), and the EMA restarts. Afterwards salinity and temperature are worse than the
      climatology baselines. Use `main-10000.pt` for LLC skill.
   2. **Subsurface velocity degrades all through mixed training** (u at level 10,
      24 h: 0.52 at update 2,000, 0.57 at 10,000), while the LLC training forecast
@@ -385,6 +385,24 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
      initialization rather than growing with the forecast. On LLC SSH the model
      beats persistence about 2× (0.28 against 0.59), and on OBS SST it ties
      persistence at 24 h and beats it at 48–72 h.
+
+- **2026-12-02: 30-day rollout evaluation (approved; waiting for Beta).**
+  Validation only scores 72 h from eight origins. `rollout_eval.py` rolls each
+  checkpoint's EMA weights forward 120 six-hour steps (30 days) from 60 OBS and 24
+  LLC validation origins and records per-origin, per-channel MSE every day:
+  OBS SST/SSH against persistence, the observed day-of-year climatology and
+  persisted anomaly; all 205 LLC fields against persistence, the training-year
+  mean and the same season one year earlier. It also records the largest
+  prediction and the mean predicted SST/SSH, to show drift or blow-up. Plan:
+  1. `step0.sbatch rollout_eval.py ... --check` (one GPU, test QOS) must reproduce
+     the logged 72 h validation of all eight checkpoints below.
+  2. `rollout_eval.sbatch` (four GPUs, origins split across them) on the four long
+     runs at `main-10000.pt` and `endpoint.pt`.
+  3. The same for the four post-training arms' endpoints once they finish.
+  Results go to a new OSN prefix next to `run-metrics-20261202-7241917b5/`.
+  `tests/test_rollout_eval.py` checks that `--check` reproduces
+  `SnapshotSources.validate` from EMA weights on the synthetic archive, and that a
+  sharded rollout scores every day, channel and estimate.
 
 ## Tides in the LLC targets: why only LLC, and what would fix it
 

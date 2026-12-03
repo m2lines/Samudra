@@ -125,8 +125,9 @@ A checkpoint records its residual head, or that it has none. Loading it into a m
 head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config
 must set `model.residual` as training did and read the same increment RMS store.
 
-`model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`, and omit both for
-`pred_residuals: false`. A config that still sets `pred_residuals` fails validation with that message. Checkpoints
+`model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`. A config that still
+sets `pred_residuals: true` fails validation with that message. `pred_residuals: false`, the old default that saved run
+configs spell out, still loads and means no head. Checkpoints
 trained before this change load without `model.residual` if they were trained without `pred_residuals`. Those trained
 with `pred_residuals: true` and one output step per call load with `residual: true`. They record no head, so loading
 can't check that choice. With several output steps, `pred_residuals: true` added each output to the input in the same

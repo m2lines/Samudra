@@ -308,14 +308,20 @@ def test_llc_sources_reject_the_increment_rms():
         source.require_increment_rms()
 
 
-def write_increment_rms(path, channels, tau, over="wet") -> None:
+def write_increment_rms(path, channels, tau, over="wet", interval=None) -> None:
     stats = xr.Dataset({c: xr.DataArray(t) for c, t in zip(channels, tau)})
     if over is not None:
         stats.attrs["over"] = over
+    if interval is not None:
+        stats.attrs.update(
+            normalization_start=interval[0], normalization_end=interval[1]
+        )
     stats.to_zarr(path)
 
 
-def scaled_head_config(train_config, tmp_path, *, over="wet", drop=0, output_steps=1):
+def scaled_head_config(
+    train_config, tmp_path, *, over="wet", drop=0, output_steps=1, interval=None
+):
     """Switch a 2-input test config to the scaled head with known tau."""
     train_config.data.input_steps = 2
     train_config.data.output_steps = output_steps
@@ -327,7 +333,9 @@ def scaled_head_config(train_config, tmp_path, *, over="wet", drop=0, output_ste
     tau = np.linspace(0.01, 0.1, len(channels))
     # Written outside the shared test-data cache that serves as data_root.
     kept = len(channels) - drop
-    write_increment_rms(tmp_path / "rms.zarr", channels[:kept], tau[:kept], over)
+    write_increment_rms(
+        tmp_path / "rms.zarr", channels[:kept], tau[:kept], over, interval
+    )
     source = train_config.data.sources[0]
     source.data_increment_rms_location = LocalLocation(path=tmp_path / "rms.zarr")
     train_config.model.residual = ResidualConfig(scale="increment_rms")
@@ -371,4 +379,23 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
 def test_increment_rms_missing_a_channel_fails_loudly(train_config, tmp_path):
     scaled_head_config(train_config, tmp_path, drop=1)
     with MultitonScope(), pytest.raises(ValueError, match="No increment RMS"):
+        Trainer(train_config)
+
+
+@CPU_BACKEND
+@TRAINER_CASE
+def test_increment_rms_over_another_interval_than_the_stds_fails_loudly(
+    train_config, tmp_path
+):
+    scaled_head_config(train_config, tmp_path, interval=("1990-01-03", "2000-01-03"))
+    source = train_config.data.sources[0]
+    stds = train_config.experiment.resolved_data_root.resolve(
+        source.statistic_locations()["stds"]
+    )
+    with xr.open_dataset(str(stds)) as ds:
+        ds = ds.load()
+    ds.attrs.update(normalization_start="1958-01-03", normalization_end="2000-01-03")
+    ds.to_netcdf(tmp_path / "stds.nc")
+    source.data_stds_location = LocalLocation(path=tmp_path / "stds.nc")
+    with MultitonScope(), pytest.raises(ValueError, match="compute both over one"):
         Trainer(train_config)

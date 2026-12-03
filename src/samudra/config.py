@@ -422,6 +422,24 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
                     "(over='wet'), as ocean_preprocessing.make_norm_datasets "
                     "writes it"
                 )
+            # q = tau / sigma mixes two stores, so they must share an interval.
+            # Stores from before intervals were recorded can't be checked.
+            rms_interval, stds_interval = (
+                (attrs.get("normalization_start"), attrs.get("normalization_end"))
+                for attrs in (
+                    opened.statistic("increment_rms").attrs,
+                    opened.statistic("stds").attrs,
+                )
+            )
+            if None not in rms_interval + stds_interval and (
+                rms_interval != stds_interval
+            ):
+                raise ValueError(
+                    f"Increment RMS dataset {resolved_statistics['increment_rms']} "
+                    f"was computed over {rms_interval}, but the stds over "
+                    f"{stds_interval}: compute both over one interval, as "
+                    "ocean_preprocessing.make_norm_datasets does"
+                )
         source_tree, data_layout = self.canonicalize_datasets(opened)
         data = source_tree.data
         channels = tuple(
@@ -1128,7 +1146,7 @@ class ResidualConfig(BaseConfig):
         statistics: ChannelStatistics | None,
     ) -> ResidualHead:
         n_var, remainder = divmod(prog_channels, input_steps)
-        if remainder or out_channels % n_var:
+        if not n_var or remainder or out_channels % n_var:
             raise ValueError(
                 f"Got {prog_channels} input and {out_channels} output channels for "
                 f"{input_steps} input steps: not whole steps of the same variables"
@@ -1182,13 +1200,15 @@ class BaseModelConfig(BaseConfig, abc.ABC):
     @pydantic.model_validator(mode="before")
     @classmethod
     def reject_pred_residuals(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "pred_residuals" in data:
-            raise ValueError(
-                "model.pred_residuals was replaced by model.residual: use "
-                "`residual: true` for `pred_residuals: true`, and omit both for "
-                "`pred_residuals: false`"
-            )
-        return data
+        if not isinstance(data, dict) or "pred_residuals" not in data:
+            return data
+        # Saved run configs spell out the old default; it means no head.
+        if data["pred_residuals"] is False:
+            return {k: v for k, v in data.items() if k != "pred_residuals"}
+        raise ValueError(
+            "model.pred_residuals was replaced by model.residual: use "
+            "`residual: true` for `pred_residuals: true`"
+        )
 
     def _build_residual(
         self,
@@ -1237,6 +1257,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> BaseModel:
         pass
 

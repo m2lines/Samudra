@@ -686,6 +686,8 @@ def test_residual_flag_selects_the_default_head_or_none(flag, expected):
     assert SamudraConfig.model_validate({"residual": flag}).residual == expected
 
 
-def test_pred_residuals_names_its_replacement():
+def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     with pytest.raises(ValidationError, match="replaced by model.residual"):
         SamudraConfig.model_validate({"pred_residuals": True})
+    # Saved run configs spell out the old default.
+    assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None

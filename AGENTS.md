@@ -30,9 +30,10 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 
 **Ask first**
 
-* Before training or evaluating a model, or implementing a significnat feature, please provide a sketch of what you plan to do. Ask before launching SkyPilot or Slurm jobs, or changing significant parts of the codebase.
+* Before training or evaluating a model, or implementing a significant feature, please provide a sketch of what you plan to do. Ask before launching SkyPilot or Slurm jobs, or changing significant parts of the codebase.
 * Never delete or overwrite existing data in the public OSN bucket without asking. Writing new objects is fine when the
   developer asks for it.
+* Never initiate a multiplexed ssh connection, only reuse them when presented with a configured host. For example, if a user says "ssh into beta", you may `ssh beta...`, but if you find that the connection is closed or doesn't work, don't try to reconnect to that host yourself. Only humans are allowed to try to authenticate to a remote server. In the past, attempting to reconnect by agents has lead to getting IP addresses banned due to cluster's security policies. Instead, when you find that an ssh connection is lost, please ask if the user can re-authenticate.
 
 **Repository hygiene**
 

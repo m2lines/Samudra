@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796337332186,
+  "lastUpdate": 1796337337243,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -28785,6 +28785,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0315638922415893",
             "extra": "mean: 12.105923738800005 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "24092e36cd995d7323a0df9076276a8b3daabcfa",
+          "message": "HPC SSH agent instructions. (#1061)\n\nPrecautions to prevent agents from (accidentally) getting us banned from\nHPC cluster servers.\n\n---------\n\nCo-authored-by: fomo-bot <266121006+fomo-bot@users.noreply.github.com>",
+          "timestamp": "2026-12-03T22:08:22Z",
+          "tree_id": "5962ebc99a668de62a6196d58c029edf9667a3df",
+          "url": "https://github.com/m2lines/Samudra/commit/24092e36cd995d7323a0df9076276a8b3daabcfa"
+        },
+        "date": 1796337336844,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.020568969944018,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0026557788807331974",
+            "extra": "mean: 979.8455856000146 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3449393954096718,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011289220798907438",
+            "extra": "mean: 2.8990599893999844 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08388360023709031,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06739168816037819",
+            "extra": "mean: 11.921281361000002 sec\nrounds: 5"
           }
         ]
       }

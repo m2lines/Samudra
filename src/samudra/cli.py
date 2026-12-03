@@ -13,7 +13,7 @@ subcommand forwards to the same ``main`` the module entry points use
 
 import sys
 
-_COMMANDS = ("train", "train-obs", "eval", "metrics", "viz")
+_COMMANDS = ("train", "train-obs", "eval", "metrics", "viz", "jepa")
 
 _HELP = """\
 samudra — train and evaluate emulators of ocean physics
@@ -32,6 +32,7 @@ Commands:
   eval    Roll a trained model out autoregressively and collect metrics.
   metrics Score saved predictions against observations without a GPU.
   viz     Render maps, time series, and PDFs from evaluation outputs.
+  jepa    Pure JEPA experiment: `samudra jepa <prepare|train|evaluate> CONFIG`.
 
 CONFIG is a path to a YAML file or the name of a bundled preset such as
 `samudra_om4/train.yaml`. Any config key can be overridden inline (e.g.
@@ -76,6 +77,12 @@ def main() -> None:
         from samudra.metrics.__main__ import main as metrics_main
 
         metrics_main()
+    elif command == "jepa":
+        from samudra.jepa.__main__ import main as jepa_main
+
+        # `jepa` takes its own subcommand before CONFIG, so pass it through.
+        sys.argv = ["samudra jepa", *rest]
+        jepa_main()
     else:  # viz
         from samudra.viz.config import VizConfig
         from samudra.viz.config import main as viz_main

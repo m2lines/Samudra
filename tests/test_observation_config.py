@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from samudra.config import ExperimentConfig, UNetBackboneConfig, WandBConfig
 from samudra.observations.config import ObservationDataConfig, ObservationTrainConfig
+from samudra.observations.state import TrainingState
 from samudra.utils.location import UnresolvedLocation
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.train import CheckpointPaths
@@ -250,6 +251,7 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
         gradient_accumulation_steps=2,
         fresh_examples=1,
         save_freq=1,
+        selection_checkpoints={"annual": training.SELECTION_METRIC},
     )
     cfg.experiment.wandb.mode = "online"
     with MultitonScope():
@@ -267,6 +269,8 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
     assert final["updates"] == 3
     assert final["in_post_training"]
     assert checkpoints.best_validation_checkpoint_path.exists()
+    assert (cfg.experiment.nets_dir / "best_annual_validation_ckpt.pt").exists()
+    assert final["selection_scores"] == {"annual": 0.5}
     assert calls["backend"] == ["cpu", "cpu"]
     assert len(calls["finish"]) == 2
     assert calls["init"][0]["id"] == calls["init"][1]["id"]
@@ -281,3 +285,19 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
         entry.run_training(cfg)
     receipt = json.loads((cfg.experiment.nets_dir / "COMPLETE.json").read_text())
     assert receipt["updates"] == 3
+
+
+def test_named_selections_keep_each_metrics_best_and_require_it():
+    model = torch.nn.Linear(1, 1)
+    state = TrainingState(model, torch.optim.AdamW(model.parameters()), ("obs",))
+    selections = {"obs": "val/obs", "om4": "val/om4"}
+    assert state.improved_selections({"val/obs": 2, "val/om4": 2}, selections) == [
+        "obs",
+        "om4",
+    ]
+    assert state.improved_selections({"val/obs": 1, "val/om4": 3}, selections) == [
+        "obs"
+    ]
+    assert state.selection_scores == {"obs": 1, "om4": 2}
+    with pytest.raises(KeyError, match="val/om4"):
+        state.improved_selections({"val/obs": 0}, selections)

@@ -626,6 +626,10 @@ def train(
                 if score < state.best_score:
                     state.best_score = score
                     save_paths.append(checkpoints.best_validation_checkpoint_path)
+                for name in state.improved_selections(
+                    metrics, cfg.selection_checkpoints
+                ):
+                    save_paths.append(output / f"best_{name}_validation_ckpt.pt")
                 if world.rank == 0:
                     emit(
                         {

@@ -119,7 +119,8 @@ if [[ ! "${NORM_WRITE_RETRIES}" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
-read -r -a NORM_EXTRA <<< "${NORM_ARGS:-}"
+# -d '' reads past newlines; read returns 1 at end of input, which is expected.
+read -r -d '' -a NORM_EXTRA <<< "${NORM_ARGS:-}" || true
 echo "Building normalization statistics for: ${OUTPUT_PATH} ${NORM_EXTRA[*]}"
 # Import the shared encoding helper from the selected checkout, as preprocessing does.
 python -m ocean_preprocessing.make_norm_datasets \

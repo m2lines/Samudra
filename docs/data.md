@@ -102,11 +102,7 @@ follow-up work.
 The canonical processed OM4 release used for training lives on the NYU OSN pod under the base prefix
 `s3://m2lines-pubs/Samudra/v2026-09/` (public read at
 `https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/v2026-09/`). Every directory below contains the dataset
-`OM4.zarr` alongside its normalization statistics `OM4_means.zarr` and `OM4_stds.zarr`, and `OM4_increment_rms.zarr`,
-each variable's root-mean-square one-step change over wet cells, which the scaled residual head
-(`model.residual: {scale: increment_rms}`, see [Configuration](config.md)) reads. All three statistics cover each
-dataset's full record: 1958-01-03 to 2022-12-29 for the 5-day means and filtered datasets, and 1958-01-06 to 2023-01-01
-for the snapshots. The increment RMS was added in December 2026.
+`OM4.zarr` alongside its normalization statistics `OM4_means.zarr` and `OM4_stds.zarr`, and `OM4_increment_rms.zarr`.
 
 All OM4 datasets share the same layout: 4745 five-day timesteps, 19 depth levels, on a regular lat–lon
 (`grid_type = "gaussian"`) grid, with the grid-metadata coordinates needed for physical analysis

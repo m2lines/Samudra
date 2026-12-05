@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796429569134,
+  "lastUpdate": 1796429577095,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -28875,6 +28875,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.06739168816037819",
             "extra": "mean: 11.921281361000002 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "653e93209104d33df93960e2ace7a45e57b34dfc",
+          "message": "Document and clone the v2026-09 increment RMS stores (#1063)\n\nThis PR documents the new `OM4_increment_rms.zarr` stores, which now sit\nnext to every v2026-09 OM4 dataset on OSN. `scripts/clone_data.py` now\ncopies the store too. It also lets the Slurm normalization harness pass\nextra `make_norm_datasets` arguments, which is how the stores were\nbackfilled without rewriting the published means and stds. Written by\nClaude Opus 5.5 (Claude Code).\n\n<details>\n<summary>Details</summary>\n\n### What changed\n\n- **`docs/data.md`:**\n- The release section names `OM4_increment_rms.zarr` and what reads it,\nthe scaled residual head (`model.residual: {scale: increment_rms}`).\n- The `clone_data.py`, `make_norm_datasets` and harness descriptions now\nlist the third store.\n- **`scripts/clone_data.py`:**\n  - copies `OM4_increment_rms.zarr` alongside the means and stds;\n- opens all four stores before writing any, and gives up after five\ntries instead of retrying forever, so a source from before the increment\nRMS existed fails with `FileNotFoundError` before copying anything;\n  - the netcdf branch, which nothing could reach, is gone.\n- **`scripts/slurm_make_norm_om4.sbatch`:** a new `NORM_ARGS` variable\nis split on whitespace, including newlines, and appended to the\n`make_norm_datasets` command, for example `NORM_ARGS=\"--statistics\nincrement_rms --start 1958-01-03 --end 2022-12-29\"`. When it is unset,\nthe command is unchanged.\n\n### Provenance\n\nThe stores were written by the one-off backfill in #1062, an experiment\nPR that is not intended to merge. That PR has the job IDs, the\nvalidation, and an independent recomputation that agrees with every\nstore to within 1.2e-7. The statistic and its CLI came from #1043.\n\n### Testing\n\n- `uvx pre-commit run` on the changed files.\n- The harness change ran in production: all 13 backfill jobs went\nthrough `NORM_ARGS`.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkxtY1ezR6h1ZHw7JS\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T23:48:40Z",
+          "tree_id": "eeb1748b0d5b4b889af242b420bc602518898abf",
+          "url": "https://github.com/m2lines/Samudra/commit/653e93209104d33df93960e2ace7a45e57b34dfc"
+        },
+        "date": 1796429576712,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0071421384030572,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003695710164031434",
+            "extra": "mean: 992.9085100000066 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33382033944237033,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008615989648151226",
+            "extra": "mean: 2.995623339400015 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.081918877290803,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05484960005439869",
+            "extra": "mean: 12.207198549000008 sec\nrounds: 5"
           }
         ]
       }

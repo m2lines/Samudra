@@ -165,8 +165,14 @@ retain at most one physical array's scratch per concurrent time index.
   sentinels. Arrays with `scale_factor`, `add_offset`, or non-NaN `_FillValue` /
   `missing_value` sentinels are rejected before the native reader opens them.
 - **Channels:** the configured channels must map to stored physical variables.
-  Derived anomaly channels such as `hfds_anomalies` are rejected before datasets
-  are opened or canonicalized.
+  Derived anomaly channels such as `hfds_anomalies`, which the Python reader
+  computes when it opens a dataset, must be stored in the data, means and stds
+  stores. Otherwise they are rejected before datasets are opened or
+  canonicalized. `scripts/stage_stored_anomalies.py SOURCE_DIR OUTPUT_DIR`
+  writes them into a copy of a local dataset that links every source array, so
+  the copy costs only the new channel (about 1 GiB at 1°); point
+  `experiment.data_root` at `OUTPUT_DIR`. The Samudra 2 presets'
+  `tau_hfds_hfds_anom` boundary set needs this.
 
 Each batch belongs to one set of `TrainingWindows`, preserving a single source
 pair and preparation policy throughout the batch.

@@ -12,6 +12,10 @@ import pandas as pd
 import pytest
 import xarray as xr
 import zarr
+from ocean_preprocessing.obs_preprocessing.quality_control import (
+    DESCRIPTION,
+    QUALITY_CONTROL_ATTR,
+)
 from ocean_preprocessing.vertical_grid import OM4_DEPTH_LEVELS
 
 from tests import requires_xesmf
@@ -90,7 +94,7 @@ def test_grid_daily_and_months_entrypoints_in_data_environment(tmp_path):
     with np.load(output / "daily/sst/2013/2013-10-01.npz") as shard:
         np.testing.assert_allclose(shard["values"], 7)
         np.testing.assert_allclose(shard["coverage"], 1)
-    xr.Dataset(
+    iap = xr.Dataset(
         {
             "temp": (
                 ("time", "depth", "lat", "lon"),
@@ -109,8 +113,9 @@ def test_grid_daily_and_months_entrypoints_in_data_environment(tmp_path):
             "lat_b": [-90, 0, 90],
             "lon_b": np.arange(0, 361, 90),
         },
-    ).to_zarr(products / "argo-iap.zarr", consolidated=True)
-    run_preparation(
+    )
+    iap.to_zarr(products / "argo-iap.zarr", consolidated=True)
+    iap_arguments = (
         "daily",
         "--source",
         str(products),
@@ -123,6 +128,12 @@ def test_grid_daily_and_months_entrypoints_in_data_environment(tmp_path):
         "--year",
         "2013",
     )
+    with pytest.raises(subprocess.CalledProcessError) as unmasked:
+        run_preparation(*iap_arguments)
+    assert "wasn't built with the current mask" in unmasked.value.stderr
+    iap.attrs[QUALITY_CONTROL_ATTR] = DESCRIPTION
+    iap.to_zarr(products / "argo-iap.zarr", mode="w", consolidated=True)
+    run_preparation(*iap_arguments)
     with np.load(output / "daily/iap/2013/2013-10.npz") as shard:
         np.testing.assert_array_equal(shard["depth"], OM4_DEPTH_LEVELS[:14])
         np.testing.assert_allclose(shard["values"][0], 7)

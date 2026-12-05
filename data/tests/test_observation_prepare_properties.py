@@ -23,6 +23,10 @@ import pytest
 import xarray as xr
 from hypothesis import assume, given
 from hypothesis import strategies as st
+from ocean_preprocessing.obs_preprocessing.quality_control import (
+    DESCRIPTION,
+    QUALITY_CONTROL_ATTR,
+)
 from ocean_preprocessing.vertical_grid import OM4_DEPTH_LEVELS, OM4_LAYER_THICKNESS
 
 from samudra.constants import RHO_0
@@ -71,7 +75,7 @@ def run_prepare(root: Path, store: str, dataset: xr.Dataset, product: str, **kw)
 
 
 def iap_store(temp: np.ndarray, salt: np.ndarray, depth: np.ndarray) -> xr.Dataset:
-    """One month in argo-iap.zarr's layout: (time, lat, lon, depth_std)."""
+    """One month in argo-iap.zarr's layout: (time, lat, lon, depth_std), marked masked."""
     dims = ("time", "lat", "lon", "depth_std")
     return xr.Dataset(
         {
@@ -84,6 +88,7 @@ def iap_store(temp: np.ndarray, salt: np.ndarray, depth: np.ndarray) -> xr.Datas
             "lon": LON,
             "depth_std": depth,
         },
+        attrs={QUALITY_CONTROL_ATTR: DESCRIPTION},
     )
 
 

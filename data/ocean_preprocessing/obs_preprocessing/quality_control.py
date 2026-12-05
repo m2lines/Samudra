@@ -64,69 +64,71 @@ DESCRIPTION = (
 )
 
 
-def _inside(polygon: list[tuple[float, float]], lon: np.ndarray, lat: np.ndarray):
+def _inside(
+    polygon: list[tuple[float, float]], lon: xr.DataArray, lat: xr.DataArray
+) -> xr.DataArray:
     """Even-odd rule point-in-polygon test; `lon` in degrees east, [-180, 180)."""
-    inside = np.zeros(np.broadcast(lon, lat).shape, dtype=bool)
+    inside = xr.zeros_like(lat, dtype=bool)
     for (x0, y0), (x1, y1) in zip(polygon, polygon[1:] + polygon[:1]):
         crosses = (y0 > lat) != (y1 > lat)
         with np.errstate(divide="ignore", invalid="ignore"):
             x = x0 + (lat - y0) * (x1 - x0) / (y1 - y0)
-        inside ^= crosses & (lon < x)
+        inside = inside ^ (crosses & (lon < x))
     return inside
 
 
-def salinity_limit(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """The largest acceptable practical salinity on a (lat, lon) grid."""
-    lat2, lon2 = np.meshgrid(lat, lon, indexing="ij")
-    east = (lon2 + 180) % 360 - 180
-    limit = np.full(lat2.shape, GLOBAL_SALINITY_LIMIT)
-    limit[_inside(MEDITERRANEAN, east, lat2)] = MEDITERRANEAN_SALINITY_LIMIT
+def salinity_limit(lat: xr.DataArray, lon: xr.DataArray) -> xr.DataArray:
+    """The largest acceptable practical salinity at each (lat, lon)."""
+    lat, lon = xr.broadcast(lat, lon)
+    east = (lon + 180) % 360 - 180
+    mediterranean = _inside(MEDITERRANEAN, east, lat)
     (south, north), (west, east_edge) = PERSIAN_GULF["lat"], PERSIAN_GULF["lon"]
-    gulf = (lat2 >= south) & (lat2 <= north) & (east >= west) & (east <= east_edge)
-    limit[gulf] = np.inf
-    return limit
+    gulf = (lat >= south) & (lat <= north) & (east >= west) & (east <= east_edge)
+    limit = xr.where(mediterranean, MEDITERRANEAN_SALINITY_LIMIT, GLOBAL_SALINITY_LIMIT)
+    return limit.where(~gulf, np.inf)
 
 
 def unphysical(
-    temp: np.ndarray,
-    salt: np.ndarray,
-    depth: np.ndarray,
-    lat: np.ndarray,
-    lon: np.ndarray,
-) -> np.ndarray:
+    temp: xr.DataArray,
+    salt: xr.DataArray,
+    depth: xr.DataArray,
+    lat: xr.DataArray,
+    lon: xr.DataArray,
+) -> xr.DataArray:
     """Which cells fail any check.
 
+    The arguments broadcast against one another by dimension name. gsw's
+    functions are NumPy ufuncs, so they act on DataArrays directly and stay
+    lazy on dask-backed ones.
+
     Args:
-        temp: Temperature (°C), shape (..., depth, lat, lon).
-        salt: Absolute salinity (g/kg), as IAP labels it, same shape.
+        temp: Temperature (°C).
+        salt: Absolute salinity (g/kg), as IAP labels it.
         depth: Depth of each level (m, positive down).
-        lat: Latitude of each row (degrees north).
-        lon: Longitude of each column (degrees east).
+        lat: Latitude (degrees north).
+        lon: Longitude (degrees east).
 
     Returns:
-        A boolean array shaped like `temp`. A missing value never fails a check
-        by itself.
+        A boolean DataArray over all the inputs' dimensions. A missing value
+        never fails a check by itself.
     """
-    pressure = gsw.p_from_z(-depth[:, None, None], lat[None, :, None])
-    lon3, lat3 = lon[None, None, :], lat[None, :, None]
-    practical = gsw.SP_from_SA(salt, pressure, lon3, lat3)
-    saltiest = gsw.SA_from_SP(GLOBAL_SALINITY_LIMIT, pressure, lon3, lat3)
-    freezing = np.where(
-        np.isnan(salt),
+    pressure = gsw.p_from_z(-depth, lat)
+    practical = gsw.SP_from_SA(salt, pressure, lon, lat)
+    saltiest = gsw.SA_from_SP(GLOBAL_SALINITY_LIMIT, pressure, lon, lat)
+    freezing = xr.where(
+        salt.isnull(),
         gsw.t_freezing(saltiest, pressure, 0),
         gsw.t_freezing(salt, pressure, 0),
     )
-    with np.errstate(invalid="ignore"):
-        too_cold = temp < freezing - FREEZING_MARGIN
-        too_salty = practical > salinity_limit(lat, lon)
-        negative = salt < 0
-    return too_cold | too_salty | negative
+    too_cold = temp < freezing - FREEZING_MARGIN
+    too_salty = practical > salinity_limit(lat, lon)
+    return too_cold | too_salty | (salt < 0)
 
 
 def mask_unphysical(ds: xr.Dataset, depth_name: str) -> xr.Dataset:
     """Set failing cells of `temp` and `salt` to missing, and record the rule.
 
-    Works lazily on dask-backed variables, one month at a time.
+    Works lazily, chunk by chunk, on dask-backed variables.
     """
     depth = ds[depth_name]
     if depth_name not in ds.coords or not (np.diff(depth.values) > 0).all():
@@ -134,25 +136,7 @@ def mask_unphysical(ds: xr.Dataset, depth_name: str) -> xr.Dataset:
             f"IAP depth {depth_name!r} needs a coordinate in metres, increasing "
             "downward, to compute pressure"
         )
-    core = [depth_name, "lat", "lon"]
-    # `Dataset.chunks` raises when temp and salt are chunked differently, as
-    # they may be: each comes from its own files.
-    if any(ds[name].chunks for name in ("temp", "salt")):
-        ds = ds.chunk({name: -1 for name in core}).unify_chunks()
-    bad = xr.apply_ufunc(
-        unphysical,
-        ds["temp"],
-        ds["salt"],
-        kwargs={
-            "depth": depth.values,
-            "lat": ds["lat"].values,
-            "lon": ds["lon"].values,
-        },
-        input_core_dims=[core, core],
-        output_core_dims=[core],
-        dask="parallelized",
-        output_dtypes=[bool],
-    )
+    bad = unphysical(ds["temp"], ds["salt"], depth, ds["lat"], ds["lon"])
     ds = ds.assign(temp=ds["temp"].where(~bad), salt=ds["salt"].where(~bad))
     ds.attrs[QUALITY_CONTROL_ATTR] = DESCRIPTION
     return ds

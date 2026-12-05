@@ -2,10 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# 1° OM4 v2026-09, two input states, one five-day output per call. Identical to
-# #984's data apart from the loader: main's Rust backend rejects hfds_anomalies,
-# so this uses main's CPU loader (as the presets do). The increment RMS is the
-# published full-record OM4_increment_rms.zarr, found next to OM4.zarr.
+# 1° OM4 v2026-09, two input states, one five-day output per call, as #984.
+# The Rust loader reads hfds_anomalies stored by
+# scripts/stage_stored_anomalies.py (cherry-picked from its feature PR), so
+# data_root must be a staged copy. Main's CPU loader takes ~26 s per batch here
+# (preflight 25704272), which would starve the GPUs. The increment RMS is the
+# published full-record OM4_increment_rms.zarr, linked into the staged copy.
 sources:
   - type: om4
     prognostic_vars_key: thermo_dynamic_all
@@ -23,8 +25,8 @@ sources:
     data_means_location: OM4_means.zarr
     data_stds_location: OM4_stds.zarr
 loading:
-  type: cpu
-  concurrent_compute: true
+  type: rust
+  max_concurrent_reads: 8
 inference_loading:
   num_workers: 4
   persistent_workers: true

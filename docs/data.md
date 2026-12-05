@@ -102,7 +102,7 @@ follow-up work.
 The canonical processed OM4 release used for training lives on the NYU OSN pod under the base prefix
 `s3://m2lines-pubs/Samudra/v2026-09/` (public read at
 `https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/v2026-09/`). Every directory below contains the dataset
-`OM4.zarr` alongside its normalization statistics `OM4_means.zarr` and `OM4_stds.zarr`.
+`OM4.zarr` alongside its normalization statistics `OM4_means.zarr` and `OM4_stds.zarr`, and `OM4_increment_rms.zarr`.
 
 All OM4 datasets share the same layout: 4745 five-day timesteps, 19 depth levels, on a regular lat–lon
 (`grid_type = "gaussian"`) grid, with the grid-metadata coordinates needed for physical analysis
@@ -436,7 +436,7 @@ We recommend two methods for acquiring the dataset locally.
 
    $ # Get 10 time steps worth of data to your local directory ./data_cache/
    $ uv run scripts/clone_data.py --time_end 10 ./data_cache/om4_onedeg_10/
-   # Copies OM4.zarr, OM4_means.zarr and OM4_stds.zarr datasets into ./data_cache/om4_onedeg_10/
+   # Copies OM4.zarr, OM4_means.zarr, OM4_stds.zarr and OM4_increment_rms.zarr into ./data_cache/om4_onedeg_10/
    ```
 
 2. If you would like to get whole datasets for training, we recommend copying them with [`rclone`](https://rclone.org/):
@@ -605,7 +605,7 @@ export FSSPEC_S3_ENDPOINT_URL=https://nyu1.osn.mghpcc.org/
 export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 python ocean_preprocessing/make_norm_datasets.py "s3://m2lines-pubs/Samudra/v$(date "+%Y-%m")/om4_onedeg/OM4.zarr"
-# This creates OM4_means.zarr and OM4_stds.zarr in the same directory as the input OM4.zarr.
+# This creates OM4_means.zarr, OM4_stds.zarr and OM4_increment_rms.zarr in the same directory as the input OM4.zarr.
 ```
 
 This script is designed to run on a large VM in the cloud. It is simple to modify the script to point to a coiled cluster
@@ -622,8 +622,8 @@ Two Slurm harness scripts drive this:
 
 - [`scripts/slurm_preprocess_om4.sbatch`](../scripts/slurm_preprocess_om4.sbatch) — runs the OM4 pipeline for one
   resolution.
-- [`scripts/slurm_make_norm_om4.sbatch`](../scripts/slurm_make_norm_om4.sbatch) — builds `OM4_means.zarr` /
-  `OM4_stds.zarr` alongside a processed `OM4.zarr` (used by the metric suite).
+- [`scripts/slurm_make_norm_om4.sbatch`](../scripts/slurm_make_norm_om4.sbatch) — builds `OM4_means.zarr`,
+  `OM4_stds.zarr` and `OM4_increment_rms.zarr` alongside a processed `OM4.zarr` (used by the metric suite).
 
 ### One-time environment setup on `/scratch`
 

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/JEPADataConfig.json
+
+# 1-degree OM4 split shared by every pure-JEPA preset. Override the paths with
+# --data.data_location / --data.cache_dir (or edit a copy).
+# Training: 1975-01-03 .. 2013-10-05 minus 1989-09-15 .. 1999-04-18 (2129 frames);
+# selection: 2013-10-10 .. 2014-10-05; held-out evaluation: 1990-01-13 .. 1997-12-29.
+data_location: data/om4_1deg/OM4.zarr
+cache_dir: .LOCAL/pure_jepa_cache
+train_start: "1975-01-03"
+train_end: "2013-10-05"
+excluded: ["1989-09-15", "1999-04-18"]
+selection_end: "2014-10-05"
+train_past_selection: false

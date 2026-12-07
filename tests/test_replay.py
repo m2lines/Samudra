@@ -89,6 +89,19 @@ def test_state_dict_round_trip_reproduces_plans():
     assert plan(restored, num_batches=5) == plan(buffer, num_batches=5)
 
 
+def test_restored_buffer_rejects_other_training_windows():
+    identity = {"times": ["1975-08-15", "1975-08-20"], "stride": 1}
+    buffer = ReplayBuffer(buffer_size=3, seed=1)
+    buffer.bind_windows(identity)
+    restored = ReplayBuffer(buffer_size=3, seed=2)
+    restored.load_state_dict(buffer.state_dict())
+    restored.bind_windows(dict(identity))
+    with pytest.raises(ValueError, match=r"different training windows \(times"):
+        restored.bind_windows(identity | {"times": ["1975-08-20", "1975-08-25"]})
+    with pytest.raises(ValueError, match=r"different training windows \(stride"):
+        restored.bind_windows(identity | {"stride": 2})
+
+
 class ScalarRecurrence(BaseModel):
     def __init__(self, gradient_detach_interval: int):
         super().__init__(2, 1, 1, False, 1, "circular", gradient_detach_interval)
@@ -159,6 +172,9 @@ def test_replay_config_validation():
         ReplayConfig(max_lead_steps=[3, 5, 7], max_lead_transition=[4, 4])
     with pytest.raises(pydantic.ValidationError, match="positive"):
         ReplayConfig(max_lead_steps=[0, 3], max_lead_transition=[2])
+    for epoch in (-1, 0, 1):
+        with pytest.raises(pydantic.ValidationError, match="at least 2"):
+            ReplayConfig(max_lead_steps=[3, 5], max_lead_transition=[epoch])
 
 
 @pytest.mark.parametrize(
@@ -231,3 +247,13 @@ def test_replay_training_and_resume(train_config):
         assert resumed.replay_sampler is not None
         assert resumed.replay_sampler.max_lead_steps(2) == 4
         assert resumed.replay_buffer.batches_trained == 2 * buffer.batches_trained
+
+    # The same buffer is refused once the training period no longer matches it.
+    shifted = train_config.model_dump()
+    shifted["data"]["sources"][0]["train_time"]["start"] = "1975-08-20"
+    shifted["resume_ckpt_path"] = str(resumed.ckpt_paths.latest_checkpoint_path)
+    shifted["epochs"] = 3
+    with MultitonScope():
+        moved = Trainer(type(train_config).model_validate(shifted))
+        with pytest.raises(ValueError, match=r"different training windows \(times"):
+            moved.init_data_loaders(cur_step=2)

@@ -31,7 +31,7 @@ import torch
 
 from samudra.config import ReplayConfig
 from samudra.constants import Prognostic
-from samudra.datasets import ModelBatch
+from samudra.datasets import ModelBatch, TrainingWindows
 from samudra.utils.output import TrainBatchOutput
 
 logger = logging.getLogger(__name__)
@@ -61,6 +61,22 @@ class ReplayBatchPlan:
     """Cursor of every entry this batch changes, after the batch."""
 
 
+def window_identity(windows: TrainingWindows) -> dict[str, Any]:
+    """What gives a replay cursor and its stored state their meaning.
+
+    A cursor is an index into ``windows`` and a state is a prognostic input at
+    that window's time, so both are only valid for these times, this stride and
+    this state layout.
+    """
+    return {
+        "times": [str(time) for time in windows.input_source.time.values],
+        "stride": windows.stride,
+        "input_steps": windows.input_steps,
+        "output_steps": windows.output_steps,
+        "prognostic_var_names": list(windows.prognostic_var_names),
+    }
+
+
 class ReplayBuffer:
     """Rank-local replay entries: cursors, predicted states and sampling RNG.
 
@@ -74,6 +90,24 @@ class ReplayBuffer:
         self.cursors: list[ReplayCursor] = []
         self.states: list[Prognostic | None] = []
         self.batches_trained = 0
+        self.windows: dict[str, Any] | None = None
+
+    def bind_windows(self, identity: dict[str, Any]) -> None:
+        """Tie the buffer to the training windows its cursors index.
+
+        Raises if the buffer was restored from a run with other windows: its
+        states would be paired with forcing and labels from different times.
+        """
+        if self.windows is not None and self.windows != identity:
+            changed = [
+                key for key in identity if self.windows.get(key) != identity[key]
+            ]
+            raise ValueError(
+                "Replay buffer was saved for different training windows "
+                f"({', '.join(changed)} changed). Resume with the original training "
+                "data settings, or remove the buffer file to restart from truth."
+            )
+        self.windows = identity
 
     def plan(
         self,
@@ -185,6 +219,7 @@ class ReplayBuffer:
             "cursors": [dataclasses.astuple(cursor) for cursor in self.cursors],
             "states": self.states,
             "batches_trained": self.batches_trained,
+            "windows": self.windows,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -197,6 +232,7 @@ class ReplayBuffer:
         self.cursors = [ReplayCursor(*cursor) for cursor in state["cursors"]]
         self.states = list(state["states"])
         self.batches_trained = state["batches_trained"]
+        self.windows = state["windows"]
 
 
 def replay_buffer_path(directory: Path, rank: int) -> Path:
@@ -245,19 +281,19 @@ class ReplayBatchSampler:
         *,
         num_batches: int,
         batch_size: int,
-        num_windows: int,
-        window_step: int,
+        windows: TrainingWindows,
     ) -> None:
+        buffer.bind_windows(window_identity(windows))
         self.buffer = buffer
         self.cfg = cfg
         self.num_batches = num_batches
         self.batch_size = batch_size
-        self.window_step = window_step
+        self.window_step = windows.output_steps * windows.stride
         # Every lead an entry can reach must still leave a full rollout window.
-        self.num_seeds = num_windows - (max(cfg.max_lead_steps) - 1) * window_step
+        self.num_seeds = len(windows) - (max(cfg.max_lead_steps) - 1) * self.window_step
         if self.num_seeds < 1:
             raise ValueError(
-                f"Training period has {num_windows} rollout windows, too few for "
+                f"Training period has {len(windows)} rollout windows, too few for "
                 f"replay max_lead_steps={max(cfg.max_lead_steps)}"
             )
         self.plans: list[ReplayBatchPlan] = []

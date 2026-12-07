@@ -1507,6 +1507,9 @@ class ReplayConfig(BaseConfig):
             )
         if any(lead < 1 for lead in self.max_lead_steps):
             raise ValueError("replay.max_lead_steps must be positive")
+        # Epochs count from 1, so an earlier transition would skip the first cap.
+        if any(epoch < 2 for epoch in self.max_lead_transition):
+            raise ValueError("replay.max_lead_transition epochs must be at least 2")
         for name in ("max_lead_steps", "max_lead_transition"):
             values = getattr(self, name)
             if any(later <= earlier for earlier, later in pairwise(values)):

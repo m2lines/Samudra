@@ -46,11 +46,14 @@ on what the model predicts, each epoch's batches are planned before it starts, a
 batch sampler. An entry at lead 0 stores nothing: its state is the true input the loader reads anyway.
 
 Constraints, checked when the config is loaded: `steps` and `data_stride` each hold a single value (no step
-curriculum), there is one data source, and `buffer_size >= batch_size`.
+curriculum), there is one data source, and `buffer_size >= batch_size`. Epochs in `max_lead_transition` start at 2,
+since epochs count from 1.
 
 After each epoch, every rank writes its buffer to `replay_buffer_rank<rank>.pt` next to the checkpoints, replacing the
 previous copy. Resuming from a checkpoint restores the buffer saved after the same epoch. If that file is missing or
-comes from a different epoch, the run logs a warning and every entry starts again from truth.
+comes from a different epoch, the run logs a warning and every entry starts again from truth. A buffer saved for other
+training windows (different times, stride, history length or prognostic variables) is rejected with an error, because
+its states would be paired with forcing and labels from other times.
 
 `train/batch/replay_mean_lead` logs the mean lead of each batch's initial states.
 

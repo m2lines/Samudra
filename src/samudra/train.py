@@ -1106,8 +1106,7 @@ class Trainer:
                 num_batches=self.replay_cfg.batches_per_epoch
                 or len(train_batch_sampler),
                 batch_size=self.batch_size,
-                num_windows=len(windows),
-                window_step=windows.output_steps * windows.stride,
+                windows=windows,
             )
             self.train_sampler = self.replay_sampler
 

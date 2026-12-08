@@ -62,6 +62,11 @@ optional-dependencies.sky = [
   "skypilot[aws,lambda]>=0.10",
   "sqlalchemy>=2",              # SkyPilot uses SQLAlchemy 2 APIs.
 ]
+# woof-ocean, the GPU ocean model `samudra.teacher.woof` drives. Its wheels are
+# Linux x86-64 and Windows x86-64 only, and it needs an NVIDIA GPU.
+optional-dependencies.teacher = [
+  "recast-woof-ocean[gpu-cu13]==0.1.2; sys_platform=='linux' and platform_machine=='x86_64'",
+]
 urls.Documentation = "https://m2lines.github.io/Samudra/docs/"
 urls.Homepage = "https://m2lines.github.io/Samudra/"
 urls.Issues = "https://github.com/m2lines/Samudra/issues"
@@ -182,6 +187,8 @@ overrides = [
     "fsspec.*",
     "s3fs.*",
   ], follow_untyped_imports = true },
+  # The `teacher` extra; it installs only on Linux x86-64 with an NVIDIA GPU.
+  { module = [ "gpuwm_ocean", "gpuwm_ocean.*" ], ignore_missing_imports = true },
 ]
 
 [tool.uv.sources]

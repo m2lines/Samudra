@@ -50,6 +50,7 @@ nav:
       - How to Run: run.md
       - Torch: torch.md
       - Architecture Search: search.md
+      - Solver Teachers: teacher.md
   - Development:
       - Contributing: contributing.md
       - Releasing: releasing.md

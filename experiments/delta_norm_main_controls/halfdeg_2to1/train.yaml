@@ -7,10 +7,10 @@
 # fine-tune from this run's final EMA weights (added once this one finishes,
 # since its memory at 1/2° needs a preflight).
 #
-# 1/2° has four times the cells of 1°. The 1° preflight peaked at 23 GB per
-# GPU at batch 4 and 8 calls, so 1/2° should need ~90 GB of the RTX Pro 6000's
-# 96 GB. A one-GPU preflight decides between batch 4 x accumulation 2 and
-# batch 2 x accumulation 4 (same effective batch of 32 on 4 GPUs).
+# 1/2° has four times the cells of 1°. At batch 4 and 8 calls, the one-GPU
+# preflight (25950853) used 86-88 GB and ran out of memory on the 95 GB
+# RTX Pro 6000, so this runs at batch 2 x accumulation 4 on 4 GPUs: the same
+# effective batch of 32 as the 1° control, with a BatchNorm batch of 2.
 debug: false
 disk_mode: true
 save_freq: 5
@@ -20,9 +20,9 @@ rollout_validation:
   steps_forward: 1
 validation_score: rollout_rmse
 epochs: 70
-batch_size: 4
+batch_size: 2
 learning_rate: 0.0006
-gradient_accumulation_steps: 1
+gradient_accumulation_steps: 4
 scheduler: { type: cosine }
 ema_decay: 0.999
 faster_decay_at_start: true

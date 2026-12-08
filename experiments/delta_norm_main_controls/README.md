@@ -54,8 +54,12 @@ Run with `submit.sh` (see its header). It chains train, eval and metrics.
 
 Both runs read a staged copy of the published ½° store
 (`Samudra/v2026-09/om4_halfdeg` on OSN), made with
-`scripts/stage_stored_anomalies.py`. Both use the same 4 GPUs × accumulation 2
-and the same 40-day training horizon.
+`scripts/stage_stored_anomalies.py`. Both use the same 40-day training
+horizon and run at batch 2 × accumulation 4 on 4 GPUs. That keeps the 1°
+control's effective batch of 32 but halves the BatchNorm batch. The Δ-norm run
+doesn't fit at batch 4: its one-GPU preflight used 86–88 GB and ran out of
+memory on the 95 GB GPU. Samudra 2 fits at batch 4 (57 GB) but matches the
+Δ-norm run here, so batch size isn't a second difference between them.
 
 - **Δ-norm 2→1** (`halfdeg_2to1/`) is the 1° control's recipe at ½°. It's job 1
   of the two-job recipe. Job 2 is a late + long fine-tune from its final EMA

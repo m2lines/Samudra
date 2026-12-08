@@ -6,8 +6,11 @@
 # Δ-norm 2→1 at 1/2°. The recipe is the paper's 1/2° run
 # (2026-02-04-samudra_om4_halfdeg_20_cap_fix): dynamic loss with limit 20,
 # 4 two-step calls (40 days, the same horizon as Δ-norm's 8 one-step calls),
-# lr 6e-4 cosine, EMA 0.999, 70 epochs, seed 15. Run on the same 4 GPUs x
-# accumulation 2 as the Δ-norm run, so both see an effective batch of 32.
+# lr 6e-4 cosine, EMA 0.999, 70 epochs, seed 15. One change from the paper:
+# batch 2 x accumulation 4 on 4 GPUs instead of batch 4, to match the Δ-norm
+# run, which doesn't fit at batch 4 (preflight 25950853). Both see an
+# effective batch of 32 and a BatchNorm batch of 2. Samudra 2 itself fits at
+# batch 4 (57 GB, preflight 25950858).
 debug: false
 disk_mode: true
 save_freq: 5
@@ -17,9 +20,9 @@ rollout_validation:
   steps_forward: 1
 validation_score: rollout_rmse
 epochs: 70
-batch_size: 4
+batch_size: 2
 learning_rate: 0.0006
-gradient_accumulation_steps: 1
+gradient_accumulation_steps: 4
 scheduler: { type: cosine }
 ema_decay: 0.999
 faster_decay_at_start: true

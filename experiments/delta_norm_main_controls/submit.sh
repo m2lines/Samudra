@@ -10,7 +10,10 @@
 #
 #   CODE_COMMIT=<pushed sha on this branch> CFG=<dir under experiments/> \
 #     NAME=<run name> DATA_ROOT=<dir holding OM4*.zarr> \
-#     [GPUS=4 ACCUM=2] [EXTRA_ARGS=...] [PREFLIGHT=1] bash submit.sh
+#     [GPUS=4 ACCUM=2 BATCH=4] [HOURS=24] [EXTRA_ARGS=...] [PREFLIGHT=1] bash submit.sh
+#
+# BATCH x GPUS x ACCUM must be 32, #984's effective batch. BATCH is the
+# per-GPU batch, so it also sets the BatchNorm batch.
 #
 # PREFLIGHT=1 runs one debug epoch on one GPU through the same harness, with no
 # eval or metrics, and writes to <NAME>-preflight.
@@ -54,17 +57,17 @@ CFG_DIR=$SNAP/experiments/$CFG
 test -f "$CFG_DIR/train.yaml" && test -f "$CFG_DIR/eval.yaml"
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$JOBS"; echo "$1 $2 $3"; }
 
-GPUS=${GPUS:-4} ACCUM=${ACCUM:-2}
+GPUS=${GPUS:-4} ACCUM=${ACCUM:-2} BATCH=${BATCH:-4}
 hours=${HOURS:-24}
 if [[ -n "${PREFLIGHT:-}" ]]; then
   GPUS=1 hours=1
   EXTRA_ARGS="--debug=true --epochs=1 ${EXTRA_ARGS:-}"
 else
-  test $((GPUS * ACCUM)) -eq 8
+  test $((BATCH * GPUS * ACCUM)) -eq 32
 fi
 export CONFIG=$CFG_DIR/train.yaml GPUS_PER_NODE=$GPUS REQUEUE_ON_USR1=1
 export DATA_CACHE_DIR=$U/.data_cache/$NAME
-export ARGS="$W --gradient_accumulation_steps=$ACCUM ${EXTRA_ARGS:-}"
+export ARGS="$W --batch_size=$BATCH --gradient_accumulation_steps=$ACCUM ${EXTRA_ARGS:-}"
 pool=(--parsable --account=torch_pr_500_lzanna --nodes=1 --ntasks-per-node=1
   --chdir=$U --kill-on-invalid-dep=yes --constraint=rtx6000 --gres=gpu:$GPUS
   --cpus-per-task=$((8 * GPUS)) --mem=$((64 * GPUS))G "--comment=preemption=yes;requeue=true")

@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The 1° Δ-norm 2→1 control of #1065 (experiments/delta_norm_main_controls/
+# onedeg_2to1, run 2026-12-07-dn-main-onedeg-2to1-rust), changed only in
+# rollout_label: rollout steps 2-8 are graded on the step the model takes from
+# its own state against the data's step, not on landing back on the data.
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: legacy_mse
+finetune: false
+resume_ckpt_path: null
+data_stride: [1]
+steps: [8]
+rollout_label: error_persistence
+step_transition: []
+preemptible: true
+
+backend: auto
+
+experiment:
+  name: rollout_error_persistence_onedeg_2to1
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

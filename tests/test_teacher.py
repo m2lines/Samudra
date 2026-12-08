@@ -12,7 +12,7 @@ import pytest
 import xarray as xr
 
 from samudra.teacher.om4 import OM4Trajectory
-from samudra.teacher.probe import Probe, ProbeConfig
+from samudra.teacher.probe import Probe, ProbeConfig, weighted_rms
 from samudra.teacher.regrid import fill_nearest, interpolate_columns
 from samudra.teacher.residual import residual_teacher_target
 from samudra.teacher.state import EmulatorGrid, OceanState, SurfaceForcing, ValidMask
@@ -312,6 +312,57 @@ def test_probe_error_persistence_is_exact_for_a_constant_drift():
     records = Probe(world, world, PROBE_CONFIG).run()
     assert pair_scores(records, "error_persistence").max() < 1e-10
     assert pair_scores(records, "reference").min() > 0.1
+
+
+def test_probe_forcing_corrected_persistence_is_exact_when_errors_persist():
+    # u_{k+1} = u_k + g_{k+1} with g varying: the state difference persists but
+    # the forcing changes, so only the forcing-corrected baseline is exact.
+    world = AffineWorld(n_steps=12, decay=1.0)
+    records = Probe(world, world, PROBE_CONFIG).run()
+    assert pair_scores(records, "forcing_corrected_persistence").max() < 1e-10
+    assert pair_scores(records, "error_persistence").min() > 0.1
+
+
+def test_increment_units_weight_every_level_by_its_own_scale():
+    grid = emulator_grid()
+    q = {
+        name: np.array([1.0, 0.1, 0.01, 0.001]) for name in ("thetao", "so", "uo", "vo")
+    }
+    q["zos"] = np.array([0.05])
+    diff = state_from(
+        lambda name, shape: np.broadcast_to(
+            q[name].reshape(-1, *([1] * (len(shape) - 1)))
+            if len(shape) == 3
+            else q[name][0],
+            shape,
+        ).copy()
+    )
+    scores = {
+        (v, d): x
+        for v, d, x in weighted_rms(diff, grid, all_valid(), q)
+        if d.startswith("level_") or d == "increment_units"
+    }
+    assert len(scores) == 4 * NLEV + 5 + 1
+    np.testing.assert_allclose(list(scores.values()), 1.0)
+
+
+def test_heat_flux_feedback_cools_a_warm_anomaly_and_needs_a_reference():
+    ref = np.full((NY, NX), 20.0)
+    ref[3, 3] = np.nan  # land
+    forcing = SurfaceForcing(
+        tauuo=np.zeros((NY, NX)),
+        tauvo=np.zeros((NY, NX)),
+        hfds=np.full((NY, NX), 100.0),
+        day_of_year=1.0,
+        reference_sst=ref,
+    )
+    state = state_from(lambda _, shape: np.full(shape, 22.0))
+    adjusted = forcing.with_heat_flux_feedback(forcing.sst_anomaly(state), 30.0)
+    expected = np.full((NY, NX), 100.0 - 30.0 * 2.0)
+    expected[3, 3] = 100.0
+    np.testing.assert_allclose(adjusted.hfds, expected)
+    with pytest.raises(ValueError, match="reference_sst"):
+        dataclasses.replace(forcing, reference_sst=None).sst_anomaly(state)
 
 
 def test_probe_finds_affine_teacher_linear(affine_probe_records):

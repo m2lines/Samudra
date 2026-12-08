@@ -129,6 +129,11 @@ class SurfaceForcing:
     are positive into the ocean. `wfo` is optional because some emulator
     configurations do not use it. `day_of_year` (1-based, fractional) places the
     window in the seasonal cycle for solvers that need it.
+
+    `hfds` was computed by the simulation's bulk formulas from its own sea
+    surface temperature, `reference_sst` (optional, NaN on land). A state with
+    a different SST would have seen a different flux;
+    `with_heat_flux_feedback` approximates that.
     """
 
     tauuo: np.ndarray  # N m-2
@@ -136,15 +141,39 @@ class SurfaceForcing:
     hfds: np.ndarray  # W m-2
     day_of_year: float
     wfo: np.ndarray | None = None  # kg m-2 s-1
+    reference_sst: np.ndarray | None = None  # degC
 
     def __post_init__(self) -> None:
         shape = self.tauuo.shape
-        for name in ("tauvo", "hfds", "wfo"):
+        for name in ("tauvo", "hfds", "wfo", "reference_sst"):
             a = getattr(self, name)
             if a is not None and a.shape != shape:
                 raise ValueError(f"{name} has shape {a.shape}, tauuo {shape}")
         if not 1.0 <= self.day_of_year < 367.0:
             raise ValueError(f"day_of_year must be in [1, 367), got {self.day_of_year}")
+
+    def sst_anomaly(self, state: OceanState) -> np.ndarray:
+        """`state`'s top-level temperature minus `reference_sst`, 0 where either is NaN."""
+        if self.reference_sst is None:
+            raise ValueError("This forcing has no reference_sst")
+        anomaly = state.thetao[0] - self.reference_sst
+        return np.where(np.isfinite(anomaly), anomaly, 0.0)
+
+    def with_heat_flux_feedback(
+        self, sst_anomaly: np.ndarray, feedback: float
+    ) -> SurfaceForcing:
+        """This forcing with `hfds` lowered by `feedback` (W m-2 K-1) times `sst_anomaly`.
+
+        A linearized bulk formula: an ocean warmer than `reference_sst` loses
+        more heat. Observed net feedbacks are roughly 10-50 W m-2 K-1.
+        """
+        if feedback < 0:
+            raise ValueError(f"feedback must be non-negative, got {feedback}")
+        if sst_anomaly.shape != self.hfds.shape:
+            raise ValueError(
+                f"sst_anomaly has shape {sst_anomaly.shape}, hfds {self.hfds.shape}"
+            )
+        return dataclasses.replace(self, hfds=self.hfds - feedback * sst_anomaly)
 
 
 @dataclass(frozen=True)

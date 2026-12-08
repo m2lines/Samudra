@@ -45,7 +45,8 @@ class OM4Trajectory:
     """A processed OM4 store as a `Trajectory`.
 
     `forcing(k)` is the forcing over window k: OM4's 5-day means of the
-    boundary fields at time k. A teacher stepping from state k to state k + 1
+    boundary fields at time k, with the top level of `thetao` at k as the SST
+    the heat flux was computed for. A teacher stepping from state k to state k + 1
     takes `forcing(k)` and `forcing(k + 1)`. The emulator itself sees only
     `forcing(k)` for that step.
     """
@@ -101,11 +102,11 @@ class OM4Trajectory:
     def forcing(self, index: int) -> SurfaceForcing:
         self._check_index(index)
         names = ["tauuo", "tauvo", "hfds", *(["wfo"] if self._use_wfo else [])]
-        step = self._dataset[names].isel(time=index).load()
+        step = self._dataset[[*names, "thetao_0"]].isel(time=index).load()
         wet0 = self._grid.wet[0]
         arrays = {
             n: self._on_wet(step[n].values.astype(np.float64), wet0, f"{n} at {index}")
-            for n in names
+            for n in [*names, "thetao_0"]
         }
         return SurfaceForcing(
             tauuo=arrays["tauuo"],
@@ -113,7 +114,25 @@ class OM4Trajectory:
             hfds=arrays["hfds"],
             wfo=arrays.get("wfo"),
             day_of_year=self.day_of_year(index),
+            reference_sst=arrays["thetao_0"],
         )
+
+    def increment_rms(self, path: str) -> dict[str, np.ndarray]:
+        """Each field's typical one-step change by level, from an increment RMS store.
+
+        `path` is the store beside the data (`OM4_increment_rms.zarr`), the
+        scale of the Delta-norm loss. Volume fields get shape `(lev,)`, `zos` `(1,)`.
+        """
+        stats = xr.open_zarr(path)
+        out = {
+            v: np.array([float(stats[f"{v}_{k}"]) for k in range(self._n_lev)])
+            for v in VOLUME_FIELDS
+        }
+        out.update({v: np.array([float(stats[v])]) for v in SURFACE_FIELDS})
+        for name, q in out.items():
+            if not (np.isfinite(q).all() and (q > 0).all()):
+                raise ValueError(f"{path}: {name}'s increment RMS is not positive")
+        return out
 
     def day_of_year(self, index: int) -> float:
         """The 1-based, fractional day of year of the time label at `index`."""

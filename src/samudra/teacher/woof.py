@@ -91,7 +91,15 @@ class AdvanceTiming:
 
 
 class WoofOceanTeacher:
-    """A `TeacherSolver` backed by one woof-ocean model on the current GPU."""
+    """A `TeacherSolver` backed by one woof-ocean model on the current GPU.
+
+    woof-ocean takes `hfds` as a prescribed flux, so on its own it does not
+    damp an SST anomaly the way a bulk formula would. With
+    `heat_flux_feedback` (W m-2 K-1) above 0, both windows' `hfds` is lowered
+    by the feedback times the start state's SST anomaly against the first
+    window's `reference_sst`, held fixed over the advance (a mixed layer's
+    damping time, months, is far longer than an advance).
+    """
 
     def __init__(
         self,
@@ -99,7 +107,12 @@ class WoofOceanTeacher:
         grid: EmulatorGrid,
         *,
         step_days: float = 5.0,
+        heat_flux_feedback: float = 0.0,
     ):
+        if heat_flux_feedback < 0:
+            raise ValueError(
+                f"heat_flux_feedback must be non-negative, got {heat_flux_feedback}"
+            )
         _import_woof_ocean()
         from gpuwm_ocean.coupling import OceanCoupler, air_cells
         from gpuwm_ocean.model import CoupledOceanIce
@@ -111,6 +124,7 @@ class WoofOceanTeacher:
                 "`gpuwm-ocean init --ocean-only --res 1 --date YYYY-MM-DD --out DIR`"
             )
         self._grid = grid
+        self._feedback = heat_flux_feedback
         # runoff=None: a case built with rivers would add them to `wfo`'s.
         self._model = CoupledOceanIce.real(case_dir, air="standin", runoff=None)
         self._cp = self._model.cp
@@ -149,7 +163,11 @@ class WoofOceanTeacher:
 
     def config(self) -> dict:
         """woof-ocean's own description of the model, for provenance."""
-        return {"woof_ocean_version": WOOF_OCEAN_VERSION, **self._model.config()}
+        return {
+            "woof_ocean_version": WOOF_OCEAN_VERSION,
+            "heat_flux_feedback_w_m2_k": self._feedback,
+            **self._model.config(),
+        }
 
     def round_trip(self, field: OceanState) -> OceanState:
         """`field` mapped to woof-ocean's grid and back, without stepping.
@@ -168,6 +186,10 @@ class WoofOceanTeacher:
     ) -> OceanState:
         cp = self._cp
         t0 = time.perf_counter()
+        if self._feedback:
+            anomaly = forcing.sst_anomaly(state)
+            forcing = forcing.with_heat_flux_feedback(anomaly, self._feedback)
+            next_forcing = next_forcing.with_heat_flux_feedback(anomaly, self._feedback)
         fields, _ = self.mapping.to_woof(state)
         start = self._start_state(fields)
         current = self._coupler_forcing(forcing)

@@ -24,6 +24,16 @@ index k it records:
   persistence u_{k+1} + (u_j - u_k), the unperturbed reference u_{k+1}, and the
   solver alone S(u_j). If the residual target does not beat error persistence,
   the solver's sensitivity adds nothing.
+
+  Because S(u_j) is driven by the forcing of windows j and j + 1 and S(u_k) by
+  that of k and k + 1, the residual's correction mixes the solver's response to
+  the state with its response to the forcing:
+  S_j(u_j) - S_k(u_k) = [S_j(u_j) - S_j(u_k)] + [S_j(u_k) - S_k(u_k)]. A trained
+  emulator already sees the forcing, so the control also scores the forcing
+  term alone (`forcing_only`, u_{k+1} plus that term) and error persistence
+  plus it (`forcing_corrected_persistence`). The residual target beats the
+  latter only if the solver's response to the state beats persisting the
+  state difference.
 * `nonlinearity`: with δ = u_{k+lag} - u_k and the forcing of windows k and
   k + 1, the departure of S(u_k + εδ) - S(u_k) from ε [S(u_k + δ) - S(u_k)], relative
   to the latter. Near 0 means the solver's response is linear at that scale.
@@ -32,6 +42,11 @@ index k it records:
 Scores are RMS differences over the teacher's valid cells within
 `max_abs_lat` of the equator, weighted by cell area (and layer thickness for
 `column`), at two depths: the top level (`surface`) and the full column.
+Given each channel's increment RMS q (the Delta-norm loss's scale), they are
+also reported in units of q: per level (`level_<l>`), and as
+`increment_units`, the RMS over a field's levels with each level weighted
+equally, as the Delta-norm loss weights channels. Variable `all` pools every
+channel the same way.
 
 The solver steps from u_k with the forcing of windows k and k + 1. The pair
 test is not the training case exactly: in training, û_k and u_k share that
@@ -101,17 +116,46 @@ class ProbeConfig:
 
 
 def weighted_rms(
-    diff: OceanState, grid: EmulatorGrid, mask: ValidMask
+    diff: OceanState,
+    grid: EmulatorGrid,
+    mask: ValidMask,
+    increment_rms: dict[str, np.ndarray] | None = None,
 ) -> Iterable[tuple[str, str, float]]:
-    """(variable, depth, RMS) for each field, at the surface and over the column."""
+    """(variable, depth, RMS) for each field, at the surface and over the column.
+
+    With `increment_rms` (each field's q by level), also each level's RMS in
+    units of q, and their equal-weight RMS per field and over all channels.
+    """
+    channel_ms = []
     for name in STATE_FIELDS:
         a = getattr(diff, name)
         if name in SURFACE_FIELDS:
             yield name, "surface", _rms(a, grid.area, mask.surface)
+            levels = [(a, mask.surface)]
+        else:
+            yield name, "surface", _rms(a[0], grid.area, mask.volume[0])
+            weights = grid.area[None] * grid.dz[:, None, None]
+            yield name, "column", _rms(a, weights, mask.volume)
+            levels = list(zip(a, mask.volume, strict=True))
+        if increment_rms is None:
             continue
-        yield name, "surface", _rms(a[0], grid.area, mask.volume[0])
-        weights = grid.area[None] * grid.dz[:, None, None]
-        yield name, "column", _rms(a, weights, mask.volume)
+        q = increment_rms[name]
+        if len(q) != len(levels):
+            raise ValueError(
+                f"{name} has {len(levels)} levels, its increment RMS {len(q)}"
+            )
+        field_ms = []
+        for level, ((values, level_mask), q_level) in enumerate(zip(levels, q)):
+            if not level_mask.any():
+                continue
+            rms = _rms(values / q_level, grid.area, level_mask)
+            if name not in SURFACE_FIELDS:
+                yield name, f"level_{level}", rms
+            field_ms.append(rms**2)
+        yield name, "increment_units", float(np.sqrt(np.mean(field_ms)))
+        channel_ms.extend(field_ms)
+    if increment_rms is not None:
+        yield "all", "increment_units", float(np.sqrt(np.mean(channel_ms)))
 
 
 def _rms(values: np.ndarray, weights: np.ndarray, mask: np.ndarray) -> float:
@@ -128,6 +172,7 @@ class Probe:
     teacher: TeacherSolver
     trajectory: Trajectory
     config: ProbeConfig
+    increment_rms: dict[str, np.ndarray] | None = None
     records: list[dict] = field(default_factory=list, init=False)
     mask: ValidMask = field(init=False)
     _steps: dict[int, OceanState] = field(default_factory=dict, init=False, repr=False)
@@ -174,11 +219,16 @@ class Probe:
             j = k + lag
             u_j, truth = u(j), u(j + 1)
             s_j = self._teacher_step(j)
+            # u_k driven by window j's forcing: separates the forcing response.
+            s_k_forced_j = self._advance(u_k, j)
+            valid = self.teacher.valid
+            forcing_only = residual_teacher_target(u_next, s_k_forced_j, s_k, valid)
+            persistence = u_next + (u_j - u_k)
             predictions = {
-                "residual_teacher": residual_teacher_target(
-                    u_next, s_j, s_k, self.teacher.valid
-                ),
-                "error_persistence": u_next + (u_j - u_k),
+                "residual_teacher": residual_teacher_target(u_next, s_j, s_k, valid),
+                "error_persistence": persistence,
+                "forcing_only": forcing_only,
+                "forcing_corrected_persistence": forcing_only + (u_j - u_k),
                 "reference": u_next,
                 "teacher": s_j,
             }
@@ -220,15 +270,16 @@ class Probe:
 
     def _score(self, experiment, k, method, error: OceanState, **extra) -> None:
         grid = self.trajectory.grid
-        for variable, depth, value in weighted_rms(error, grid, self.mask):
+        scored = weighted_rms(error, grid, self.mask, self.increment_rms)
+        for variable, depth, value in scored:
             self.records.append(
                 _record(experiment, k, method, variable, depth, value, **extra)
             )
 
     def _ratio(self, experiment, k, method, numerator, denominator, **extra) -> None:
         grid = self.trajectory.grid
-        num = weighted_rms(numerator, grid, self.mask)
-        den = weighted_rms(denominator, grid, self.mask)
+        num = weighted_rms(numerator, grid, self.mask, self.increment_rms)
+        den = weighted_rms(denominator, grid, self.mask, self.increment_rms)
         for (variable, depth, a), (_, _, b) in zip(num, den, strict=True):
             value = a / b if b > 0 else float("nan")
             self.records.append(
@@ -275,6 +326,8 @@ def pair_verdict(records: pd.DataFrame) -> pd.DataFrame:
             "residual_over_error_persistence": table["residual_teacher"]
             / table["error_persistence"],
             "residual_over_reference": table["residual_teacher"] / table["reference"],
+            "residual_over_forcing_corrected_persistence": table["residual_teacher"]
+            / table["forcing_corrected_persistence"],
         }
     ).reset_index()
 
@@ -284,6 +337,13 @@ def pair_verdict(records: pd.DataFrame) -> pd.DataFrame:
 
 def _ints(text: str) -> tuple[int, ...]:
     return tuple(int(x) for x in text.split(","))
+
+
+def _beside(data: str, name: str) -> str:
+    stem = data.rstrip("/")
+    if not stem.endswith("/OM4.zarr"):
+        raise ValueError(f"Pass --increment-rms: {data} is not named OM4.zarr")
+    return stem[: -len("OM4.zarr")] + name
 
 
 def _floats(text: str) -> tuple[float, ...]:
@@ -310,6 +370,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--no-wfo", action="store_true", help="drive with zero freshwater flux"
     )
+    parser.add_argument(
+        "--increment-rms",
+        help="increment RMS store for scores in Delta-norm units "
+        "(default: OM4_increment_rms.zarr beside --data)",
+    )
+    parser.add_argument(
+        "--heat-flux-feedback",
+        type=float,
+        default=0.0,
+        help="W m-2 K-1 of hfds lost per kelvin of SST anomaly (default 0: prescribed flux)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
@@ -323,7 +394,13 @@ def main(argv: list[str] | None = None) -> None:
         max_abs_lat=args.max_abs_lat,
     )
     trajectory = OM4Trajectory.open(args.data, use_wfo=not args.no_wfo)
-    teacher = WoofOceanTeacher(args.case, trajectory.grid)
+    increment_rms_path = args.increment_rms or _beside(
+        args.data, "OM4_increment_rms.zarr"
+    )
+    increment_rms = trajectory.increment_rms(increment_rms_path)
+    teacher = WoofOceanTeacher(
+        args.case, trajectory.grid, heat_flux_feedback=args.heat_flux_feedback
+    )
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "provenance.json").write_text(
@@ -332,6 +409,7 @@ def main(argv: list[str] | None = None) -> None:
                 "data": args.data,
                 "case": str(Path(args.case).resolve()),
                 "use_wfo": not args.no_wfo,
+                "increment_rms": increment_rms_path,
                 "probe": asdict(config),
                 "teacher": teacher.config(),
             },
@@ -339,7 +417,7 @@ def main(argv: list[str] | None = None) -> None:
             default=str,
         )
     )
-    records = Probe(teacher, trajectory, config).run()
+    records = Probe(teacher, trajectory, config, increment_rms).run()
     records.to_csv(out / "records.csv", index=False)
     summary = summarize(records)
     summary.to_csv(out / "summary.csv", index=False)

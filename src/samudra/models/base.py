@@ -5,6 +5,7 @@
 # TODO: Need to return step-wise losses for logging
 
 import logging
+from typing import Literal
 
 import torch
 
@@ -17,6 +18,17 @@ logger = logging.getLogger(__name__)
 from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
+
+RolloutLabel = Literal["data", "error_persistence"]
+"""What later rollout steps are graded against in training.
+
+``data`` grades every step against the data's next state. From the second step
+on, the model's input is its own earlier prediction, so this asks it to erase
+its accumulated error in one step. ``error_persistence`` shifts each later
+label by the model's current error (its newest input minus the data's), so the
+model is graded on the step it takes from its own state against the step the
+data took.
+"""
 
 
 class BaseModel(torch.nn.Module):
@@ -127,6 +139,24 @@ class BaseModel(torch.nn.Module):
             return decoding
         return self.residual(prognostic, decoding)
 
+    def _error_persistent_label(
+        self, prognostic: Prognostic, data_prognostic: Prognostic, label: Prognostic
+    ) -> Prognostic:
+        """`label` shifted, at every output step, by the newest input's error.
+
+        The error is not detached: the label then moves with the model's own
+        state, which cancels in the loss, so each step is graded only on the
+        increment it takes from its input.
+        """
+        n_var = prognostic.shape[1] // self.input_steps
+        if label.shape[1] % n_var:
+            raise ValueError(
+                f"Label has {label.shape[1]} channels, not a multiple of the "
+                f"{n_var} prognostic variables"
+            )
+        error = prognostic[:, -n_var:] - data_prognostic[:, -n_var:]
+        return label + error.repeat(1, label.shape[1] // n_var, 1, 1)
+
     def _advance_prognostic_history(
         self, prognostic: Prognostic, prediction: Prognostic
     ) -> Prognostic:
@@ -142,6 +172,7 @@ class BaseModel(torch.nn.Module):
         self,
         batch: ModelBatch,
         loss_fn=None,
+        rollout_label: RolloutLabel = "data",
     ) -> torch.Tensor | list[torch.Tensor]:
         outputs: list[torch.Tensor] = []
         loss = torch.tensor(torch.nan)
@@ -159,9 +190,12 @@ class BaseModel(torch.nn.Module):
             pred = self._assemble_prediction(prog_tensor, decodings)
 
             if loss_fn is not None:
-                step_loss = loss_fn(
-                    *self.loss_coordinates(prog_tensor, pred, batch.get_label(step))
-                )
+                label = batch.get_label(step)
+                if rollout_label == "error_persistence" and step > 0:
+                    label = self._error_persistent_label(
+                        prog_tensor, batch.get_input(step)[0], label
+                    )
+                step_loss = loss_fn(*self.loss_coordinates(prog_tensor, pred, label))
                 loss = step_loss if step == 0 else loss + step_loss
 
             outputs.append(pred)

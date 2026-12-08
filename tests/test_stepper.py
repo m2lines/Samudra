@@ -462,3 +462,81 @@ def test_inference_rollout_time(inf_data_init, hist, num_steps, start_time):
     )
     assert target_time.size == expected_target_time.size
     assert target_time.equals(expected_target_time)
+
+
+class LearnedIncrementModel(BaseModel):
+    """Adds one learned increment `w` per output step, whatever its input."""
+
+    def __init__(self, w: float, **kwargs):
+        super().__init__(**kwargs)
+        self.w = torch.nn.Parameter(torch.tensor(w))
+
+    def forward_once(self, prognostic, boundary, ctx: BatchGrid):
+        return self.w * torch.ones(
+            prognostic.shape[0], self.out_channels, *prognostic.shape[-2:]
+        )
+
+
+def _increment_rollout(w, series, input_steps, output_steps, n_steps):
+    """A one-variable, one-cell rollout batch over `series`, and the model."""
+    wet = torch.ones((1, 1, 1, 1), dtype=torch.bool)
+    grid = torch.zeros(1)
+    batch = ModelBatch(BatchGrid(wet, (grid, grid), (grid, grid)))
+
+    def as_channels(values):
+        return torch.tensor(values, dtype=torch.float32)[None, :, None, None]
+
+    for step in range(n_steps):
+        start = step * output_steps
+        batch.append(
+            as_channels(series[start : start + input_steps]),
+            torch.zeros(1, input_steps, 1, 1),
+            as_channels(
+                series[start + input_steps : start + input_steps + output_steps]
+            ),
+        )
+    model = LearnedIncrementModel(
+        w,
+        in_channels=2 * input_steps,
+        out_channels=output_steps,
+        input_steps=input_steps,
+        residual=ResidualHead(scale=torch.ones(1), output_steps=output_steps),
+        last_kernel_size=3,
+        pad="circular",
+        gradient_detach_interval=0,
+    )
+    return model, batch
+
+
+def _squared_error(pred, target):
+    return ((pred - target) ** 2).mean(dim=(0, 2, 3))
+
+
+@pytest.mark.parametrize(("input_steps", "output_steps"), [(1, 1), (2, 2)])
+def test_error_persistence_grades_later_steps_on_their_own_increments(
+    input_steps, output_steps
+):
+    # The data rise by 1 a step after one jump of 2 into the first label, and the
+    # model adds 1 a step: wrong at the first step, right about every later step.
+    t = np.arange(input_steps + 3 * output_steps)
+    series = (t + (t >= input_steps)).tolist()
+    model, batch = _increment_rollout(1.0, series, input_steps, output_steps, 3)
+    first_step = ModelBatch(batch.ctx)
+    first_step.append(*batch[0])
+
+    persistent = model(batch, _squared_error, rollout_label="error_persistence")
+    data = model(batch, _squared_error, rollout_label="data")
+
+    torch.testing.assert_close(persistent, model(first_step, _squared_error))
+    assert (data > persistent).all()
+
+
+def test_error_persistence_label_moves_with_the_models_own_state():
+    # Data increments 2, 1, 1 and a learned increment of 0.5: the steps' errors
+    # are -1.5, -0.5, -0.5. Not detaching the label leaves each step's gradient
+    # to its own increment, 2 * (-1.5 - 0.5 - 0.5) = -5 (detached, it would be -8).
+    model, batch = _increment_rollout(0.5, [0.0, 2.0, 3.0, 4.0], 1, 1, 3)
+    loss = model(batch, _squared_error, rollout_label="error_persistence").sum()
+    loss.backward()
+    assert loss.item() == pytest.approx(2.75)
+    assert model.w.grad.item() == pytest.approx(-5.0)

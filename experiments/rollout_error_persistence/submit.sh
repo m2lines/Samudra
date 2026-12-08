@@ -3,9 +3,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# Submit train -> eval -> metrics for one rollout-label run on Torch. A copy of
-# experiments/delta_norm_main_controls/submit.sh with its own W&B group, so the
-# run's job shape matches the #1065 control's exactly.
+# Submit train -> eval -> metrics for one rollout-label run on Torch. Adapted
+# from experiments/delta_norm_main_controls/submit.sh: its own W&B group, and
+# the lab allocation from docs/torch.md. GPUs, accumulation and batch match the
+# #1065 control.
 # Adapted from the November Δ-norm harness (experiments/normalized_delta_2in1out
 # on experiment/normalized-delta-2in1out): same pool, GPU and accumulation
 # shape, so global and per-GPU BatchNorm batches match #984.
@@ -67,9 +68,12 @@ fi
 export CONFIG=$CFG_DIR/train.yaml GPUS_PER_NODE=$GPUS REQUEUE_ON_USR1=1
 export DATA_CACHE_DIR=$U/.data_cache/$NAME
 export ARGS="$W --gradient_accumulation_steps=$ACCUM ${EXTRA_ARGS:-}"
-pool=(--parsable --account=torch_pr_500_lzanna --nodes=1 --ntasks-per-node=1
-  --chdir=$U --kill-on-invalid-dep=yes --constraint=rtx6000 --gres=gpu:$GPUS
-  --cpus-per-task=$((8 * GPUS)) --mem=$((64 * GPUS))G "--comment=preemption=yes;requeue=true")
+# docs/torch.md: the lab allocation, sized at 16 CPUs and 175G per GPU. (The
+# #1065 control ran on the torch_pr_500 pool at 8 CPUs and 64G per GPU; the
+# account and CPU/memory shape do not change the numerics.)
+pool=(--parsable --account=torch_pr_347_lzanna --partition=rtx6000_lzanna --nodes=1
+  --ntasks-per-node=1 --chdir=$U --kill-on-invalid-dep=yes --gres=gpu:rtx6000:$GPUS
+  --cpus-per-task=$((16 * GPUS)) --mem=$((175 * GPUS))G)
 train=$(NAME=$NAME sbatch "${pool[@]}" --time=$hours:00:00 \
   --requeue --signal=B:USR1@300 --job-name="${NAME: -24}" \
   --output="$U/agent-logs/$NAME-train-%j.out" --error="$U/agent-logs/$NAME-train-%j.err" \

@@ -60,6 +60,24 @@ jobs:
           ref: e021da12a946b653a717738bc704aa7baa95ae8e # pragma: allowlist secret
           persist-credentials: false
 
+      # ec2-gha is pinned above, but its pyproject.toml installs gha_runner from
+      # the movable `v1` branch of Open-Athena/gha-runner. The next step builds
+      # that code with GH_SA_TOKEN and AWS credentials in its environment, so pin
+      # the dependency to a commit as well. Drop this step once ec2-gha pins
+      # gha_runner itself and the ref above includes that change.
+      - name: Pin ec2-gha's gha_runner dependency
+        env:
+          GHA_RUNNER_SHA: 195de1b3cdcd42a6e90c5374d4509d112a96bdb2 # pragma: allowlist secret
+        run: |
+          set -euo pipefail
+          unpinned='gha-runner.git@v1"'
+          if [ "$(grep -c -F "${unpinned}" pyproject.toml)" -ne 1 ]; then
+            echo "::error::Expected exactly one '${unpinned}' in ec2-gha's pyproject.toml; update this step." >&2
+            exit 1
+          fi
+          sed -i "s|gha-runner.git@v1\"|gha-runner.git@${GHA_RUNNER_SHA}\"|" pyproject.toml
+          grep -F "gha-runner.git@${GHA_RUNNER_SHA}\"" pyproject.toml
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:

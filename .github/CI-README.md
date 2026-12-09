@@ -57,7 +57,6 @@ deployments** until a maintainer approves. Before approving, read the pull
 request's diff, especially any change under `.github/`: approval runs that
 branch's code with the runner token and AWS access.
 
-
 AWS credentials authenticate ECR pulls only. Published Samudra images on GHCR
 continue to use the existing GitHub-token login; the NVIDIA PhysicsNeMo base
 image is pulled from NGC. Jobs that do not pull ECR images do not need AWS access.

@@ -57,14 +57,6 @@ deployments** until a maintainer approves. Before approving, read the pull
 request's diff, especially any change under `.github/`: approval runs that
 branch's code with the runner token and AWS access.
 
-`GH_SA_TOKEN` is a fine-grained personal access token for `m2lines/Samudra` only,
-with the **Administration: read and write** repository permission. `ec2-gha`
-uses it to create runner registration tokens, and to list and remove runners.
-The launch role's trust policy, managed in `Open-Athena/ops`, should accept only
-the `repo:m2lines/Samudra:environment:ci-main` and `...:environment:ci-pr`
-subjects. Naming an environment that doesn't exist in a workflow creates it
-with no rules and no secrets, so a misspelled name fails at the launch step's
-credential check.
 
 AWS credentials authenticate ECR pulls only. Published Samudra images on GHCR
 continue to use the existing GitHub-token login; the NVIDIA PhysicsNeMo base

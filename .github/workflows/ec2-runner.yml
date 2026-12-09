@@ -6,9 +6,6 @@ name: Authenticated EC2 runner
 
 on:
   workflow_call:
-    secrets:
-      GH_SA_TOKEN:
-        required: true
     inputs:
       aws_region:
         type: string
@@ -43,13 +40,26 @@ jobs:
   launch:
     name: Launch ${{ inputs.ec2_instance_type }}
     runs-on: ubuntu-latest
+    # GH_SA_TOKEN lives only in these environments, and the AWS launch role is
+    # meant to trust only their OIDC subjects. `ci-main` serves pushes to main, the merge
+    # queue and scheduled or manual runs on main, with no approval. Everything
+    # else, including pull requests and manual runs on other branches, uses
+    # `ci-pr`, which waits for a maintainer to approve. See .github/CI-README.md.
+    environment: ${{ (github.event_name == 'merge_group' || github.ref == 'refs/heads/main') && 'ci-main' || 'ci-pr' }}
     outputs:
       id: ${{ steps.aws-start.outputs.label }}
     steps:
-      - name: Check launch role configuration
+      - name: Check launch configuration
         env:
           EC2_LAUNCH_ROLE: ${{ vars.EC2_LAUNCH_ROLE }}
-        run: test -n "${EC2_LAUNCH_ROLE}"
+          HAS_GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          test -n "${EC2_LAUNCH_ROLE}"
+          if [ "${HAS_GH_SA_TOKEN}" != "true" ]; then
+            echo "::error::GH_SA_TOKEN is missing from this job's environment." >&2
+            exit 1
+          fi
 
       # Use a checked-out local action so its Dockerfile is built at this step,
       # after login, rather than during GitHub's initial action preparation.

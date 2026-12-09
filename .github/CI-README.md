@@ -37,6 +37,35 @@ login step; there is no anonymous fallback. ECR Public authentication always use
 [registry authentication](https://docs.aws.amazon.com/AmazonECR/latest/public/public-registry-auth.html)
 and [token permissions](https://docs.aws.amazon.com/cli/latest/reference/ecr-public/get-login-password.html).
 
+## Environments and secrets
+
+CI secrets live in GitHub environments, not at the repository level. A job can
+read an environment's secrets, or get an OIDC token with that environment in its
+subject, only if the environment's rules allow the run:
+
+| Environment | Used by | Rules | Secrets |
+| --- | --- | --- | --- |
+| `ci-main` | `ec2-runner.yml` for pushes to `main`, the merge queue, and scheduled or manual runs on `main` | Branches `main` and `gh-readonly-queue/main/*` only | `GH_SA_TOKEN` |
+| `ci-pr` | `ec2-runner.yml` for everything else: pull requests and manual runs on other branches | A maintainer other than the person who started the run must approve | `GH_SA_TOKEN` |
+| `wandb-archive` | `wandb-archive.yml` | Branch `main` only | `WANDB_API_KEY`, `OSN_ACCESS_KEY_ID`, `OSN_SECRET_ACCESS_KEY` |
+| `pypi-publish` | `release.yml`, through PyPI trusted publishing | Branch `main` and tags `v*` only | None |
+| `github-pages` | `pages.yml` | Branch `main` only | None |
+
+`ec2-runner.yml` picks `ci-main` or `ci-pr` itself, so callers don't pass a
+token. On a pull request, the GPU and container jobs wait under **Review
+deployments** until a maintainer approves. Before approving, read the pull
+request's diff, especially any change under `.github/`: approval runs that
+branch's code with the runner token and AWS access.
+
+`GH_SA_TOKEN` is a fine-grained personal access token for `m2lines/Samudra` only,
+with the **Administration: read and write** repository permission. `ec2-gha`
+uses it to create runner registration tokens, and to list and remove runners.
+The launch role's trust policy, managed in `Open-Athena/ops`, should accept only
+the `repo:m2lines/Samudra:environment:ci-main` and `...:environment:ci-pr`
+subjects. Naming an environment that doesn't exist in a workflow creates it
+with no rules and no secrets, so a misspelled name fails at the launch step's
+credential check.
+
 AWS credentials authenticate ECR pulls only. Published Samudra images on GHCR
 continue to use the existing GitHub-token login; the NVIDIA PhysicsNeMo base
 image is pulled from NGC. Jobs that do not pull ECR images do not need AWS access.

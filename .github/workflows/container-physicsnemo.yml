@@ -48,8 +48,6 @@ jobs:
       #   --query 'reverse(sort_by(Images, &CreationDate))[:1].ImageId' --output text
       ec2_image_id: ami-04b70fa74e45c3917
       ec2_root_device_size: 200 # (GBs) local x86_64 image build needs substantial headroom
-    secrets:
-      GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
 
   build-and-smoke:
     needs: ec2-build
@@ -141,8 +139,6 @@ jobs:
       ec2_instance_type: g5.xlarge
       ec2_image_id: ami-0365bff494b18bf93 # Deep Learning OSS Nvidia Driver AMI GPU PyTorch 2.7 (Ubuntu 22.04) in oa-ci-dev
       ec2_root_device_size: 200 # large image pull + test data/cache need substantial headroom
-    secrets:
-      GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
 
   ec2-arm:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -162,8 +158,6 @@ jobs:
       #   --query 'reverse(sort_by(Images, &CreationDate))[:1].ImageId' --output text
       ec2_image_id: ami-02c57ce16e9a8e906
       ec2_root_device_size: 200 # local arm64 image build plus test data/cache need substantial headroom
-    secrets:
-      GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
 
   test-container-cpu-gpu:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')

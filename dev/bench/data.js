@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796935709750,
+  "lastUpdate": 1796935716961,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -28965,6 +28965,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.05484960005439869",
             "extra": "mean: 12.207198549000008 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "46616437d2cb40d26ed0ed019df1decd6341467f",
+          "message": "Pin ec2-gha's gha_runner dependency to a commit (#1069)\n\nThe EC2 runner launcher (`Open-Athena/ec2-gha`) is pinned to a commit,\nbut it installs its `gha_runner` dependency from the movable `v1`\nbranch, and the launch job builds that code with `GH_SA_TOKEN` and AWS\ncredentials in its environment. This PR rewrites the dependency to\ncommit `195de1b` (today's `v1`, unchanged since Jul 10 2026) before the\naction builds, so CI runs the same code as before. The step fails loudly\nif `ec2-gha`'s `pyproject.toml` stops matching. Written by Claude Code\n(Claude Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n**Why.** `ec2-runner.yml` checks out `Open-Athena/ec2-gha@e021da1` and\nbuilds its Dockerfile in the `Create cloud runner` step (`pip install\n/app`). `ec2-gha`'s `pyproject.toml` declares:\n\n```toml\ndependencies = [\"boto3\", \"gha_runner @ git+https://github.com/Open-Athena/gha-runner.git@v1\"]\n```\n\n`v1` is a branch, so whoever can push to it decides what runs inside the\nlaunch job, which has `GH_PAT` (our `GH_SA_TOKEN`) and the AWS\nlaunch-role session in its environment. Pinning `ec2-gha` by SHA doesn't\ncover this.\n\n**What changes.** A new step, between checking out `ec2-gha` and\nbuilding it:\n\n1. checks that `gha-runner.git@v1\"` appears exactly once in\n`pyproject.toml`, and fails otherwise;\n2. replaces it with\n`gha-runner.git@195de1b3cdcd42a6e90c5374d4509d112a96bdb2\"`;\n3. prints the rewritten line for the log.\n\n`195de1b` is the current tip of `v1` (Ryan Williams, Jul 10 2026), so\nrecent CI runs already used this code. pip installs git dependencies at\na commit hash.\n\n**Testing.** I ran the substitution against `ec2-gha@e021da1`'s real\n`pyproject.toml` (the output is the pinned line), checked the failure\npath on a non-matching file, and confirmed the commit exists upstream.\nThis PR's own GPU and container jobs exercise the step end to end.\n\n**Follow-up.** The durable fix is upstream: pin `gha_runner` to a commit\nin `ec2-gha` and protect `v1` in `gha-runner`. Once Samudra's `ec2-gha`\nref includes that, this step's check fails on purpose, and we delete the\nstep. Not covered here: `ec2-gha`'s Dockerfile uses the `python:3.12`\ntag and an unpinned `boto3`, both lower risk.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T20:19:55Z",
+          "tree_id": "90290a350c776983e943aaca22dbfeee12a9aa9b",
+          "url": "https://github.com/m2lines/Samudra/commit/46616437d2cb40d26ed0ed019df1decd6341467f"
+        },
+        "date": 1796935716545,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0084207584499805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0031631072559068878",
+            "extra": "mean: 991.6495585999996 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33685330981836453,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01249419223513947",
+            "extra": "mean: 2.968651252199993 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08283749837141946,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07104384910049419",
+            "extra": "mean: 12.071827610200012 sec\nrounds: 5"
           }
         ]
       }

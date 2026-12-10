@@ -149,11 +149,16 @@ rollout_label: error_persistence   # default: data
   several times larger than any real step.
 * `error_persistence` shifts each later label by the model's current error, the newest input minus the data's at that
   time. The model is then graded on the step it takes from its own state against the step the data took: with a
-  residual head, the label increment equals the data's increment. The shift is not detached, so the label moves with
-  the model's own state and only the step itself is graded.
+  residual head, the first output step's label increment equals the data's increment. The shift is not detached, so
+  the label moves with the model's own state. Details:
+  * With several output steps, the same shift applies to each. Later output steps are anchored, as at the first
+    rollout step, on the model's own previous output step.
+  * Only the newest input step's error is used. With several input steps, the older ones keep the model's own values.
 
 The first step and validation are unchanged, since their inputs are the data's. `error_persistence` needs a rollout
 (`steps` above 1), and it does not train the model to steer back toward the data, so check long rollouts for drift.
+Its training losses grade a different target, so don't compare them with those of a run using `data` labels. With
+`delayed_loss_estimate`, a dynamic loss's channel weights also come from these losses.
 
 ## API Reference
 

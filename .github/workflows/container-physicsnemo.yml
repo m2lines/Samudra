@@ -2,9 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Build the PhysicsNeMo-based container on PRs; on main/manual runs, also publish
-# x86_64 and arm64 images, run x86_64 CPU/GPU container tests, and run arm64
-# CPU-only container tests on a non-GPU ARM runner.
+# Build the PhysicsNeMo-based container in the merge queue; on main/manual runs,
+# also publish x86_64 and arm64 images, run x86_64 CPU/GPU container tests, and
+# run arm64 CPU-only container tests on a non-GPU ARM runner. Nothing runs on
+# pull requests, because every job needs the EC2 runner token and AWS access;
+# report-container-test-status passes there with a note, so the PR can enter
+# the merge queue, where the same required check runs for real.
 name: Container PhysicsNeMo 26.05
 
 on:
@@ -26,12 +29,7 @@ concurrency:
 
 jobs:
   ec2-build:
-    if: >-
-      github.event_name != 'pull_request' || (
-        !startsWith(github.head_ref, 'experiment/') &&
-        !contains(github.event.pull_request.labels.*.name, 'experiment') &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
       id-token: write
@@ -351,13 +349,16 @@ jobs:
       - build-test-publish-arm64
     runs-on: ubuntu-latest
     steps:
+      - name: Defer container build to the merge queue
+        if: github.event_name == 'pull_request'
+        run: echo "::notice::The container build runs in the merge queue, not on pull requests. To run it on this branch first, dispatch this workflow on it."
+
       - name: Check job results
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        if: github.event_name != 'pull_request' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
         run: exit 1
 
       - name: Fail if container build did not run
-        if: needs['build-and-smoke'].result == 'skipped'
+        if: github.event_name != 'pull_request' && needs['build-and-smoke'].result == 'skipped'
         run: |
-          echo "AWS-backed container tests did not run automatically."
-          echo "Run this workflow manually from the GitHub Actions UI once the code has been reviewed."
+          echo "AWS-backed container build did not run."
           exit 1

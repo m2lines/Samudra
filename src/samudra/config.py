@@ -1741,7 +1741,7 @@ class TrainConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="after")
     def _error_persistence_needs_rollouts(self) -> Self:
-        if self.rollout_label == "error_persistence" and max(self.steps) < 2:
+        if self.rollout_label == "error_persistence" and max(self.steps, default=0) < 2:
             raise ValueError(
                 "rollout_label 'error_persistence' changes only rollout steps after "
                 f"the first, but steps is {self.steps}"

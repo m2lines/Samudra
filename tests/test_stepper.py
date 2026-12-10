@@ -512,15 +512,62 @@ def _squared_error(pred, target):
     return ((pred - target) ** 2).mean(dim=(0, 2, 3))
 
 
-@pytest.mark.parametrize(("input_steps", "output_steps"), [(1, 1), (2, 2)])
+class PerVariableIncrementModel(BaseModel):
+    """Adds a fixed increment per variable, in units of the head's scale, each output step."""
+
+    def __init__(self, increments: torch.Tensor, output_steps: int, **kwargs):
+        super().__init__(**kwargs)
+        self.register_buffer("d", increments.repeat(output_steps)[None, :, None, None])
+
+    def forward_once(self, prognostic, boundary, ctx: BatchGrid):
+        return self.d.expand(prognostic.shape[0], -1, *prognostic.shape[-2:])
+
+
+@pytest.mark.parametrize(("input_steps", "output_steps"), [(2, 1), (3, 2)])
 def test_error_persistence_grades_later_steps_on_their_own_increments(
     input_steps, output_steps
 ):
-    # The data rise by 1 a step after one jump of 2 into the first label, and the
-    # model adds 1 a step: wrong at the first step, right about every later step.
-    t = np.arange(input_steps + 3 * output_steps)
-    series = (t + (t >= input_steps)).tolist()
-    model, batch = _increment_rollout(1.0, series, input_steps, output_steps, 3)
+    # Two variables rise at different rates, with a jump of different size into
+    # the first call's last label, so every variable and history slot differs:
+    # the model's newest slot is then off by -jump and the one before by 0. The
+    # model takes each variable's rate as its increment: wrong at the first call
+    # only.
+    q = torch.tensor([0.5, 2.0])
+    rate = torch.tensor([1.0, -3.0])
+    jump = torch.tensor([2.0, 5.0])
+    n_steps = 3
+    t = torch.arange(input_steps + n_steps * output_steps, dtype=torch.float32)
+    after_jump = t[:, None] >= input_steps + output_steps - 1
+    series = rate * t[:, None] + jump * after_jump  # (time, var)
+    wet = torch.ones((1, 1, 1, 1), dtype=torch.bool)
+    grid = torch.zeros(1)
+    batch = ModelBatch(BatchGrid(wet, (grid, grid), (grid, grid)))
+
+    def time_major(rows):
+        return rows.reshape(-1)[None, :, None, None]
+
+    for step in range(n_steps):
+        start = step * output_steps
+        batch.append(
+            time_major(series[start : start + input_steps]),
+            torch.zeros(1, input_steps, 1, 1),
+            time_major(
+                series[start + input_steps : start + input_steps + output_steps]
+            ),
+        )
+    model = PerVariableIncrementModel(
+        rate / q,
+        output_steps,
+        in_channels=3 * input_steps,
+        out_channels=2 * output_steps,
+        input_steps=input_steps,
+        residual=ResidualHead(
+            scale=q, output_steps=output_steps, scale_kind="increment_rms"
+        ),
+        last_kernel_size=3,
+        pad="circular",
+        gradient_detach_interval=0,
+    )
     first_step = ModelBatch(batch.ctx)
     first_step.append(*batch[0])
 

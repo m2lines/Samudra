@@ -2,13 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# On main and manual runs: build the PhysicsNeMo-based container, publish
+# Build the PhysicsNeMo-based container in the merge queue; on main/manual runs, also publish
 # x86_64 and arm64 images, run x86_64 CPU/GPU container tests, and run arm64
-# CPU-only container tests on a non-GPU ARM runner. Every job needs the EC2
-# runner token and AWS access, which pull requests don't get; on a pull request,
-# report-container-test-status, a required check, passes with a note. The merge
-# queue builds the container through merge-queue-ec2.yml, which reports that
-# check on the queued commit. See .github/CI-README.md.
+# CPU-only container tests on a non-GPU ARM runner.
 name: Container PhysicsNeMo 26.05
 
 on:
@@ -18,6 +14,7 @@ on:
   pull_request:
     branches:
       - "**"
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -29,6 +26,8 @@ concurrency:
 
 jobs:
   ec2-build:
+    # Pull requests skip AWS-backed jobs: their runner would need `ci-pr`
+    # approval. They run in the merge queue and on main. See .github/CI-README.md.
     if: github.event_name != 'pull_request'
     permissions:
       contents: read
@@ -51,13 +50,82 @@ jobs:
 
   build-and-smoke:
     needs: ec2-build
+    runs-on: ${{ needs.ec2-build.outputs.id }}
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/physicsnemo-build.yml
-    with:
-      runner: ${{ needs.ec2-build.outputs.id }}
-      ref: ${{ github.sha }}
+    env:
+      LOCAL_IMAGE_TAG: ocean-emulator:physicsnemo-26.05-${{ github.sha }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Confirm x86_64 runner
+        run: |
+          arch="$(uname -m)"
+          echo "runner arch=${arch}"
+          test "${arch}" = "x86_64"
+
+      - name: Install Docker
+        run: |
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1 || ! docker buildx version >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-buildx
+          fi
+          sudo systemctl enable --now docker || sudo service docker start
+          sudo chmod 666 /var/run/docker.sock
+          docker version
+          docker buildx version
+
+      - name: Build container
+        run: |
+          BUILDKIT_PROGRESS=plain \
+          IMAGE_TAG="${LOCAL_IMAGE_TAG}" \
+          DOCKERFILE=containers/Dockerfile.physicsnemo-26.05 \
+          BUILD_APPTAINER=0 \
+          bash scripts/container/build_physicsnemo_26_05.sh
+
+      - name: Log in to GHCR
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish x86_64 image
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          set -euo pipefail
+
+          owner_lower="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          ghcr_image="ghcr.io/${owner_lower}/ocean-emulator-physicsnemo"
+
+          sha_tag="${ghcr_image}:26.05-${GITHUB_SHA}"
+          arch_sha_tag="${ghcr_image}:26.05-x86_64-${GITHUB_SHA}"
+          docker tag "${LOCAL_IMAGE_TAG}" "${sha_tag}"
+          docker tag "${LOCAL_IMAGE_TAG}" "${arch_sha_tag}"
+          docker push "${sha_tag}"
+          docker push "${arch_sha_tag}"
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            ref_tag="${ghcr_image}:26.05-manual-${GITHUB_REF_NAME//\//-}"
+            arch_ref_tag="${ghcr_image}:26.05-x86_64-manual-${GITHUB_REF_NAME//\//-}"
+            docker tag "${LOCAL_IMAGE_TAG}" "${ref_tag}"
+            docker tag "${LOCAL_IMAGE_TAG}" "${arch_ref_tag}"
+            docker push "${ref_tag}"
+            docker push "${arch_ref_tag}"
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            latest_tag="${ghcr_image}:26.05-latest"
+            arch_latest_tag="${ghcr_image}:26.05-x86_64-latest"
+            docker tag "${LOCAL_IMAGE_TAG}" "${latest_tag}"
+            docker tag "${LOCAL_IMAGE_TAG}" "${arch_latest_tag}"
+            docker push "${latest_tag}"
+            docker push "${arch_latest_tag}"
+          fi
 
   ec2:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -280,7 +348,7 @@ jobs:
       - build-test-publish-arm64
     runs-on: ubuntu-latest
     steps:
-      - name: Defer container build to the merge queue
+      - name: Defer the container build to the merge queue
         if: github.event_name == 'pull_request'
         run: echo "::notice::The container build runs in the merge queue, not on pull requests. To run it on this branch first, dispatch this workflow on it."
 

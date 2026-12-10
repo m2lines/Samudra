@@ -45,7 +45,7 @@ subject, only if the environment's rules allow the run:
 
 | Environment | Used by | Rules | Secrets |
 | --- | --- | --- | --- |
-| `ci-main` | `ec2-runner.yml` for pushes to `main`, scheduled or manual runs on `main`, and the merge-queue relay (`merge-queue-ec2.yml`) | Branch `main` only | `GH_SA_TOKEN` |
+| `ci-main` | `ec2-runner.yml` for pushes to `main`, scheduled or manual runs on `main`, and merge-queue runs | Branches `main` and `gh-readonly-queue/main/*` | `GH_SA_TOKEN` |
 | `ci-pr` | `ec2-runner.yml` for everything else, in practice manual runs on other branches | A maintainer must approve; self-approval is allowed | `GH_SA_TOKEN` |
 | `wandb-archive` | `wandb-archive.yml` | Branch `main` only | `WANDB_API_KEY`, `OSN_ACCESS_KEY_ID`, `OSN_SECRET_ACCESS_KEY` |
 | `pypi-publish` | `release.yml`, through PyPI trusted publishing | Branch `main` and tags `v*` only | None |
@@ -64,26 +64,23 @@ their required checks (`report-gpu-test-status` and
 the merge queue. They run for real in the merge queue, and again on `main`
 after merge.
 
-The merge queue runs them through a relay, because its runs can't use `ci-main`
-directly. Environments trust branches by name, and anyone with write access can
-push a branch named like the queue's (`gh-readonly-queue/main/...`), so `ci-main`
-trusts only `main`. Don't add the queue's branches to it. Instead:
+Merge-queue runs use `ci-main` with no approval. Environments trust branches by
+name, so this is safe only because nobody but the merge queue can create a
+`gh-readonly-queue/...` branch. The `merge-queue-branches` ruleset enforces
+that: it restricts creating, updating and deleting those branches, and only the
+GitHub Merge Queue app may bypass it. Don't delete that ruleset or add other
+bypass actors while `ci-main` trusts `gh-readonly-queue/main/*`; anyone with
+write access could then push such a branch and read `ci-main`'s secrets.
 
-1. `merge-queue.yml` runs on each merge-queue commit. It holds no secrets and
-   does nothing.
-2. Its start triggers `merge-queue-ec2.yml` through `workflow_run`. GitHub
-   always runs that workflow from `main`'s code, on `main`, so it can use
-   `ci-main`. It proceeds only when GitHub reports the trigger as a
-   `merge_group` event, which a pushed branch can't fake.
-3. The relay launches EC2 runners, runs `gpu-tests.yml` and
-   `physicsnemo-build.yml` on the queued commit, and reports both required
-   checks on that commit through the Checks API. A failure removes the pull
-   request from the queue.
+The ruleset needs two patterns, `refs/heads/gh-readonly-queue/**` and
+`refs/heads/gh-readonly-queue/**/*`. In rulesets, a trailing `/**` matches only
+one level, and queue branches are two levels deep
+(`gh-readonly-queue/main/pr-...`). To check coverage, ask the rules API about a
+queue-shaped name; it should list `creation`, `update` and `deletion`:
 
-GitHub reads `merge-queue-ec2.yml` only from `main`, so changes to it take effect
-after merge, and a broken relay stalls the queue: nothing reports the two
-checks, and entries time out after 60 minutes. To recover, temporarily remove
-the two checks from the `main-merging` ruleset, merge the fix, and restore them.
+```bash
+gh api repos/m2lines/Samudra/rules/branches/gh-readonly-queue/main/pr-1-abc -q '.[].type'
+```
 
 To run them on a branch before queueing, dispatch **Test GPU** or **Container
 PhysicsNeMo 26.05** on it from the Actions tab. The run waits under **Review

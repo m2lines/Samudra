@@ -45,7 +45,7 @@ subject, only if the environment's rules allow the run:
 
 | Environment | Used by | Rules | Secrets |
 | --- | --- | --- | --- |
-| `ci-main` | `ec2-runner.yml` for pushes to `main`, the merge queue, and scheduled or manual runs on `main` | Branches `main` and `gh-readonly-queue/main/*` only | `GH_SA_TOKEN` |
+| `ci-main` | `ec2-runner.yml` for pushes to `main` and scheduled or manual runs on `main` | Branch `main` only | `GH_SA_TOKEN` |
 | `ci-pr` | `ec2-runner.yml` for everything else, in practice manual runs on other branches | A maintainer must approve; self-approval is allowed | `GH_SA_TOKEN` |
 | `wandb-archive` | `wandb-archive.yml` | Branch `main` only | `WANDB_API_KEY`, `OSN_ACCESS_KEY_ID`, `OSN_SECRET_ACCESS_KEY` |
 | `pypi-publish` | `release.yml`, through PyPI trusted publishing | Branch `main` and tags `v*` only | None |
@@ -56,15 +56,18 @@ subject, only if the environment's rules allow the run:
 secrets its caller passes, and the launch job's environment supplies the value.
 Without the pass, the token is empty.
 
-GPU tests and the PhysicsNeMo container build don't run on pull requests. On a
-pull request, their required checks (`report-gpu-test-status` and
-`report-container-test-status`) pass with a note, so the pull request can enter
-the merge queue. The queue runs them for real under `ci-main`, and a failure
-there removes the pull request from the queue. Entering the queue requires an
-approving review or the maintainer bypass, so a branch reaches the runner token
-and AWS only through the merge rules.
+GPU tests and the PhysicsNeMo container build run after merge, on `main`, under
+`ci-main`. On pull requests and in the merge queue, their required checks
+(`report-gpu-test-status` and `report-container-test-status`) pass with a note.
+Only the merge rules put code on `main`, so a branch reaches the runner token and
+AWS only through them. A GPU-only regression therefore shows up just after
+merge; fix it with a follow-up pull request.
 
-To run them on a branch before queueing, dispatch **Test GPU** or **Container
+Don't let `ci-main` trust the merge queue's `gh-readonly-queue/main/*` branches:
+anyone with write access can push a branch with that name, and GitHub can't
+restrict it without blocking the queue itself.
+
+To run them on a branch before merging, dispatch **Test GPU** or **Container
 PhysicsNeMo 26.05** on it from the Actions tab. The run waits under **Review
 deployments** on `ci-pr`. Before approving, read the branch's diff, especially
 any change under `.github/`: approval runs that branch's code with the runner

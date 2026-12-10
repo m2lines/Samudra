@@ -2,10 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# GPU tests need the EC2 runner token and AWS access, so they don't run on pull
-# requests. They run in the merge queue, on main, and by manual dispatch. On a
-# pull request, report-gpu-test-status passes with a note, so the PR can enter
-# the merge queue, where the same required check runs for real.
+# GPU tests need the EC2 runner token and AWS access, so they run only on main
+# (after merge) and by manual dispatch. On pull requests and in the merge queue,
+# report-gpu-test-status, a required check, passes with a note. Merge-queue runs
+# can't use the token: anyone with write access can push a branch with the
+# queue's name, so the `ci-main` environment trusts only `main`.
 name: Test GPU
 on:
   push:
@@ -22,7 +23,7 @@ permissions:
 
 jobs:
   ec2:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     permissions:
       contents: read
       id-token: write # Required for interacting with AWS via OIDC
@@ -93,16 +94,16 @@ jobs:
     needs: [ec2, test-gpu]
     runs-on: ubuntu-latest
     steps:
-      - name: Defer GPU tests to the merge queue
-        if: github.event_name == 'pull_request'
-        run: echo "::notice::GPU tests run in the merge queue, not on pull requests. To run them on this branch first, dispatch this workflow on it."
+      - name: Defer GPU tests to main
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        run: echo "::notice::GPU tests run after merge, on main. To run them on this branch first, dispatch this workflow on it."
 
       - name: Check job results
-        if: github.event_name != 'pull_request' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
         run: exit 1
 
       - name: Fail if GPU tests did not run
-        if: github.event_name != 'pull_request' && needs['test-gpu'].result == 'skipped'
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs['test-gpu'].result == 'skipped'
         run: |
           echo "AWS-backed GPU tests did not run."
           exit 1

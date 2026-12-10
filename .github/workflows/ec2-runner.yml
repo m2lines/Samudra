@@ -48,12 +48,12 @@ jobs:
     name: Launch ${{ inputs.ec2_instance_type }}
     runs-on: ubuntu-latest
     # GH_SA_TOKEN lives only in these environments, and the AWS launch role is
-    # meant to trust only their OIDC subjects. `ci-main` serves pushes to main,
-    # the merge queue and scheduled or manual runs on main, with no approval.
-    # Everything else (in practice, manual runs on other branches; callers skip
-    # pull requests) uses `ci-pr`, which waits for a maintainer to approve.
-    # See .github/CI-README.md.
-    environment: ${{ (github.event_name == 'merge_group' || github.ref == 'refs/heads/main') && 'ci-main' || 'ci-pr' }}
+    # meant to trust only their OIDC subjects. `ci-main` serves pushes to main
+    # and scheduled or manual runs on main, with no approval; GitHub allows it
+    # only on `main`. Everything else (in practice, manual runs on other
+    # branches; callers skip pull requests and the merge queue) uses `ci-pr`,
+    # which waits for a maintainer to approve. See .github/CI-README.md.
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-main' || 'ci-pr' }}
     outputs:
       id: ${{ steps.aws-start.outputs.label }}
     steps:

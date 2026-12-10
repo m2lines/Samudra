@@ -20,9 +20,10 @@ on:
         type: string
         required: true
 
-permissions:
-  contents: read
-  packages: write
+# No permissions block: the job inherits the caller's token permissions.
+# container-physicsnemo.yml grants packages: write so main and manual runs can
+# publish; the merge-queue relay grants only contents: read, so the queued,
+# unmerged build script never holds a token that can write packages.
 
 jobs:
   build-and-smoke:

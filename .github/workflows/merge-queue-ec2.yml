@@ -20,8 +20,11 @@ name: Merge queue EC2 checks
 
 on:
   # zizmor flags every workflow_run trigger. Here the queued commit's code runs
-  # only in gpu-tests and container-build, which hold neither GH_SA_TOKEN nor
-  # AWS credentials, and only for commits GitHub reports as merge-queue commits.
+  # only in gpu-tests and container-build, and only for commits GitHub reports
+  # as merge-queue commits. Those jobs hold neither GH_SA_TOKEN nor the launch
+  # role; like any run on these EC2 runners, the code can reach the runner
+  # instance profile's limited AWS access. They get a read-only GITHUB_TOKEN and
+  # save no caches, because this run's caches are main's.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Merge queue"]
     types: [requested]
@@ -54,12 +57,26 @@ jobs:
         run: |
           set -euo pipefail
           create_check() {
-            gh api "repos/${GITHUB_REPOSITORY}/check-runs" \
+            local id
+            id="$(gh api "repos/${GITHUB_REPOSITORY}/check-runs" \
               -f name="$1" -f head_sha="${HEAD_SHA}" -f status=in_progress \
-              -f details_url="${DETAILS_URL}" --jq .id
+              -f details_url="${DETAILS_URL}" --jq .id)"
+            if ! [[ "${id}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Could not create check run $1 on ${HEAD_SHA}." >&2
+              return 1
+            fi
+            echo "${id}"
           }
-          echo "gpu=$(create_check report-gpu-test-status)" >> "${GITHUB_OUTPUT}"
-          echo "container=$(create_check report-container-test-status)" >> "${GITHUB_OUTPUT}"
+          gpu_id="$(create_check report-gpu-test-status)"
+          if ! container_id="$(create_check report-container-test-status)"; then
+            # Don't leave the first check in progress until the queue times out.
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${gpu_id}" \
+              -f status=completed -f conclusion=failure \
+              -f "output[title]=failure" -f "output[summary]=The relay could not create report-container-test-status." > /dev/null
+            exit 1
+          fi
+          echo "gpu=${gpu_id}" >> "${GITHUB_OUTPUT}"
+          echo "container=${container_id}" >> "${GITHUB_OUTPUT}"
 
   gpu-ec2:
     needs: start
@@ -82,6 +99,7 @@ jobs:
     with:
       runner: ${{ needs.gpu-ec2.outputs.id }}
       ref: ${{ github.event.workflow_run.head_sha }}
+      save_cache: false # This run's cache scope is main's; unmerged code must not write it
 
   container-ec2:
     needs: start
@@ -100,8 +118,7 @@ jobs:
   container-build:
     needs: container-ec2
     permissions:
-      contents: read
-      packages: write # Required by the reusable workflow; it publishes only on main and manual runs, never here
+      contents: read # Never packages: write; the queued build script runs here
     uses: ./.github/workflows/physicsnemo-build.yml
     with:
       runner: ${{ needs.container-ec2.outputs.id }}
@@ -124,14 +141,20 @@ jobs:
           GPU_RESULTS: launch ${{ needs.gpu-ec2.result }}, tests ${{ needs.gpu-tests.result }}
           CONTAINER_RESULTS: launch ${{ needs.container-ec2.result }}, build ${{ needs.container-build.result }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          status=0
           complete_check() {
             local id="$1" ok="$2" results="$3" conclusion=failure
             if [ "${ok}" = "true" ]; then conclusion=success; fi
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${id}" \
+            if ! gh api -X PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${id}" \
               -f status=completed -f conclusion="${conclusion}" \
-              -f "output[title]=${conclusion}" -f "output[summary]=${results}" > /dev/null
+              -f "output[title]=${conclusion}" -f "output[summary]=${results}" > /dev/null; then
+              echo "::error::Could not complete check run ${id}." >&2
+              status=1
+            fi
           }
+          # Attempt both, so one API failure doesn't leave the other in progress.
           complete_check "${GPU_CHECK_ID}" "${GPU_OK}" "${GPU_RESULTS}"
           complete_check "${CONTAINER_CHECK_ID}" "${CONTAINER_OK}" "${CONTAINER_RESULTS}"
-          if [ "${GPU_OK}" != "true" ] || [ "${CONTAINER_OK}" != "true" ]; then exit 1; fi
+          if [ "${GPU_OK}" != "true" ] || [ "${CONTAINER_OK}" != "true" ]; then status=1; fi
+          exit "${status}"

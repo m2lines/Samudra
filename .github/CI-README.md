@@ -15,7 +15,11 @@ The workflow assumes `vars.EC2_LAUNCH_ROLE` through GitHub OIDC and logs Docker
 into `public.ecr.aws` before invoking the checked-out `ec2-gha` Docker action.
 A remote Docker action would be built during action preparation, before login.
 Both the action checkout and its bootstrap scripts use the same pinned revision.
-Update both `ref` and `action_ref` together when upgrading `ec2-gha`.
+Update both `ref` and `action_ref` together when upgrading `ec2-gha`. The
+"Pin ec2-gha's gha_runner dependency" step then needs checking too: it pins
+`gha_runner`, which ec2-gha installs from a movable branch, to `GHA_RUNNER_SHA`.
+It fails if the new revision changes that dependency line, and can be dropped
+once ec2-gha pins `gha_runner` itself.
 
 The launch role needs these permissions in addition to its existing EC2 and
 runner permissions:

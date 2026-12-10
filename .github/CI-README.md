@@ -86,9 +86,7 @@ To run them on a branch before queueing, dispatch **Test GPU** or **Container
 PhysicsNeMo 26.05** on it from the Actions tab. The run waits under **Review
 deployments** on `ci-pr`. Before approving, read the branch's diff, especially
 any change under `.github/`: approval runs that branch's code with the runner
-token and AWS access. Self-approval is allowed because Samudra has few
-maintainers, and an admin's stolen token could lift a self-review block anyway;
-the gate exists to stop other collaborators' tokens.
+token and AWS access.
 
 AWS credentials authenticate ECR pulls only. Published Samudra images on GHCR
 continue to use the existing GitHub-token login; the NVIDIA PhysicsNeMo base

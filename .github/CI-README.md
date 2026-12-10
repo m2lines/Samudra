@@ -45,7 +45,7 @@ subject, only if the environment's rules allow the run:
 
 | Environment | Used by | Rules | Secrets |
 | --- | --- | --- | --- |
-| `ci-main` | `ec2-runner.yml` for pushes to `main` and scheduled or manual runs on `main` | Branch `main` only | `GH_SA_TOKEN` |
+| `ci-main` | `ec2-runner.yml` for pushes to `main`, scheduled or manual runs on `main`, and the merge-queue relay (`merge-queue-ec2.yml`) | Branch `main` only | `GH_SA_TOKEN` |
 | `ci-pr` | `ec2-runner.yml` for everything else, in practice manual runs on other branches | A maintainer must approve; self-approval is allowed | `GH_SA_TOKEN` |
 | `wandb-archive` | `wandb-archive.yml` | Branch `main` only | `WANDB_API_KEY`, `OSN_ACCESS_KEY_ID`, `OSN_SECRET_ACCESS_KEY` |
 | `pypi-publish` | `release.yml`, through PyPI trusted publishing | Branch `main` and tags `v*` only | None |
@@ -56,18 +56,36 @@ subject, only if the environment's rules allow the run:
 secrets its caller passes, and the launch job's environment supplies the value.
 Without the pass, the token is empty.
 
-GPU tests and the PhysicsNeMo container build run after merge, on `main`, under
-`ci-main`. On pull requests and in the merge queue, their required checks
-(`report-gpu-test-status` and `report-container-test-status`) pass with a note.
-Only the merge rules put code on `main`, so a branch reaches the runner token and
-AWS only through them. A GPU-only regression therefore shows up just after
-merge; fix it with a follow-up pull request.
+## GPU tests and the container build in the merge queue
 
-Don't let `ci-main` trust the merge queue's `gh-readonly-queue/main/*` branches:
-anyone with write access can push a branch with that name, and GitHub can't
-restrict it without blocking the queue itself.
+GPU tests and the PhysicsNeMo container build don't run on pull requests. There,
+their required checks (`report-gpu-test-status` and
+`report-container-test-status`) pass with a note, so the pull request can enter
+the merge queue. They run for real in the merge queue, and again on `main`
+after merge.
 
-To run them on a branch before merging, dispatch **Test GPU** or **Container
+The merge queue runs them through a relay, because its runs can't use `ci-main`
+directly. Environments trust branches by name, and anyone with write access can
+push a branch named like the queue's (`gh-readonly-queue/main/...`), so `ci-main`
+trusts only `main`. Don't add the queue's branches to it. Instead:
+
+1. `merge-queue.yml` runs on each merge-queue commit. It holds no secrets and
+   does nothing.
+2. Its start triggers `merge-queue-ec2.yml` through `workflow_run`. GitHub
+   always runs that workflow from `main`'s code, on `main`, so it can use
+   `ci-main`. It proceeds only when GitHub reports the trigger as a
+   `merge_group` event, which a pushed branch can't fake.
+3. The relay launches EC2 runners, runs `gpu-tests.yml` and
+   `physicsnemo-build.yml` on the queued commit, and reports both required
+   checks on that commit through the Checks API. A failure removes the pull
+   request from the queue.
+
+GitHub reads `merge-queue-ec2.yml` only from `main`, so changes to it take effect
+after merge, and a broken relay stalls the queue: nothing reports the two
+checks, and entries time out after 60 minutes. To recover, temporarily remove
+the two checks from the `main-merging` ruleset, merge the fix, and restore them.
+
+To run them on a branch before queueing, dispatch **Test GPU** or **Container
 PhysicsNeMo 26.05** on it from the Actions tab. The run waits under **Review
 deployments** on `ci-pr`. Before approving, read the branch's diff, especially
 any change under `.github/`: approval runs that branch's code with the runner

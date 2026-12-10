@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs the GPU tests and the PhysicsNeMo container build for each merge-queue
+# commit, and reports the required checks report-gpu-test-status and
+# report-container-test-status on that commit.
+#
+# Why a relay: the EC2 launcher needs GH_SA_TOKEN and AWS access, which live in
+# the `ci-main` environment. Environments trust branches by name, and anyone with
+# write access can push a branch named like the merge queue's
+# (gh-readonly-queue/main/...), so `ci-main` trusts only `main`. A workflow_run
+# workflow always runs from main's code, on main, so it can use `ci-main`. It
+# acts only when GitHub reports that the triggering run was a merge_group event,
+# which a pushed branch can't fake. The commit it tests passed the merge rules
+# to enter the queue, just as it would to reach main.
+#
+# GitHub reads this file from main only, so changes take effect after merge.
+name: Merge queue EC2 checks
+
+on:
+  # zizmor flags every workflow_run trigger. Here the queued commit's code runs
+  # only in gpu-tests and container-build, which hold neither GH_SA_TOKEN nor
+  # AWS credentials, and only for commits GitHub reports as merge-queue commits.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["Merge queue"]
+    types: [requested]
+
+permissions: {}
+
+concurrency:
+  group: merge-queue-ec2-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  start:
+    if: >-
+      github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/')
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+    outputs:
+      gpu_check_id: ${{ steps.checks.outputs.gpu }}
+      container_check_id: ${{ steps.checks.outputs.container }}
+    steps:
+      - name: Report the checks as in progress on the queued commit
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          create_check() {
+            gh api "repos/${GITHUB_REPOSITORY}/check-runs" \
+              -f name="$1" -f head_sha="${HEAD_SHA}" -f status=in_progress \
+              -f details_url="${DETAILS_URL}" --jq .id
+          }
+          echo "gpu=$(create_check report-gpu-test-status)" >> "${GITHUB_OUTPUT}"
+          echo "container=$(create_check report-container-test-status)" >> "${GITHUB_OUTPUT}"
+
+  gpu-ec2:
+    needs: start
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ec2-runner.yml
+    with:
+      ec2_instance_type: g5.xlarge
+      ec2_image_id: ami-0365bff494b18bf93 # Same AMI as test-gpu.yml
+      ec2_root_device_size: "+10"
+    secrets:
+      GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
+
+  gpu-tests:
+    needs: gpu-ec2
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gpu-tests.yml
+    with:
+      runner: ${{ needs.gpu-ec2.outputs.id }}
+      ref: ${{ github.event.workflow_run.head_sha }}
+
+  container-ec2:
+    needs: start
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ec2-runner.yml
+    with:
+      aws_region: us-east-1
+      ec2_instance_type: m7i.xlarge
+      ec2_image_id: ami-04b70fa74e45c3917 # Same AMI as container-physicsnemo.yml's ec2-build
+      ec2_root_device_size: 200
+    secrets:
+      GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
+
+  container-build:
+    needs: container-ec2
+    permissions:
+      contents: read
+      packages: write # Required by the reusable workflow; it publishes only on main and manual runs, never here
+    uses: ./.github/workflows/physicsnemo-build.yml
+    with:
+      runner: ${{ needs.container-ec2.outputs.id }}
+      ref: ${{ github.event.workflow_run.head_sha }}
+
+  report:
+    needs: [start, gpu-ec2, gpu-tests, container-ec2, container-build]
+    if: always() && needs.start.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+    steps:
+      - name: Report results on the queued commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPU_CHECK_ID: ${{ needs.start.outputs.gpu_check_id }}
+          CONTAINER_CHECK_ID: ${{ needs.start.outputs.container_check_id }}
+          GPU_OK: ${{ needs.gpu-ec2.result == 'success' && needs.gpu-tests.result == 'success' }}
+          CONTAINER_OK: ${{ needs.container-ec2.result == 'success' && needs.container-build.result == 'success' }}
+          GPU_RESULTS: launch ${{ needs.gpu-ec2.result }}, tests ${{ needs.gpu-tests.result }}
+          CONTAINER_RESULTS: launch ${{ needs.container-ec2.result }}, build ${{ needs.container-build.result }}
+        run: |
+          set -euo pipefail
+          complete_check() {
+            local id="$1" ok="$2" results="$3" conclusion=failure
+            if [ "${ok}" = "true" ]; then conclusion=success; fi
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${id}" \
+              -f status=completed -f conclusion="${conclusion}" \
+              -f "output[title]=${conclusion}" -f "output[summary]=${results}" > /dev/null
+          }
+          complete_check "${GPU_CHECK_ID}" "${GPU_OK}" "${GPU_RESULTS}"
+          complete_check "${CONTAINER_CHECK_ID}" "${CONTAINER_OK}" "${CONTAINER_RESULTS}"
+          if [ "${GPU_OK}" != "true" ] || [ "${CONTAINER_OK}" != "true" ]; then exit 1; fi

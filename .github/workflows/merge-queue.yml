@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Signals merge-queue-ec2.yml that a merge-queue commit needs its GPU and
+# container checks. It holds no secrets and does nothing itself: the merge
+# queue's branches can be imitated by anyone with write access, so EC2 work for
+# the queue runs in merge-queue-ec2.yml, from main's code, after GitHub confirms
+# the event was a real merge-queue event. See .github/CI-README.md.
+name: Merge queue
+
+on:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  request-ec2-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request EC2 checks
+        run: echo "merge-queue-ec2.yml runs the GPU tests and container build for ${GITHUB_SHA}."

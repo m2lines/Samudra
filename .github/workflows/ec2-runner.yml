@@ -6,6 +6,13 @@ name: Authenticated EC2 runner
 
 on:
   workflow_call:
+    secrets:
+      # Callers must pass GH_SA_TOKEN by name even though it now exists only in
+      # the ci-main and ci-pr environments: a reusable workflow sees only the
+      # secrets its caller passes, and the launch job's environment then
+      # supplies the value. Unpassed, it resolves to an empty string.
+      GH_SA_TOKEN:
+        required: true
     inputs:
       aws_region:
         type: string

@@ -51,8 +51,10 @@ subject, only if the environment's rules allow the run:
 | `pypi-publish` | `release.yml`, through PyPI trusted publishing | Branch `main` and tags `v*` only | None |
 | `github-pages` | `pages.yml` | Branch `main` only | None |
 
-`ec2-runner.yml` picks `ci-main` or `ci-pr` itself, so callers don't pass a
-token. On a pull request, the GPU and container jobs wait under **Review
+`ec2-runner.yml` picks `ci-main` or `ci-pr` itself. Callers still pass
+`GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}`: a reusable workflow sees only the
+secrets its caller passes, and the launch job's environment supplies the value.
+Without the pass, the token is empty. On a pull request, the GPU and container jobs wait under **Review
 deployments** until a maintainer approves. Before approving, read the pull
 request's diff, especially any change under `.github/`: approval runs that
 branch's code with the runner token and AWS access.

@@ -56,6 +56,11 @@ subject, only if the environment's rules allow the run:
 secrets its caller passes, and the launch job's environment supplies the value.
 Without the pass, the token is empty.
 
+A job that uses an environment gets an OIDC token whose subject names it:
+`repo:m2lines/Samudra:environment:ci-main` or
+`repo:m2lines/Samudra:environment:ci-pr`, not `ref:...` or `pull_request`. The
+AWS launch role (`EC2_LAUNCH_ROLE`) must trust those subjects.
+
 ## GPU tests and the container build in the merge queue
 
 GPU tests and the PhysicsNeMo container build don't run on pull requests. There,
@@ -72,6 +77,13 @@ GitHub Merge Queue app may bypass it. Don't delete that ruleset or add other
 bypass actors while `ci-main` trusts `gh-readonly-queue/main/*`; anyone with
 write access could then push such a branch and read `ci-main`'s secrets.
 
+A merge-queue run executes the queued pull request's own workflow files, so a
+pull request that edits `.github/` runs that code with `ci-main`'s secrets and
+AWS access before it merges. Approval is therefore the other half of the gate:
+the `main-permit-prs` ruleset requires an approving review of the last push
+before a pull request can enter the queue. Review changes under `.github/` with
+that in mind.
+
 The ruleset needs two patterns, `refs/heads/gh-readonly-queue/**` and
 `refs/heads/gh-readonly-queue/**/*`. In rulesets, a trailing `/**` matches only
 one level, and queue branches are two levels deep
@@ -84,7 +96,11 @@ gh api repos/m2lines/Samudra/rules/branches/gh-readonly-queue/main/pr-1-abc -q '
 
 To run them on a branch before queueing, dispatch **Test GPU** or **Container
 PhysicsNeMo 26.05** on it from the Actions tab. The run waits under **Review
-deployments** on `ci-pr`. Before approving, read the branch's diff, especially
+deployments** on `ci-pr`. A container run asks twice: once at the start for
+the build runners, and again about 20 minutes later for the GPU test runner,
+which waits for the build. A manual container run also publishes the branch's
+images to GHCR (`26.05-<sha>` and `26.05-manual-<branch>` tags, plus arm64).
+Before approving, read the branch's diff, especially
 any change under `.github/`: approval runs that branch's code with the runner
 token and AWS access.
 

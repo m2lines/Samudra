@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796935716961,
+  "lastUpdate": 1796940349849,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14478,6 +14478,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.40064693724813466",
             "extra": "mean: 17.73280735239998 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "4f6293eec141c017392155797b30f3760e8b9120",
+          "message": "Read CI secrets from GitHub environments (#1070)\n\nCI secrets now come from GitHub environments instead of repository\nsecrets, so a workflow on an arbitrary branch can no longer read them.\nGPU tests and the PhysicsNeMo container build no longer run on pull\nrequests; they run in the merge queue and again on `main` after merge,\nboth under `ci-main` with no approval click. The W&B archive reads its\ncredentials from `wandb-archive`, which only `main` can use. Written by\nClaude Code (Claude Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### Why\n\nA repository secret is available to any workflow run on any branch of\nthis repo. Anyone with write access, or anyone holding a stolen token of\ntheirs, can push a branch whose workflow prints `GH_SA_TOKEN`\n(admin-level rights on runners) or the OSN and W&B keys, and can get an\nOIDC token for the AWS launch role. Environment rules are enforced by\nGitHub, not by the workflow file, so a branch can't edit its way past\nthem.\n\nApproving every pull request's GPU run doesn't work for a project with\none active maintainer, so those jobs move to the merge queue, which a\nmaintainer already passes for every merge.\n\n### Why the merge queue can use `ci-main`\n\nEnvironments trust branches by name, and by default anyone with write\naccess can push a branch named `gh-readonly-queue/main/*`. A new\nrepository ruleset, `merge-queue-branches`, closes that: it restricts\ncreating, updating and deleting `gh-readonly-queue/**` branches, and\nonly the GitHub Merge Queue app may bypass it (Jesse's suggestion). With\nit in place, `ci-main` trusts `main` and `gh-readonly-queue/main/*`.\n\nThe ruleset needs two patterns, `refs/heads/gh-readonly-queue/**` and\n`refs/heads/gh-readonly-queue/**/*`: in rulesets, a trailing `/**`\nmatches only one level, and queue branches are two levels deep. Verified\non Dec 10: with both patterns, creating\n`gh-readonly-queue/main/test-blocked` is rejected both by `git push`\n(\"creations being restricted\") and through the REST API (HTTP 422); with\nonly the first, both succeeded.\n\n### Changes\n\n- **`ec2-runner.yml`.** The `launch` job picks `ci-main` for `main` and\n`gh-readonly-queue/main/*`, and `ci-pr` otherwise. It fails clearly if\n`GH_SA_TOKEN` is empty.\n- **Callers still pass `GH_SA_TOKEN` by name.** A reusable workflow sees\nonly the secrets its caller passes, even when the secret exists only in\nan environment; the job's environment then supplies the value. Unpassed,\nit resolves to an empty string (this PR's first version made that\nmistake).\n- **`test-gpu.yml`, `container-physicsnemo.yml`.** On `pull_request`,\nthe EC2 jobs skip and the required checks pass with a note. Merge-queue,\n`main` and manual runs are unchanged.\n- **`wandb-archive.yml`.** The `preflight` and `archive` jobs use the\n`wandb-archive` environment.\n- **`.github/CI-README.md`** documents the environments and their OIDC\nsubjects, the ruleset `ci-main` depends on (and how to check its\ncoverage), why the required approval is the other half of the\nmerge-queue gate (queue runs execute the pull request's own workflow\nfiles), and how manual runs on a branch behave.\n- **`AGENTS.md`** notes that GPU tests and container builds no longer\nrun on any pull request.\n\n| Event | GPU tests and container build | Environment |\n| --- | --- | --- |\n| Pull request | Skipped; required checks pass with a note | None |\n| Merge queue | Run | `ci-main` (queue branch) |\n| Push to `main`, scheduled or manual run on `main` | Run | `ci-main` |\n| Manual run on another branch | Run | `ci-pr` (approval) |\n\n### Merging\n\nNo special steps: this PR's own merge-queue run uses its workflows,\n`ci-main` already trusts queue branches, and the queue run is the first\nend-to-end test of the ruleset's merge-queue bypass.\n\n### After merge (maintainers)\n\n1. Delete the repository-level `GH_SA_TOKEN`, `OSN_ACCESS_KEY_ID` and\n`OSN_SECRET_ACCESS_KEY`.\n2. Restrict the AWS launch role's trust to the two environment subjects\n(managed outside this repository). Do this only after merging: the role\ncurrently trusts `repo:m2lines/Samudra:*`, which matches the new\n`environment:` subjects, so this PR needs no AWS change to merge.\n\n### Testing\n\n`actionlint` passes; `zizmor` (medium and above) reports the same\nfindings as on `main`. An earlier version of this PR ran the queue's EC2\njobs through a `workflow_run` relay; the ruleset made it unnecessary.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T21:38:28Z",
+          "tree_id": "deb9003457eb87ec05ad3c49c34f788d9ce548d4",
+          "url": "https://github.com/m2lines/Samudra/commit/4f6293eec141c017392155797b30f3760e8b9120"
+        },
+        "date": 1796940347740,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0066136520098192,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0031577267075405275",
+            "extra": "mean: 993.429801000002 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33207478016654485,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005783025533639037",
+            "extra": "mean: 3.0113699073999896 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05664276656972045,
+            "unit": "iter/sec",
+            "range": "stddev: 0.19927682929861643",
+            "extra": "mean: 17.6545049008 sec\nrounds: 5"
           }
         ]
       }

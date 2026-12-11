@@ -11,12 +11,13 @@
 #
 #   sbatch --account=ny_lz1955_multiscale --partition=beta --qos=standard \
 #     --time=HH:MM:SS --job-name=NAME --output=LOGDIR/%x-%j.out \
-#     --export=ALL,MODE=train|eval|script,CODE_DIR=...,CONFIG=...,NAME=...,\
+#     --export=ALL,MODE=train|eval|script|bash,CODE_DIR=...,CONFIG=...,NAME=...,\
 #     DATA_ROOT=...,OUTPUT_BASE=...[,CKPT_PATH=...][,SCRIPT=...][,ARGS=...] \
 #     beta_job.sbatch
 #
 # CONFIG is a path inside the container (/opt/samudra-code/experiments/...).
-# MODE=script runs SCRIPT (a path inside the container) with ARGS.
+# MODE=script runs the Python SCRIPT, and MODE=bash the bash SCRIPT (paths
+# inside the container), with ARGS. Settings may also come from the environment.
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:4
@@ -47,6 +48,10 @@ case "$MODE" in
   script)
     : "${SCRIPT:?}"
     cmd="$PY $SCRIPT ${ARGS:-}"
+    ;;
+  bash)
+    : "${SCRIPT:?}"
+    cmd="bash $SCRIPT ${ARGS:-}"
     ;;
   *)
     echo "Unknown MODE=$MODE" >&2

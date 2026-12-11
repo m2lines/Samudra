@@ -166,7 +166,14 @@ def _run_training(cfg: ObservationTrainConfig, device: torch.device) -> None:
         raise ValueError(
             "Output directory belongs to another code/data/recipe manifest"
         )
-    model = cfg.model.build(data.grid["names"].tolist()).to(device)
+    scale = None
+    if cfg.model.residual is not None:
+        from samudra.observations.snapshot_data import SnapshotSamples
+
+        if not isinstance(sources.obs, SnapshotSamples):
+            raise ValueError("The residual head needs snapshot data")
+        scale = sources.obs.increment_scale
+    model = cfg.model.build(data.grid["names"].tolist(), scale).to(device)
     # DUPLICATED: Trainer currently constructs Adam inline. This entrypoint uses
     # AdamW; a shared optimizer config/factory can replace both constructors.
     optimizer = torch.optim.AdamW(

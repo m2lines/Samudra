@@ -39,7 +39,10 @@ which sources take turns during the main phase:
 | `om4-cm4-obs` | obs, om4, obs, cm4 |
 | `om4-cm4` | om4, cm4 |
 
-A post-training phase on observations alone follows the main phase in every recipe.
+A post-training phase follows the main phase in every recipe. By default it trains
+on observations alone. `post_training_mix` names a mix to cycle instead, which must
+use only pretraining sources. Keeping a simulation in the mix rehearses it, which
+limits how much of that source's skill post-training erases.
 
 ![One fresh observation example: the initializer turns 19 five-day frames of observed SST and SSH into two ocean states, and the processor advances them with ERA5 forcing through about six five-day steps. Surface losses compare each step with observations; the calendar-month mean of predicted T/S is compared with IAP.](../../../docs/static/assets/obs-training.png)
 

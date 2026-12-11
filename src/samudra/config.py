@@ -4,6 +4,7 @@
 
 import abc
 import datetime
+import warnings
 from collections.abc import Sequence
 from functools import cached_property, partial
 from pathlib import Path
@@ -1741,8 +1742,10 @@ class TrainConfig(TopLevelConfig):
             "Per-stage batch size, one entry per `steps` entry. Memory grows with "
             "rollout length times batch size, so a curriculum that lengthens rollouts "
             "can shrink the batch and raise `step_gradient_accumulation_steps` to keep "
-            "the effective batch constant. Empty uses `batch_size` for every stage; "
-            "otherwise the first entry must equal `batch_size`."
+            "the effective batch constant. That keeps the gradient's batch, but not "
+            "per-micro-batch statistics such as BatchNorm's (`norm: batch`). Empty "
+            "uses `batch_size` for every stage; otherwise the first entry must equal "
+            "`batch_size`."
         ),
     )
     step_gradient_accumulation_steps: list[int] = Field(
@@ -1762,6 +1765,14 @@ class TrainConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="after")
     def validate_step_schedule(self) -> Self:
+        self.check_step_schedule()
+        return self
+
+    def check_step_schedule(self) -> None:
+        """Raise ValueError if the rollout curriculum is inconsistent.
+
+        Also callable after fields are assigned, which model validators don't see.
+        """
         if not self.steps or any(s < 1 for s in self.steps):
             raise ValueError(
                 f"steps must be non-empty positive integers, got {self.steps}"
@@ -1779,6 +1790,18 @@ class TrainConfig(TopLevelConfig):
         if any(b <= a for a, b in zip(self.step_transition, self.step_transition[1:])):
             raise ValueError(
                 f"step_transition must be strictly increasing, got {self.step_transition}"
+            )
+        if self.step_transition and self.step_transition[-1] > self.epochs:
+            # A warning, not an error: search rungs shorten `epochs` on purpose.
+            never_run = [
+                s
+                for t, s in zip(self.step_transition, self.steps[1:])
+                if t > self.epochs
+            ]
+            warnings.warn(
+                f"step_transition {self.step_transition} reaches past epochs="
+                f"{self.epochs}, so the stages with steps {never_run} never run",
+                stacklevel=2,
             )
         per_stage = (
             ("step_batch_size", self.step_batch_size, "batch_size", self.batch_size),
@@ -1804,7 +1827,6 @@ class TrainConfig(TopLevelConfig):
                     f"{name}[0]={values[0]} must equal {scalar_name}={scalar}, which "
                     "describes the first stage"
                 )
-        return self
 
     def stage_batch_size(self, stage: int) -> int:
         """Batch size for curriculum stage ``stage`` (an index into ``steps``)."""

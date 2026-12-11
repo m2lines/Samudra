@@ -923,7 +923,6 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
     train_config.step_transition = [3]
     train_config.step_batch_size = [2, 1]
     train_config.step_gradient_accumulation_steps = [1, 2]
-    train_config.validate_step_schedule()
     train_config.data.loading.num_workers = 0
 
     with MultitonScope():
@@ -938,6 +937,24 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
             batch = next(iter(trainer.train_loader))
             assert len(batch) == steps
             assert batch[0][0].shape[0] == batch_size
-            assert trainer.gradient_accumulation_steps == accumulation
             val_batch = next(iter(trainer.val_loader))
             assert val_batch[0][0].shape[0] == 2
+
+            # One optimizer step takes `accumulation` micro-batches of `batch_size`.
+            progress = trainer.train_progress
+            batches, steps_before = trainer.num_batches_seen, progress.optimizer_steps
+            trainer.train_one_epoch(epoch, max_optimizer_steps=steps_before + 1)
+            assert progress.optimizer_steps == steps_before + 1
+            assert trainer.num_batches_seen - batches == accumulation
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_trainer_rejects_schedule_changed_after_validation(train_config):
+    train_config.steps = [1, 2]  # step_transition is still []
+    with MultitonScope(), pytest.raises(ValueError, match="step_transition"):
+        Trainer(train_config)

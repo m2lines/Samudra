@@ -18,6 +18,12 @@ from samudra.observations.snapshot_data import SnapshotSources, snapshot_manifes
 from samudra.observations.state import TrainingState
 from tests.test_snapshot_runtime import archive
 
+MERGE = runpy.run_path(
+    str(
+        Path(__file__).resolve().parents[1]
+        / "experiments/llc-obs-spike-diagnosis/merge_rollouts.py"
+    )
+)
 SCRIPT = runpy.run_path(
     str(
         Path(__file__).resolve().parents[1]
@@ -112,3 +118,11 @@ def test_rollout_scores_every_day_channel_and_estimate(run, monkeypatch):
         per = rows.groupby(["estimate", "origin"]).size()
         assert (per == 2 * channels).all()  # Two daily leads, every channel.
     assert set(scores["lead_hours"]) == {24, 48}
+    previous = sys.argv
+    sys.argv = ["merge_rollouts.py", str(root / "out")]
+    try:
+        MERGE["main"]()
+    finally:
+        sys.argv = previous
+    merged = pd.read_parquet(root / "out/rollout_scores.parquet")
+    assert len(merged) == len(scores)

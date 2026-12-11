@@ -36,5 +36,6 @@ srun --kill-on-bad-exit=1 --container-image="$image" --container-mount-home \
     done
     status=0
     for job in $(jobs -p); do wait "$job" || status=1; done
-    exit $status
+    (( status == 0 )) || exit $status
+    /workspace/.venv/bin/python /spike-code/experiments/llc-obs-spike-diagnosis/merge_rollouts.py "$2"
   ' _ "$config" "$output" "$output/checkpoints.txt"

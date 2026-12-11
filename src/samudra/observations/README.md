@@ -125,19 +125,31 @@ common grid, daily shards, monthly samples and a separate normalization artifact
 
 ```bash
 python data/prepare_observation_baseline.py grid \
-  --om4 /data/om4_onedeg_v3/OM4.zarr --output /data/obs/grid.npz
+  --om4 /data/om4_onedeg/OM4.zarr --output /data/obs/grid.npz
 python data/prepare_observation_baseline.py daily \
   --source /data/products --grid /data/obs/grid.npz --output /data/obs/daily \
   --product sst --year 1993
 # Repeat for sst, adt, era5 and iap, for every year the observation splits need.
 python data/prepare_observation_baseline.py months --root /data/obs
 python data/prepare_observation_normalization.py /data/obs \
-  --om4 /data/om4_onedeg_v3
+  --om4 /data/om4_onedeg
 ```
 
 [archive.py](archive.py) defines the splits. Keep the daily shards after building
 the monthly samples: replay rebuilds its five-day forcing and surface targets from
 them, counting from each forecast's original initialization date.
+
+### OM4 release
+
+Prepare and train against the v2026-09 1° OM4 release, `om4_onedeg`
+(`s3://m2lines-pubs/Samudra/v2026-09/om4_onedeg/`; see [docs/data.md](../../../docs/data.md)),
+not the older `om4_onedeg_v3`. The grid, monthly samples, normalization, ERA5 cache
+and native OM4 cache all derive from the OM4 store, so archives prepared from
+`om4_onedeg_v3` must be rebuilt with the commands above before training on the
+release. A run fails at startup if the OM4 store's wet mask differs from
+`grid.npz`'s, if the normalization wasn't fitted on the run's `OM4_means.zarr` and
+`OM4_stds.zarr` (compared by content), or if the ERA5 cache was built against
+another OM4 store.
 
 ### Grid geometry
 
@@ -240,9 +252,9 @@ selected by `shared_era5.required_indices`; the cache builder rejects missing
 support. Then prepare the exact-interval caches:
 
 ```bash
-PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg_v3 /data/obs/era5-cache
+PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg /data/obs/era5-cache
 PYTHONPATH=src python data/prepare_observation_native.py /data/obs/daily /data/obs/native-observations-v1
-PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg_v3 /data/obs/grid.npz /data/obs/native-om4-v1
+PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg /data/obs/grid.npz /data/obs/native-om4-v1
 ```
 
 The ERA5 cache must cover all OM4 training intervals as well as observation

@@ -3,6 +3,11 @@
 backend: auto
 batch_size: 1
 post_training_updates: 1000
+# Reference inputs of the deterministic campaign, prepared from om4_onedeg_v3
+# before the v2026-09 release. Their checksums pin those inputs. To train on
+# v2026-09, rebuild the grid, samples, normalization, ERA5 cache and native
+# caches from om4_onedeg (src/samudra/observations/README.md), then update the
+# paths and checksums here.
 data:
   cm4: null
   daily: obs/daily

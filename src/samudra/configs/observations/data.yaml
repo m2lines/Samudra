@@ -6,5 +6,7 @@
 observations: obs
 daily: obs/daily
 normalization: obs
-om4: om4_onedeg_v3
+# The v2026-09 1° OM4 release (s3://m2lines-pubs/Samudra/v2026-09/om4_onedeg/):
+# OM4.zarr with OM4_means.zarr, OM4_stds.zarr and OM4_increment_rms.zarr.
+om4: om4_onedeg
 cm4: cm4_onedeg/CM4.zarr

@@ -86,6 +86,28 @@ their phase's update budget. Post-training starts at `post_training_learning_rat
 or at `learning_rate` if that is unset. Scheduler state is saved and resumed with
 the optimizer.
 
+### Residual scaling
+
+`--model.residual increment_rms` makes the processor predict each five-day change in
+units of the channel's typical five-day change, q, rather than the next state: the
+scaled residual head of #1043. Forecast losses (monthly T/S, SST, SSH, and OM4 and CM4
+fields) then compare errors in those units; the initializer's reconstruction and
+completion terms don't change. q is τ/σ: τ comes from an increment RMS store named by
+`data.increment_rms`, and σ is the run's own normalization std. Observations can't
+measure the five-day change of monthly profiles or of velocities, so τ comes from
+OM4 for every channel, e.g. the published v2026-09 store:
+
+```bash
+samudra train-obs observations/train.yaml --model.residual increment_rms \
+  --data.increment_rms om4_onedeg/OM4_increment_rms.zarr
+```
+
+The loss divides q by its geometric mean over the channels. Per channel, the
+weighting is #1043's, while the forecast losses keep about their whole-state size
+beside the initializer's terms and under the gradient clip. The run manifest
+records the store's files, and checkpoints save q, so a resumed or evaluated run
+can't silently use another one.
+
 ### Outputs and resuming
 
 A run writes to `experiment.base_output_dir/experiment.name`. That directory holds

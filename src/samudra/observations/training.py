@@ -211,8 +211,9 @@ def objective(
             data.grid["lat"],
         )
     }
+    units = model.loss_scale()
     if source == "obs":
-        parts.update(data.forecast_losses(prediction, sample))
+        parts.update(data.forecast_losses(prediction, sample, units))
         reconstructed = reconstruct_month(model, *args, auxiliary["month_weights"])
         parts["reconstruction"] = data.interior_loss(reconstructed, auxiliary)
         forecast = sum(
@@ -222,7 +223,11 @@ def objective(
     else:
         spatial_weights = sample["mask"] * data.area
         parts["forecast"] = balanced_loss(
-            prediction, sample["target_fields"], spatial_weights, model.names
+            prediction,
+            sample["target_fields"],
+            spatial_weights,
+            model.names,
+            units=units,
         )
         parts["reconstruction"] = balanced_loss(
             initial,
@@ -536,6 +541,11 @@ def run_manifest(
         files.extend(
             args.data.local_path("om4", args.experiment) / name / ".zmetadata"
             for name in ("OM4_means.zarr", "OM4_stds.zarr")
+        )
+    if args.data.increment_rms is not None:
+        increment_rms = args.data.local_path("increment_rms", args.experiment)
+        files.extend(
+            path for path in sorted(increment_rms.rglob("*")) if path.is_file()
         )
     return {
         "version": 1,

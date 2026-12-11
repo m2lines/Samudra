@@ -330,7 +330,7 @@ def run(cfg: QualificationConfig) -> None:
     cfg.save_yaml(output / "config.yaml")
     write_json(manifest, manifest_path)
     parity = data_parity(data, sources.models) if cfg.qualify_data else None
-    model = cfg.model.build(data.grid["names"].tolist()).cuda()
+    model = cfg.model.build(data.grid["names"].tolist(), data.increment_scale).cuda()
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
     )

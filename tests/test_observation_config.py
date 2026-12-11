@@ -214,6 +214,7 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
             device=device,
             grid={"names": np.array(["test"])},
             trajectory=lambda *args, **kwargs: {},
+            increment_scale=None,
         )
 
     def objective(model, data, source, sample, auxiliary, seed, **kwargs):

@@ -21,6 +21,9 @@ concurrency:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    # The archive credentials exist only in this environment, which only main
+    # can use, so check them from inside it.
+    environment: wandb-archive
     steps:
       - name: Check archive credentials
         env:
@@ -67,6 +70,7 @@ jobs:
   archive:
     needs: ec2
     runs-on: ${{ needs.ec2.outputs.id }}
+    environment: wandb-archive
     timeout-minutes: 690
     steps:
       - name: Check out code

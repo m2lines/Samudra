@@ -122,6 +122,8 @@ Either the `experiment/` head-branch prefix or the `experiment` PR label skips a
 pre-commit, CPU/GPU tests, data tests, container builds, and release smoke builds. Workflow entries may still appear
 with skipped jobs, but they do not allocate runners. Adding the label does not cancel jobs already running; cancel
 those separately when needed. Normal main-branch, merge-queue, scheduled, release, and manual workflows still run.
+GPU tests and container builds never run on pull requests, labeled or not: they run in the merge queue, on `main`, or
+when dispatched by hand (see `.github/CI-README.md`).
 
 If experimental work becomes a merge candidate, create a normal development branch and PR with the intended changes
 and no `experiment` label, then require the usual CI checks.

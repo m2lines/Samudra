@@ -244,7 +244,7 @@ def make_loader(
                             boundary_var_names=boundary,
                             input_steps=cfg.data.input_steps,
                             output_steps=cfg.data.output_steps,
-                            steps=cfg.steps[0],
+                            steps=cfg.stage_at(1).length,
                             normalize_before_mask=cfg.data.normalize_before_mask,
                             masked_fill_value=cfg.data.masked_fill_value,
                             stride=stride,
@@ -301,7 +301,7 @@ def calc_num_samples(cfg: TrainConfig, time_slice: slice, source_count: int = 1)
     ds = cfg.experiment.resolved_data_root.resolve(primary.data_location).open()
 
     data_size = ds.sel(time=time_slice).time.size
-    steps = cfg.steps[0]
+    steps = cfg.stage_at(1).length
     input_steps = cfg.data.input_steps
     output_steps = cfg.data.output_steps
     stride = cfg.data_stride[0]
@@ -448,14 +448,14 @@ def test_loader__data_shape(
         for sample in itertools.islice(loader, 2):
             X, y = extract_sample_arrays(sample)
             assert X.shape == (
-                train_config.steps[0],
+                train_config.stage_at(1).length,
                 batch_size,
                 input_var_dim,
                 180,
                 360,
             )
             assert y.shape == (
-                train_config.steps[0],
+                train_config.stage_at(1).length,
                 batch_size,
                 output_var_dim,
                 180,
@@ -518,12 +518,12 @@ def test_loader__data_shape__across_source_counts(
             X, y = extract_sample_arrays(sample)
             # Exclude the coordinate shape information for now; we'll test that separately.
             assert X.shape[:-2] == (
-                train_config.steps[0],
+                train_config.stage_at(1).length,
                 batch_size,
                 input_var_dim,
             )
             assert y.shape[:-2] == (
-                train_config.steps[0],
+                train_config.stage_at(1).length,
                 batch_size,
                 output_var_dim,
             )

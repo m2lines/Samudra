@@ -8,22 +8,34 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## Rollout curriculum
 
-Training backpropagates through a rollout of `steps` model calls. A list of lengths with matching `step_transition`
-epochs trains in stages, for example short rollouts first and longer ones later, as GraphCast and Keisler (2022) do.
-Stage `i` runs from epoch `step_transition[i - 1]` up to, but not including, epoch `step_transition[i]`.
+Training backpropagates through a rollout of `steps` model calls. One number trains at a fixed length:
 
-Memory grows with rollout length times batch size. To keep the effective batch constant as rollouts lengthen, give
-each stage its own `step_batch_size` and `step_gradient_accumulation_steps`. Their first entries must equal
-`batch_size` and `gradient_accumulation_steps`:
+```yaml
+steps: 4
+```
+
+A list of stages trains in a curriculum, for example short rollouts first and longer ones later, as GraphCast and
+Keisler (2022) do. Each stage starts at its `from_epoch` (1-based; the first stage starts at epoch 1, so it can omit
+it) and lasts until the next stage starts. Resuming at any epoch enters the same stage as an unbroken run.
+
+Memory grows with rollout length times batch size. A stage may set its own `batch_size` and
+`gradient_accumulation_steps` to keep the effective batch constant as rollouts lengthen; a stage that doesn't uses the
+top-level values:
 
 ```yaml
 batch_size: 4
 gradient_accumulation_steps: 1
-steps:                            [1, 2, 4, 8, 16, 32]
-step_transition:                     [30, 45, 55, 62, 67]
-step_batch_size:                  [4, 4, 4, 4,  2,  1]
-step_gradient_accumulation_steps: [1, 1, 1, 1,  2,  4]
+steps:
+  - {length: 1}
+  - {length: 2,  from_epoch: 30}
+  - {length: 4,  from_epoch: 45}
+  - {length: 8,  from_epoch: 55}
+  - {length: 16, from_epoch: 62, batch_size: 2, gradient_accumulation_steps: 2}
+  - {length: 32, from_epoch: 67, batch_size: 1, gradient_accumulation_steps: 4}
 ```
+
+On the command line, pass a length (`--steps=64`) or the stages as JSON
+(`--steps='[{"length": 1}, {"length": 4, "from_epoch": 20}]'`).
 
 Validation runs one step per sample and keeps `batch_size` in every stage.
 
@@ -35,6 +47,9 @@ A constant effective batch keeps the batch each gradient averages over, but not 
 * The `dynamic` loss updates its weights once per micro-batch, so a smaller micro-batch makes it adapt faster and with
   more noise.
 
-A `step_transition` epoch after `epochs` leaves its stage, and every later one, unrun; loading such a config warns.
+A stage whose `from_epoch` is after `epochs` never runs; loading such a config warns.
+
+Older configs wrote the curriculum as parallel lists, `steps: [1, 4]` with `step_transition: [20]`. They still load,
+with a deprecation warning, and mean the same as `steps: [{length: 1}, {length: 4, from_epoch: 20}]`.
 
 ::: samudra.train

@@ -139,18 +139,6 @@ python data/prepare_observation_normalization.py /data/obs \
 the monthly samples: replay rebuilds its five-day forcing and surface targets from
 them, counting from each forecast's original initialization date.
 
-### OM4 release
-
-Prepare and train against the v2026-09 1° OM4 release, `om4_onedeg`
-(`s3://m2lines-pubs/Samudra/v2026-09/om4_onedeg/`; see [docs/data.md](../../../docs/data.md)),
-not the older `om4_onedeg_v3`. The grid, monthly samples, normalization, ERA5 cache
-and native OM4 cache all derive from the OM4 store, so archives prepared from
-`om4_onedeg_v3` must be rebuilt with the commands above before training on the
-release. A run fails at startup if the OM4 store's wet mask differs from
-`grid.npz`'s, if the normalization wasn't fitted on the run's `OM4_means.zarr` and
-`OM4_stds.zarr` (compared by content), or if the ERA5 cache was built against
-another OM4 store.
-
 ### Grid geometry
 
 Grid export reads the `lat_b` and `lon_b` cell boundaries from the prepared OM4

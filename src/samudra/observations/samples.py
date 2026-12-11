@@ -40,6 +40,7 @@ class Samples:
         daily: str | Path | None = None,
         normalization: str | Path | None = None,
         native_archive: ObservationArchive | None = None,
+        increment_rms: str | Path | None = None,
     ) -> None:
         self.root = Path(root)
         self.device = device
@@ -86,6 +87,33 @@ class Samples:
             raise ValueError("Invalid observation normalization artifact")
         self.mean = self.tensor(self.grid["mean"])[None, None, :, None, None]
         self.std = self.tensor(self.grid["std"])[None, None, :, None, None]
+        self.increment_scale = (
+            None if increment_rms is None else self.load_increment_scale(increment_rms)
+        )
+
+    def load_increment_scale(self, path: str | Path) -> torch.Tensor:
+        """Each state channel's typical one-step change in normalized units.
+
+        q = tau / sigma: tau from an increment RMS store over wet cells (OM4's,
+        from ``make_norm_datasets``), sigma this run's normalization std. OM4
+        covers every state channel at the five-day step; observations can't
+        measure the five-day change of monthly profiles or velocities.
+        """
+        with xr.open_zarr(path, chunks=None) as store:
+            if store.attrs.get("over") != "wet":
+                raise ValueError(
+                    f"{path} has over={store.attrs.get('over')!r}; the increment RMS "
+                    "must be over wet cells (over='wet')"
+                )
+            missing = [name for name in self.names if name not in store]
+            if missing:
+                raise ValueError(f"{path} lacks state channels {missing}")
+            tau = np.array([store[name].item() for name in self.names])
+        scale = tau / self.grid["std"]
+        if not np.isfinite(scale).all() or not (scale > 0).all():
+            raise ValueError(f"{path} has a nonpositive or nonfinite increment RMS")
+        # On the CPU: the model's buffer follows the model to its device.
+        return torch.as_tensor(scale, dtype=torch.float32)
 
     def tensor(self, array: ArrayLike) -> torch.Tensor:
         return torch.as_tensor(array, dtype=torch.float32, device=self.device)
@@ -217,11 +245,18 @@ class Samples:
         return reduced, present
 
     def interior_loss(
-        self, monthly_normalized: torch.Tensor, sample: ObservationSample
+        self,
+        monthly_normalized: torch.Tensor,
+        sample: ObservationSample,
+        units: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Monthly T/S error; ``units`` divides it per channel (forecasts only)."""
         physical = self.physical(monthly_normalized[:, None])[:, 0, self.ts_indices]
+        scale = self.ts_scale
+        if units is not None:
+            scale = scale * units[self.ts_indices].view(1, -1, 1, 1)
         channel, present = self.masked_channel_mse(
-            physical, sample["interior"], self.ts_mask, self.ts_scale
+            physical, sample["interior"], self.ts_mask, scale
         )
         groups = []
         for region in (
@@ -235,17 +270,29 @@ class Samples:
         return (groups[0] + groups[1]) / 2
 
     def forecast_losses(
-        self, prediction: torch.Tensor, sample: ObservationSample
+        self,
+        prediction: torch.Tensor,
+        sample: ObservationSample,
+        units: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        """Monthly T/S and five-day SST/SSH errors, divided per channel by ``units``.
+
+        ``units`` is the residual head's loss scale, or None for whole states.
+        """
         weights = sample["month_weights"]
         monthly = (prediction * weights[None, :, None, None, None]).sum(1)
-        interior = self.interior_loss(monthly, sample)
+        interior = self.interior_loss(monthly, sample, units)
         surface = self.physical(prediction)[:, :, self.surface_indices]
+        surface_scale = self.surface_scale
+        if units is not None:
+            surface_scale = surface_scale * units[self.surface_indices].view(
+                1, 1, -1, 1, 1
+            )
         errors, present = self.masked_channel_mse(
             surface,
             sample["raw_surface"],
             self.mask[self.surface_indices],
-            self.surface_scale,
+            surface_scale,
         )
         groups = []
         for channel in range(len(SURFACE_NAMES)):

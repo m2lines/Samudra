@@ -82,6 +82,7 @@ def build_sources(
         daily=path("daily"),
         normalization=path("normalization"),
         native_archive=native_archive,
+        increment_rms=None if cfg.data.increment_rms is None else path("increment_rms"),
     )
     models = {}
     if "om4" in MIXES[cfg.pretrain_mix]:
@@ -167,7 +168,9 @@ def _run_training(cfg: ObservationTrainConfig, device: torch.device) -> None:
         raise ValueError(
             "Output directory belongs to another code/data/recipe manifest"
         )
-    model = cfg.model.build(data.grid["names"].tolist()).to(device)
+    model = cfg.model.build(data.grid["names"].tolist(), data.increment_scale).to(
+        device
+    )
     # DUPLICATED: Trainer currently constructs Adam inline. This entrypoint uses
     # AdamW; a shared optimizer config/factory can replace both constructors.
     optimizer = torch.optim.AdamW(

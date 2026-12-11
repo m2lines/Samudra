@@ -329,7 +329,7 @@ def test_replay_objective_forecast_does_not_read_auxiliary_ocean_state():
     )
     captured = []
 
-    def forecast_losses(prediction, unused):
+    def forecast_losses(prediction, unused, units):
         captured.append(prediction.detach().clone())
         error = prediction.square().mean()
         return dict(monthly_ts=error, sst=error, ssh=error)

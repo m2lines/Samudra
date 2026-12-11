@@ -15,13 +15,14 @@ from typing import Literal, NamedTuple, ParamSpec, Self, cast
 
 import torch
 from jaxtyping import Bool, Float
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from samudra.config import UNetBackboneConfig
 from samudra.config_base import BaseConfig
+from samudra.models.residual import ResidualHead
 from samudra.observations.constants import (
     CONTEXT_CHANNELS,
     DOMAINS,
@@ -84,6 +85,16 @@ class SurfaceInitializedConfig(BaseConfig):
     forcing_mode: ForcingMode = "per_source"
     output_kernel_size: Literal[1, 3] = 1
     activation_checkpointing: bool = True
+    residual: Literal["increment_rms"] | None = Field(
+        default=None,
+        description=(
+            "``increment_rms``: the evolution network predicts each step's change "
+            "in units of the channel's typical one-step change, q (the scaled "
+            "residual head of #1043), and forecast losses are compared in those "
+            "units. Unset: it predicts whole states. q comes from the data "
+            "(``data.increment_rms``)."
+        ),
+    )
 
     @model_validator(mode="after")
     def valid_backbone(self) -> Self:
@@ -100,7 +111,25 @@ class SurfaceInitializedConfig(BaseConfig):
                 raise ValueError("Backbone dilations and layer counts must be positive")
         return self
 
-    def build(self, names: Sequence[str]) -> "SurfaceInitializedModel":
+    def build(
+        self, names: Sequence[str], increment_scale: Tensor | None = None
+    ) -> "SurfaceInitializedModel":
+        """Build the model; ``increment_scale`` is q, one value per state channel.
+
+        It is required exactly when ``residual`` is set.
+        """
+        if (self.residual is None) != (increment_scale is None):
+            raise ValueError(
+                "model.residual: increment_rms needs the data's increment scale, "
+                "and only it does"
+            )
+        residual = (
+            None
+            if increment_scale is None
+            else ResidualHead(
+                scale=increment_scale, output_steps=1, scale_kind="increment_rms"
+            )
+        )
         return SurfaceInitializedModel(
             names,
             backbone=self.backbone,
@@ -110,6 +139,7 @@ class SurfaceInitializedConfig(BaseConfig):
             forcing_mode=self.forcing_mode,
             output_kernel_size=self.output_kernel_size,
             activation_checkpointing=self.activation_checkpointing,
+            residual=residual,
         )
 
 
@@ -322,9 +352,15 @@ class SurfaceInitializedModel(nn.Module):
         evolution_backbone: UNetBackboneConfig | None = None,
         forcing_mode: ForcingMode = "per_source",
         output_kernel_size: Literal[1, 3] = 1,
+        residual: ResidualHead | None = None,
     ) -> None:
         super().__init__()
         self.names = tuple(names)
+        if residual is not None and residual.scale.shape != (len(self.names),):
+            raise ValueError("The residual head needs one scale per state channel")
+        # Absent from the state dict when unset, so whole-state and residual
+        # checkpoints refuse to load into each other's models.
+        self.residual = residual
         config = SurfaceInitializedConfig(
             backbone=backbone,
             pad=pad,
@@ -386,6 +422,20 @@ class SurfaceInitializedModel(nn.Module):
             STATE_HISTORY_STEPS * len(names) + CONTEXT_CHANNELS + self.forcing_channels
         )
         self.activation_checkpointing = activation_checkpointing
+
+    def loss_scale(self) -> Float[Tensor, " channels"] | None:
+        """Per-channel divisor that puts forecast errors in the head's units.
+
+        Errors divided by q are errors in units of each channel's typical
+        one-step change, as in #1043. q is divided by its geometric mean, so
+        the per-channel weighting is #1043's while the forecast losses keep
+        about their whole-state size beside the initializer's terms and under
+        the gradient clip. None for a model that predicts whole states.
+        """
+        if self.residual is None:
+            return None
+        scale = self.residual.scale
+        return scale / scale.log().mean().exp()
 
     def call(
         self,
@@ -472,6 +522,9 @@ class SurfaceInitializedModel(nn.Module):
                 mask,
                 domain,
             )
+            if self.residual is not None:
+                # The network's output is the change in units of q; land stays 0.
+                predicted = self.residual(states.flatten(1, 2), predicted) * mask
             predictions.append(predicted)
             states = torch.stack((states[:, -1], predicted), 1)
         return ForecastContinuation(torch.stack(predictions, 1), states)

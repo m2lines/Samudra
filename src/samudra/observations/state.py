@@ -3,9 +3,10 @@
 """Concrete optimizer, EMA, sampling and replay state for the baseline recipe."""
 
 import json
+import math
 import os
 import random
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -69,6 +70,7 @@ class TrainingState[ModelT: torch.nn.Module]:
         self.scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
         self.build_scheduler()
         self.best_score = float("inf")
+        self.selection_scores: dict[str, float] = {}
         self.pending_plan: UpdatePlan | None = None
         self.replan_pool_entries: dict[str, dict[int, list[ReplayEntry]]] | None = None
         self.rank_rng: Any = None
@@ -102,6 +104,24 @@ class TrainingState[ModelT: torch.nn.Module]:
         finally:
             self.ema.restore(self.model.parameters())
 
+    def improved_selections(
+        self, metrics: Mapping[str, float], selections: Mapping[str, str]
+    ) -> list[str]:
+        """Record new best scores; return the names whose metric improved."""
+        improved = []
+        for name, key in selections.items():
+            if key not in metrics:
+                raise KeyError(
+                    f"Selection metric {key!r} for {name!r} was not computed"
+                )
+            score = metrics[key]
+            if not math.isfinite(score):
+                raise FloatingPointError(f"Selection score {key!r} is nonfinite")
+            if score < self.selection_scores.get(name, math.inf):
+                self.selection_scores[name] = score
+                improved.append(name)
+        return improved
+
     def save(self, path: str | Path, manifest: dict[str, Any]) -> None:
         atomic_save(
             {
@@ -113,6 +133,7 @@ class TrainingState[ModelT: torch.nn.Module]:
                 "updates": self.updates,
                 "in_post_training": self.in_post_training,
                 "best_score": self.best_score,
+                "selection_scores": self.selection_scores,
                 "exposure": self.exposure,
                 "sampler_rng": self.rng.bit_generator.state,
                 "pools": {name: pool.state_dict() for name, pool in self.pools.items()},
@@ -186,8 +207,11 @@ class TrainingState[ModelT: torch.nn.Module]:
         self.ema = EMATracker.from_state(saved["ema"], self.model)
         for key in ("updates", "in_post_training", "best_score", "exposure"):
             setattr(self, key, saved[key])
+        # Checkpoints from before named selections tracked none.
+        self.selection_scores = dict(saved.get("selection_scores", {}))
         if fork:
             self.best_score = float("inf")
+            self.selection_scores = {}
         for name, pool in self.pools.items():
             pool.load_state_dict(saved["pools"][name])
         self.pending_plan = saved.get("pending_plan")

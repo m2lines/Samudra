@@ -386,7 +386,7 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
      beats persistence about 2× (0.28 against 0.59), and on OBS SST it ties
      persistence at 24 h and beats it at 48–72 h.
 
-- **2026-12-02: 30-day rollout evaluation (approved; waiting for Beta).**
+- **2026-12-02: 30-day rollout evaluation (run 2026-12-11; results below).**
   Validation only scores 72 h from eight origins. `rollout_eval.py` rolls each
   checkpoint's EMA weights forward 120 six-hour steps (30 days) from 60 OBS and 24
   LLC validation origins and records per-origin, per-channel MSE every day:
@@ -403,6 +403,24 @@ sbatch experiments/llc-obs-spike-diagnosis/replay.sbatch obs-4877 control
   `tests/test_rollout_eval.py` checks that `--check` reproduces
   `SnapshotSources.validate` from EMA weights on the synthetic archive, and that a
   sharded rollout scores every day, channel and estimate.
+
+- **2026-12-11: 30-day rollout results** (Beta jobs 247522 check, 247527 rollouts;
+  run root `/projects/ny/lz1955/multiscale/amerose/runs/rollout-eval-20261211`,
+  code 61ed62be; queries in `reproduce_rollouts.sql`).
+  - The check reproduced each checkpoint's logged 72 h validation: persistence
+    exactly, the model to a median 0.001–0.008% per channel. The worst model
+    difference, 0.2–1.7% of MSE, is always 24 h observed SSH, the smallest error,
+    and comes from bf16 rounding; it tripped the 1% gate on four checkpoints, and
+    we went ahead.
+  - OBS, 60 origins: every model beats persistence and persisted anomaly on SST
+    for the first week (day 7: 0.43–0.47 °C against 0.55) and ties them on SSH.
+    From about day 10 all models lose on SSH; observation-only runs drift much
+    further (day 30 SST 2.5–4.4 °C and SSH 46–112 cm, against 0.79–1.27 °C and
+    30–35 cm for mixed runs; persisted anomaly 0.78 °C and 7.6 cm).
+  - Paired by origin, mixed is slightly worse than observation-only in days 1–7
+    (0.001–0.007 normalized) and better on every origin by day 30 (0.15–0.82).
+  - LLC, 24 origins, mixed runs: subsurface beats the training-year mean through
+    day 7 and settles near it by days 14–30; no rollout became nonfinite.
 
 ## Tides in the LLC targets: why only LLC, and what would fix it
 

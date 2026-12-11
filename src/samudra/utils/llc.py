@@ -11,6 +11,10 @@ from samudra.constants import DataLayout, build_llc_layout
 from samudra.utils.data import expand_compact_levels
 
 _DEPTH_VARIABLES = {"U", "V", "Theta", "Salt"}
+# The prognostic store variables, the ones a residual head scales.
+PROGNOSTIC_VARIABLES = ("U", "V", "Theta", "Salt", "Eta")
+# Positive statistics: a zero would divide by zero downstream.
+_POSITIVE_SUFFIXES = ("std", "increment_rms")
 
 
 def _llc_statistics(
@@ -28,10 +32,11 @@ def _llc_statistics(
                 f"and size {expected_size}; got {statistic.dims}, {statistic.shape}"
             )
         values = statistic.to_numpy()
-        if not np.isfinite(values).all() or (suffix == "std" and (values <= 0).any()):
+        positive = suffix in _POSITIVE_SUFFIXES
+        if not np.isfinite(values).all() or (positive and (values <= 0).any()):
             raise ValueError(
                 f"LLC {name}_{suffix} must be finite"
-                + (" and strictly positive" if suffix == "std" else "")
+                + (" and strictly positive" if positive else "")
             )
         statistics[name] = (
             statistic.rename({"k": "lev"})
@@ -39,6 +44,60 @@ def _llc_statistics(
             else statistic.isel(one=0, drop=True)
         )
     return expand_compact_levels(statistics)
+
+
+def _store_variables(layout: DataLayout) -> list[str]:
+    """Store variable names (U, Eta, ...) behind a layout's channels."""
+    channels = layout.prognostic_var_names + layout.boundary_var_names
+    return list(
+        dict.fromkeys(
+            name.rsplit("_", 1)[0] if name.rsplit("_", 1)[-1].isdigit() else name
+            for name in channels
+        )
+    )
+
+
+def canonicalize_llc_increment_rms(
+    increment_rms: xr.Dataset, layout: DataLayout
+) -> xr.Dataset:
+    """Expose ``<name>_increment_rms`` arrays as one scalar per prognostic channel.
+
+    The store holds them in the layout LLC stores embed their means and stds in
+    (see :func:`llc_increment_rms`). Forcings have no increment RMS: the residual
+    head only scales prognostic channels.
+    """
+    variables = [
+        name for name in _store_variables(layout) if name in PROGNOSTIC_VARIABLES
+    ]
+    return _llc_statistics(
+        increment_rms, variables, "increment_rms", len(layout.depth_levels)
+    )
+
+
+def llc_increment_rms(data: xr.Dataset) -> xr.Dataset:
+    """Each prognostic variable's RMS one-step change over wet cells, per level.
+
+    Weighted by ``wet_area``, like the means and stds the LLC producer embeds,
+    since q = tau / sigma. Dry and nonfinite samples count in neither the sum
+    nor the weight. Select the training interval before calling: the RMS
+    averages every change between consecutive stored steps. Returns
+    ``<name>_increment_rms`` arrays on ``k`` (``one`` for Eta), in physical units.
+    """
+    if data.sizes.get("time", 0) < 2:
+        raise ValueError("The increment RMS needs at least two timestamps")
+    wet_area = data["wet_area"].where(data["wet_area"] > 0, 0).astype("float64")
+    result = xr.Dataset()
+    for name in PROGNOSTIC_VARIABLES:
+        change = data[name].astype("float64").diff("time")
+        weight = wet_area if name in _DEPTH_VARIABLES else wet_area.isel(k=0)
+        weight = weight.where(np.isfinite(change), 0)
+        dims = ["time", "y", "x"]
+        mean_square = (weight * change.fillna(0) ** 2).sum(dims) / weight.sum(dims)
+        rms = mean_square**0.5
+        result[f"{name}_increment_rms"] = (
+            rms if name in _DEPTH_VARIABLES else rms.expand_dims("one")
+        )
+    return result
 
 
 def canonicalize_llc_datasets(
@@ -74,13 +133,7 @@ def canonicalize_llc_datasets(
         if not np.isfinite(values).all() or not (np.diff(values) > 0).all():
             raise ValueError(f"LLC {coordinate} must be finite and strictly increasing")
 
-    channels = layout.prognostic_var_names + layout.boundary_var_names
-    variables = list(
-        dict.fromkeys(
-            name.rsplit("_", 1)[0] if name.rsplit("_", 1)[-1].isdigit() else name
-            for name in channels
-        )
-    )
+    variables = _store_variables(layout)
     for name in variables:
         expected_dims = (
             ("time", "k", "y", "x") if name in _DEPTH_VARIABLES else ("time", "y", "x")

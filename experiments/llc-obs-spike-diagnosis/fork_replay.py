@@ -142,6 +142,22 @@ def fork(
         group["lr"] = group["initial_lr"] = cfg.learning_rate
         group["betas"] = tuple(cfg.adam_betas)
     result["optimizer"] = optimizer
+    pending = saved.get("pending_plan")
+    if pending is not None and pending["source"] != cfg.source_at(saved["updates"]):
+        # The parent prefetched its next update for another source (e.g. OBS where
+        # the child's post-training mix rehearses LLC). Rewind that plan exactly as
+        # TrainingState.restore(fork=True) does; the replay resumes, so it can't.
+        result["pending_plan"] = None
+        result["replan_pool_entries"] = pending["pool_entries_before"]
+        result["sampler_rng"] = pending["sampler_rng_before"]
+        result["pools"] = {
+            name: {**pool, "rng": pending["pool_rng_before"].get(name, pool["rng"])}
+            for name, pool in saved["pools"].items()
+        }
+        changes["pending_plan"] = {
+            "parent": pending["source"],
+            "child": cfg.source_at(saved["updates"]),
+        }
     if reseed is not None:
         result["sampler_rng"] = np.random.default_rng(reseed).bit_generator.state
         result["pending_plan"] = None

@@ -159,6 +159,32 @@ def test_control_fork_reproduces_uninterrupted_training(tmp_path):
     assert_same_weights(full, replay)
 
 
+def test_fork_that_changes_the_next_source_matches_uninterrupted_training(tmp_path):
+    """The parent prefetched OBS for the first post-training update; the child rehearses LLC."""
+    base = configure(archive(tmp_path), post_training_updates=2)
+    child = ObservationTrainConfig.model_validate(
+        {**base.model_dump(), "post_training_mix": "llc-3obs"}
+    )
+    assert base.source_at(4) == "obs" and child.source_at(4) == "llc"
+    full = run(child, tmp_path / "full")
+    run(base, tmp_path / "parent", stop_after=4)
+    replay_cfg = ObservationTrainConfig.model_validate(
+        {**child.model_dump(), "stop_after": 6}
+    )
+    saved = torch.load(
+        CheckpointPaths(tmp_path / "parent").latest_checkpoint_path,
+        weights_only=False,
+    )
+    forked, changes = FORK["fork"](
+        saved, snapshot_manifest(replay_cfg), replay_cfg, None
+    )
+    assert changes["pending_plan"] == {"parent": "obs", "child": "llc"}
+    path = tmp_path / "forked.pt"
+    torch.save(forked, path)
+    replay = run(replay_cfg, tmp_path / "replay", restore=path)
+    assert_same_weights(full, replay)
+
+
 def test_fork_permits_only_listed_differences(tmp_path):
     cfg = configure(archive(tmp_path))
     parent = snapshot_manifest(cfg)

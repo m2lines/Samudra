@@ -160,7 +160,9 @@ class Trainer:
         logger.info(f"Number of outputs (prognostic): {self.num_out}")
 
         assert isinstance(cfg.data_stride, list)
-        assert isinstance(cfg.steps, list)
+        # Model validators run only when a config is built, not when a field is
+        # assigned later (search rungs, tests), so check the schedule here too.
+        cfg.check_step_schedule()
         max_steps = str(cfg.steps[-1])
         self.str_video = "steps_" + max_steps + "_" + "_Lateral_Data_025_no_smooth"
 

@@ -25,8 +25,16 @@ step_batch_size:                  [4, 4, 4, 4,  2,  1]
 step_gradient_accumulation_steps: [1, 1, 1, 1,  2,  4]
 ```
 
-Validation runs one step per sample and keeps `batch_size` in every stage. The `dynamic` loss updates its weights
-once per micro-batch, so a smaller micro-batch makes it adapt faster and with more noise, even at a constant
-effective batch.
+Validation runs one step per sample and keeps `batch_size` in every stage.
+
+A constant effective batch keeps the batch each gradient averages over, but not anything computed per micro-batch:
+
+* Models with `norm: batch` (BatchNorm, and SyncBatchNorm under DDP) normalize with each micro-batch's statistics and
+  update their running statistics from it. A micro-batch of 1 per rank gives noisy statistics, so prefer `norm: layer`
+  or keep the micro-batch large in such a model.
+* The `dynamic` loss updates its weights once per micro-batch, so a smaller micro-batch makes it adapt faster and with
+  more noise.
+
+A `step_transition` epoch after `epochs` leaves its stage, and every later one, unrun; loading such a config warns.
 
 ::: samudra.train

@@ -681,59 +681,92 @@ def test_multi_source_preset_uses_one_step_rmse():
     assert cfg.validation_score == "one_step_rmse"
 
 
+def _train_config(**overrides) -> TrainConfig:
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        raw = yaml.safe_load(f)
+    return TrainConfig.model_validate({**raw, **overrides})
+
+
 @pytest.mark.parametrize(
-    "schedule",
+    "overrides",
     [
-        {"steps": [1, 2], "step_transition": []},
-        {"steps": [1, 2], "step_transition": [1]},
-        {"steps": [1, 2, 4], "step_transition": [5, 5]},
-        {"steps": [1, 2], "step_transition": [3], "step_batch_size": [1]},
-        {"steps": [1, 2], "step_transition": [3], "step_batch_size": [2, 1]},
+        {"steps": [{"length": 1, "from_epoch": 2}]},
+        {"steps": [{"length": 1}, {"length": 2}]},
         {
-            "steps": [1, 2],
-            "step_transition": [3],
-            "step_gradient_accumulation_steps": [1, 0],
+            "steps": [
+                {"length": 1},
+                {"length": 2, "from_epoch": 9},
+                {"length": 4, "from_epoch": 9},
+            ]
         },
+        {"steps": 0},
+        {"steps": [{"length": 1}, {"length": 2, "from_epoch": 3, "batch_size": 0}]},
+        {"steps": [1, 2], "step_transition": []},
     ],
     ids=[
-        "too-few-transitions",
-        "first-stage-never-runs",
-        "transitions-not-increasing",
-        "batch-per-stage-wrong-length",
-        "first-stage-batch-disagrees-with-batch_size",
-        "nonpositive-accumulation",
+        "first-stage-after-epoch-1",
+        "later-stage-without-from_epoch",
+        "from_epoch-not-increasing",
+        "zero-length",
+        "zero-stage-batch",
+        "legacy-transitions-wrong-count",
     ],
 )
-def test_train_config_rejects_inconsistent_step_schedule(schedule):
-    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
-        raw = yaml.safe_load(f)
-
+def test_train_config_rejects_inconsistent_curriculum(overrides):
     with pytest.raises(ValidationError):
-        TrainConfig.model_validate({**raw, **schedule})
+        _train_config(**overrides)
 
 
-def test_train_config_accepts_per_stage_batch_schedule():
-    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
-        raw = yaml.safe_load(f)
-    schedule = {
-        "batch_size": 4,
-        "steps": [1, 2, 4, 8, 16, 32],
-        "step_transition": [30, 45, 55, 62, 67],
-        "step_batch_size": [4, 4, 4, 4, 2, 1],
-        "step_gradient_accumulation_steps": [1, 1, 1, 1, 2, 4],
-    }
+def test_stage_at_follows_from_epoch_and_defaults_to_top_level_batch():
+    cfg = _train_config(
+        epochs=100,
+        batch_size=4,
+        gradient_accumulation_steps=1,
+        steps=[
+            {"length": 1},
+            {"length": 16, "from_epoch": 30, "batch_size": 2},
+            {"length": 32, "from_epoch": 40, "gradient_accumulation_steps": 4},
+        ],
+    )
 
-    cfg = TrainConfig.model_validate({**raw, **schedule})
+    def resolved(epoch):
+        stage = cfg.stage_at(epoch)
+        return stage.length, stage.batch_size, stage.gradient_accumulation_steps
 
-    assert [cfg.stage_batch_size(i) for i in range(6)] == [4, 4, 4, 4, 2, 1]
-    assert [cfg.stage_gradient_accumulation_steps(i) for i in range(6)] == [
-        1,
-        1,
-        1,
-        1,
-        2,
-        4,
-    ]
+    assert resolved(1) == resolved(29) == (1, 4, 1)
+    assert resolved(30) == resolved(39) == (16, 2, 1)
+    assert resolved(40) == resolved(10_000) == (32, 4, 4)
+
+
+def test_legacy_parallel_lists_mean_the_same_stages():
+    with pytest.warns(DeprecationWarning, match="step_transition"):
+        legacy = _train_config(epochs=100, steps=[1, 4, 8], step_transition=[20, 30])
+    stages = _train_config(
+        epochs=100,
+        steps=[
+            {"length": 1},
+            {"length": 4, "from_epoch": 20},
+            {"length": 8, "from_epoch": 30},
+        ],
+    )
+    assert legacy.steps == stages.steps
+
+
+@pytest.mark.parametrize(
+    "arg,lengths",
+    [
+        ("--steps=64", [64]),
+        ('--steps=[{"length": 1}, {"length": 4, "from_epoch": 20}]', [1, 4]),
+    ],
+)
+def test_cli_sets_steps_as_a_length_or_stages(arg, lengths):
+    cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), arg])
+    assert [stage.length for stage in cfg.steps.stages] == lengths
+
+
+def test_stage_after_the_last_epoch_warns():
+    with pytest.warns(UserWarning, match="never run"):
+        _train_config(epochs=10, steps=[{"length": 1}, {"length": 4, "from_epoch": 11}])
 
 
 @pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])

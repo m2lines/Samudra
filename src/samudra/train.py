@@ -2,7 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import bisect
 import contextlib
 import datetime
 import gc
@@ -30,7 +29,7 @@ from samudra.aggregator.loss import (
 )
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.backend import init_train_backend
-from samudra.config import TrainConfig, build_loss_fn
+from samudra.config import TrainConfig, TrainStage, build_loss_fn
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
     BoundaryVarNames,
@@ -160,11 +159,6 @@ class Trainer:
         logger.info(f"Number of outputs (prognostic): {self.num_out}")
 
         assert isinstance(cfg.data_stride, list)
-        # Model validators run only when a config is built, not when a field is
-        # assigned later (search rungs, tests), so check the schedule here too.
-        cfg.check_step_schedule()
-        max_steps = str(cfg.steps[-1])
-        self.str_video = "steps_" + max_steps + "_" + "_Lateral_Data_025_no_smooth"
 
         # Dataloaders
         logger.info(f"Loading data")
@@ -300,12 +294,9 @@ class Trainer:
         # Training
         self.epochs = cfg.epochs
         self.test_using_ema = cfg.test_using_ema
-        self.steps = cfg.steps
-        self.step_transition = cfg.step_transition
-        self.stage_batch_size = [cfg.stage_batch_size(i) for i in range(len(cfg.steps))]
-        self.stage_gradient_accumulation_steps = [
-            cfg.stage_gradient_accumulation_steps(i) for i in range(len(cfg.steps))
-        ]
+        self.stage_at = cfg.stage_at
+        # The curriculum stage the data loaders were built for; see init_data_loaders.
+        self.stage: TrainStage | None = None
         self.save_freq = cfg.save_freq
         self.validation_image_log_freq = cfg.validation_image_log_freq
         self._rollout_validation_pg: torch.distributed.ProcessGroup | None = None
@@ -313,11 +304,9 @@ class Trainer:
         self.search_run = cfg.experiment.search
         self.debug = cfg.debug
         self.data_stride: list[int] = cfg.data_stride
-        self.batch_size: int = cfg.batch_size
         # Validation always runs one step, so it keeps one batch size for every
         # curriculum stage; its mean loss stays comparable across stages.
         self.val_batch_size: int = cfg.batch_size
-        self.gradient_accumulation_steps: int = cfg.gradient_accumulation_steps
         self.max_train_model_steps_forward = (
             MAX_TRAIN_MODEL_STEPS_FORWARD // self.output_steps
         )
@@ -362,10 +351,10 @@ class Trainer:
 
         start_time = time.perf_counter()
         for epoch in range(self.start_epoch, self.epochs + 1):
-            # Iterative step training
-            if epoch == self.start_epoch or epoch in self.step_transition:
-                cur_step = self.get_current_step(epoch)
-                self.init_data_loaders(cur_step)
+            # The stage depends only on the epoch, so a resumed run enters the same
+            # stage as an unbroken one.
+            if (stage := self.stage_at(epoch)) != self.stage:
+                self.init_data_loaders(stage)
 
             if hasattr(self.train_sampler, "set_epoch"):
                 self.train_sampler.set_epoch(epoch)
@@ -451,8 +440,7 @@ class Trainer:
     def probe_optimizer_step(self) -> None:
         """Exercise the real loader and training path through one optimizer update."""
         logger.info("Starting optimizer-step probe")
-        current_step = self.get_current_step(self.start_epoch)
-        self.init_data_loaders(current_step)
+        self.init_data_loaders(self.stage_at(self.start_epoch))
         if hasattr(self.train_sampler, "set_epoch"):
             self.train_sampler.set_epoch(self.start_epoch)
         starting_steps = self.train_progress.optimizer_steps
@@ -521,13 +509,15 @@ class Trainer:
         header = f"Training Epoch: [{epoch}]"
 
         total_batches = len(self.train_loader)
+        assert self.stage is not None, "init_data_loaders enters a stage first"
+        accumulation = self.stage.gradient_accumulation_steps
 
         # Ensure gradients are zeroed at the start of the epoch so we don't
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
 
         # Calculate how many batches will be in the final incomplete accumulation cycle (if any)
-        remaining_batches = total_batches % self.gradient_accumulation_steps
+        remaining_batches = total_batches % accumulation
         final_cycle_start = (
             total_batches - remaining_batches
             if remaining_batches > 0
@@ -548,7 +538,7 @@ class Trainer:
             if in_final_cycle:
                 r = remaining_batches
             else:
-                r = self.gradient_accumulation_steps
+                r = accumulation
 
             if self.num_batches_seen == 0:
                 get_model_summary(self.model, batch, self.debug)
@@ -569,7 +559,7 @@ class Trainer:
                 self.num_batches_seen += 1
 
                 is_last = batch_index + 1 == total_batches
-                should_step = (batch_index + 1) % self.gradient_accumulation_steps == 0
+                should_step = (batch_index + 1) % accumulation == 0
                 optimizer_stepped = should_step or is_last
                 batch_progress.optimizer_stepped = optimizer_stepped
                 # Step optimizer after accumulating enough batches or at the end
@@ -930,33 +920,18 @@ class Trainer:
             logger.info("Aggregating rollout validation logs")
             return logs
 
-    def get_current_step(self, epoch: int) -> int:
-        """Enter the curriculum stage for ``epoch`` and return its rollout length.
-
-        Stage ``i`` covers epochs from ``step_transition[i - 1]`` (inclusive) up to
-        ``step_transition[i]``. Entering a stage also sets its batch size and
-        gradient accumulation; call ``init_data_loaders`` afterwards so the loaders
-        use them. The result depends only on ``epoch``, so resuming at any epoch,
-        including a transition epoch, gives the same stage as an unbroken run.
+    def init_data_loaders(self, stage: TrainStage) -> None:
+        """Enter a curriculum stage: build the data loaders for its rollout length
+        and batch size. Training then uses its gradient accumulation.
         """
-        stage = bisect.bisect_right(self.step_transition, epoch)
-        self.batch_size = self.stage_batch_size[stage]
-        self.gradient_accumulation_steps = self.stage_gradient_accumulation_steps[stage]
+        self.stage = stage
         logger.info(
-            f"Epoch {epoch}: curriculum stage {stage}, {self.steps[stage]} steps, "
-            f"effective batch size {self.batch_size * self.gradient_accumulation_steps * self.world_size} "
-            f"(batch_size={self.batch_size} × "
-            f"gradient_accumulation_steps={self.gradient_accumulation_steps} × "
+            f"Curriculum stage {stage.index}: {stage.length} steps, effective batch "
+            f"size {stage.batch_size * stage.gradient_accumulation_steps * self.world_size} "
+            f"(batch_size={stage.batch_size} × "
+            f"gradient_accumulation_steps={stage.gradient_accumulation_steps} × "
             f"world_size={self.world_size})"
         )
-        return self.steps[stage]
-
-    def init_data_loaders(self, cur_step: int) -> None:
-        """Initialize training and validation data loaders.
-
-        Args:
-            cur_step: Current training step size
-        """
         if hasattr(self, "train_loader"):
             self.train_loader.close()
             self.val_loader.close()
@@ -968,7 +943,7 @@ class Trainer:
                 prognostic_var_names=self.prognostic_var_names,
                 boundary_var_names=self.boundary_var_names,
                 input_steps=self.input_steps,
-                steps=cur_step,
+                steps=stage.length,
                 output_steps=self.output_steps,
                 normalize_before_mask=self.normalize_before_mask,
                 masked_fill_value=self.masked_fill_value,
@@ -1016,7 +991,7 @@ class Trainer:
             assert self.distributed.rank is not None
             train_batch_sampler = DistributedEquivalenceGroupBatchSampler(
                 datasets=train_windows,
-                batch_size=self.batch_size,
+                batch_size=stage.batch_size,
                 num_replicas=self.distributed.world_size,
                 rank=self.distributed.rank,
                 shuffle=True,
@@ -1037,7 +1012,7 @@ class Trainer:
             # Non-distributed training
             train_batch_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
                 datasets=train_windows,
-                batch_size=self.batch_size,
+                batch_size=stage.batch_size,
                 shuffle=True,
                 drop_last=True,
                 seed=self.rand_seed,

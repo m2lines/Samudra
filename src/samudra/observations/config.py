@@ -39,6 +39,9 @@ class ObservationDataConfig(BaseConfig):
     cm4: Location | None = None
     llc: Location | None = None
     snapshots: Location | None = None
+    # Per-channel typical six-hour change of the LLC state (snapshot_increment_rms.py);
+    # required exactly when model.residual is set.
+    increment_rms: Location | None = None
     era5_cache: Location | None = None
     era5_proof_sha256: str | None = None
     native_observations: Location | None = None
@@ -172,6 +175,12 @@ class ObservationTrainConfig(TopLevelConfig):
             raise ValueError("post_training_mix may only use pretraining sources")
         if self.snapshot is None and "llc" in MIXES[self.pretrain_mix]:
             raise ValueError("LLC source mixes require snapshot training")
+        if (self.model.residual is None) != (self.data.increment_rms is None):
+            raise ValueError(
+                "model.residual: increment_rms and data.increment_rms go together"
+            )
+        if self.model.residual is not None and self.snapshot is None:
+            raise ValueError("The residual head is implemented for snapshot tasks only")
         if self.snapshot is not None and self.pretrain_mix not in ("llc-obs", "obs"):
             raise ValueError("Snapshot training supports llc-obs or obs source mixes")
         if self.snapshot is not None:

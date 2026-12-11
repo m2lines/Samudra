@@ -36,7 +36,17 @@ SURFACE = (102, 204)
 def snapshot_manifest(cfg: ObservationTrainConfig) -> dict:
     root = cfg.data.local_path("snapshots", cfg.experiment)
     package = Path(__file__).resolve().parents[1]
+    increments = (
+        {}
+        if cfg.data.increment_rms is None
+        else {
+            "increment_rms_sha256": digest(
+                cfg.data.local_path("increment_rms", cfg.experiment)
+            )
+        }
+    )
     return {
+        **increments,
         "version": "llc-obs-six-hour-v1",
         "config": cfg.scientific_config(),
         "selection_metric": cfg.selection_metric,
@@ -52,7 +62,13 @@ def snapshot_manifest(cfg: ObservationTrainConfig) -> dict:
 class SnapshotSamples(Samples):
     """Loss constants for snapshot windows; monthly sample methods are unused."""
 
-    def __init__(self, root: Path, device: torch.device, task) -> None:
+    def __init__(
+        self,
+        root: Path,
+        device: torch.device,
+        task,
+        increment_rms: Path | None = None,
+    ) -> None:
         self.root, self.device, self.task = root, device, task
         self.proof = json.loads((root / "COMPLETE.json").read_text())
         if self.proof["version"] != "llc-obs-six-hour-v1":
@@ -83,6 +99,29 @@ class SnapshotSamples(Samples):
         ):
             raise ValueError("Nonfinite normalization means")
 
+        self.increment_scale = (
+            None if increment_rms is None else self.load_increment_scale(increment_rms)
+        )
+
+    def load_increment_scale(self, path: Path) -> torch.Tensor:
+        """Each channel's typical six-hour change in normalized units, q = tau / sigma."""
+        with np.load(path, allow_pickle=False) as saved:
+            names = saved["names"].tolist()
+            tau = saved["increment_rms"].astype(np.float64)
+            over, step_hours = str(saved["over"]), int(saved["step_hours"])
+        if names != self.names:
+            raise ValueError(f"{path} channels differ from the snapshot state")
+        if over != "wet" or step_hours != self.task.step_hours:
+            raise ValueError(
+                f"{path} must be an RMS over wet cells of {self.task.step_hours}-hour "
+                f"changes, not over={over} of {step_hours}-hour changes"
+            )
+        scale = tau / self.grid["std"]
+        if not np.isfinite(scale).all() or not (scale > 0).all():
+            raise ValueError(f"{path} has a nonpositive or nonfinite increment RMS")
+        # On the CPU: the model's buffer follows the model to its device.
+        return torch.as_tensor(scale, dtype=torch.float32)
+
     def to(self, device: torch.device) -> Self:
         result = copy(self)
         result.device = device
@@ -97,7 +136,12 @@ class SnapshotSources(Sources):
     def __init__(self, cfg: ObservationTrainConfig, device: torch.device) -> None:
         assert cfg.snapshot is not None
         self.obs = SnapshotSamples(
-            cfg.data.local_path("snapshots", cfg.experiment), device, cfg.snapshot
+            cfg.data.local_path("snapshots", cfg.experiment),
+            device,
+            cfg.snapshot,
+            None
+            if cfg.data.increment_rms is None
+            else cfg.data.local_path("increment_rms", cfg.experiment),
         )
         self.names = ("llc", "obs")
         self.models = {}

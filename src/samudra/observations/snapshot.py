@@ -191,6 +191,14 @@ def snapshot_objective(
         task=model_task,
     )
     area = wet_area * sample["mask"].bool()
+    scale = model.loss_scale()
+
+    def units(values: torch.Tensor, channels: list[int]) -> torch.Tensor:
+        """Forecast values in the residual head's units; initializer terms stay."""
+        if scale is None:
+            return values
+        return values / scale[channels].view(1, 1, -1, 1, 1)
+
     parts = {
         "completion": masked_mse(
             initial[:, :, surface_indices],
@@ -204,8 +212,8 @@ def snapshot_objective(
         steps = task.target_steps(source) - 1
         selected = torch.as_tensor(steps, device=prediction.device)
         parts["forecast"] = masked_mse(
-            prediction[:, selected][:, :, surface_indices],
-            sample["surface"][:, history + selected],
+            units(prediction[:, selected][:, :, surface_indices], surface_indices),
+            units(sample["surface"][:, history + selected], surface_indices),
             available[:, history + selected],
             area[surface_indices],
         )
@@ -225,8 +233,8 @@ def snapshot_objective(
             )
             groups.append(
                 masked_mse(
-                    prediction[:, :, indices],
-                    sample["target_fields"][:, :, indices],
+                    units(prediction[:, :, indices], indices),
+                    units(sample["target_fields"][:, :, indices], indices),
                     valid,
                     area[indices],
                 )

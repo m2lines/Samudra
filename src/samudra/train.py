@@ -195,6 +195,7 @@ class Trainer:
         self.network = self.model.__class__.__name__
 
         # Loss function
+        self.rollout_label = cfg.rollout_label
         self.loss_fn: LossFnWithContext = build_loss_fn(
             cfg.loss,
             device=self.device,
@@ -288,8 +289,10 @@ class Trainer:
                 device_ids=[self.distributed.gpu],
             )
 
-        # EMA (must come after DDP setup so parameter names match final self.model)
-        if not loaded_checkpoint:
+        # EMA (must come after DDP setup so parameter names match final self.model).
+        # A fine-tune starts a fresh average of the loaded weights with this
+        # config's decay, rather than the base run's decay and update count.
+        if not loaded_checkpoint or cfg.finetune:
             self._ema = EMATracker(
                 self.model,
                 decay=cfg.ema_decay,
@@ -549,7 +552,7 @@ class Trainer:
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
                 batch_output: TrainBatchOutput = train_batch(
-                    self.model, batch, self.loss_fn
+                    self.model, batch, self.loss_fn, self.rollout_label
                 )
 
                 # Scale loss by this accumulation cycle's actual microbatch count.

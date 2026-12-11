@@ -648,8 +648,41 @@ def test_rust_loading_rejects_derived_channels_before_opening_data(
         pytest.fail("Unsupported native config opened data before validation")
 
     monkeypatch.setattr(LocalLocation, "open", unexpected_open)
-    with pytest.raises(ValueError, match="does not yet support derived boundary"):
+    with pytest.raises(ValueError, match="only when stored in the data, means"):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
+
+
+def test_rust_loading_reads_derived_channels_stored_in_every_store(tmp_path):
+    """Rust can't derive hfds_anomalies, but it can read it once stored.
+
+    It must be stored in the data and both statistics stores; a channel missing
+    from any of them would otherwise reach the reader unnormalized or unread.
+    """
+    source = om4_source_config(boundary_vars_key="tau_hfds_hfds_anom")
+    backend = RustDataLoadingConfig().build_source_backend()
+    stores = {
+        role: LocalLocation(path=tmp_path / f"{role}.zarr")
+        for role in ("data", "means", "stds")
+    }
+
+    def validate():
+        backend.validate_source(
+            data_location=stores["data"],
+            means_location=stores["means"],
+            stds_location=stores["stds"],
+            source_type="om4",
+            data_layout=source.build_layout(),
+        )
+
+    for role in ("data", "means"):
+        (stores[role].path / "hfds_anomalies").mkdir(parents=True)
+        (stores[role].path / "hfds_anomalies" / ".zarray").write_text("{}")
+    with pytest.raises(ValueError, match="only when stored in the data, means"):
+        validate()
+
+    (stores["stds"].path / "hfds_anomalies").mkdir(parents=True)
+    (stores["stds"].path / "hfds_anomalies" / ".zarray").write_text("{}")
+    validate()
 
 
 def test_rollout_checkpoint_selection_requires_supported_validation():
@@ -691,3 +724,13 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
     assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+
+
+def test_error_persistence_labels_need_multi_step_rollouts():
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        data = yaml.safe_load(f)
+    data.update(rollout_label="error_persistence", steps=[1])
+    with pytest.raises(ValidationError, match="error_persistence"):
+        TrainConfig.model_validate(data)
+    data["steps"] = [1, 2]
+    assert TrainConfig.model_validate(data).rollout_label == "error_persistence"

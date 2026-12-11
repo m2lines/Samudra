@@ -468,6 +468,25 @@ def digest(path: str | Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_om4_normalization(directory: Path, om4: Path) -> None:
+    """Require the normalization's unobserved channels to come from ``om4``.
+
+    The fit records a digest of every OM4 statistics file it read. Comparing
+    contents, not paths, catches a normalization fitted on another OM4 release
+    (e.g. om4_onedeg_v3 for a run on v2026-09 om4_onedeg) wherever either lives.
+    """
+    proof = json.loads((directory / "normalization.json").read_text())
+    fitted = set(proof["sha256"].values())
+    for name in ("OM4_means.zarr", "OM4_stds.zarr"):
+        files = [path for path in sorted((om4 / name).rglob("*")) if path.is_file()]
+        if not files or any(digest(path) not in fitted for path in files):
+            raise ValueError(
+                f"The normalization in {directory} was not fitted on {om4 / name}: "
+                "rerun prepare_observation_normalization.py --om4 with this run's "
+                "OM4 directory"
+            )
+
+
 def verify_normalization(directory: Path, training_samples: Sequence[Path]) -> None:
     """Read back fitted samples; a saved manifest alone is not proof.
 
@@ -518,6 +537,10 @@ def run_manifest(
     package = Path(__file__).resolve().parents[1]
     normalization = data.normalization
     verify_normalization(normalization, sources.paths)
+    if args.data.om4 is not None:
+        verify_om4_normalization(
+            normalization, args.data.local_path("om4", args.experiment)
+        )
     files = [data.root / "grid.npz"] + [
         normalization / n for n in ("normalization.json", "statistics.npz")
     ]

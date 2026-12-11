@@ -310,3 +310,22 @@ def test_om4_fallback_requires_complete_valid_statistics(tmp_path, failure):
         zarr.consolidate_metadata(str(store_path))
     with pytest.raises(ValueError, match="OM4"):
         module.prepare_normalization(tmp_path / "unused-observations", om4=om4)
+
+
+def test_normalization_must_be_fitted_on_the_runs_om4_statistics(tmp_path):
+    from samudra.observations.training import verify_om4_normalization
+
+    module = load_script("data/prepare_observation_normalization.py")
+    root = tmp_path / "obs"
+    prepared_months(root)
+    fitted, other = tmp_path / "om4_onedeg_v3", tmp_path / "om4_onedeg"
+    om4_statistics(fitted)
+    om4_statistics(other)
+    with xr.open_zarr(other / "OM4_stds.zarr") as stds:
+        changed = stds.load()
+    changed.attrs["release"] = "v2026-09"  # Same values, another store.
+    changed.to_zarr(other / "OM4_stds.zarr", mode="w", consolidated=True)
+    module.prepare_normalization(root, om4=fitted)
+    verify_om4_normalization(root, fitted)
+    with pytest.raises(ValueError, match="not fitted on"):
+        verify_om4_normalization(root, other)

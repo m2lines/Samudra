@@ -6,5 +6,5 @@
 observations: obs
 daily: obs/daily
 normalization: obs
-om4: om4_onedeg_v3
+om4: om4_onedeg
 cm4: cm4_onedeg/CM4.zarr

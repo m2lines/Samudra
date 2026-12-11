@@ -151,6 +151,7 @@ def model_store(tmp_path, kind):
     reference = dict(
         lat=lat,
         lon=lon,
+        mask=np.ones((77, 2, 3), dtype=bool),
         mean=np.zeros(77),
         std=np.full(77, 2.0),
         names=np.array(
@@ -313,3 +314,10 @@ def test_months_stage_rejects_shards_remapped_onto_another_grid(tmp_path):
         (year / "manifest.json").write_text(json.dumps({"grid_sha256": digest}))
     with pytest.raises(ValueError, match="1 daily shard years"):
         require_shard_grids(tmp_path / "daily", grid)
+
+
+def test_om4_store_must_match_the_grid_it_was_prepared_from(tmp_path):
+    path, reference = model_store(tmp_path, "om4")
+    reference["mask"][40, 1, 2] = False  # grid.npz from another release's mask.
+    with pytest.raises(ValueError, match="wet mask differs"):
+        ModelMonths(path, "om4", reference, tmp_path)

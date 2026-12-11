@@ -4,16 +4,16 @@
 
 import abc
 import datetime
+from collections.abc import Sequence
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, Self, assert_never
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
 
 import cftime
 import numpy as np
 import pandas as pd
 import pydantic
 import torch
-import xarray as xr
 from pydantic import (
     Field,
     PlainSerializer,
@@ -59,12 +59,19 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
+from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
 from samudra.utils.data import (
+    CanonicalReader,
     CanonicalSource,
+    ChannelStatistics,
     DataBundle,
     SourceSplits,
+    SourceTree,
+    XarrayCanonicalReader,
     compute_anomalies,
+    expand_compact_levels,
+    extract_wet_mask,
     flatten_masks,
     get_anomalies_vars,
     with_lat_lon_coords,
@@ -76,6 +83,7 @@ from samudra.utils.location import (
     Location,
     ResolvedLocation,
     UnresolvedLocation,
+    sibling_location,
 )
 from samudra.utils.loss import (
     DynamicLoss,
@@ -119,6 +127,14 @@ class JulianDate:
     def __str__(self) -> str:
         return self.datetime.strftime("%Y-%m-%d")
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, JulianDate):
+            return NotImplemented
+        return self.datetime == other.datetime
+
+    def __hash__(self) -> int:
+        return hash(self.datetime)
+
 
 def _julian_date_validator(value: str | JulianDate) -> JulianDate:
     return JulianDate(value) if isinstance(value, str) else value
@@ -142,6 +158,14 @@ class NoLeapDate:
 
     def __str__(self) -> str:
         return self.datetime.strftime("%Y-%m-%d")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, NoLeapDate):
+            return NotImplemented
+        return self.datetime == other.datetime
+
+    def __hash__(self) -> int:
+        return hash(self.datetime)
 
 
 def _no_leap_date_validator(value: str | NoLeapDate) -> NoLeapDate:
@@ -212,7 +236,7 @@ class LlcTimeConfig(BaseConfig):
         return slice(self.start, self.end)
 
     def overlaps(self, other: Self) -> bool:
-        return bool(self.start < other.end and self.end > other.start)
+        return bool(self.start <= other.end and self.end >= other.start)
 
     def __str__(self) -> str:
         return f"{self.start} to {self.end}"
@@ -261,11 +285,33 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
     data_location: Location = Field(
         description="Location of the data; " + LOCATION_DOCS
     )
-    data_means_location: Location = Field(
-        description="Location of the data means; " + LOCATION_DOCS
+    data_means_location: Location | None = Field(
+        default=None,
+        description=(
+            "Location of the data means. Defaults to the source type's naming "
+            "convention (for OM4 and CM4, ``<stem>_means.zarr`` beside the data); "
+            + LOCATION_DOCS
+        ),
     )
-    data_stds_location: Location = Field(
-        description="Location of the data standard deviations; " + LOCATION_DOCS
+    data_stds_location: Location | None = Field(
+        default=None,
+        description=(
+            "Location of the data standard deviations. Defaults to the source "
+            "type's naming convention (for OM4 and CM4, ``<stem>_stds.zarr`` "
+            "beside the data); " + LOCATION_DOCS
+        ),
+    )
+    data_increment_rms_location: Location | None = Field(
+        default=None,
+        description=(
+            "Location of the per-channel RMS one-step change over wet cells, "
+            "written with the means and stds by "
+            "``ocean_preprocessing.make_norm_datasets``. Read only when set. A "
+            "training or eval config whose model needs it "
+            "(``model.residual.scale: increment_rms``) sets it by the naming "
+            "convention when unset: for OM4 and CM4, "
+            "``<stem>_increment_rms.zarr`` beside the data; " + LOCATION_DOCS
+        ),
     )
 
     @abc.abstractmethod
@@ -273,12 +319,41 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
+    def default_statistic_location(self, statistic: str) -> Location:
+        """Where this source type keeps ``statistic`` when not configured."""
+        raise NotImplementedError
+
+    @pydantic.model_validator(mode="after")
+    def fill_statistic_locations(self) -> Self:
+        """Apply the naming convention now, so a saved config records the stores."""
+        if self.data_means_location is None:
+            self.data_means_location = self.default_statistic_location("means")
+        if self.data_stds_location is None:
+            self.data_stds_location = self.default_statistic_location("stds")
+        return self
+
+    def require_increment_rms(self) -> None:
+        """Read the increment RMS, from the naming convention unless configured."""
+        if self.data_increment_rms_location is None:
+            self.data_increment_rms_location = self.default_statistic_location(
+                "increment_rms"
+            )
+
+    def statistic_locations(self) -> dict[str, Location]:
+        """The store of each statistic, by statistic name."""
+        locations = {"means": self.data_means_location, "stds": self.data_stds_location}
+        unset = [name for name, location in locations.items() if location is None]
+        if unset:
+            raise ValueError(f"Statistics locations are unset: {unset}")
+        if self.data_increment_rms_location is not None:
+            locations["increment_rms"] = self.data_increment_rms_location
+        return {name: location for name, location in locations.items() if location}
+
+    @abc.abstractmethod
     def canonicalize_datasets(
-        self,
-        data: xr.Dataset,
-        means: xr.Dataset,
-        stds: xr.Dataset,
-    ) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset, DataLayout]:
+        self, source: SourceTree
+    ) -> tuple[SourceTree, DataLayout]:
+        """Put the data and every statistic in canonical channel form."""
         raise NotImplementedError
 
     def build(
@@ -321,44 +396,73 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
         source_backend: "TrainingSourceBackend",
     ) -> CanonicalSource:
         resolved_data_location = data_root.resolve(self.data_location)
-        resolved_means_location = data_root.resolve(self.data_means_location)
-        resolved_stds_location = data_root.resolve(self.data_stds_location)
+        resolved_statistics = {
+            name: data_root.resolve(location)
+            for name, location in self.statistic_locations().items()
+        }
 
         source_backend.validate_source(
             data_location=resolved_data_location,
-            means_location=resolved_means_location,
-            stds_location=resolved_stds_location,
+            means_location=resolved_statistics["means"],
+            stds_location=resolved_statistics["stds"],
             source_type=self.type,
             data_layout=self.build_layout(),
         )
         chunks: dict[str, int] | None = {} if turn_on_dask else None
-        data = resolved_data_location.open(chunks)
-        means = resolved_means_location.open(chunks)
-        stds = resolved_stds_location.open(chunks)
-        data, means, stds, data_layout = self.canonicalize_datasets(
-            data,
-            means,
-            stds,
-        )
-        source = CanonicalSource.from_datasets(
-            data,
-            means,
-            stds,
-            data_layout=data_layout,
-            prognostic_var_names=data_layout.prognostic_var_names,
-            boundary_var_names=data_layout.boundary_var_names,
-            name=f"{resolved_data_location}-{turn_on_dask}",
-            reader_factory=(
-                None
-                if turn_on_dask
-                else partial(
-                    source_backend.build_reader,
-                    data_location=resolved_data_location,
-                    data_layout=data_layout,
+        opened = SourceTree.open(resolved_data_location, resolved_statistics, chunks)
+        if "increment_rms" in opened.statistic_names:
+            over = opened.statistic("increment_rms").attrs.get("over")
+            # An RMS averaged over the full grid with land counted as zero is
+            # smaller by sqrt(wet fraction) per level, and would train normally
+            # with wrong channel weights.
+            if over != "wet":
+                raise ValueError(
+                    f"Increment RMS dataset {resolved_statistics['increment_rms']} "
+                    f"has over={over!r}, but it must be the RMS over wet cells "
+                    "(over='wet'), as ocean_preprocessing.make_norm_datasets "
+                    "writes it"
                 )
-            ),
+            # q = tau / sigma mixes two stores, so they must share an interval.
+            # Stores from before intervals were recorded can't be checked.
+            rms_interval, stds_interval = (
+                (attrs.get("normalization_start"), attrs.get("normalization_end"))
+                for attrs in (
+                    opened.statistic("increment_rms").attrs,
+                    opened.statistic("stds").attrs,
+                )
+            )
+            if None not in rms_interval + stds_interval and (
+                rms_interval != stds_interval
+            ):
+                raise ValueError(
+                    f"Increment RMS dataset {resolved_statistics['increment_rms']} "
+                    f"was computed over {rms_interval}, but the stds over "
+                    f"{stds_interval}: compute both over one interval, as "
+                    "ocean_preprocessing.make_norm_datasets does"
+                )
+        source_tree, data_layout = self.canonicalize_datasets(opened)
+        data = source_tree.data
+        channels = tuple(
+            dict.fromkeys(
+                (*data_layout.prognostic_var_names, *data_layout.boundary_var_names)
+            )
         )
-        return source
+        xarray_reader = XarrayCanonicalReader.from_source_tree(source_tree, channels)
+        reader: CanonicalReader = xarray_reader
+        if not turn_on_dask:
+            reader = source_backend.build_reader(
+                xarray_reader,
+                data_location=resolved_data_location,
+                data_layout=data_layout,
+            )
+        return CanonicalSource(
+            name=f"{resolved_data_location}-{turn_on_dask}",
+            _reader=reader,
+            masks=extract_wet_mask(
+                data, data_layout.prognostic_var_names, data_layout.boundary_var_names
+            ),
+            data_layout=data_layout,
+        )
 
 
 class CpuDataLoadingConfig(BaseConfig):
@@ -517,45 +621,35 @@ class Om4FamilyDataSourceConfig[Om4FamilyTimeConfigT: Om4TimeConfig | Cm4TimeCon
             grid_type=self.grid_type,
         )
 
-    def canonicalize_datasets(
-        self,
-        data: xr.Dataset,
-        means: xr.Dataset,
-        stds: xr.Dataset,
-    ) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset, DataLayout]:
-        """Convert raw flat or compact OM4 xarray inputs to canonical channels."""
-        data_layout = self.build_layout()
-        data = data.copy()
-        means = means.copy()
-        stds = stds.copy()
+    def default_statistic_location(self, statistic: str) -> Location:
+        return sibling_location(self.data_location, statistic)
 
-        data = with_lat_lon_coords(data)
+    def canonicalize_datasets(
+        self, source: SourceTree
+    ) -> tuple[SourceTree, DataLayout]:
+        """Normalize OM4 coordinates and statistics while retaining compact arrays."""
+        data_layout = self.build_layout()
+        data = with_lat_lon_coords(source.data.copy())
         data = with_level_index_vars(data, depth_levels=data_layout.depth_levels)
-        means = with_level_index_vars(means, depth_levels=data_layout.depth_levels)
-        stds = with_level_index_vars(stds, depth_levels=data_layout.depth_levels)
         data = flatten_masks(data)
+        statistics = {
+            name: with_level_index_vars(
+                dataset.copy(), depth_levels=data_layout.depth_levels
+            )
+            for name, dataset in source.statistics().items()
+        }
 
         anomalies_vars = get_anomalies_vars(data_layout.boundary_var_names)
         if anomalies_vars:
-            data, means, stds = compute_anomalies(data, means, stds, anomalies_vars)
+            data, statistics["means"], statistics["stds"] = compute_anomalies(
+                data, statistics["means"], statistics["stds"], anomalies_vars
+            )
 
-        def expand_levels(dataset: xr.Dataset) -> xr.Dataset:
-            canonical = xr.Dataset(attrs=dataset.attrs)
-            for name, coordinate in dataset.coords.items():
-                if "lev" not in coordinate.dims:
-                    canonical = canonical.assign_coords({name: coordinate})
-            for name, variable in dataset.data_vars.items():
-                if "lev" not in variable.dims:
-                    canonical[str(name)] = variable
-                    continue
-                for level in range(variable.sizes["lev"]):
-                    canonical[f"{name}_{level}"] = variable.isel(lev=level, drop=True)
-            return canonical
-
-        canonical_data = expand_levels(data)
-        canonical_means = expand_levels(means)
-        canonical_stds = expand_levels(stds)
-        return canonical_data, canonical_means, canonical_stds, data_layout
+        canonical = SourceTree.from_datasets(
+            data,
+            **{name: expand_compact_levels(ds) for name, ds in statistics.items()},
+        )
+        return canonical, data_layout
 
 
 class Om4DataSourceConfig(Om4FamilyDataSourceConfig[Om4TimeConfig]):
@@ -567,28 +661,24 @@ class Cm4DataSourceConfig(Om4FamilyDataSourceConfig[Cm4TimeConfig]):
     boundary_vars_key: str = "tau_hfds_wfo"
 
     def canonicalize_datasets(
-        self, data: xr.Dataset, means: xr.Dataset, stds: xr.Dataset
-    ) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset, DataLayout]:
+        self, source: SourceTree
+    ) -> tuple[SourceTree, DataLayout]:
+        data = source.data
         if data.sizes.get("time", 0) == 0 or getattr(
             data.time.values[0], "calendar", None
         ) not in {"noleap", "365_day"}:
             raise ValueError("CM4 data must use the no-leap calendar")
-        return super().canonicalize_datasets(data, means, stds)
+        return super().canonicalize_datasets(source)
 
 
 class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
     type: Literal["llc"] = "llc"
-    prognostic_vars_key: str = "single_1"
-    boundary_vars_key: str = "single_1"
-    face: int = Field(default=1, ge=0)
-    i_start: int = Field(default=0, ge=0)
-    i_end: int = Field(default=720, gt=0)
-    j_start: int = Field(default=0, ge=0)
-    j_end: int = Field(default=720, gt=0)
+    prognostic_vars_key: str = "all"
+    boundary_vars_key: str = "all"
 
     @property
     def grid_type(self) -> GridType:
-        return "llc"
+        return "gaussian"
 
     @pydantic.model_validator(mode="after")
     def validate_time_splits(self) -> Self:
@@ -599,35 +689,29 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
             )
         return self
 
-    @pydantic.model_validator(mode="after")
-    def validate_crop_bounds(self) -> Self:
-        if self.i_end <= self.i_start:
-            raise ValueError("LLC crop bounds must satisfy i_start < i_end")
-        if self.j_end <= self.j_start:
-            raise ValueError("LLC crop bounds must satisfy j_start < j_end")
-        return self
-
     def build_layout(self) -> DataLayout:
         return build_llc_layout(self.prognostic_vars_key, self.boundary_vars_key)
 
+    def default_statistic_location(self, statistic: str) -> Location:
+        # The LLC producer embeds *_mean and *_std arrays in the data store.
+        if statistic not in ("means", "stds"):
+            raise ValueError(f"LLC sources do not support the {statistic} statistic")
+        return self.data_location
+
     def canonicalize_datasets(
-        self,
-        data: xr.Dataset,
-        means: xr.Dataset,
-        stds: xr.Dataset,
-    ) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset, DataLayout]:
-        return canonicalize_llc_datasets(
-            data,
-            means,
-            stds,
-            face=self.face,
-            i_start=self.i_start,
-            i_end=self.i_end,
-            j_start=self.j_start,
-            j_end=self.j_end,
+        self, source: SourceTree
+    ) -> tuple[SourceTree, DataLayout]:
+        extra = set(source.statistic_names).difference(("means", "stds"))
+        if extra:
+            raise ValueError(f"LLC sources do not support statistics {sorted(extra)}")
+        data, means, stds, layout = canonicalize_llc_datasets(
+            source.data,
+            source.means,
+            source.stds,
             prognostic_vars_key=self.prognostic_vars_key,
             boundary_vars_key=self.boundary_vars_key,
         )
+        return SourceTree.from_datasets(data, means=means, stds=stds), layout
 
 
 DataSourceConfig = Annotated[
@@ -639,8 +723,9 @@ DataSourceConfig = Annotated[
 class DataConfig(BaseConfig):
     sources: list[DataSourceConfig] = Field(
         description=(
-            "Data sources to include, each with explicit data/means/stds "
-            "locations. These are resolved relative to data_root."
+            "Data sources to include, each with a data location and, by "
+            "default, statistics stores named after it (see "
+            "data_means_location). These are resolved relative to data_root."
         ),
         min_length=1,
     )
@@ -718,6 +803,7 @@ class BlockConfig(BaseConfig):
     activation: ActivationType = "capped_gelu"
     upscale_factor: int = 4
     norm: NormType = "batch"
+    instance_norm_affine: bool = False
     pointwise_linear: bool = False
 
     def build(self) -> CoreBlockBuilder:
@@ -762,6 +848,7 @@ class BlockConfig(BaseConfig):
                         kernel_size=self.kernel_size,
                         upscale_factor=self.upscale_factor,
                         norm=self.norm,
+                        instance_norm_affine=self.instance_norm_affine,
                         activation=activation,
                         pointwise_linear=self.pointwise_linear,
                     )
@@ -1002,8 +1089,143 @@ class UNetBackboneConfig(BaseConfig):
         )
 
 
+class ResidualConfig(BaseConfig):
+    """Predict each next state as one-step increments on the input, not the state.
+
+    Each output step is the network's output, times a per-variable ``scale``,
+    added to the step before it, starting from the newest input. The loss
+    compares the network's outputs with the label in the same units, so with
+    ``scale: increment_rms`` every variable's increment counts in units of its
+    own typical change.
+    """
+
+    scale: ResidualScale = Field(
+        default="none",
+        description=(
+            "'none' adds the network output unscaled, and the loss is the same "
+            "as on states. 'increment_rms' multiplies it by each variable's "
+            "typical one-step change in normalized units, q = tau / sigma, from "
+            "the data source's increment RMS store (GraphCast-style residual "
+            "scaling), so the network emits unit-scale increments and the loss "
+            "compares increments in units of q (the Δ-norm recipe). Like the "
+            "means and stds, q comes from the data, not the checkpoint."
+        ),
+    )
+
+    @property
+    def needs_increment_rms(self) -> bool:
+        return self.scale == "increment_rms"
+
+    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
+        """Check the data suits this head, and request the statistics it needs.
+
+        q is the RMS of one stored step, so with ``increment_rms`` every model
+        step must be one stored step: no stride.
+        """
+        if not self.needs_increment_rms:
+            return
+        if any(stride != 1 for stride in data_stride):
+            # A stride of s makes each model step span s stored steps.
+            raise ValueError(
+                "residual.scale='increment_rms' needs data_stride == [1]; q is the "
+                f"RMS of a single step, got data_stride={list(data_stride)}"
+            )
+        if len(data.sources) != 1:
+            raise ValueError(
+                "residual.scale='increment_rms' is defined for a single data "
+                "source's normalization"
+            )
+        data.sources[0].require_increment_rms()
+
+    def build(
+        self,
+        *,
+        prog_channels: int,
+        out_channels: int,
+        input_steps: int,
+        statistics: ChannelStatistics | None,
+    ) -> ResidualHead:
+        n_var, remainder = divmod(prog_channels, input_steps)
+        if not n_var or remainder or out_channels % n_var:
+            raise ValueError(
+                f"Got {prog_channels} input and {out_channels} output channels for "
+                f"{input_steps} input steps: not whole steps of the same variables"
+            )
+        if not self.needs_increment_rms:
+            scale = torch.ones(n_var)
+        else:
+            if statistics is None:
+                raise ValueError(
+                    "residual.scale='increment_rms' needs the data source's "
+                    "prognostic statistics"
+                )
+            scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
+            if scale.numel() != n_var:
+                raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
+        return ResidualHead(
+            scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
+        )
+
+
+def _residual_flag(value: Any) -> Any:
+    """Read ``residual: true`` as the default head and ``false`` as none."""
+    if value is True:
+        return ResidualConfig()
+    if value is False:
+        return None
+    return value
+
+
+# ``model.residual``: a ResidualConfig, ``true`` for its defaults, or
+# ``false``/omitted for no residual head.
+ResidualSetting = Annotated[
+    ResidualConfig | None,
+    pydantic.BeforeValidator(
+        _residual_flag, json_schema_input_type=ResidualConfig | bool | None
+    ),
+]
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
-    pred_residuals: bool = False
+    residual: ResidualSetting = Field(
+        default=None,
+        description=(
+            "Predict each next state as an increment on the input. Omit it, or "
+            "set it to false, to predict full states. ``residual: true`` adds "
+            "the unscaled network output to the newest input; a mapping sets "
+            "the ResidualConfig options."
+        ),
+    )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def reject_pred_residuals(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "pred_residuals" not in data:
+            return data
+        # Saved run configs spell out the old default; it means no head.
+        if data["pred_residuals"] is False:
+            return {k: v for k, v in data.items() if k != "pred_residuals"}
+        raise ValueError(
+            "model.pred_residuals was replaced by model.residual: use "
+            "`residual: true` for `pred_residuals: true`"
+        )
+
+    def _build_residual(
+        self,
+        prog_channels: int,
+        out_channels: int,
+        input_steps: int,
+        statistics: ChannelStatistics | None,
+    ) -> ResidualHead | None:
+        if self.residual is None:
+            return None
+        return self.residual.build(
+            prog_channels=prog_channels,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            statistics=statistics,
+        )
+
     last_kernel_size: int = 3
     pad: str = "circular"
 
@@ -1035,6 +1257,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> BaseModel:
         pass
 
@@ -1057,6 +1280,7 @@ class SamudraConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> Samudra:
         if len(grid_sizes) != 1:
             raise ValueError(
@@ -1070,7 +1294,9 @@ class SamudraConfig(BaseModelConfig):
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             unet=self.unet.build(
@@ -1115,6 +1341,7 @@ class SamudraMultiConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> SamudraMulti:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
@@ -1158,7 +1385,9 @@ class SamudraMultiConfig(BaseModelConfig):
         return SamudraMulti(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             encoder=encoder,
@@ -1209,6 +1438,7 @@ class SamudraMiniConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
+        statistics: ChannelStatistics | None = None,
     ) -> SamudraMini:
         if self.add_3d_coordinates:
             raise ValueError(
@@ -1233,7 +1463,9 @@ class SamudraMiniConfig(BaseModelConfig):
         return SamudraMini(
             in_channels=in_channels,
             out_channels=out_channels,
-            pred_residuals=self.pred_residuals,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             input_embedding_dim=self.embedding_dim,
@@ -1592,6 +1824,8 @@ class TrainConfig(TopLevelConfig):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
+        if (residual := self.model.residual) is not None:
+            residual.configure_data(self.data, self.data_stride)
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:
                 raise ValueError(
@@ -1767,6 +2001,12 @@ class EvalConfig(TopLevelConfig):
             "Present means enabled; omit to skip the phase."
         ),
     )
+
+    @pydantic.model_validator(mode="after")
+    def _residual_head_fits_the_data(self) -> Self:
+        if self.model.residual is not None:
+            self.model.residual.configure_data(self.data, data_stride=(1,))
+        return self
 
     @pydantic.model_validator(mode="after")
     def _observations_need_a_saved_rollout(self) -> Self:

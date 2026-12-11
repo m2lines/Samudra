@@ -30,7 +30,7 @@ import dask
 import dask.diagnostics
 import xarray as xr
 from dask.distributed import LocalCluster
-from tenacity import retry
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from samudra.utils.data import compact_dataset
 
@@ -44,8 +44,9 @@ def source_store(root: str, name: str) -> str:
     return f"{root.rstrip('/')}/{name}.zarr"
 
 
-@retry
+@retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
 def robust_open_dataset(target: str, **kwargs) -> xr.Dataset:
+    """Open ``target``, retrying transient failures; raise the last error after five tries."""
     return xr.open_dataset(target, **kwargs)
 
 
@@ -62,31 +63,25 @@ def main(args: argparse.Namespace) -> None:
     time_slice = slice(args.time_start, args.time_end)
     output_chunks = dict(time=args.write_time_chunks, lev=19)
 
-    for name, dest_fmt in [
-        ("OM4", "zarr"),
-        ("OM4_means", "zarr"),
-        ("OM4_stds", "zarr"),
-    ]:
-        dest = os.path.join(args.dest, name)
+    # Open every store before writing any, so a source that lacks one (e.g. a
+    # release from before the increment RMS existed) fails before copying.
+    sources = {}
+    for name in ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms"):
         source = source_store(args.source or DEFAULT_DATA_ROOT, name)
-
-        # Open Xarray Datasets with retries + exponential backoff.
         if name == "OM4":
             data = robust_open_dataset(source, engine="zarr", chunks={"time": 700})
-            data = data.isel(time=time_slice)
+            sources[name] = data.isel(time=time_slice)
         else:
-            data = robust_open_dataset(source, engine="zarr", chunks={})
+            sources[name] = robust_open_dataset(source, engine="zarr", chunks={})
 
+    for name, data in sources.items():
         if args.compact_variables:
             data = compact_dataset(data)
+        if name == "OM4":
+            data = data.chunk(output_chunks)
 
         with dask.diagnostics.ProgressBar():
-            if dest_fmt.lower() == "zarr":
-                if name == "OM4":
-                    data = data.chunk(output_chunks)
-                data.to_zarr(dest + ".zarr", zarr_format=2)
-            else:
-                data.to_netcdf(dest + ".nc")
+            data.to_zarr(os.path.join(args.dest, f"{name}.zarr"), zarr_format=2)
 
 
 if __name__ == "__main__":

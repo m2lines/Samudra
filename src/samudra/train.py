@@ -48,6 +48,7 @@ from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import (
     TrainBatchOutput,
     ValBatchOutput,
+    loss_coordinates,
     train_batch,
     validate_batch,
     validate_rollout,
@@ -177,12 +178,16 @@ class Trainer:
             boundary_var_names=self.boundary_var_names,
         )
 
+        prognostic_statistics = self.primary_source.statistics(
+            self.prognostic_var_names
+        )
         self.model = cfg.model.build(
             prog_channels=self.num_prog_in,
             boundary_channels=self.num_boundary_in,
             out_channels=self.num_out,
             input_steps=self.input_steps,
             grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
+            statistics=prognostic_statistics,
         ).to(self.device)
 
         self.nets_dir = cfg.experiment.nets_dir
@@ -728,7 +733,10 @@ class Trainer:
                 # loss function, bypassing DynamicLoss scaling.
                 if not isinstance(self.loss_fn, DynamicLoss):
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
-                raw_loss = self.loss_fn.loss_fn(pred[0], label, ctx=batch.ctx)
+                raw_loss = self.loss_fn.loss_fn(
+                    *loss_coordinates(self.model, prog_input, pred[0], label),
+                    ctx=batch.ctx,
+                )
             update(raw_loss)
 
     def validate_one_epoch(self, epoch):

@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from itertools import batched, pairwise
 from os import PathLike
+from typing import cast
 
 import torch
 
@@ -39,6 +40,18 @@ def train_batch(
     return TrainBatchOutput(loss, loss_per_channel)
 
 
+def loss_coordinates(
+    model: BaseModel | torch.nn.parallel.DistributedDataParallel,
+    prognostic: torch.Tensor,
+    prediction: torch.Tensor,
+    label: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The prediction and label in the units the model's loss compares."""
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        model = cast(BaseModel, model.module)
+    return model.loss_coordinates(prognostic, prediction, label)
+
+
 @torch.no_grad()
 def validate_batch(
     model: BaseModel | torch.nn.parallel.DistributedDataParallel,
@@ -50,7 +63,9 @@ def validate_batch(
     label = batch.get_label(0)
 
     outs = model(batch)[0]
-    loss_per_channel = loss_fn(outs, label, batch.ctx)
+    loss_per_channel = loss_fn(
+        *loss_coordinates(model, prognostic, outs, label), batch.ctx
+    )
     loss = torch.mean(loss_per_channel)
     # `input_data` in ValBatchOutput is used for val visualization; pass the
     # channel-concatenated tensor for continuity with existing consumers.

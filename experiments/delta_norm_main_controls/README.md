@@ -80,3 +80,23 @@ memory on the 95 GB GPU. Samudra 2 fits at batch 4 (57 GB) but matches the
 7. Samudra 2 at ½° misses most of OM4's 0–700 m warming: its trend is below
    +5 ZJ/yr. After the fine-tune, Δ-norm 2→1's trend is between +4.7 and
    +14 ZJ/yr, within 50% of OM4's +9.3.
+
+## 1° late + long fine-tune, on Beta
+
+Job 2 of the two-job recipe (`onedeg_2to1_late_long_ft/`), started from the 1°
+control's final EMA weights. It repeats November's best fine-tune (#1007:
+Δ-norm 2→1 at lr 1e-5) on main's code, to test whether that result reproduces.
+It runs on one Empire AI Beta node (4 B200) through `beta_job.sbatch`, in the
+same container image as the control. It differs from November's in three ways:
+main's code and the full-record τ, as the control; and the BatchNorm batch is 2
+in every stage, where November's was 2 and then 1 (see the config header).
+
+Each of the six stage-end checkpoints gets the eight-year rollout.
+
+### Pre-registered predictions
+
+8. No stage-end rollout blows up.
+9. The 0–700 m heat-content trend is positive at all six stage ends, and
+   between +2 and +14 ZJ/yr (OM4 +9.3; November: +4.0 to +9.8).
+10. The final checkpoint's hottest cell, averaged over the last rollout year,
+    is below 36 °C (November: 34.5 °C; the control: 37.9 °C).

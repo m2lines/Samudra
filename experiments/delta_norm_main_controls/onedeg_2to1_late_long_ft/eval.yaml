@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's eval (onedeg_2to1/eval.yaml) without the observation metrics,
+# whose products aren't on Beta: the eight-year rollout from 2014-10, scored
+# afterwards against OM4 for heat-content trends and SST drift.
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+experiment:
+  name: delta_norm_main_onedeg_2to1_late_long_ft_eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include ../onedeg_2to1/data.yaml
+model: !include ../onedeg_2to1/model.yaml

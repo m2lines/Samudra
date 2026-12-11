@@ -70,7 +70,8 @@ GPUS=8 ACCUM=4 hours=${HOURS:-24}
 EXTRA="--resume_ckpt_path=$BASE_CKPT"
 if [[ -n "${PREFLIGHT:-}" ]]; then
   GPUS=1 hours=1
-  EXTRA="$EXTRA --debug=true --epochs=1 --steps=[64] --step_transition=[]"
+  # One epoch at 64 calls. (pydantic's CLI reads --step_transition=[] as [''].)
+  EXTRA="$EXTRA --debug=true --epochs=1 --steps=[64,64] --step_transition=[2]"
 fi
 export CONFIG=$CFG_DIR/train.yaml GPUS_PER_NODE=$GPUS REQUEUE_ON_USR1=0
 export DATA_CACHE_DIR=$U/.data_cache/$NAME

@@ -11,10 +11,12 @@ import xarray as xr
 
 from samudra.config import EvalConfig, TrainConfig
 from samudra.eval import Eval
+from samudra.models.residual import ResidualHead
 from samudra.train import Trainer
 from samudra.utils.data import CanonicalSource, XarrayCanonicalReader
-from samudra.utils.llc import canonicalize_llc_datasets
+from samudra.utils.llc import canonicalize_llc_datasets, llc_increment_rms
 from samudra.utils.multiton import MultitonScope
+from scripts.llc_increment_rms import write
 from tests.llc_fixtures import coarse_llc_dataset, write_coarse_llc_dataset
 
 
@@ -120,9 +122,8 @@ def test_llc_rejects_nonfinite_wet_area():
         canonicalize(original)
 
 
-def test_llc_train_and_eval_smoke(tmp_path, backend):
-    """Train on a compact store, reload the checkpoint, and verify a saved rollout."""
-    physical = write_coarse_llc_dataset(tmp_path, n_time=12, ny=8, nx=8)
+def llc_train_values(tmp_path, backend) -> dict:
+    """A tiny one-epoch training config for the store at ``tmp_path/data.zarr``."""
     values = TrainConfig.from_yaml("samudra_llc/train.yaml").model_dump(mode="json")
     values.update(
         backend=backend,
@@ -152,6 +153,13 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
         val_time={"start": "2011-09-13T06:00:00Z", "end": "2011-09-13T11:00:00Z"},
         inference_time={"start": "2011-09-13T06:00:00Z", "end": "2011-09-13T11:00:00Z"},
     )
+    return values
+
+
+def test_llc_train_and_eval_smoke(tmp_path, backend):
+    """Train on a compact store, reload the checkpoint, and verify a saved rollout."""
+    physical = write_coarse_llc_dataset(tmp_path, n_time=12, ny=8, nx=8)
+    values = llc_train_values(tmp_path, backend)
     with MultitonScope():
         trainer = Trainer(TrainConfig.model_validate(values))
         initial_weights = {
@@ -271,3 +279,50 @@ def test_compact_llc_reads_all_levels_once_without_dask(tmp_path, monkeypatch):
         np.testing.assert_array_equal(
             exported.U_50.isel(time=3), original.U.isel(time=3, k=50)
         )
+
+
+def test_llc_increment_rms_weights_changes_by_wet_area():
+    data = coarse_llc_dataset(n_time=3)
+    wet_area = data.wet_area.to_numpy().copy()
+    wet_area[:, 1, 1] = 30.0
+    data["wet_area"] = (("k", "y", "x"), wet_area)
+    rate = np.ones(wet_area.shape[1:], dtype=np.float32)
+    rate[1, 1] = 2.0
+    steps = np.arange(3, dtype=np.float32)[:, None, None, None]
+    data["U"] = (
+        ("time", "k", "y", "x"),
+        np.where(wet_area > 0, steps * rate, np.nan),
+    )
+    rms = llc_increment_rms(data)
+    wet = wet_area > 0
+    expected = np.sqrt(
+        (wet_area * wet * rate**2).sum((1, 2)) / (wet_area * wet).sum((1, 2))
+    )
+    np.testing.assert_allclose(rms.U_increment_rms, expected, rtol=1e-6)
+    # Eta's synthetic ramp changes by levels * ny * nx every step.
+    np.testing.assert_allclose(rms.Eta_increment_rms, [51 * 3 * 4], rtol=1e-6)
+
+
+def test_llc_residual_head_scales_by_the_stores_increment_rms(tmp_path, backend):
+    """Config to store to head: q = tau / sigma per channel, then a training epoch."""
+    write_coarse_llc_dataset(tmp_path, n_time=12, ny=8, nx=8)
+    write(tmp_path / "data.zarr", "2011-09-13T00:00", "2011-09-13T05:00")
+    values = llc_train_values(tmp_path, backend)
+    values["model"]["residual"] = {"scale": "increment_rms"}  # Store by convention.
+    with MultitonScope():
+        trainer = Trainer(TrainConfig.model_validate(values))
+        # Every synthetic field ramps by levels * ny * nx per hour; the fixture's
+        # stds are 1 + level / 100 at depth and 1 for Eta.
+        sigma = [
+            1.0 if name == "Eta" else 1 + int(name.rsplit("_", 1)[1]) / 100
+            for name in trainer.prognostic_var_names
+        ]
+        head = trainer.model.residual
+        assert isinstance(head, ResidualHead)
+        torch.testing.assert_close(
+            head.scale,
+            51 * 8 * 8 / torch.tensor(sigma),
+            rtol=1e-6,
+            atol=0,
+        )
+        trainer.run()

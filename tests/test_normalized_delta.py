@@ -296,7 +296,7 @@ def test_increment_rms_is_read_by_convention_only_when_needed():
     assert "increment_rms" not in unneeded.statistic_locations()
 
 
-def test_llc_sources_reject_the_increment_rms():
+def test_llc_sources_read_the_increment_rms_beside_the_store():
     source = LlcDataSourceConfig.model_validate(
         {
             "train_time": {"start": "2011-09-13T00:00Z", "end": "2011-09-13T01:00Z"},
@@ -304,8 +304,13 @@ def test_llc_sources_reject_the_increment_rms():
             "data_location": "data.zarr",
         }
     )
-    with pytest.raises(ValueError, match="LLC sources do not support"):
-        source.require_increment_rms()
+    source.require_increment_rms()
+    # Means and stds stay embedded in the data store.
+    assert source.statistic_locations() == {
+        "means": source.data_location,
+        "stds": source.data_location,
+        "increment_rms": sibling_location(source.data_location, "increment_rms"),
+    }
 
 
 def write_increment_rms(path, channels, tau, over="wet", interval=None) -> None:

@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→1 (#984) on main: same recipe, with main's implementation (#1043)
+# and the published full-record increment RMS. legacy_mse averages over the
+# whole grid with land zeroed, as #984's normalized_delta loss did; computed in
+# the head's units it equals #984's 1/q²-weighted state MSE.
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: legacy_mse
+finetune: false
+resume_ckpt_path: null
+data_stride: [1]
+steps: [8]
+step_transition: []
+preemptible: true
+
+backend: auto
+
+experiment:
+  name: delta_norm_main_onedeg_2to1
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

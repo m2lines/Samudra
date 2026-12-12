@@ -70,6 +70,15 @@ Slurm jobs, submitted with the run root's `submit.sh`: prepare 248417; arms
 248418 (mixed-residual), 248419 (obs-residual), 248420 (mixed-whole) and 248421
 (obs-whole). Code: `42a6f78ce` (the screen) and `4f6293eec` (`main`, for the refit).
 
+**Observed-SSH scale (added 2026-12-12).** At update 1,000 the obs-only residual
+arm had better SST than whole-state (24 h RMSE 0.207 against 0.281 °C) but worse
+SSH (7.6 against 1.3 cm): the tidal SSH scale is about 1.0 m per six hours. A
+second residual pair, `obs-residual-obsssh` and `mixed-residual-obsssh`, takes
+SSH's scale from observed daily SSH instead (`snapshot_increments --ssh
+observations`: the RMS of daily DUACS changes over the observation training split,
+divided by four steps per day) and keeps LLC's scale for the other 204 channels.
+`increments.sbatch` writes `increment_rms_obsssh_v1.npz`, and the pair runs after it.
+
 Caveat: with tides in the store, SSH's typical six-hour change is mostly tide, so
 q for SSH is far larger than SSH's change in the daily observations. The residual
 arms then weigh observation SSH errors less than the whole-state arms do. Surface

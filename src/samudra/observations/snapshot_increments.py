@@ -6,16 +6,24 @@ The residual head (``model.residual: increment_rms``) predicts each step's chang
 in units of the channel's typical change, as #1043 does for OM4. Here that is the
 RMS of six-hour changes of the LLC state over wet cells, in physical units, over
 the LLC training split, unweighted, like ``make_norm_datasets``' increment RMS.
-Observations supply only daily SST and SSH, so every channel, SST and SSH
-included, takes its scale from LLC.
+By default every channel, SST and SSH included, takes its scale from LLC.
+
+``--ssh observations`` takes SSH's scale from the observed daily SSH (DUACS ADT)
+instead. LLC's SSH carries tides (#1051), so its typical six-hour change is about
+1 m, against about 1 cm per day for observed SSH; with that scale the head weighs
+observed SSH errors too little. Daily maps can't show six-hour changes, so this
+takes the RMS of daily changes over the observation training split and divides it
+by the steps per day: DUACS maps vary smoothly over a day, so a six-hour change is
+about a quarter of the daily one.
 
 Run where the snapshot preparation and LLC store are readable:
-``python -m samudra.observations.snapshot_increments <train.yaml> <output.npz>``.
+``python -m samudra.observations.snapshot_increments <train.yaml> <output.npz> [--ssh observations]``.
 The output records its LLC store and interval; point ``data.increment_rms`` at it.
 """
 
 import argparse
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -57,10 +65,44 @@ def increment_rms(
     return np.sqrt(total / count), len(indices) - 1
 
 
+def observed_ssh_increment_rms(
+    sources: SnapshotSources, start: np.datetime64, end: np.datetime64
+) -> tuple[float, int]:
+    """Observed SSH's typical six-hour change: daily-change RMS over wet, finite cells
+    in [start, end), divided by the steps per day.
+    """
+    wet = sources.obs.grid["wet_area"][LLC_STATE_NAMES.index("zos")] > 0
+    days = np.arange(start.astype("datetime64[D]"), end.astype("datetime64[D]"))
+    total, count, pairs, previous = 0.0, 0, 0, None
+    for day in days:
+        relative = f"adt/{day.astype(object).year}/{day}.npz"
+        if relative not in sources.proof["surface_shards"]:
+            previous = None  # A missing day breaks the chain of daily changes.
+            continue
+        values = sources.shard(relative, "adt")[0].astype(np.float64)
+        if previous is not None:
+            change = values - previous
+            valid = wet & np.isfinite(change)
+            total += float((change[valid] ** 2).sum())
+            count += int(valid.sum())
+            pairs += 1
+        previous = values
+    if not count:
+        raise ValueError(f"No consecutive observed SSH days in [{start}, {end})")
+    steps_per_day = 24 // sources.task.step_hours
+    return float(np.sqrt(total / count)) / steps_per_day, pairs
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--ssh",
+        choices=("llc", "observations"),
+        default="llc",
+        help="Where SSH's scale comes from (default: LLC, like every other channel)",
+    )
     args = parser.parse_args()
     values = yaml.safe_load(args.config.read_text())
     values["data"]["increment_rms"] = None  # This writes it; reading it is circular.
@@ -69,8 +111,17 @@ def main() -> None:
     sources = SnapshotSources(cfg, torch.device("cpu"))
     start, end = map(np.datetime64, sources.proof["splits"]["llc"]["train"])
     tau, pairs = increment_rms(sources, start, end)
-    np.savez(
-        args.output,
+    ssh: dict[str, np.ndarray] = {}
+    if args.ssh == "observations":
+        obs_start, obs_end = map(np.datetime64, sources.proof["splits"]["obs"]["train"])
+        zos, days = observed_ssh_increment_rms(sources, obs_start, obs_end)
+        print(f"zos: LLC {tau[LLC_STATE_NAMES.index('zos')]}, observed {zos}")
+        tau[LLC_STATE_NAMES.index("zos")] = zos
+        ssh = dict(
+            zos_interval=np.array([str(obs_start), str(obs_end)]),
+            zos_daily_pairs=np.array(days),
+        )
+    arrays: dict[str, Any] = dict(
         names=np.array(LLC_STATE_NAMES),
         increment_rms=tau,
         over=np.array("wet"),
@@ -78,7 +129,10 @@ def main() -> None:
         interval=np.array([str(start), str(end)]),
         llc_metadata_sha256=np.array(sources.proof["llc_metadata_sha256"]),
         pairs=np.array(pairs),
+        zos_source=np.array(args.ssh),
+        **ssh,
     )
+    np.savez(args.output, **arrays)
     print(f"{pairs} six-hour changes; wrote {args.output}")
     for name in ("thetao_0", "zos", "uo_0", "so_10", "thetao_40"):
         print(name, float(tau[LLC_STATE_NAMES.index(name)]))

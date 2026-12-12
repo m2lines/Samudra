@@ -35,13 +35,15 @@ def single_thread():
     torch.set_num_threads(previous)
 
 
-def with_increment_rms(cfg: ObservationTrainConfig, root) -> ObservationTrainConfig:
+def with_increment_rms(
+    cfg: ObservationTrainConfig, root, ssh: str = "llc"
+) -> ObservationTrainConfig:
     """The tiny archive's config with its increment RMS written and the head on."""
     path = root / "increment_rms.npz"
     previous = sys.argv
     config = root / "train.yaml"
     config.write_text(json.dumps(cfg.model_dump(mode="json")))  # JSON is YAML.
-    sys.argv = ["snapshot_increments", str(config), str(path)]
+    sys.argv = ["snapshot_increments", str(config), str(path), "--ssh", ssh]
     try:
         snapshot_increments.main()
     finally:
@@ -73,6 +75,26 @@ def test_increment_rms_of_linear_trajectories_is_their_slope(tmp_path):
     assert pairs == 30 * 4 - 1
     expected = [SLOPES[PREFIXES[name.split("_")[0]]] for name in LLC_STATE_NAMES]
     np.testing.assert_allclose(tau, expected, rtol=1e-6)
+
+
+def test_observed_ssh_scale_is_the_daily_change_over_steps_per_day(tmp_path):
+    """Observed SSH that rises 0.08 m a day changes 0.02 m per six-hour step."""
+    cfg = archive(tmp_path)
+    proof_path = tmp_path / "prepared/COMPLETE.json"
+    proof = json.loads(proof_path.read_text())
+    start, end = map(np.datetime64, proof["splits"]["obs"]["train"])
+    for i, day in enumerate(np.arange(start, end)):
+        relative = f"adt/2011/{day}.npz"
+        values = np.full((1, 4, 8), 0.08 * i, dtype="f4")
+        values[..., 0, 0] = np.nan
+        np.savez(tmp_path / "daily" / relative, values=values)
+        proof["surface_shards"][relative] = checksum(tmp_path / "daily" / relative)
+    proof_path.write_text(json.dumps(proof))
+    cfg = with_increment_rms(cfg, tmp_path, ssh="observations")
+    with np.load(cfg.data.local_path("increment_rms", cfg.experiment)) as saved:
+        zos = saved["increment_rms"][LLC_STATE_NAMES.index("zos")]
+        assert str(saved["zos_source"]) == "observations"
+    np.testing.assert_allclose(zos, 0.02, rtol=1e-6)
 
 
 def test_a_network_that_predicts_no_change_persists_the_state(tmp_path):

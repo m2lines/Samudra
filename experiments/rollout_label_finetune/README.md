@@ -21,7 +21,8 @@ the step the model takes from its own state against the data's step (`rollout_la
 | EP → snap back | error-persistence run (#1068) | `snap_back/` | Learn the dynamics with EP, then restoring with snap back |
 | EP → EP | error-persistence run (#1068) | `error_persistence/` | Does EP alone hold up on long rollouts? |
 | EP → blend λ = 0.25 | error-persistence run (#1068) | `blend_const_0p25/` | Is there a λ between the two labels that beats both? |
-| EP → blend λ = 0.5 | error-persistence run (#1068) | `blend_const_0p5/` | (with EP → snap back, λ = 1, three points on the curve) |
+| EP → blend λ = 0.5 | error-persistence run (#1068) | `blend_const_0p5/` | (with EP → snap back, λ = 1, points on one curve) |
+| EP → blend λ = 0.75 | error-persistence run (#1068) | `blend_const_0p75/` | |
 | EP → blend, snap back first | error-persistence run (#1068) | `blend_snap_back_first/` | λ falls 0.9 → 0.1 across each rollout (not yet run) |
 | EP → blend, EP first | error-persistence run (#1068) | `blend_ep_first/` | λ rises 0.1 → 0.9 across each rollout (not yet run) |
 
@@ -36,8 +37,11 @@ the first 16 steps, and the noise-perturbation test are less noisy.
 The *blend* runs (`rollout_label: blend`) shift each label after the first step by (1 − λ) times
 the model's current error, so λ = 1 is snap back and λ = 0 is error persistence. `rollout_lambda`
 sets λ at the second step and at the last, ramped linearly between. The first round holds λ
-constant at 0.25 and 0.5, to find where between the two labels the trade-off between one-step
+constant at 0.25, 0.5 and 0.75, to find where between the two labels the trade-off between one-step
 skill and rollout stability is best. The two ramped configs (0.9 → 0.1 and 0.1 → 0.9, both
 averaging 0.5) ask whether snap back should come early or late in a rollout; they wait on that
 answer. The blend runs ran on Empire AI Beta (4 B200 per run, gradient accumulation 8 for the
-same global batch of 32), not through `submit.sh`.
+same global batch of 32), not through `submit.sh`. EP → snap back was also rerun there from the
+error-persistence run (the first one started on Torch and resumed on Beta at epoch 23 with a
+different GPU count), so every point on the λ curve comes from the same pipeline, and the two
+runs of it give a rough measure of run-to-run noise.

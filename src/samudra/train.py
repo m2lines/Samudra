@@ -228,32 +228,16 @@ class Trainer:
             finetune=cfg.finetune,
         )
 
-        # Log local and global batch sizes for cross-run comparisons.
+        # Batch sizes are logged per curriculum stage, in init_data_loaders.
         self.world_size = get_world_size()
-        local_effective_batch_size = cfg.batch_size * cfg.gradient_accumulation_steps
-        global_microbatch_size = cfg.batch_size * self.world_size
-        global_effective_batch_size = local_effective_batch_size * self.world_size
-        logger.info(
-            f"Effective batch size: {global_effective_batch_size} "
-            f"(batch_size={cfg.batch_size} × "
-            f"gradient_accumulation_steps={cfg.gradient_accumulation_steps} × "
-            f"world_size={self.world_size})"
-        )
-        if self.is_wandb_enabled():
-            initial_metrics: dict[str, int] = {
-                "config/effective_batch_size": global_effective_batch_size,
-                "config/local_batch_size": cfg.batch_size,
-                "config/local_effective_batch_size": local_effective_batch_size,
-                "config/world_size": self.world_size,
-                "config/global_microbatch_size": global_microbatch_size,
-                "config/global_effective_batch_size": global_effective_batch_size,
-            }
-            if cfg.experiment.search is not None:
-                initial_metrics["search/rung"] = cfg.experiment.search.rung
-                initial_metrics["search/target_epochs"] = (
-                    cfg.experiment.search.target_epochs
-                )
-            self.wandb_logger.log(initial_metrics, step=0)
+        if self.is_wandb_enabled() and cfg.experiment.search is not None:
+            self.wandb_logger.log(
+                {
+                    "search/rung": cfg.experiment.search.rung,
+                    "search/target_epochs": cfg.experiment.search.target_epochs,
+                },
+                step=0,
+            )
 
         self.num_batches_seen = 0
         self.validation_score = cfg.validation_score
@@ -925,13 +909,30 @@ class Trainer:
         and batch size. Training then uses its gradient accumulation.
         """
         self.stage = stage
+        local_effective = stage.batch_size * stage.gradient_accumulation_steps
+        global_effective = local_effective * self.world_size
         logger.info(
             f"Curriculum stage {stage.index}: {stage.length} steps, effective batch "
-            f"size {stage.batch_size * stage.gradient_accumulation_steps * self.world_size} "
-            f"(batch_size={stage.batch_size} × "
+            f"size {global_effective} (batch_size={stage.batch_size} × "
             f"gradient_accumulation_steps={stage.gradient_accumulation_steps} × "
             f"world_size={self.world_size})"
         )
+        if self.is_wandb_enabled():
+            # Same keys as before stages could change the batch, so runs compare;
+            # each stage logs its own values at its first batch.
+            self.wandb_logger.log(
+                {
+                    "config/curriculum_stage": stage.index,
+                    "config/rollout_length": stage.length,
+                    "config/effective_batch_size": global_effective,
+                    "config/local_batch_size": stage.batch_size,
+                    "config/local_effective_batch_size": local_effective,
+                    "config/world_size": self.world_size,
+                    "config/global_microbatch_size": stage.batch_size * self.world_size,
+                    "config/global_effective_batch_size": global_effective,
+                },
+                step=self.num_batches_seen,
+            )
         if hasattr(self, "train_loader"):
             self.train_loader.close()
             self.val_loader.close()

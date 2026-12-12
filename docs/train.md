@@ -50,6 +50,6 @@ A constant effective batch keeps the batch each gradient averages over, but not 
 A stage whose `from_epoch` is after `epochs` never runs; loading such a config warns.
 
 Older configs wrote the curriculum as parallel lists, `steps: [1, 4]` with `step_transition: [20]`. They still load,
-with a deprecation warning, and mean the same as `steps: [{length: 1}, {length: 4, from_epoch: 20}]`.
+with a `FutureWarning`, and mean the same as `steps: [{length: 1}, {length: 4, from_epoch: 20}]`.
 
 ::: samudra.train

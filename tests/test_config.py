@@ -702,6 +702,7 @@ def _train_config(**overrides) -> TrainConfig:
         {"steps": 0},
         {"steps": [{"length": 1}, {"length": 2, "from_epoch": 3, "batch_size": 0}]},
         {"steps": [1, 2], "step_transition": []},
+        {"steps": 4, "step_transition": [3]},
     ],
     ids=[
         "first-stage-after-epoch-1",
@@ -710,6 +711,7 @@ def _train_config(**overrides) -> TrainConfig:
         "zero-length",
         "zero-stage-batch",
         "legacy-transitions-wrong-count",
+        "transitions-with-new-form-steps",
     ],
 )
 def test_train_config_rejects_inconsistent_curriculum(overrides):
@@ -736,10 +738,12 @@ def test_stage_at_follows_from_epoch_and_defaults_to_top_level_batch():
     assert resolved(1) == resolved(29) == (1, 4, 1)
     assert resolved(30) == resolved(39) == (16, 2, 1)
     assert resolved(40) == resolved(10_000) == (32, 4, 4)
+    with pytest.raises(ValueError, match="1-based"):
+        cfg.stage_at(0)
 
 
 def test_legacy_parallel_lists_mean_the_same_stages():
-    with pytest.warns(DeprecationWarning, match="step_transition"):
+    with pytest.warns(FutureWarning, match="step_transition"):
         legacy = _train_config(epochs=100, steps=[1, 4, 8], step_transition=[20, 30])
     stages = _train_config(
         epochs=100,
@@ -762,6 +766,12 @@ def test_legacy_parallel_lists_mean_the_same_stages():
 def test_cli_sets_steps_as_a_length_or_stages(arg, lengths):
     cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), arg])
     assert [stage.length for stage in cfg.steps.stages] == lengths
+
+
+def test_new_form_steps_over_an_old_config_drop_its_empty_step_transition():
+    # An old YAML (`steps: [4]`, `step_transition: []`) with a `--steps=64` override.
+    cfg = _train_config(steps=64, step_transition=[])
+    assert [stage.length for stage in cfg.steps.stages] == [64]
 
 
 def test_stage_after_the_last_epoch_warns():

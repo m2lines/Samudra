@@ -1738,7 +1738,9 @@ class RolloutCurriculum(BaseConfig):
         return self
 
     def index_at(self, epoch: int) -> int:
-        """Index of the stage that trains ``epoch``."""
+        """Index of the stage that trains ``epoch`` (1-based)."""
+        if epoch < 1:
+            raise ValueError(f"epochs are 1-based, got {epoch}")
         return bisect.bisect_right([s.from_epoch for s in self.stages], epoch) - 1
 
 
@@ -1825,21 +1827,29 @@ class TrainConfig(TopLevelConfig):
         if not isinstance(data, dict):
             return data
         steps = data.get("steps")
-        legacy = "step_transition" in data or (
-            isinstance(steps, list) and all(isinstance(s, int) for s in steps)
-        )
-        if not legacy:
-            return data
         transitions = data.get("step_transition", [])
-        if not isinstance(steps, list) or len(transitions) != len(steps) - 1:
+        if not (
+            isinstance(steps, list)
+            and all(isinstance(s, int) and not isinstance(s, bool) for s in steps)
+        ):
+            # New-form steps (for example a CLI `--steps=64` over an old YAML) with
+            # the old default `step_transition: []` mean one stage per entry.
+            if transitions:
+                raise ValueError(
+                    f"step_transition {transitions} only applies to steps written as "
+                    "a list of lengths; give each stage a from_epoch instead"
+                )
+            return {k: v for k, v in data.items() if k != "step_transition"}
+        if len(transitions) != len(steps) - 1:
             raise ValueError(
                 f"legacy step_transition {transitions} needs one entry fewer than "
                 f"steps {steps}; write steps as a list of stages instead"
             )
+        # FutureWarning, not DeprecationWarning: Python shows it to users by default.
         warnings.warn(
             "steps as a list of lengths with step_transition is deprecated; write "
             "steps as one length or a list of {length, from_epoch} stages",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         starts = [1, *transitions]

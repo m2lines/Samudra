@@ -18,8 +18,7 @@ loss: mse
 finetune: false
 resume_ckpt_path: null
 data_stride: [1]
-steps: [2]
-step_transition: []
+steps: 2
 backend: auto
 
 experiment:

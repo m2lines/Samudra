@@ -17,6 +17,7 @@ import torch
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
+    RolloutCurriculum,
     SearchRunConfig,
     TrainConfig,
 )
@@ -621,7 +622,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
 
     with MultitonScope():
         trainer = Trainer(train_config)
-        trainer.init_data_loaders(cur_step=train_config.steps[0])
+        trainer.init_data_loaders(train_config.stage_at(1))
 
         assert isinstance(trainer.train_loader, TorchBatchLoader)
         assert isinstance(trainer.val_loader, TorchBatchLoader)
@@ -655,10 +656,11 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
     train_config.data.output_steps = 1
     train_config.data.loading.num_workers = 0
     train_config.model.perceiver_implementation = "naive"
+    train_config.steps = RolloutCurriculum.model_validate(2)
 
     with MultitonScope():
         trainer = Trainer(train_config)
-        trainer.init_data_loaders(cur_step=2)
+        trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
         prognostic, _, label = batch[0]
 
@@ -721,7 +723,7 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
 
     with MultitonScope():
         trainer = Trainer(train_config)
-        trainer.init_data_loaders(cur_step=train_config.steps[0])
+        trainer.init_data_loaders(train_config.stage_at(1))
 
     assert isinstance(trainer.train_loader, TorchBatchLoader)
     assert isinstance(trainer.val_loader, TorchBatchLoader)
@@ -907,3 +909,48 @@ def test_search_trainer_rejects_skipped_rollout_at_rung_endpoint():
     trainer.search_run = SimpleNamespace(target_epochs=2)
     with pytest.raises(ValueError, match="every rung endpoint"):
         trainer.validation_checkpoint_score(2, {}, {})
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_config):
+    """Each stage trains with its own rollout length, batch and accumulation, while
+    validation keeps the top-level batch size."""
+    train_config.batch_size = 2
+    train_config.steps = RolloutCurriculum.model_validate(
+        [
+            {"length": 1},
+            {
+                "length": 2,
+                "from_epoch": 3,
+                "batch_size": 1,
+                "gradient_accumulation_steps": 2,
+            },
+        ]
+    )
+    train_config.data.loading.num_workers = 0
+
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        for epoch, steps, batch_size, accumulation in [
+            (2, 1, 2, 1),
+            (3, 2, 1, 2),
+            (4, 2, 1, 2),
+        ]:
+            trainer.init_data_loaders(train_config.stage_at(epoch))
+            batch = next(iter(trainer.train_loader))
+            assert len(batch) == steps
+            assert batch[0][0].shape[0] == batch_size
+            val_batch = next(iter(trainer.val_loader))
+            assert val_batch[0][0].shape[0] == 2
+
+            # One optimizer step takes `accumulation` micro-batches of `batch_size`.
+            progress = trainer.train_progress
+            batches, steps_before = trainer.num_batches_seen, progress.optimizer_steps
+            trainer.train_one_epoch(epoch, max_optimizer_steps=steps_before + 1)
+            assert progress.optimizer_steps == steps_before + 1
+            assert trainer.num_batches_seen - batches == accumulation

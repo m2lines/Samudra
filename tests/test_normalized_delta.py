@@ -355,7 +355,7 @@ def test_trainer_takes_the_scale_from_the_source_and_trains(
         assert isinstance(residual, ResidualHead)
         torch.testing.assert_close(residual.scale, q)
         assert residual.output_steps == output_steps
-        trainer.init_data_loaders(cur_step=train_config.steps[0])
+        trainer.init_data_loaders(train_config.stage_at(1))
         logs = trainer.train_one_epoch(epoch=1)
 
     channel_losses = [v for k, v in logs.items() if k.startswith("train/loss/channel/")]

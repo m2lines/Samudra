@@ -80,7 +80,7 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "Samudra presets commonly use" in sources
     assert "70 epochs" in sources
     assert "Autoregressive forecast steps" in sources
-    assert "steps: [1, 4]" in sources
+    assert "steps: [{length: 1}, {length: 4, from_epoch: 20}]" in sources
     assert "Number of raw ocean states supplied" in sources
     assert "Number of future raw ocean states emitted" in sources
     assert "Channels per stage control model capacity" in sources

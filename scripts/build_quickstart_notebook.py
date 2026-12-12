@@ -118,11 +118,9 @@ finetune: false
 resume_ckpt_path: null
 # Temporal spacing between input and target frames; 1 uses consecutive frames.
 data_stride: [1]
-# Autoregressive forecast steps used at each training-curriculum stage.
-steps: [1]
-# Epochs at which training switches to the next value in `steps`.
-# For example: steps: [1, 4] with step_transition: [20].
-step_transition: []
+# Autoregressive forecast steps per training rollout. A curriculum lists stages,
+# for example: steps: [{length: 1}, {length: 4, from_epoch: 20}].
+steps: 1
 preemptible: false
 backend: cuda
 

@@ -23,6 +23,7 @@ from samudra.config import (
     InferenceDataLoadingConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    RolloutCurriculum,
     RustDataLoadingConfig,
     TrainConfig,
 )
@@ -838,8 +839,7 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
     config.data.inference_loading = InferenceDataLoadingConfig(num_workers=3)
     config.batch_size = 2
     config.data_stride = [1, 2]
-    config.steps = [1]
-    config.step_transition = []
+    config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
         trainer = Trainer(config)
@@ -848,7 +848,7 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
             pytest.fail("Native batch construction created a TorchTrainDataset")
 
         monkeypatch.setattr(TorchTrainDataset, "__init__", no_torch_dataset)
-        trainer.init_data_loaders(cur_step=1)
+        trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
     assert trainer.data_bundle.inference_source is None
@@ -897,12 +897,11 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
     )
     config.batch_size = 2
     config.data_stride = [1, 2]
-    config.steps = [1]
-    config.step_transition = []
+    config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
         trainer = Trainer(config)
-        trainer.init_data_loaders(cur_step=1)
+        trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
     assert isinstance(trainer.train_loader, NativeBatchLoader)

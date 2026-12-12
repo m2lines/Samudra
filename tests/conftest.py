@@ -610,7 +610,7 @@ def trainer_pair(
         trainer = Trainer(train_config)
 
         # cur_step will set the number of pairs in the input/output sample
-        trainer.init_data_loaders(cur_step=train_config.steps[0])
+        trainer.init_data_loaders(train_config.stage_at(1))
 
         yield train_config, trainer
 

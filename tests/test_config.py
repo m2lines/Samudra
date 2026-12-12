@@ -734,3 +734,19 @@ def test_error_persistence_labels_need_multi_step_rollouts():
         TrainConfig.model_validate(data)
     data["steps"] = [1, 2]
     assert TrainConfig.model_validate(data).rollout_label == "error_persistence"
+
+
+def test_blend_labels_need_a_lambda_ramp_and_three_step_rollouts():
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        data = yaml.safe_load(f)
+    data.update(rollout_label="blend", steps=[3, 4])
+    with pytest.raises(ValidationError, match="rollout_lambda"):
+        TrainConfig.model_validate(data)
+    data.update(rollout_lambda=[0.9, 0.1], steps=[2, 4])
+    with pytest.raises(ValidationError, match="at least 3"):
+        TrainConfig.model_validate(data)
+    data["steps"] = [3, 4]
+    assert TrainConfig.model_validate(data).rollout_lambda == (0.9, 0.1)
+    data["rollout_label"] = "data"
+    with pytest.raises(ValidationError, match="rollout_lambda"):
+        TrainConfig.model_validate(data)

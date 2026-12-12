@@ -587,3 +587,23 @@ def test_error_persistence_label_moves_with_the_models_own_state():
     loss.backward()
     assert loss.item() == pytest.approx(2.75)
     assert model.w.grad.item() == pytest.approx(-5.0)
+
+
+@pytest.mark.parametrize(
+    ("ramp", "expected"),
+    [
+        ((1.0, 1.0), 12.5),  # snap back at both later steps
+        ((0.0, 0.0), 2.75),  # error persistence at both
+        ((1.0, 0.0), 6.5),  # snap back at step 1, error persistence at step 2
+        ((0.0, 1.0), 8.75),  # the reverse order
+        ((0.5, 0.5), 6.0625),  # halfway: labels 2.25 and 3
+    ],
+)
+def test_blend_label_ramps_lambda_across_later_steps(ramp, expected):
+    # Data 0, 2, 3, 4 and a learned increment of 0.5. Step 0 is 0.5 vs 2 (2.25).
+    # Step 1 starts at 0.5 (error -1.5) and predicts 1: label 3 at λ = 1 (4) or
+    # 1.5 at λ = 0 (0.25). Step 2 starts at 1 (error -2) and predicts 1.5: label
+    # 4 at λ = 1 (6.25) or 2 at λ = 0 (0.25).
+    model, batch = _increment_rollout(0.5, [0.0, 2.0, 3.0, 4.0], 1, 1, 3)
+    loss = model(batch, _squared_error, rollout_label="blend", rollout_lambda=ramp)
+    assert loss.sum().item() == pytest.approx(expected)

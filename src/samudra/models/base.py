@@ -19,8 +19,8 @@ from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
 
-RolloutLabel = Literal["data", "error_persistence"]
-ROLLOUT_LABELS: tuple[RolloutLabel, ...] = ("data", "error_persistence")
+RolloutLabel = Literal["data", "error_persistence", "blend"]
+ROLLOUT_LABELS: tuple[RolloutLabel, ...] = ("data", "error_persistence", "blend")
 """What later rollout steps are graded against in training.
 
 ``data`` grades every step against the data's next state. From the second step
@@ -28,8 +28,25 @@ on, the model's input is its own earlier prediction, so this asks it to erase
 its accumulated error in one step. ``error_persistence`` shifts each later
 label by the model's current error (its newest input minus the data's), so the
 model's first output step is graded on the step it takes from its own newest
-state against the step the data took.
+state against the step the data took. ``blend`` shifts each later label by
+``1 - λ`` times that error, so ``λ = 1`` is ``data`` and ``λ = 0`` is
+``error_persistence``; λ ramps linearly across the rollout's later steps
+(see `rollout_lambdas`).
 """
+
+
+def rollout_lambdas(n_steps: int, first: float, last: float) -> list[float]:
+    """λ for each of a rollout's `n_steps` steps under a `blend` label.
+
+    Step 0 starts from the data, so it has no error to shift and gets λ = 1.
+    Steps 1 to `n_steps - 1` ramp linearly from `first` to `last`.
+    """
+    if n_steps < 3:
+        raise ValueError(
+            f"A λ ramp needs at least two steps after the first, got {n_steps} steps"
+        )
+    span = n_steps - 2
+    return [1.0] + [first + (last - first) * (k - 1) / span for k in range(1, n_steps)]
 
 
 class BaseModel(torch.nn.Module):
@@ -141,9 +158,13 @@ class BaseModel(torch.nn.Module):
         return self.residual(prognostic, decoding)
 
     def _error_persistent_label(
-        self, prognostic: Prognostic, data_prognostic: Prognostic, label: Prognostic
+        self,
+        prognostic: Prognostic,
+        data_prognostic: Prognostic,
+        label: Prognostic,
+        weight: float = 1.0,
     ) -> Prognostic:
-        """`label` shifted, at every output step, by the newest input's error.
+        """`label` shifted, at every output step, by `weight` times the newest input's error.
 
         Only the newest history slot's error is used; older slots keep the
         model's own values. The error is not detached, so the label moves with
@@ -163,7 +184,7 @@ class BaseModel(torch.nn.Module):
                 f"{n_var} prognostic variables"
             )
         error = prognostic[:, -n_var:] - data_prognostic[:, -n_var:]
-        return label + error.repeat(1, label.shape[1] // n_var, 1, 1)
+        return label + weight * error.repeat(1, label.shape[1] // n_var, 1, 1)
 
     def _advance_prognostic_history(
         self, prognostic: Prognostic, prediction: Prognostic
@@ -181,6 +202,7 @@ class BaseModel(torch.nn.Module):
         batch: ModelBatch,
         loss_fn=None,
         rollout_label: RolloutLabel = "data",
+        rollout_lambda: tuple[float, float] | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
         if rollout_label not in ROLLOUT_LABELS:
             raise ValueError(
@@ -188,6 +210,15 @@ class BaseModel(torch.nn.Module):
             )
         if rollout_label != "data" and loss_fn is None:
             raise ValueError("rollout_label only applies when a loss_fn is given")
+        if (rollout_label == "blend") != (rollout_lambda is not None):
+            raise ValueError(
+                "rollout_lambda is required for, and only for, rollout_label 'blend'"
+            )
+        lambdas = (
+            rollout_lambdas(len(batch), *rollout_lambda)
+            if rollout_lambda is not None
+            else None
+        )
         outputs: list[torch.Tensor] = []
         loss = torch.tensor(torch.nan)
         prog_tensor, _ = batch.get_initial_input()
@@ -208,6 +239,13 @@ class BaseModel(torch.nn.Module):
                 if rollout_label == "error_persistence" and step > 0:
                     label = self._error_persistent_label(
                         prog_tensor, batch.get_input(step)[0], label
+                    )
+                elif lambdas is not None and step > 0:
+                    label = self._error_persistent_label(
+                        prog_tensor,
+                        batch.get_input(step)[0],
+                        label,
+                        weight=1.0 - lambdas[step],
                     )
                 step_loss = loss_fn(*self.loss_coordinates(prog_tensor, pred, label))
                 loss = step_loss if step == 0 else loss + step_loss

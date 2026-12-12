@@ -196,6 +196,7 @@ class Trainer:
 
         # Loss function
         self.rollout_label = cfg.rollout_label
+        self.rollout_lambda = cfg.rollout_lambda
         self.loss_fn: LossFnWithContext = build_loss_fn(
             cfg.loss,
             device=self.device,
@@ -552,7 +553,11 @@ class Trainer:
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
                 batch_output: TrainBatchOutput = train_batch(
-                    self.model, batch, self.loss_fn, self.rollout_label
+                    self.model,
+                    batch,
+                    self.loss_fn,
+                    self.rollout_label,
+                    self.rollout_lambda,
                 )
 
                 # Scale loss by this accumulation cycle's actual microbatch count.

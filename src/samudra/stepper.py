@@ -37,9 +37,13 @@ def train_batch(
     batch: ModelBatch,
     loss_fn: Callable,
     rollout_label: RolloutLabel = "data",
+    rollout_lambda: tuple[float, float] | None = None,
 ) -> TrainBatchOutput:
     loss_per_channel = model(
-        batch, loss_fn=partial(loss_fn, ctx=batch.ctx), rollout_label=rollout_label
+        batch,
+        loss_fn=partial(loss_fn, ctx=batch.ctx),
+        rollout_label=rollout_label,
+        rollout_lambda=rollout_lambda,
     )
     loss = torch.mean(loss_per_channel)
     return TrainBatchOutput(loss, loss_per_channel)

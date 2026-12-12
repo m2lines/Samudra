@@ -1729,7 +1729,18 @@ class TrainConfig(TopLevelConfig):
             "error in one step. 'error_persistence': the data's next state shifted "
             "by the model's current error, so the model is graded on the step it "
             "takes from its own state against the step the data took. Needs "
-            "rollouts of more than one step."
+            "rollouts of more than one step. 'blend': the data's next state shifted "
+            "by (1 - λ) times the model's current error, with λ ramping linearly "
+            "across the rollout's later steps as set by rollout_lambda."
+        ),
+    )
+    rollout_lambda: tuple[float, float] | None = Field(
+        default=None,
+        description=(
+            "For rollout_label 'blend' only: λ at the second rollout step and at "
+            "the last, each in [0, 1], ramped linearly between. λ = 1 grades a step "
+            "like 'data' (snap back) and λ = 0 like 'error_persistence'. Every "
+            "entry of steps must be at least 3."
         ),
     )
     post_train_eval: "PostTrainEvalConfig | None" = None
@@ -1738,6 +1749,26 @@ class TrainConfig(TopLevelConfig):
     experiment: ExperimentConfig
     data: DataConfig
     model: AnyModelConfig
+
+    @pydantic.model_validator(mode="after")
+    def _blend_needs_a_lambda_ramp(self) -> Self:
+        if (self.rollout_label == "blend") != (self.rollout_lambda is not None):
+            raise ValueError(
+                "rollout_lambda is required for, and only for, rollout_label 'blend'; "
+                f"got rollout_label {self.rollout_label!r} and rollout_lambda "
+                f"{self.rollout_lambda}"
+            )
+        if self.rollout_lambda is not None:
+            if not all(0.0 <= v <= 1.0 for v in self.rollout_lambda):
+                raise ValueError(
+                    f"rollout_lambda values must lie in [0, 1], got {self.rollout_lambda}"
+                )
+            if min(self.steps, default=0) < 3:
+                raise ValueError(
+                    "rollout_label 'blend' ramps λ over the steps after the first, "
+                    f"so every entry of steps must be at least 3, but steps is {self.steps}"
+                )
+        return self
 
     @pydantic.model_validator(mode="after")
     def _error_persistence_needs_rollouts(self) -> Self:

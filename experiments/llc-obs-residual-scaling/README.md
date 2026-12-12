@@ -5,7 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Residual scaling for six-hour LLC + observation training
 
-Status: code and tests done; nothing has run yet. Stacked on #1056 (spike diagnosis), which is stacked on #1037.
+Status: the screen (plan step 2) launched on 2026-12-12 on the **tidal** LLC store,
+not waiting for the detided one (#1051), to get a first read on the head quickly.
+Its SSH scale is therefore mostly tide (see "Caveat" below). Stacked on #1056
+(spike diagnosis), which is stacked on #1037.
 
 ## Why
 
@@ -50,6 +53,29 @@ gave our leading 1° model. This branch brings that head to the six-hour snapsho
    (72 h and 30 days).
 3. Candidate: the best arm with the full 11,000-update recipe against its
    observation-only control, three seeds each.
+
+## Running the screen
+
+On Beta, run root `/projects/ny/lz1955/multiscale/amerose/runs/residual-screen-20261212`:
+
+1. `prepare.sbatch` (one standard node, since the test QOS was full) writes
+   `increment_rms_tidal_v1.npz` from the tidal store with `snapshot_increments`,
+   preflights the mixed residual arm for 100 updates, and runs the 5-day
+   observation normalization refit for OM4 v2026-09 (#1077) alongside.
+2. `screen.sbatch <arm>` for each of `obs-whole`, `obs-residual`, `mixed-whole`
+   and `mixed-residual`, queued after step 1 succeeds: β₂ 0.95, 3,000 main updates
+   then the 1,000-update observation cooldown, on four GB200s each.
+
+Slurm jobs, submitted with the run root's `submit.sh`: prepare 248417; arms
+248418 (mixed-residual), 248419 (obs-residual), 248420 (mixed-whole) and 248421
+(obs-whole). Code: `42a6f78ce` (the screen) and `4f6293eec` (`main`, for the refit).
+
+Caveat: with tides in the store, SSH's typical six-hour change is mostly tide, so
+q for SSH is far larger than SSH's change in the daily observations. The residual
+arms then weigh observation SSH errors less than the whole-state arms do. Surface
+temperature is less affected: sub-daily variability (diurnal heating and tides) is
+24% of its variance at six-hour sampling, against 94% for SSH (#1051). Compare SSH between arms with that in mind,
+and rerun the screen once the detided store exists.
 
 ## Tests
 

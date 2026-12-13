@@ -34,7 +34,7 @@ from samudra.constants import (
     build_om4_layout,
 )
 from samudra.models import Samudra, SamudraMini, SamudraMulti
-from samudra.models.base import BaseModel
+from samudra.models.base import BaseModel, RolloutLabel
 from samudra.models.modules import (
     AvgPool,
     BilinearUpsample,
@@ -1721,12 +1721,32 @@ class TrainConfig(TopLevelConfig):
     data_stride: list[int] = [1]
     steps: list[int] = [4]
     step_transition: list[int] = []
+    rollout_label: RolloutLabel = Field(
+        default="data",
+        description=(
+            "What rollout steps after the first are graded against. 'data': the "
+            "data's next state, which asks the model to erase its accumulated "
+            "error in one step. 'error_persistence': the data's next state shifted "
+            "by the model's current error, so the model is graded on the step it "
+            "takes from its own state against the step the data took. Needs "
+            "rollouts of more than one step."
+        ),
+    )
     post_train_eval: "PostTrainEvalConfig | None" = None
 
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
     model: AnyModelConfig
+
+    @pydantic.model_validator(mode="after")
+    def _error_persistence_needs_rollouts(self) -> Self:
+        if self.rollout_label == "error_persistence" and max(self.steps, default=0) < 2:
+            raise ValueError(
+                "rollout_label 'error_persistence' changes only rollout steps after "
+                f"the first, but steps is {self.steps}"
+            )
+        return self
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:

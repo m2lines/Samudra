@@ -691,3 +691,13 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
     assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+
+
+def test_error_persistence_labels_need_multi_step_rollouts():
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        data = yaml.safe_load(f)
+    data.update(rollout_label="error_persistence", steps=[1])
+    with pytest.raises(ValidationError, match="error_persistence"):
+        TrainConfig.model_validate(data)
+    data["steps"] = [1, 2]
+    assert TrainConfig.model_validate(data).rollout_label == "error_persistence"

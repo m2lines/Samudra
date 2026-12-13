@@ -22,7 +22,7 @@ from samudra.aggregator import InferenceEvaluatorAggregator
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.constants import DataLayout
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.models.base import BaseModel
+from samudra.models.base import BaseModel, RolloutLabel
 from samudra.utils.data import BatchPreprocessor
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput, TrainBatchOutput, ValBatchOutput
@@ -33,9 +33,14 @@ logger = logging.getLogger(__name__)
 
 
 def train_batch(
-    model: torch.nn.Module, batch: ModelBatch, loss_fn: Callable
+    model: torch.nn.Module,
+    batch: ModelBatch,
+    loss_fn: Callable,
+    rollout_label: RolloutLabel = "data",
 ) -> TrainBatchOutput:
-    loss_per_channel = model(batch, loss_fn=partial(loss_fn, ctx=batch.ctx))
+    loss_per_channel = model(
+        batch, loss_fn=partial(loss_fn, ctx=batch.ctx), rollout_label=rollout_label
+    )
     loss = torch.mean(loss_per_channel)
     return TrainBatchOutput(loss, loss_per_channel)
 

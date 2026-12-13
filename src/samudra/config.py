@@ -77,7 +77,7 @@ from samudra.utils.data import (
     with_lat_lon_coords,
     with_level_index_vars,
 )
-from samudra.utils.llc import canonicalize_llc_datasets
+from samudra.utils.llc import canonicalize_llc_datasets, canonicalize_llc_increment_rms
 from samudra.utils.location import (
     LocalLocation,
     Location,
@@ -693,15 +693,20 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
         return build_llc_layout(self.prognostic_vars_key, self.boundary_vars_key)
 
     def default_statistic_location(self, statistic: str) -> Location:
-        # The LLC producer embeds *_mean and *_std arrays in the data store.
-        if statistic not in ("means", "stds"):
-            raise ValueError(f"LLC sources do not support the {statistic} statistic")
-        return self.data_location
+        # The LLC producer embeds *_mean and *_std arrays in the data store; the
+        # increment RMS (scripts/llc_increment_rms.py) is a store beside it.
+        if statistic in ("means", "stds"):
+            return self.data_location
+        if statistic == "increment_rms":
+            return sibling_location(self.data_location, statistic)
+        raise ValueError(f"LLC sources do not support the {statistic} statistic")
 
     def canonicalize_datasets(
         self, source: SourceTree
     ) -> tuple[SourceTree, DataLayout]:
-        extra = set(source.statistic_names).difference(("means", "stds"))
+        extra = set(source.statistic_names).difference(
+            ("means", "stds", "increment_rms")
+        )
         if extra:
             raise ValueError(f"LLC sources do not support statistics {sorted(extra)}")
         data, means, stds, layout = canonicalize_llc_datasets(
@@ -711,7 +716,12 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
             prognostic_vars_key=self.prognostic_vars_key,
             boundary_vars_key=self.boundary_vars_key,
         )
-        return SourceTree.from_datasets(data, means=means, stds=stds), layout
+        statistics = {"means": means, "stds": stds}
+        if "increment_rms" in source.statistic_names:
+            statistics["increment_rms"] = canonicalize_llc_increment_rms(
+                source.statistic("increment_rms"), layout
+            )
+        return SourceTree.from_datasets(data, **statistics), layout
 
 
 DataSourceConfig = Annotated[

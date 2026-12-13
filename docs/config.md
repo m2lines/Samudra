@@ -57,10 +57,16 @@ sources:
 The scaled residual head (`model.residual.scale: increment_rms`, below) needs one more statistic: the *increment
 RMS*, each channel's root-mean-square one-step change over wet cells, written by `ocean_preprocessing.make_norm_datasets`
 beside the means and stds. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
-`<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it. To add
+`<stem>_increment_rms.zarr` only when the training or eval config needs it. To add
 the store beside an existing dataset without rewriting its means and stds, run
 `python -m ocean_preprocessing.make_norm_datasets <data store> --statistics increment_rms`, over the interval the means
 and stds were computed over (`--start`, `--end`; the command reads it from those stores when they record it).
+
+An LLC source also reads `<stem>_increment_rms.zarr` beside its store, while its means and stds stay embedded in the
+store. Write it with `uv run python scripts/llc_increment_rms.py <LLC store> --start <first> --end <last>`, over the
+training interval. It keeps the embedded statistics' layout (`U_increment_rms(k)`, ..., `Eta_increment_rms(one)`) and
+their `wet_area` weighting, and covers the prognostic variables only, the ones the head scales. LLC stores are hourly,
+so with `data_stride: [1]` q is each channel's typical one-hour change.
 
 Every one of these is a *location*, which can be written two ways:
 

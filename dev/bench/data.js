@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796940359159,
+  "lastUpdate": 1797142989072,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14523,6 +14523,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.19927682929861643",
             "extra": "mean: 17.6545049008 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "f0e155dc49d7a0f255037a98a9658c29ea9b6403",
+          "message": "Start a fresh EMA with the config's decay when fine-tuning (#1020)\n\nWith `finetune: true`, the trainer restored the EMA from the base\ncheckpoint, so `ema_decay` and `faster_decay_at_start` in the fine-tune\nconfig were silently ignored: a fine-tune kept the base run's decay\n(e.g. 0.999) and update count. This change starts a fresh EMA of the\nloaded weights with the config's settings. Plain resumes are unchanged.\nWritten by Claude Opus 5.5 (Claude Code); motivated by the late + long\nfine-tunes for #1007.\n\n<details>\n<summary>Details</summary>\n\n**Bug.** `Trainer.__init__` builds an `EMATracker` only when no\ncheckpoint was loaded. `load_checkpoint` always rebuilt the EMA with\n`EMATracker.from_state(...)`, which takes `decay` and `num_updates` from\nthe checkpoint, including when `finetune=True`. Optimizer and scheduler\nstate were already skipped for fine-tunes; the EMA was not.\n\n**Fix.** Build a fresh `EMATracker(self.model, decay=cfg.ema_decay,\nfaster_decay_at_start=cfg.faster_decay_at_start)` when `cfg.finetune` is\nset, after DDP wrapping as before. Its average starts from the loaded\nweights, i.e. the `model` entry of the checkpoint (EMA weights when\nresuming from `ema_ckpt.pt`, raw weights from `ckpt_N.pt`).\n\n**Test.** `test_finetune_starts_fresh_ema_with_config_decay` trains one\nepoch with decay 0.999, fine-tunes from that checkpoint with decay 0.5,\nand checks the fine-tune's EMA equals a fresh tracker of the loaded\nmodel (decay 0.5, zero updates). The existing `test_checkpoint_ema`\nstill covers plain resume. Both pass on CPU locally; the CUDA variants\nneed a GPU.\n\n**Not changed.** `preemptible: true` still rejects `finetune: true`;\nmaking fine-tunes resumable is a separate change.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkxtY1ezR6h1ZHw7JS\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-13T05:55:53Z",
+          "tree_id": "12a6ac4e880f48d631cbe7bcd3f308cc954c601f",
+          "url": "https://github.com/m2lines/Samudra/commit/f0e155dc49d7a0f255037a98a9658c29ea9b6403"
+        },
+        "date": 1797142987016,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.014648640505231,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010110516838217752",
+            "extra": "mean: 985.5628442000011 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33763366979956017,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010431362972985673",
+            "extra": "mean: 2.9617899204000024 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05602723039333139,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11229594496050976",
+            "extra": "mean: 17.84846391620001 sec\nrounds: 5"
           }
         ]
       }

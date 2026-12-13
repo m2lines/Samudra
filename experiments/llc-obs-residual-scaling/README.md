@@ -86,6 +86,40 @@ temperature is less affected: sub-daily variability (diurnal heating and tides) 
 24% of its variance at six-hour sampling, against 94% for SSH (#1051). Compare SSH between arms with that in mind,
 and rerun the screen once the detided store exists.
 
+## Results (2026-12-12): the residual head is unstable past a week
+
+Thirty-day rollouts (`rollout_eval.py`, the 60 observation and 24 LLC origins of
+#1056) under `rollouts/` in the run root. Every residual arm diverges, while every
+whole-state arm stays bounded.
+
+| Observation SST RMSE (°C) | day 1 | 3 | 7 | 14 | 30 |
+| --- | --- | --- | --- | --- | --- |
+| obs-whole@3000 | 0.208 | 0.331 | 0.434 | 0.648 | 1.64 |
+| obs-residual@3000 (tidal SSH scale) | 0.195 | 0.314 | 0.452 | 9.4 | 2×10⁵ |
+| obs-residual-obsssh@3000 | 0.212 | 0.370 | 0.923 | 71 | 1×10⁶ |
+| mixed-whole@3000 | 0.277 | 0.389 | 0.503 | 0.669 | 1.03 |
+| mixed-residual@3000 (tidal SSH scale) | 0.199 | 0.325 | 0.437 | 1.84 | 3×10³ |
+| anomaly persistence | 0.215 | 0.404 | 0.546 | 0.673 | 0.783 |
+
+- In the first days the head helps SST: mixed-residual beats mixed-whole at days
+  1-7, and the observed-SSH scale gives the best SSH of any run at days 1-3
+  (0.32 and 0.99 cm against 0.54 and 1.26 cm for obs-whole).
+- From there each residual state grows: the median of each rollout's largest
+  normalized value goes from about 26 at day 1 to 300 at day 7-14 and 10⁴-10⁵
+  later, against a constant 3.4 (obs-whole) or 9.8 (mixed-whole). Area-mean SST
+  and SSH barely move, so the growth starts in other channels.
+- The tidal SSH scale (1.0 m per six hours) adds a second failure: SSH roughly
+  doubles every day from day 3. The observed SSH scale (1.5 mm) removes it, but
+  not the general growth.
+- Mixed training, which scores all 205 channels on LLC cases, diverges too, on LLC
+  origins as well (subsurface normalized RMSE 0.78 at day 7, 10.6 at day 14).
+
+Training scores 12 six-hour steps (3 days); small per-step biases that a whole-state
+head can't accumulate compound under the residual head. Until the head is
+stabilized (for example longer training rollouts, input noise, or damping the
+increment), the candidate stays whole-state. `mixed-residual-obsssh` (248454) was
+held and not run.
+
 ## Tests
 
 `tests/test_snapshot_residual.py`:

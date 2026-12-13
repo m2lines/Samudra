@@ -113,8 +113,17 @@ def balanced_loss(
     weights: torch.Tensor,
     names: Sequence[str],
     interior_only: bool = False,
+    *,
+    units: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return scalar MSE with equal weight per physical variable group."""
+    """Return scalar MSE with equal weight per physical variable group.
+
+    ``units``, one value per channel, divides the errors first: the residual
+    head's units (``SurfaceInitializedModel.loss_scale``).
+    """
+    if units is not None:
+        prediction = prediction / units.view(-1, 1, 1)
+        target = target / units.view(-1, 1, 1)
     per_channel = channel_mse(prediction, target, weights)
     groups = []
     variables = dict.fromkeys((*PROFILE_VARIABLES, *MODEL_VARIABLES, SURFACE_NAMES[1]))

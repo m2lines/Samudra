@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from ocean_preprocessing.obs_preprocessing import quality_control
 from ocean_preprocessing.utils import get_git_url_hash
 
 logger = logging.getLogger("ocean_preprocessing.obs")
@@ -446,7 +447,11 @@ def argo_iap(
     output_path: str,
     dry_run: bool = False,
 ) -> None:
-    """Build the monthly ARGO-IAP store with temperature and, when present, salinity."""
+    """Build the monthly ARGO-IAP store of temperature and salinity.
+
+    Cells with physically impossible values are set to missing in both fields
+    (see `quality_control`). That check needs salinity, so it is required.
+    """
     ds_temp = _open_argo_field(raw_dir, "temperature")
     if ds_temp is None:
         raise FileNotFoundError(
@@ -458,28 +463,29 @@ def argo_iap(
             f"No recognised temperature variable in {list(ds_temp.data_vars)}; "
             f"expected one of {ARGO_TEMP_ALIASES}"
         )
-    data_vars = {"temp": ds_temp[temp_name]}
-
     ds_salt = _open_argo_field(raw_dir, "salinity")
     if ds_salt is None:
-        logger.info("  ARGO-IAP salinity absent; writing temperature only")
-    else:
-        salt_name = _find_var(ds_salt, ARGO_SALT_ALIASES)
-        if salt_name is None:
-            raise KeyError(
-                f"No recognised salinity variable in {list(ds_salt.data_vars)}"
-            )
-        if not pd.DatetimeIndex(ds_temp.time.values).equals(
-            pd.DatetimeIndex(ds_salt.time.values)
-        ):
-            raise ValueError(
-                "ARGO-IAP temperature and salinity cover different months; "
-                "re-run the download so both fields span the same period"
-            )
-        data_vars["salt"] = ds_salt[salt_name]
+        raise FileNotFoundError(
+            f"No ARGO-IAP salinity files under {raw_dir}/salinity; the physical "
+            "checks on temperature need salinity"
+        )
+    salt_name = _find_var(ds_salt, ARGO_SALT_ALIASES)
+    if salt_name is None:
+        raise KeyError(f"No recognised salinity variable in {list(ds_salt.data_vars)}")
+    if not pd.DatetimeIndex(ds_temp.time.values).equals(
+        pd.DatetimeIndex(ds_salt.time.values)
+    ):
+        raise ValueError(
+            "ARGO-IAP temperature and salinity cover different months; "
+            "re-run the download so both fields span the same period"
+        )
 
-    ds = xr.Dataset(data_vars).sortby("time")
+    ds = xr.Dataset({"temp": ds_temp[temp_name], "salt": ds_salt[salt_name]}).sortby(
+        "time"
+    )
     ds = _standardize_daily(ds)
+    depth_name = next(d for d in ds["temp"].dims if d not in ("time", "lat", "lon"))
+    ds = quality_control.mask_unphysical(ds, depth_name)
     for name in list(ds.data_vars):
         if np.issubdtype(ds[name].dtype, np.floating):
             ds[name] = ds[name].astype("float32")

@@ -5,6 +5,7 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -164,13 +165,61 @@ def test_real_source_contract_sparse_history_and_compact_fields(tmp_path):
     assert "snapshot_val/obs/persistence/24h/zos/rmse" in metrics
 
 
+def test_replay_continues_the_trajectory_one_window_later(tmp_path):
+    """Replay window k is the fresh window 12k steps on, advanced from cached states."""
+    cfg = archive(tmp_path)
+    sources = SnapshotSources(cfg, torch.device("cpu"))
+    model = cfg.model.build(LLC_STATE_NAMES).eval()
+    for source in sources.names:
+        train_origins = sources.origins[source, "train"]
+        origin = int(train_origins[0])
+        assert sources.layout(source, origin, 1) == {"start_lead": 12}
+        assert sources.layout(source, origin, 0) is None
+        assert sources.layout(source, int(train_origins[-1]), 1) is None
+        horizon = cfg.snapshot.max_replay_window + 1
+        assert sources.layout(source, origin - 12 * horizon, horizon) is None
+        with pytest.raises(ValueError, match="replay window"):
+            sources.load(source, int(train_origins[-1]), 1)
+        fresh = sources.load(source, origin)
+        replayed = sources.load(source, origin, 1)
+        assert replayed["start_lead"] == 12
+        for key in ("surface", "validity", "atmosphere", "contexts"):
+            torch.testing.assert_close(
+                replayed[key][:, :29], fresh[key][:, 12:], rtol=0, atol=0
+            )
+        kind: Literal["obs", "llc"] = "obs" if source == "obs" else "llc"
+        with torch.no_grad():
+            _, _, cached = snapshot_objective(
+                model, fresh, sources.obs.area, kind, 9, cfg.snapshot
+            )
+            _, _, continued = snapshot_objective(
+                model, replayed, sources.obs.area, kind, 9, cfg.snapshot, cached=cached
+            )
+            task = "observation" if source == "obs" else "llc"
+            _, expected = model.continue_forecast(
+                cached,
+                replayed["atmosphere"][:, 29:],
+                replayed["contexts"][:, 29:],
+                replayed["mask"],
+                start_lead=13,
+                task=task,
+            )
+        torch.testing.assert_close(continued, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["fresh", "replay"])
 @pytest.mark.parametrize("mix", ["llc-obs", "obs"])
 def test_snapshot_training_resume_reproduces_uninterrupted_updates(
-    tmp_path, mix, monkeypatch
+    tmp_path, mix, replay, monkeypatch
 ):
     cfg = archive(tmp_path)
     cfg = ObservationTrainConfig.model_validate(
-        {**cfg.model_dump(), "pretrain_mix": mix}
+        {
+            **cfg.model_dump(),
+            "pretrain_mix": mix,
+            # Half of each update continues trajectories from the replay pool.
+            **({"gradient_accumulation_steps": 2} if replay else {}),
+        }
     )
     manifest = snapshot_manifest(cfg)
 
@@ -226,10 +275,11 @@ def test_snapshot_training_resume_reproduces_uninterrupted_updates(
         lambda _: {cfg.selection_metric: 1.0},
         lambda _: None,
     )
-    assert (
-        full.exposure
-        == resumed.exposure
-        == {
+    assert full.exposure == resumed.exposure
+    if replay:
+        assert sum(e["replay"] for e in full.exposure.values()) > 0
+    else:
+        assert full.exposure == {
             "llc": {
                 "updates": 2 if mix == "llc-obs" else 0,
                 "fresh": 2 if mix == "llc-obs" else 0,
@@ -241,7 +291,6 @@ def test_snapshot_training_resume_reproduces_uninterrupted_updates(
                 "replay": 0,
             },
         }
-    )
     assert full.updates == resumed.updates == 4
     for key, value in full.model.state_dict().items():
         torch.testing.assert_close(

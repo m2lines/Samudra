@@ -156,7 +156,12 @@ def load(
     )
 
 
-def averaged_model(cfg: ObservationTrainConfig, path: Path, preparation: str):
+def averaged_model(
+    cfg: ObservationTrainConfig,
+    path: Path,
+    preparation: str,
+    scale: torch.Tensor | None,
+):
     # Trusted, locally produced checkpoints (they hold optimizer and RNG objects).
     saved = torch.load(path, map_location="cpu", weights_only=False)
     manifest = saved["manifest"]
@@ -166,7 +171,7 @@ def averaged_model(cfg: ObservationTrainConfig, path: Path, preparation: str):
     for key in COMPARED:
         if manifest["config"][key] != ours[key]:
             raise ValueError(f"{path}: config {key} differs from --config")
-    model = cfg.model.build(LLC_STATE_NAMES)
+    model = cfg.model.build(LLC_STATE_NAMES, scale)
     model.load_state_dict(saved["model"])
     EMATracker.from_state(saved["ema"], model).copy_to(model)
     identity = dict(
@@ -384,7 +389,9 @@ def main() -> None:
         label, path = item.split("=", 1)
         if label in BASELINES or label in models:
             raise ValueError(f"Checkpoint label {label!r} is taken")
-        models[label], identities[label] = averaged_model(cfg, Path(path), preparation)
+        models[label], identities[label] = averaged_model(
+            cfg, Path(path), preparation, sources.obs.increment_scale
+        )
         models[label].to(device)
     checking = dict(item.split("=", 1) for item in args.check)
     if set(checking) - set(models):

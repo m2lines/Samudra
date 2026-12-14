@@ -61,19 +61,31 @@ def input_parity(
     return checks
 
 
-def state_dict_digest(values: Mapping[str, torch.Tensor]) -> str:
+def state_dict_digest(values: Mapping[str, Any]) -> str:
+    """Hash a state dict's tensors and its modules' extra state."""
     digest = hashlib.sha256()
+
+    def update(value: Any) -> None:
+        if isinstance(value, torch.Tensor):
+            digest.update(
+                value.detach()
+                .cpu()
+                .contiguous()
+                .reshape(-1)
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+            )
+        elif isinstance(value, Mapping):
+            for key in sorted(value):
+                digest.update(repr(key).encode())
+                update(value[key])
+        else:
+            digest.update(repr(value).encode())
+
     for name, value in values.items():
         digest.update(name.encode())
-        digest.update(
-            value.detach()
-            .cpu()
-            .contiguous()
-            .reshape(-1)
-            .view(torch.uint8)
-            .numpy()
-            .tobytes()
-        )
+        update(value)
     return digest.hexdigest()
 
 

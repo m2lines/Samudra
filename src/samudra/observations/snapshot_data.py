@@ -36,7 +36,17 @@ SURFACE = (102, 204)
 def snapshot_manifest(cfg: ObservationTrainConfig) -> dict:
     root = cfg.data.local_path("snapshots", cfg.experiment)
     package = Path(__file__).resolve().parents[1]
+    increments = (
+        {}
+        if cfg.data.increment_rms is None
+        else {
+            "increment_rms_sha256": digest(
+                cfg.data.local_path("increment_rms", cfg.experiment)
+            )
+        }
+    )
     return {
+        **increments,
         "version": "llc-obs-six-hour-v1",
         "config": cfg.scientific_config(),
         "selection_metric": cfg.selection_metric,
@@ -52,7 +62,13 @@ def snapshot_manifest(cfg: ObservationTrainConfig) -> dict:
 class SnapshotSamples(Samples):
     """Loss constants for snapshot windows; monthly sample methods are unused."""
 
-    def __init__(self, root: Path, device: torch.device, task) -> None:
+    def __init__(
+        self,
+        root: Path,
+        device: torch.device,
+        task,
+        increment_rms: Path | None = None,
+    ) -> None:
         self.root, self.device, self.task = root, device, task
         self.proof = json.loads((root / "COMPLETE.json").read_text())
         if self.proof["version"] != "llc-obs-six-hour-v1":
@@ -83,6 +99,29 @@ class SnapshotSamples(Samples):
         ):
             raise ValueError("Nonfinite normalization means")
 
+        self.increment_scale = (
+            None if increment_rms is None else self.load_increment_scale(increment_rms)
+        )
+
+    def load_increment_scale(self, path: Path) -> torch.Tensor:
+        """Each channel's typical six-hour change in normalized units, q = tau / sigma."""
+        with np.load(path, allow_pickle=False) as saved:
+            names = saved["names"].tolist()
+            tau = saved["increment_rms"].astype(np.float64)
+            over, step_hours = str(saved["over"]), int(saved["step_hours"])
+        if names != self.names:
+            raise ValueError(f"{path} channels differ from the snapshot state")
+        if over != "wet" or step_hours != self.task.step_hours:
+            raise ValueError(
+                f"{path} must be an RMS over wet cells of {self.task.step_hours}-hour "
+                f"changes, not over={over} of {step_hours}-hour changes"
+            )
+        scale = tau / self.grid["std"]
+        if not np.isfinite(scale).all() or not (scale > 0).all():
+            raise ValueError(f"{path} has a nonpositive or nonfinite increment RMS")
+        # On the CPU: the model's buffer follows the model to its device.
+        return torch.as_tensor(scale, dtype=torch.float32)
+
     def to(self, device: torch.device) -> Self:
         result = copy(self)
         result.device = device
@@ -97,7 +136,12 @@ class SnapshotSources(Sources):
     def __init__(self, cfg: ObservationTrainConfig, device: torch.device) -> None:
         assert cfg.snapshot is not None
         self.obs = SnapshotSamples(
-            cfg.data.local_path("snapshots", cfg.experiment), device, cfg.snapshot
+            cfg.data.local_path("snapshots", cfg.experiment),
+            device,
+            cfg.snapshot,
+            None
+            if cfg.data.increment_rms is None
+            else cfg.data.local_path("increment_rms", cfg.experiment),
         )
         self.names = ("llc", "obs")
         self.models = {}
@@ -164,8 +208,27 @@ class SnapshotSources(Sources):
         values = self.origins[source, "train"]
         return int(values[rng.integers(len(values))])
 
+    def continuation(self, source: str, origin: int, month: int) -> int | None:
+        """The origin of replay window ``month`` of a trajectory, or None.
+
+        Window k of a trajectory starting at ``origin`` is the fresh window
+        k * 12 six-hour steps later; replay continues it from the model's own
+        states. It must be a complete training window (in the split, clear of
+        excluded intervals) within the replay horizon.
+        """
+        if not 0 <= month <= self.task.max_replay_window:
+            return None
+        shifted = int(origin) + month * self.task.forecast_steps
+        train = self.origins[source, "train"]
+        position = np.searchsorted(train, shifted)
+        if position == len(train) or train[position] != shifted:
+            return None
+        return shifted
+
     def layout(self, source, origin, month):
-        return None
+        if month < 1 or self.continuation(source, origin, month) is None:
+            return None
+        return {"start_lead": month * self.task.forecast_steps}
 
     def auxiliary(self, source, origin, month, sample):
         return sample
@@ -185,15 +248,18 @@ class SnapshotSources(Sources):
             return saved["values"].astype(np.float32)
 
     def load(self, source: str, origin: str | int, month: int = 0) -> ForecastSample:
-        if (
-            month
-            or source not in self.names
-            or not isinstance(origin, (int, np.integer))
-        ):
-            raise ValueError(
-                "Snapshot loading requires an integer origin and no replay"
-            )
-        times = self.times[int(origin)] + self.task.offsets()
+        if source not in self.names or not isinstance(origin, (int, np.integer)):
+            raise ValueError("Snapshot loading requires an integer origin")
+        start = int(origin)
+        if month:
+            shifted = self.continuation(source, start, month)
+            if shifted is None:
+                raise ValueError(
+                    f"{source} replay window {month} of origin {origin} is not a "
+                    "complete training window within the replay horizon"
+                )
+            start = shifted
+        times = self.times[start] + self.task.offsets()
         shape = (len(times), 2, *self.obs.mask.shape[-2:])
         if source == "obs":
             surface = np.full(shape, np.nan, dtype=np.float32)
@@ -241,9 +307,9 @@ class SnapshotSources(Sources):
                 context_planes(self.obs.grid["lat"], self.obs.grid["lon"], times)
             )[None],
             mask=self.obs.mask,
-            start_lead=0,
-            end_lead=self.task.forecast_steps,
-            next_start_lead=self.task.forecast_steps,
+            start_lead=month * self.task.forecast_steps,
+            end_lead=(month + 1) * self.task.forecast_steps,
+            next_start_lead=(month + 1) * self.task.forecast_steps,
         )
         if source == "llc":
             indices = self.llc_times.get_indexer(times[27:])

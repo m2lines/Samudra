@@ -18,7 +18,12 @@ from pydantic import Field
 
 from samudra.config_base import BaseConfig
 from samudra.models.surface_initialized import SurfaceInitializedModel
-from samudra.observations.constants import MODEL_VARIABLES, SURFACE_NAMES, ModelTask
+from samudra.observations.constants import (
+    FORECAST_STEPS,
+    MODEL_VARIABLES,
+    SURFACE_NAMES,
+    ModelTask,
+)
 from samudra.observations.losses import structured_visibility
 from samudra.observations.sample_types import ForecastSample
 
@@ -36,6 +41,18 @@ class SnapshotTaskConfig(BaseConfig):
     observation_stride: Literal[4] = 4
     reconstruction_weight: float = Field(default=0.1, ge=0)
     completion_weight: float = Field(default=0.1, ge=0)
+    # With the residual head, "head" compares forecast errors in units of each
+    # channel's typical six-hour change (#1043); "state" compares them in
+    # normalized state units, as the whole-state head does, so the head changes
+    # what the network predicts but not how channels are weighted.
+    forecast_loss_units: Literal["head", "state"] = "head"
+
+    @property
+    def max_replay_window(self) -> int:
+        """Replay continues a trajectory by whole windows: window k starts at lead
+        12k. The replay pool admits leads below its FORECAST_STEPS horizon.
+        """
+        return (FORECAST_STEPS - 1) // self.forecast_steps
 
     def offsets(self) -> NDArray[np.timedelta64]:
         """Frame offsets relative to the initialized state at t, including t."""
@@ -139,9 +156,15 @@ def snapshot_objective(
     seed: int,
     task: SnapshotTaskConfig = SnapshotTaskConfig(),
     *,
+    cached: torch.Tensor | None = None,
     diagnostics: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
     """Forecast every six hours; score OBS only daily, without monthly branches.
+
+    ``cached`` replays a trajectory: the forecast continues from those two
+    detached states, the model's own, instead of from the initializer. The
+    initializer still runs on the window's history and keeps its completion and
+    reconstruction terms, as in monthly replay.
 
     ``diagnostics`` adds detached ``diag/`` entries to the returned parts; see
     :func:`rollout_diagnostics`. They never enter the loss.
@@ -183,14 +206,24 @@ def snapshot_objective(
         visible,
         model_task,
     )
+    start = initial if cached is None else cached.detach().to(initial)
     prediction, final = model.continue_forecast(
-        initial,
+        start,
         sample["atmosphere"][:, history:],
         sample["contexts"][:, history:],
         sample["mask"],
+        start_lead=int(sample["start_lead"]) + 1,
         task=model_task,
     )
     area = wet_area * sample["mask"].bool()
+    scale = model.loss_scale() if task.forecast_loss_units == "head" else None
+
+    def units(values: torch.Tensor, channels: list[int]) -> torch.Tensor:
+        """Forecast values in the residual head's units; initializer terms stay."""
+        if scale is None:
+            return values
+        return values / scale[channels].view(1, 1, -1, 1, 1)
+
     parts = {
         "completion": masked_mse(
             initial[:, :, surface_indices],
@@ -204,8 +237,8 @@ def snapshot_objective(
         steps = task.target_steps(source) - 1
         selected = torch.as_tensor(steps, device=prediction.device)
         parts["forecast"] = masked_mse(
-            prediction[:, selected][:, :, surface_indices],
-            sample["surface"][:, history + selected],
+            units(prediction[:, selected][:, :, surface_indices], surface_indices),
+            units(sample["surface"][:, history + selected], surface_indices),
             available[:, history + selected],
             area[surface_indices],
         )
@@ -225,8 +258,8 @@ def snapshot_objective(
             )
             groups.append(
                 masked_mse(
-                    prediction[:, :, indices],
-                    sample["target_fields"][:, :, indices],
+                    units(prediction[:, :, indices], indices),
+                    units(sample["target_fields"][:, :, indices], indices),
                     valid,
                     area[indices],
                 )
@@ -253,7 +286,7 @@ def snapshot_objective(
         with torch.no_grad():
             parts.update(
                 rollout_diagnostics(
-                    initial, prediction, sample, area, surface_indices, source, task
+                    start, prediction, sample, area, surface_indices, source, task
                 )
             )
     return loss, parts, final.detach()

@@ -39,6 +39,9 @@ class ObservationDataConfig(BaseConfig):
     cm4: Location | None = None
     llc: Location | None = None
     snapshots: Location | None = None
+    # Per-channel typical six-hour change of the LLC state (snapshot_increment_rms.py);
+    # required exactly when model.residual is set.
+    increment_rms: Location | None = None
     era5_cache: Location | None = None
     era5_proof_sha256: str | None = None
     native_observations: Location | None = None
@@ -172,6 +175,12 @@ class ObservationTrainConfig(TopLevelConfig):
             raise ValueError("post_training_mix may only use pretraining sources")
         if self.snapshot is None and "llc" in MIXES[self.pretrain_mix]:
             raise ValueError("LLC source mixes require snapshot training")
+        if (self.model.residual is None) != (self.data.increment_rms is None):
+            raise ValueError(
+                "model.residual: increment_rms and data.increment_rms go together"
+            )
+        if self.model.residual is not None and self.snapshot is None:
+            raise ValueError("The residual head is implemented for snapshot tasks only")
         if self.snapshot is not None and self.pretrain_mix not in ("llc-obs", "obs"):
             raise ValueError("Snapshot training supports llc-obs or obs source mixes")
         if self.snapshot is not None:
@@ -179,7 +188,6 @@ class ObservationTrainConfig(TopLevelConfig):
                 self.model.history_steps != self.snapshot.history_steps
                 or self.model.tasks != ("llc", "observation")
                 or self.model.forcing_mode != "shared_era5"
-                or self.fresh_examples != self.gradient_accumulation_steps
                 or self.loss.monthly_ts != 0
                 or not self.update_prefetch
                 or self.data.loading is not None
@@ -187,7 +195,15 @@ class ObservationTrainConfig(TopLevelConfig):
                 or self.data.llc is None
             ):
                 raise ValueError(
-                    "Snapshot recipe requires matching history/tasks, shared ERA5, all-fresh prefetch, no monthly loss, and prepared snapshots"
+                    "Snapshot recipe requires matching history/tasks, shared ERA5, prefetch, no monthly loss, and prepared snapshots"
+                )
+            if (
+                self.snapshot.forecast_loss_units == "state"
+                and self.model.residual is None
+            ):
+                raise ValueError(
+                    "snapshot.forecast_loss_units: state applies to the residual head; "
+                    "whole-state forecasts are always scored in state units"
                 )
         if (self.data.native_om4 is None) != (
             self.data.native_om4_proof_sha256 is None

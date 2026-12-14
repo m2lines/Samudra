@@ -118,7 +118,42 @@ Training scores 12 six-hour steps (3 days); small per-step biases that a whole-s
 head can't accumulate compound under the residual head. Until the head is
 stabilized (for example longer training rollouts, input noise, or damping the
 increment), the candidate stays whole-state. `mixed-residual-obsssh` (248454) was
-held and not run.
+held and cancelled.
+
+## Follow-up (2026-12-14): state-unit losses plus replay
+
+Velocities diverge first. On LLC origins, mixed-residual's surface-band `uo`
+normalized RMSE goes 0.86, 1.67, 4.6 and 25 at days 1, 7, 10 and 14, against 0.48
+to 0.71 for mixed-whole. Temperature does the opposite at day 1: 0.031 against
+0.089. The head-unit loss explains that trade. Dividing errors by q, normalized
+by its geometric mean, reweights each channel against a whole-state loss (median
+over levels, tidal τ):
+
+| Channels | q = τ/σ | Weight vs whole-state |
+|---|---|---|
+| `uo`, `vo` | 0.66-0.70 | ~0.02× |
+| `thetao` | 0.017 | ~35× |
+| `so` | 0.014 | ~55× |
+| `zos` (tidal) | 1.56 | 0.004× |
+
+At 1° a six-hour velocity change is two thirds of velocity's whole spread (tides
+and inertial oscillations alias at six hours), so the loss nearly ignores the
+channels that drive everything else, and the head adds their errors up.
+Training also never sees beyond day 3: `fresh_examples` equaled
+`gradient_accumulation_steps`, and snapshot training didn't support replay.
+
+Commit 938f7589a adds both fixes, off by default:
+- `snapshot.forecast_loss_units: state` scores residual forecasts in normalized
+  state units, like the whole-state head; q still scales the network's output;
+- replay for snapshot training. Replay window k is the training window 12k steps
+  after the origin, continued from the model's own detached states, up to six
+  windows (leads to 21 days). The initializer keeps its terms on the window's
+  history.
+
+Arm `mixed-residual-state-replay` (job 249899): mixed residual head, tidal τ,
+state-unit losses, `fresh_examples: 4` of 8, otherwise the screen's recipe. It
+passes if its 30-day rollouts stay bounded, with velocity error flat after day 7.
+Since it changes two things, a pass doesn't say which one mattered.
 
 ## Tests
 
@@ -127,4 +162,10 @@ held and not run.
 - a network that predicts no change persists the state (a whole-state model returns zeros);
 - whole-state and residual checkpoints refuse to load into each other's models;
 - doubling the loss scale quarters the forecast loss and leaves the initializer terms alone;
-- residual training resumes bit for bit.
+- residual training resumes bit for bit;
+- in state units, the head's scale no longer changes the forecast loss.
+
+`tests/test_snapshot_runtime.py`:
+- replay window k is the fresh window 12k steps on, advanced from cached states,
+  and stays within training windows and the horizon;
+- training with replay resumes bit for bit.

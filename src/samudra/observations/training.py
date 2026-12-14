@@ -161,8 +161,8 @@ def objective(
     if isinstance(data, SnapshotSamples):
         from samudra.observations.snapshot import snapshot_objective
 
-        if cached is not None or source not in ("obs", "llc"):
-            raise ValueError("Snapshot task supports only fresh LLC/OBS windows")
+        if source not in ("obs", "llc"):
+            raise ValueError("Snapshot task supports only LLC/OBS windows")
         return snapshot_objective(
             model,
             sample,
@@ -170,6 +170,7 @@ def objective(
             "obs" if source == "obs" else "llc",
             seed,
             data.task,
+            cached=cached,
             diagnostics=diagnostics,
         )
     if diagnostics:

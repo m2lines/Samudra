@@ -5,6 +5,8 @@
 # screen from scratch: {obs, mixed} x {whole, residual}, β₂ 0.95, 3,000 main updates
 # then #1037's 1,000-update observation cooldown. Rerunning resumes ckpt.pt.
 # Usage: run_screen.sh <arm> [run name]   (SCREEN_STOP_AFTER stops early, for preflights)
+# Follow-ups: SCREEN_LOSS_UNITS=state scores residual forecasts in state units, and
+# SCREEN_FRESH_EXAMPLES=4 replays half of each update's eight examples.
 set -euo pipefail
 arm=${1:?arm: obs-whole, obs-residual, mixed-whole or mixed-residual} name=${2:-$1}
 root=${SCREEN_RUN_ROOT:?Set the run root} tau=${SCREEN_INCREMENT_RMS:?Set the increment RMS .npz}
@@ -15,7 +17,8 @@ cd /spike-code
 config="$root/$name/train.yaml"
 if [[ ! -f "$config" ]]; then
   mkdir -p "$root/$name"
-  "$python" - "$arm" "$name" "$root" "$tau" "${SCREEN_STOP_AFTER:-}" "$config" <<'PY'
+  "$python" - "$arm" "$name" "$root" "$tau" "${SCREEN_STOP_AFTER:-}" "$config" \
+    "${SCREEN_LOSS_UNITS:-head}" "${SCREEN_FRESH_EXAMPLES:-8}" <<'PY'
 import sys
 from pathlib import Path
 
@@ -23,7 +26,7 @@ import yaml
 
 from samudra.observations.config import ObservationTrainConfig
 
-arm, name, root, tau, stop_after, out = sys.argv[1:]
+arm, name, root, tau, stop_after, out, loss_units, fresh = sys.argv[1:]
 mix, head = arm.split("-")
 base = {"obs": "long-obs-only.yaml", "mixed": "long-mixed.yaml"}[mix]
 cfg = yaml.safe_load(Path("experiments/llc-observation-six-hour", base).read_text())
@@ -42,6 +45,8 @@ if stop_after:
 if {"whole": False, "residual": True}[head]:
     cfg["model"]["residual"] = "increment_rms"
     cfg["data"]["increment_rms"] = tau
+    cfg["snapshot"]["forecast_loss_units"] = loss_units
+cfg["fresh_examples"] = int(fresh)
 ObservationTrainConfig.model_validate(cfg)
 Path(out).write_text(yaml.safe_dump(cfg, sort_keys=False))
 PY

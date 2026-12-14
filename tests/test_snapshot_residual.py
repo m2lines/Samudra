@@ -183,14 +183,18 @@ def test_forecast_losses_are_compared_in_the_heads_units(tmp_path, monkeypatch, 
     origin = sources.fresh_origin(source, np.random.default_rng(3))
     sample = sources.load(source, origin)
 
-    def parts(scale: float) -> dict[str, torch.Tensor]:
+    def parts(scale: float, units: str = "head") -> dict[str, torch.Tensor]:
         ones = torch.full((len(LLC_STATE_NAMES),), scale)
         monkeypatch.setattr(model, "loss_scale", lambda: ones)
+        assert cfg.snapshot is not None
+        task = cfg.snapshot.model_copy(update={"forecast_loss_units": units})
         with torch.no_grad():
-            return snapshot_objective(
-                model, sample, sources.obs.area, source, 9, cfg.snapshot
-            )[1]
+            return snapshot_objective(model, sample, sources.obs.area, source, 9, task)[
+                1
+            ]
 
     unit, doubled = parts(1.0), parts(2.0)
     torch.testing.assert_close(doubled["forecast"], unit["forecast"] / 4)
     torch.testing.assert_close(doubled["completion"], unit["completion"])
+    # Scored in state units, the head's scale no longer weighs the channels.
+    torch.testing.assert_close(parts(2.0, "state")["forecast"], unit["forecast"])

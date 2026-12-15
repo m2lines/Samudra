@@ -982,3 +982,26 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
             trainer.train_one_epoch(epoch, max_optimizer_steps=steps_before + 1)
             assert progress.optimizer_steps == steps_before + 1
             assert trainer.num_batches_seen - batches == accumulation
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_debug_epoch_steps_the_optimizer_with_long_accumulation(train_config):
+    """A debug epoch's batch cap ends the epoch's last accumulation cycle with an
+    optimizer step, even when accumulation is longer than the cap."""
+    train_config.debug = True
+    train_config.batch_size = 1
+    train_config.gradient_accumulation_steps = 8
+    train_config.data.loading.num_workers = 0
+
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        trainer.init_data_loaders(train_config.stage_at(1))
+        assert len(trainer.train_loader) > 4
+        trainer.train_one_epoch(1)
+        assert trainer.num_batches_seen == 4
+        assert trainer.train_progress.optimizer_steps == 1

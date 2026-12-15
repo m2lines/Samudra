@@ -89,6 +89,9 @@ from samudra.utils.wandb import WandBLogger
 
 logger = logging.getLogger(__name__)
 
+# A debug run trains on this many batches per epoch.
+DEBUG_TRAIN_BATCHES = 4
+
 
 class Trainer:
     """Orchestrates the full model training loop.
@@ -495,6 +498,10 @@ class Trainer:
         header = f"Training Epoch: [{epoch}]"
 
         total_batches = len(self.train_loader)
+        if self.debug:
+            # Cap the epoch, and let the final-cycle handling below scale the loss
+            # and step the optimizer on the capped epoch's last batch.
+            total_batches = min(total_batches, DEBUG_TRAIN_BATCHES)
         assert self.stage is not None, "init_data_loaders enters a stage first"
         accumulation = self.stage.gradient_accumulation_steps
 
@@ -513,7 +520,7 @@ class Trainer:
         for batch_index, batch in enumerate(
             metric_logger.log_every(self.train_loader, 1, header)
         ):
-            if self.debug and (batch_index + 1) % 5 == 0:
+            if batch_index == total_batches:
                 break
 
             in_final_cycle = (

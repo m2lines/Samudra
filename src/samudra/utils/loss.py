@@ -411,10 +411,12 @@ class MultiscaleLoss:
         ctx: BatchGrid,
     ) -> Float[torch.Tensor, " hist*var"]:
         loss = self.loss_fn(pred, target, ctx)
-        blocks = sum(
-            weight * block_mean_error(pred, target, ctx, block)
-            for block, weight in self._scales.items()
-        )
+        blocks = torch.stack(
+            [
+                weight * block_mean_error(pred, target, ctx, block)
+                for block, weight in self._scales.items()
+            ]
+        ).sum(dim=0)
         if self._land_counts_as_zero:
             wet = ctx.label_mask.to(device=pred.device, dtype=blocks.dtype)
             blocks = blocks * wet.mean(dim=(-2, -1))

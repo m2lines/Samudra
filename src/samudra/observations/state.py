@@ -97,6 +97,36 @@ class TrainingState[ModelT: torch.nn.Module]:
             faster_decay_at_start=self.faster_decay_at_start,
         )
 
+    def start_finetune(
+        self, path: str | Path, manifest: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Load a parent checkpoint's EMA weights as this run's starting weights.
+
+        Nothing else carries over: optimizer moments, EMA, scheduler, update count,
+        replay pools and selection scores stay fresh. The fine-tune's recipe (window
+        length, learning rate, loss units) may differ from the parent's; its
+        architecture, data preparation and residual scale may not.
+        """
+        if self.updates:
+            raise ValueError("Fine-tuning starts a new run")
+        # Only load trusted, locally produced checkpoints (optimizer/RNG objects).
+        saved = torch.load(path, map_location="cpu", weights_only=False)
+        parent = saved["manifest"]
+        for key in ("preparation_sha256", "increment_rms_sha256"):
+            if parent.get(key) != manifest.get(key):
+                raise ValueError(f"Fine-tune parent {key} differs: {path}")
+        if parent["config"]["model"] != manifest["config"]["model"]:
+            raise ValueError(f"Fine-tune parent architecture differs: {path}")
+        self.model.load_state_dict(saved["model"])
+        EMATracker.from_state(saved["ema"], self.model).copy_to(self.model)
+        self.ema = self.new_ema()
+        return {
+            "parent": str(path),
+            "parent_updates": saved["updates"],
+            "parent_in_post_training": saved["in_post_training"],
+            "weights": "ema",
+        }
+
     @contextmanager
     def averaged_model(self) -> Iterator[ModelT]:
         self.ema.store(self.model.parameters())

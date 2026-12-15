@@ -21,7 +21,11 @@ from samudra.observations.archive import context_planes
 from samudra.observations.model_data import normalize_physical_fields
 from samudra.observations.sample_types import ForecastSample
 from samudra.observations.samples import Samples
-from samudra.observations.snapshot import LLC_STATE_NAMES, eligible_origins
+from samudra.observations.snapshot import (
+    LLC_STATE_NAMES,
+    SnapshotTaskConfig,
+    eligible_origins,
+)
 from samudra.observations.training import Sources, digest
 from samudra.utils.data import CanonicalReadRequest, XarrayCanonicalReader
 from samudra.utils.device import autocast
@@ -196,7 +200,7 @@ class SnapshotSources(Sources):
                     self.times,
                     start,
                     end,
-                    self.task,
+                    self.task if split == "train" else self.task.validation_task,
                     observation=source == "obs",
                     excluded=excluded,
                 )
@@ -212,7 +216,7 @@ class SnapshotSources(Sources):
         """The origin of replay window ``month`` of a trajectory, or None.
 
         Window k of a trajectory starting at ``origin`` is the fresh window
-        k * 12 six-hour steps later; replay continues it from the model's own
+        k * forecast_steps six-hour steps later; replay continues it from the model's own
         states. It must be a complete training window (in the split, clear of
         excluded intervals) within the replay horizon.
         """
@@ -247,7 +251,17 @@ class SnapshotSources(Sources):
         with np.load(io.BytesIO(payload), allow_pickle=False) as saved:
             return saved["values"].astype(np.float32)
 
-    def load(self, source: str, origin: str | int, month: int = 0) -> ForecastSample:
+    def load(
+        self,
+        source: str,
+        origin: str | int,
+        month: int = 0,
+        task: SnapshotTaskConfig | None = None,
+    ) -> ForecastSample:
+        """One window; ``task`` overrides the training window (validation uses 72 h)."""
+        task = self.task if task is None else task
+        if month and task is not self.task:
+            raise ValueError("Replay windows use the training window")
         if source not in self.names or not isinstance(origin, (int, np.integer)):
             raise ValueError("Snapshot loading requires an integer origin")
         start = int(origin)
@@ -259,7 +273,7 @@ class SnapshotSources(Sources):
                     "complete training window within the replay horizon"
                 )
             start = shifted
-        times = self.times[start] + self.task.offsets()
+        times = self.times[start] + task.offsets()
         shape = (len(times), 2, *self.obs.mask.shape[-2:])
         if source == "obs":
             surface = np.full(shape, np.nan, dtype=np.float32)
@@ -307,9 +321,9 @@ class SnapshotSources(Sources):
                 context_planes(self.obs.grid["lat"], self.obs.grid["lon"], times)
             )[None],
             mask=self.obs.mask,
-            start_lead=month * self.task.forecast_steps,
-            end_lead=(month + 1) * self.task.forecast_steps,
-            next_start_lead=(month + 1) * self.task.forecast_steps,
+            start_lead=month * task.forecast_steps,
+            end_lead=(month + 1) * task.forecast_steps,
+            next_start_lead=(month + 1) * task.forecast_steps,
         )
         if source == "llc":
             indices = self.llc_times.get_indexer(times[27:])
@@ -339,7 +353,8 @@ class SnapshotSources(Sources):
             ]
             for origin in chosen:
                 sample = map_tensors(
-                    self.load(source, int(origin)), lambda t: t.to(device)
+                    self.load(source, int(origin), task=self.task.validation_task),
+                    lambda t: t.to(device),
                 )
                 with autocast(device.type == "cuda", torch.bfloat16):
                     prediction, _ = model.forecast(

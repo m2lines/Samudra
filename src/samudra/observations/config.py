@@ -62,6 +62,17 @@ class ObservationDataConfig(BaseConfig):
         return resolved.path
 
 
+class FinetuneConfig(BaseConfig):
+    """Multi-step fine-tuning: start a new run from a parent checkpoint's EMA weights.
+
+    Only the weights carry over; the optimizer, EMA, schedule and update count start
+    fresh. The parent must share the architecture, data preparation and residual
+    scale. Part of the scientific config, so a fine-tune resumes only as itself.
+    """
+
+    from_ckpt: str
+
+
 class ObservationReplayConfig(BaseConfig):
     per_month: int = Field(default=2, ge=1)
     max_age: int = Field(
@@ -157,6 +168,7 @@ class ObservationTrainConfig(TopLevelConfig):
     debug: bool = False
     resume_ckpt_path: str | None = None
     fork_ckpt_path: str | None = None
+    finetune: FinetuneConfig | None = None
     stop_after: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
@@ -247,6 +259,10 @@ class ObservationTrainConfig(TopLevelConfig):
                 )
         if self.resume_ckpt_path and self.fork_ckpt_path:
             raise ValueError("Specify resume or an uncooled main checkpoint fork")
+        if self.finetune is not None and (
+            self.fork_ckpt_path or self.snapshot is None
+        ):
+            raise ValueError("Fine-tuning is a snapshot-task run, not a fork")
         if any(i < 1 or i > self.main_updates for i in self.milestone_updates):
             raise ValueError("Milestones must lie within the main trajectory")
         if self.model.forcing_mode == "shared_era5":

@@ -26,6 +26,7 @@ the step the model takes from its own state against the data's step (`rollout_la
 | EP → blend, snap back first | error-persistence run (#1068) | `blend_snap_back_first/` | λ falls 0.9 → 0.1 across each rollout (not yet run) |
 | EP → blend, EP first | error-persistence run (#1068) | `blend_ep_first/` | λ rises 0.1 → 0.9 across each rollout (not yet run) |
 | EP → snap back, multiscale loss | error-persistence run (#1068) | `snap_back_multiscale/` | Does grading block-mean errors (whole grid, 30- and 10-cell tiles) fix heat uptake? |
+| EP → snap back, multiscale × 0.01 | error-persistence run (#1068) | `snap_back_multiscale_w0p01/` | The same with block and cell terms about equal: what does the weighting trade? |
 
 All three use the same schedule, seed, data and eval as their bases. `submit.sh` runs each on
 the full 8-GPU lab share, chained one after another, with each eval running before the next

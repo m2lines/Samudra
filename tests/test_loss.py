@@ -167,6 +167,20 @@ def test_block_error_ignores_land_and_dry_channels_but_not_wet_nonfinite():
     assert block_mean_error(pred, target, ctx, "global")[0].isnan()
 
 
+@pytest.mark.parametrize("block", [1, 2, "global"])
+def test_block_error_is_finite_on_a_grid_with_pole_rows(block):
+    # cos(90°) rounds below zero in float32; with 5 rows, block 2 leaves a
+    # ragged tile holding only the pole row.
+    mask = torch.ones((1, 5, 3), dtype=torch.bool)
+    lat, lon = torch.linspace(-90, 90, 5), torch.arange(3.0)
+    ctx = BatchGrid(mask, (lat, lon), (lat, lon))
+    pred = torch.ones((1, 1, 5, 3), requires_grad=True)
+    loss = block_mean_error(pred, torch.zeros_like(pred), ctx, block)
+    assert loss.isfinite().all()
+    loss.sum().backward()
+    assert pred.grad is not None and pred.grad.isfinite().all()
+
+
 def test_block_error_rejects_a_curvilinear_grid():
     mask = torch.ones((1, 2, 2), dtype=torch.bool)
     lat2d = torch.zeros((2, 2))

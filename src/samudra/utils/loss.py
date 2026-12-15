@@ -334,7 +334,9 @@ def block_mean_error(
     wet = torch.broadcast_to(
         ctx.label_mask.to(device=pred.device, dtype=torch.bool), pred.shape
     )
+    # cos(90°) rounds slightly negative in float32; a pole row has no area.
     area = torch.cos(torch.deg2rad(lat.to(device=pred.device, dtype=dtype)))
+    area = area.clamp_min(0)
     weight = wet * area[:, None]
     error = pred.to(dtype).masked_fill(~wet, 0) - target.to(dtype).masked_fill(~wet, 0)
 
@@ -347,6 +349,9 @@ def block_mean_error(
         raise ValueError(f"block must be 'global' or a positive int, got {block!r}")
 
     def tile_sum(x: torch.Tensor) -> torch.Tensor:
+        if block == GLOBAL_BLOCK:
+            # One plain reduction; a grid-sized pooling window is slow on GPU.
+            return x.sum(dim=(-2, -1), keepdim=True)
         return F.avg_pool2d(
             x, kernel, stride=kernel, ceil_mode=True, divisor_override=1
         )
@@ -354,10 +359,14 @@ def block_mean_error(
     w_sum = tile_sum(weight)
     w_sq_sum = tile_sum(weight.square())
     we_sum = tile_sum(weight * error)
+    # Tiles without wet area (all land, or only pole rows) score nothing.
+    has_area = w_sum > 0
+    w_sum = torch.where(has_area, w_sum, 0)
+    safe_w_sum = torch.where(has_area, w_sum, 1)
+    tile_error = we_sum / safe_w_sum
+    effective_cells = w_sum.square() / torch.where(has_area, w_sq_sum, 1)
+    score = torch.where(has_area, effective_cells * tile_error.square(), 0)
     tiny = torch.finfo(dtype).tiny
-    tile_error = we_sum / w_sum.clamp_min(tiny)
-    effective_cells = w_sum.square() / w_sq_sum.clamp_min(tiny)
-    score = effective_cells * tile_error.square()
     return (score * w_sum).sum(dim=(0, 2, 3)) / w_sum.sum(dim=(0, 2, 3)).clamp_min(tiny)
 
 

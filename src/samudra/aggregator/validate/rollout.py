@@ -64,6 +64,11 @@ class _MeanStepAreaWeightedBias:
         self._n_steps = torch.tensor(0.0, device=get_device())
 
     def record(self, target: torch.Tensor, gen: torch.Tensor):
+        if target.shape != gen.shape:
+            raise RuntimeError(
+                f"target and gen must have the same shape, got {target.shape} "
+                f"and {gen.shape}"
+            )
         bias_by_step = area_weighted_mean(
             gen - target, self._area_weights.to(target.device)
         )
@@ -163,8 +168,14 @@ class RolloutValidationAggregator:
             )
             for name in self._raw_field_names
         }
-        self._normalized_bias_sum: torch.Tensor | None = None
+        # Every rank holds a sum, so all of them enter the same reductions.
+        self._normalized_bias_sum = torch.zeros(
+            len(self._raw_field_names), device=area_weights.device
+        )
         self._normalized_bias_steps = 0
+        # Each channel's wet area, so depth bands can weight levels by volume.
+        wet = preprocessor.prognostic_mask.to(area_weights.device).float()
+        self._wet_area = (wet * area_weights).sum(dim=(-2, -1))
 
     def record_batch(self, data: ModelInferenceOutput):
         if len(data.prediction) == 0:
@@ -189,11 +200,9 @@ class RolloutValidationAggregator:
         )
         self._normalized_rmse_count += rmse.numel()
         bias = area_weighted_mean(error, self._area_weights.to(error.device))
-        bias_sum = bias.sum(dim=0)
-        if self._normalized_bias_sum is None:
-            self._normalized_bias_sum = bias_sum
-        else:
-            self._normalized_bias_sum = self._normalized_bias_sum + bias_sum
+        self._normalized_bias_sum = self._normalized_bias_sum.to(
+            bias.device
+        ) + bias.sum(dim=0)
         self._normalized_bias_steps += bias.shape[0]
 
         target_unnorm = _get_raw_rollout_dict(
@@ -228,34 +237,44 @@ class RolloutValidationAggregator:
         logs: dict[str, float] = {
             f"{label}/normalized_rmse/channel_mean": float((total / count).cpu().item())
         }
-        if self._normalized_bias_sum is not None:
-            # Root mean square over channels of each channel's time-mean
-            # global error, in normalized units.
-            bias_sum = self._normalized_bias_sum.detach()
-            steps = torch.tensor(
-                float(self._normalized_bias_steps), device=bias_sum.device
-            )
-            if self._distributed_reduce:
-                bias_sum = all_reduce_mean(bias_sum)
-                steps = all_reduce_mean(steps)
-            logs[f"{label}/normalized_global_mean_error/channel_rms"] = float(
-                (bias_sum / steps).square().mean().sqrt().cpu().item()
-            )
+        # Root mean square over channels of each channel's time-mean global
+        # error, in normalized units.
+        bias_sum = self._normalized_bias_sum.detach()
+        steps = torch.tensor(float(self._normalized_bias_steps), device=bias_sum.device)
+        if self._distributed_reduce:
+            bias_sum = all_reduce_mean(bias_sum)
+            steps = all_reduce_mean(steps)
+        normalized_bias = bias_sum / steps
+        logs[f"{label}/normalized_global_mean_error/channel_rms"] = float(
+            normalized_bias.square().mean().sqrt().cpu().item()
+        )
+        channel_of = {name: c for c, name in enumerate(self._raw_field_names)}
         biases_by_depth_band: dict[
             str, dict[str, list[tuple[torch.Tensor, float]]]
         ] = {}
         for name, bias_metric in sorted(self._field_biases.items()):
             bias = bias_metric.bias()
+            # Raw fields mark land with NaN, so a NaN ocean prediction would
+            # vanish from the raw mean; the normalized error keeps it.
+            if not torch.isfinite(normalized_bias[channel_of[name]]):
+                bias = torch.full_like(bias, float("inf"))
             logs[f"{label}/global_mean_error/{name}"] = float(bias.cpu().item())
             base_var, depth = _split_depth_name(name)
             depth_index = int(depth) if depth is not None else None
             biases_by_depth_band.setdefault(base_var, {}).setdefault(
                 _depth_band(depth_index, self._data_layout), []
-            ).append((bias, _depth_weight(depth_index, self._data_layout)))
+            ).append(
+                (
+                    bias,
+                    _depth_weight(depth_index, self._data_layout)
+                    * float(self._wet_area[channel_of[name]]),
+                )
+            )
         for base_var, bands in sorted(biases_by_depth_band.items()):
             for band, weighted_values in sorted(bands.items()):
-                # Thickness-weighted, so for thetao this is the band's mean
-                # temperature error: its heat-content error per unit volume.
+                # Volume-weighted (thickness x wet area), so for thetao this is
+                # the band's mean temperature error, proportional to its
+                # heat-content error.
                 band_biases = torch.stack([value for value, _ in weighted_values])
                 weights = torch.tensor(
                     [weight for _, weight in weighted_values],

@@ -129,3 +129,11 @@ def test_rollout_global_mean_error_cancels_opposite_errors_that_rmse_counts():
     assert logs["v/global_mean_error/zos"] == pytest.approx(0.0)
     assert logs["v/global_mean_error/hfds"] == pytest.approx(100.0)
     assert logs["v/normalized_global_mean_error/channel_rms"] == pytest.approx(0.5**0.5)
+
+    prediction[0, 0, 0, 0] = float("nan")  # A NaN ocean value is not skipped.
+    aggregator.record_batch(
+        ModelInferenceOutput(
+            prediction[:1], torch.zeros_like(prediction[:1]), xr.DataArray()
+        )
+    )
+    assert not np.isfinite(aggregator.get_logs("v")["v/global_mean_error/zos"])

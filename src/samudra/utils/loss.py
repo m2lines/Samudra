@@ -334,9 +334,10 @@ def block_mean_error(
     wet = torch.broadcast_to(
         ctx.label_mask.to(device=pred.device, dtype=torch.bool), pred.shape
     )
-    # cos(90°) rounds slightly negative in float32; a pole row has no area.
-    area = torch.cos(torch.deg2rad(lat.to(device=pred.device, dtype=dtype)))
-    area = area.clamp_min(0)
+    # A pole row has no area. cos(90°) is not exactly 0 in floating point
+    # (slightly negative in float32, 6e-17 in float64), so set it explicitly.
+    lat = lat.to(device=pred.device, dtype=dtype)
+    area = torch.cos(torch.deg2rad(lat)).clamp_min(0).masked_fill(lat.abs() >= 90, 0)
     weight = wet * area[:, None]
     error = pred.to(dtype).masked_fill(~wet, 0) - target.to(dtype).masked_fill(~wet, 0)
 

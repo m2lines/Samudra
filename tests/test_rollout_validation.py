@@ -137,3 +137,41 @@ def test_rollout_global_mean_error_cancels_opposite_errors_that_rmse_counts():
         )
     )
     assert not np.isfinite(aggregator.get_logs("v")["v/global_mean_error/zos"])
+
+
+def test_rollout_global_mean_error_skips_a_fully_dry_level():
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import torch
+    import xarray as xr
+
+    from samudra.aggregator.validate.rollout import RolloutValidationAggregator
+    from samudra.utils.output import ModelInferenceOutput
+
+    mask = torch.ones((2, 1, 2), dtype=torch.bool)
+    mask[1] = False  # thetao_1 has no ocean.
+    preprocessor = SimpleNamespace(
+        prognostic_mask=mask,
+        unnormalize_tensor_prognostic=lambda x, **kwargs: x.masked_fill(
+            ~mask, float("nan")
+        ),
+    )
+    aggregator = RolloutValidationAggregator(
+        output_steps=1,
+        area_weights=torch.ones(1, 2),
+        preprocessor=cast(Any, preprocessor),
+        data_layout=cast(
+            Any, SimpleNamespace(depth_levels=[5.0, 15.0], depth_thickness=[10.0, 10.0])
+        ),
+        prognostic_var_names=cast(Any, ("thetao_0", "thetao_1")),
+        distributed_reduce=False,
+    )
+    prediction = torch.zeros((3, 2, 1, 2))
+    aggregator.record_batch(
+        ModelInferenceOutput(prediction, torch.zeros_like(prediction), xr.DataArray())
+    )
+    logs = aggregator.get_logs("v")
+    assert logs["v/global_mean_error/thetao/depth_band/upper"] == 0.0
+    assert logs["v/normalized_global_mean_error/channel_rms"] == 0.0
+    assert "v/global_mean_error/thetao_1" not in logs

@@ -245,14 +245,18 @@ class RolloutValidationAggregator:
             bias_sum = all_reduce_mean(bias_sum)
             steps = all_reduce_mean(steps)
         normalized_bias = bias_sum / steps
+        # A channel with no ocean (a fully dry level) has no global mean.
+        has_ocean = self._wet_area.to(normalized_bias.device) > 0
         logs[f"{label}/normalized_global_mean_error/channel_rms"] = float(
-            normalized_bias.square().mean().sqrt().cpu().item()
+            normalized_bias[has_ocean].square().mean().sqrt().cpu().item()
         )
         channel_of = {name: c for c, name in enumerate(self._raw_field_names)}
         biases_by_depth_band: dict[
             str, dict[str, list[tuple[torch.Tensor, float]]]
         ] = {}
         for name, bias_metric in sorted(self._field_biases.items()):
+            if not has_ocean[channel_of[name]]:
+                continue
             bias = bias_metric.bias()
             # Raw fields mark land with NaN, so a NaN ocean prediction would
             # vanish from the raw mean; the normalized error keeps it.

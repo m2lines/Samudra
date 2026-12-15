@@ -181,6 +181,17 @@ def test_block_error_is_finite_on_a_grid_with_pole_rows(block):
     assert pred.grad is not None and pred.grad.isfinite().all()
 
 
+def test_block_error_gives_pole_rows_no_area_in_float64():
+    # cos(90°) is 6e-17, not 0, in float64: a pole row alone must still score 0.
+    mask = torch.tensor([[[True], [False], [True]]])
+    lat, lon = torch.tensor([-90.0, 0.0, 90.0], dtype=torch.float64), torch.zeros(1)
+    ctx = BatchGrid(mask, (lat, lon), (lat, lon))
+    pred = torch.ones((1, 1, 3, 1), dtype=torch.float64)
+    for block in (1, "global"):
+        loss = block_mean_error(pred, torch.zeros_like(pred), ctx, block)
+        torch.testing.assert_close(loss, torch.zeros(1, dtype=torch.float64))
+
+
 def test_block_error_rejects_a_curvilinear_grid():
     mask = torch.ones((1, 2, 2), dtype=torch.bool)
     lat2d = torch.zeros((2, 2))

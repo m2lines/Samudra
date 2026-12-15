@@ -17,6 +17,9 @@ set -euo pipefail
 : "${MSFT_RUN_ROOT:?}" "${MSFT_CODE:?Extracted git archive of this branch}"
 mkdir -p "$MSFT_RUN_ROOT/logs"
 scontrol show job "$SLURM_JOB_ID" > "$MSFT_RUN_ROOT/logs/allocation-$SLURM_JOB_ID.txt"
+# Beta's allocation can set SLURM_CPUS_PER_TASK and SLURM_TRES_PER_TASK differently,
+# which makes srun refuse to start; the allocation's CPU count is the one to keep.
+unset SLURM_TRES_PER_TASK
 image=ghcr.io/m2lines/ocean-emulator-physicsnemo@sha256:7d78e8fb9592abdf046d88e55004f15cfe34f0c8ee38b17d83e98cc05b6f82c4
 srun --kill-on-bad-exit=1 --container-image="$image" --container-mount-home \
   --container-mounts="$MSFT_CODE:/spike-code:ro,/projects/ny/lz1955/multiscale:/projects/ny/lz1955/multiscale" \

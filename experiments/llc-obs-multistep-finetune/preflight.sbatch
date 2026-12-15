@@ -17,6 +17,9 @@
 set -euo pipefail
 : "${MSFT_RUN_ROOT:?}" "${MSFT_CODE:?}"
 mkdir -p "$MSFT_RUN_ROOT/logs"
+# Beta's allocation can set SLURM_CPUS_PER_TASK and SLURM_TRES_PER_TASK differently,
+# which makes srun refuse to start; the allocation's CPU count is the one to keep.
+unset SLURM_TRES_PER_TASK
 image=ghcr.io/m2lines/ocean-emulator-physicsnemo@sha256:7d78e8fb9592abdf046d88e55004f15cfe34f0c8ee38b17d83e98cc05b6f82c4
 nvidia-smi --query-gpu=timestamp,memory.used,memory.total,utilization.gpu --format=csv -l 5 \
   > "$MSFT_RUN_ROOT/logs/preflight-gpu-$SLURM_JOB_ID.csv" &

@@ -6,7 +6,8 @@
 set -euo pipefail
 arm=${1:?arm} base=${2:?base train.yaml} parent=${3:?base checkpoint}
 : "${MSFT_RUN_ROOT:?}" "${MSFT_CODE:?}"
-dependency=()
+# MSFT_AFTER=<job id> holds stage 1 until that job (for example the base run) succeeds.
+dependency=(${MSFT_AFTER:+--dependency=afterok:$MSFT_AFTER})
 for stage in 1 2 3 4 5 6; do
   job=$(sbatch --parsable "${dependency[@]}" --job-name="msft-$arm-$stage" \
     --output="$MSFT_RUN_ROOT/logs/%x-%j.log" \

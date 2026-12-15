@@ -7,8 +7,9 @@ Usage: python make_stage.py <base train.yaml> <parent checkpoint> <arm> <stage> 
 The base config fixes data, architecture and the residual scale. Each stage starts
 from its parent's EMA weights (stage 1: the base run's checkpoint before cooldown;
 later stages: the previous stage's endpoint) and trains STAGE_UPDATES updates on
-windows of LADDER[stage] six-hour steps, at a constant learning rate, with every
-update's examples fresh (full backpropagation through the window, no replay).
+windows of LADDER[stage] six-hour steps, at a constant learning rate. Fine-tuning
+arms backpropagate through every window with no replay; the control keeps the base
+recipe's three-day windows and replay.
 """
 
 import sys
@@ -20,11 +21,12 @@ from samudra.observations.config import ObservationTrainConfig
 
 LADDER = {"long": [20, 28, 40, 56, 84, 120], "short": [12] * 6}  # Six-hour steps.
 ARMS = {
-    # arm: (ladder, residual head expected)
-    "A": ("long", True),  # LLC + obs, increments: the candidate.
-    "B": ("long", True),  # Obs only, increments.
-    "C": ("short", True),  # LLC + obs, increments, same updates at three days.
-    "D": ("long", False),  # LLC + obs, whole state.
+    # arm: (ladder, keep the base's replay). Every base is an increment model with
+    # whole-state loss units and replay to day 21 (Beta job 249899 and its obs-only
+    # twin), started here from its checkpoint before the obs-only cooldown.
+    "A": ("long", False),  # LLC + obs: multi-step fine-tuning, the candidate.
+    "B": ("long", False),  # Obs only: the same fine-tuning from the obs-only twin.
+    "C": ("short", True),  # LLC + obs: the base recipe continued for the same updates.
 }
 STAGE_UPDATES = 520
 LEARNING_RATE = 1e-5  # OM4's better fine-tuning rate (#1007); the base ran at 1e-4.
@@ -32,11 +34,15 @@ LEARNING_RATE = 1e-5  # OM4's better fine-tuning rate (#1007); the base ran at 1
 
 def main() -> None:
     base, parent, arm, stage, root, out = sys.argv[1:]
-    ladder, residual = ARMS[arm]
+    ladder, replay = ARMS[arm]
     stage_index = int(stage)
     cfg = yaml.safe_load(Path(base).read_text())
-    if (cfg["model"].get("residual") is not None) != residual:
-        raise ValueError(f"Arm {arm} expects residual={residual}; {base} differs")
+    if (
+        cfg["model"].get("residual") is None
+        or cfg["snapshot"].get("forecast_loss_units") != "state"
+        or cfg["fresh_examples"] == cfg["gradient_accumulation_steps"]
+    ):
+        raise ValueError(f"{base} is not an increment + state-loss + replay base")
     cfg["experiment"]["base_output_dir"] = root
     cfg["experiment"]["name"] = f"msft-{arm}-stage{stage_index}"
     cfg["experiment"]["wandb"].update(
@@ -45,9 +51,6 @@ def main() -> None:
         tags=["llc", "six-hour", "multistep-finetune", f"arm-{arm}"],
     )
     cfg["snapshot"]["forecast_steps"] = LADDER[ladder][stage_index - 1]
-    if residual:
-        # Whole-state weighting for every arm, so A and D differ only in the head.
-        cfg["snapshot"]["forecast_loss_units"] = "state"
     cfg["finetune"] = {"from_ckpt": parent}
     cfg["fork_ckpt_path"] = None
     cfg["resume_ckpt_path"] = None
@@ -57,7 +60,9 @@ def main() -> None:
     cfg["post_training_scheduler"] = None
     cfg["post_training_learning_rate"] = None
     cfg["milestone_updates"] = []
-    cfg["fresh_examples"] = cfg["gradient_accumulation_steps"]
+    if not replay:
+        # Full backpropagation through every window; no replayed states.
+        cfg["fresh_examples"] = cfg["gradient_accumulation_steps"]
     cfg["validation_freq"] = 130
     cfg["save_freq"] = 65
     cfg["probe"] = {}

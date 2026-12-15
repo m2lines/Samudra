@@ -222,6 +222,7 @@ def test_multiscale_config_adds_weighted_block_errors_to_the_cell_loss(dynamic):
         (dict(scales=[dict(block=2), dict(block=2)]), "unique"),
         (dict(scales=[dict(block=0)]), "greater than or equal to 1"),
         (dict(scales=[dict(block="global")], limit=10), "only with dynamic"),
+        (dict(scales=[dict(block="global")], metric="mae"), "'mse' or 'legacy_mse'"),
     ],
 )
 def test_multiscale_config_rejects_invalid_scales(value, match):

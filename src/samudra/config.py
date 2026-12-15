@@ -1662,7 +1662,14 @@ class MultiscaleLossConfig(pydantic.BaseModel):
     """
 
     type: Literal["multiscale"] = "multiscale"
-    metric: LossMetric = "mse"
+    metric: Literal["mse", "legacy_mse"] = Field(
+        default="mse",
+        description=(
+            "The cell term. Squared metrics only: each block term is scaled so that "
+            "independent cell errors score the cell MSE at every block size, which "
+            "holds only when the cell term is itself a mean square."
+        ),
+    )
     scales: list[MultiscaleScaleConfig] = Field(min_length=1)
     dynamic: bool = False
     limit: float | None = Field(

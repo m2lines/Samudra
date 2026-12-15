@@ -226,7 +226,9 @@ def test_multiscale_one_cell_blocks_score_the_cell_metric(metric):
     pred = torch.tensor([[[[1.0, -2.0], [3.0, 9.0]], [[2.0, 9.0], [9.0, 9.0]]]])
     target = torch.zeros_like(pred)
     fn = build_loss_fn(
-        MultiscaleLossConfig(metric=metric, scales=[dict(block=1)]),
+        MultiscaleLossConfig.model_validate(
+            dict(metric=metric, scales=[dict(block=1)])
+        ),
         torch.device("cpu"),
         2,
         "constant",

@@ -7,7 +7,7 @@ import re
 import torch
 from einops import rearrange
 
-from samudra.aggregator.metrics import area_weighted_rmse
+from samudra.aggregator.metrics import area_weighted_mean, area_weighted_rmse
 from samudra.constants import DataLayout, PrognosticVarNames
 from samudra.utils.data import BatchPreprocessor
 from samudra.utils.device import get_device
@@ -47,6 +47,42 @@ class _MeanStepAreaWeightedRmse:
         if n_steps == 0:
             return torch.tensor(float("nan"), device=rmse_sum.device)
         return rmse_sum / n_steps
+
+
+class _MeanStepAreaWeightedBias:
+    """Accumulates the mean over steps of the area-weighted global-mean error.
+
+    Unlike RMSE, the signed global mean lets errors of opposite sign cancel, as
+    they do in an integral such as heat content, so it shows drift that RMSE
+    hides under weather-scale error.
+    """
+
+    def __init__(self, area_weights: torch.Tensor, *, distributed_reduce: bool = True):
+        self._area_weights = area_weights
+        self._distributed_reduce = distributed_reduce
+        self._bias_sum = torch.tensor(0.0, device=get_device())
+        self._n_steps = torch.tensor(0.0, device=get_device())
+
+    def record(self, target: torch.Tensor, gen: torch.Tensor):
+        if target.shape != gen.shape:
+            raise RuntimeError(
+                f"target and gen must have the same shape, got {target.shape} "
+                f"and {gen.shape}"
+            )
+        bias_by_step = area_weighted_mean(
+            gen - target, self._area_weights.to(target.device)
+        )
+        self._bias_sum = self._bias_sum.to(bias_by_step.device) + bias_by_step.sum()
+        self._n_steps = self._n_steps.to(bias_by_step.device) + bias_by_step.numel()
+
+    def bias(self) -> torch.Tensor:
+        bias_sum, n_steps = self._bias_sum.detach(), self._n_steps.detach()
+        if self._distributed_reduce:
+            bias_sum = all_reduce_mean(bias_sum)
+            n_steps = all_reduce_mean(n_steps)
+        if n_steps == 0:
+            return torch.tensor(float("nan"), device=bias_sum.device)
+        return bias_sum / n_steps
 
 
 def _split_depth_name(name: str) -> tuple[str, str | None]:
@@ -126,6 +162,20 @@ class RolloutValidationAggregator:
             )
             for name in self._raw_field_names
         }
+        self._field_biases = {
+            name: _MeanStepAreaWeightedBias(
+                area_weights, distributed_reduce=distributed_reduce
+            )
+            for name in self._raw_field_names
+        }
+        # Every rank holds a sum, so all of them enter the same reductions.
+        self._normalized_bias_sum = torch.zeros(
+            len(self._raw_field_names), device=area_weights.device
+        )
+        self._normalized_bias_steps = 0
+        # Each channel's wet area, so depth bands can weight levels by volume.
+        wet = preprocessor.prognostic_mask.to(area_weights.device).float()
+        self._wet_area = (wet * area_weights).sum(dim=(-2, -1))
 
     def record_batch(self, data: ModelInferenceOutput):
         if len(data.prediction) == 0:
@@ -149,6 +199,11 @@ class RolloutValidationAggregator:
             self._normalized_rmse_sum.to(error.device) + rmse.sum()
         )
         self._normalized_rmse_count += rmse.numel()
+        bias = area_weighted_mean(error, self._area_weights.to(error.device))
+        self._normalized_bias_sum = self._normalized_bias_sum.to(
+            bias.device
+        ) + bias.sum(dim=0)
+        self._normalized_bias_steps += bias.shape[0]
 
         target_unnorm = _get_raw_rollout_dict(
             data.target,
@@ -168,6 +223,10 @@ class RolloutValidationAggregator:
                 target=target_unnorm[name],
                 gen=gen_unnorm[name],
             )
+            self._field_biases[name].record(
+                target=target_unnorm[name],
+                gen=gen_unnorm[name],
+            )
 
     def get_logs(self, label: str) -> dict[str, float]:
         total = self._normalized_rmse_sum.detach()
@@ -178,6 +237,54 @@ class RolloutValidationAggregator:
         logs: dict[str, float] = {
             f"{label}/normalized_rmse/channel_mean": float((total / count).cpu().item())
         }
+        # Root mean square over channels of each channel's time-mean global
+        # error, in normalized units.
+        bias_sum = self._normalized_bias_sum.detach()
+        steps = torch.tensor(float(self._normalized_bias_steps), device=bias_sum.device)
+        if self._distributed_reduce:
+            bias_sum = all_reduce_mean(bias_sum)
+            steps = all_reduce_mean(steps)
+        normalized_bias = bias_sum / steps
+        logs[f"{label}/normalized_global_mean_error/channel_rms"] = float(
+            normalized_bias.square().mean().sqrt().cpu().item()
+        )
+        channel_of = {name: c for c, name in enumerate(self._raw_field_names)}
+        biases_by_depth_band: dict[
+            str, dict[str, list[tuple[torch.Tensor, float]]]
+        ] = {}
+        for name, bias_metric in sorted(self._field_biases.items()):
+            bias = bias_metric.bias()
+            # Raw fields mark land with NaN, so a NaN ocean prediction would
+            # vanish from the raw mean; the normalized error keeps it.
+            if not torch.isfinite(normalized_bias[channel_of[name]]):
+                bias = torch.full_like(bias, float("inf"))
+            logs[f"{label}/global_mean_error/{name}"] = float(bias.cpu().item())
+            base_var, depth = _split_depth_name(name)
+            depth_index = int(depth) if depth is not None else None
+            biases_by_depth_band.setdefault(base_var, {}).setdefault(
+                _depth_band(depth_index, self._data_layout), []
+            ).append(
+                (
+                    bias,
+                    _depth_weight(depth_index, self._data_layout)
+                    * float(self._wet_area[channel_of[name]]),
+                )
+            )
+        for base_var, bands in sorted(biases_by_depth_band.items()):
+            for band, weighted_values in sorted(bands.items()):
+                # Volume-weighted (thickness x wet area), so for thetao this is
+                # the band's mean temperature error, proportional to its
+                # heat-content error.
+                band_biases = torch.stack([value for value, _ in weighted_values])
+                weights = torch.tensor(
+                    [weight for _, weight in weighted_values],
+                    dtype=band_biases.dtype,
+                    device=band_biases.device,
+                )
+                logs[f"{label}/global_mean_error/{base_var}/depth_band/{band}"] = float(
+                    ((band_biases * weights).sum() / weights.sum()).cpu().item()
+                )
+
         values_by_base_var: dict[str, list[torch.Tensor]] = {}
         values_by_depth_band: dict[
             str, dict[str, list[tuple[torch.Tensor, float]]]

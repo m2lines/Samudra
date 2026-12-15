@@ -381,17 +381,27 @@ class MultiscaleLoss:
     scale and errors shared across a block score more. ``scales`` maps a block
     size to its weight. The terms compare prediction and label only; they use
     no physics beyond the grid's cell areas.
+
+    The cell term is ``metric``, a mean square. ``legacy_mse`` averages over the
+    whole grid with land as zero error, so it is the wet-cell MSE times the
+    channel's wet fraction; the block terms are then scaled by that fraction too,
+    so that cell-to-cell noise scores the cell term at every scale either way.
     """
 
     def __init__(
         self,
-        loss_fn: LossFnWithContext,
+        metric: Literal["mse", "legacy_mse"],
         *,
         scales: dict[BlockSize, float],
     ):
         if not scales:
             raise ValueError("MultiscaleLoss needs at least one scale")
-        self.loss_fn = loss_fn
+        if metric not in ("mse", "legacy_mse"):
+            raise ValueError(
+                f"MultiscaleLoss needs a mean-square metric, got {metric!r}"
+            )
+        self.loss_fn = loss_fn_from_metric(metric)
+        self._land_counts_as_zero = metric == "legacy_mse"
         self._scales = dict(scales)
 
     def __call__(
@@ -401,8 +411,11 @@ class MultiscaleLoss:
         ctx: BatchGrid,
     ) -> Float[torch.Tensor, " hist*var"]:
         loss = self.loss_fn(pred, target, ctx)
-        for block, weight in self._scales.items():
-            loss = loss + weight * block_mean_error(pred, target, ctx, block).to(
-                loss.dtype
-            )
-        return loss
+        blocks = sum(
+            weight * block_mean_error(pred, target, ctx, block)
+            for block, weight in self._scales.items()
+        )
+        if self._land_counts_as_zero:
+            wet = ctx.label_mask.to(device=pred.device, dtype=blocks.dtype)
+            blocks = blocks * wet.mean(dim=(-2, -1))
+        return loss + blocks.to(loss.dtype)

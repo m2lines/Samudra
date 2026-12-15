@@ -1710,7 +1710,7 @@ def build_loss_fn(
             )
         case MultiscaleLossConfig():
             multiscale = MultiscaleLoss(
-                loss_fn_from_metric(loss_cfg.metric),
+                loss_cfg.metric,
                 scales={scale.block: scale.weight for scale in loss_cfg.scales},
             )
             if not loss_cfg.dynamic:

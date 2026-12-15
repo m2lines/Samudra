@@ -215,6 +215,26 @@ def test_multiscale_config_adds_weighted_block_errors_to_the_cell_loss(dynamic):
     torch.testing.assert_close(fn(pred, target, ctx), expected)
 
 
+@pytest.mark.parametrize("metric", ["mse", "legacy_mse"])
+def test_multiscale_one_cell_blocks_score_the_cell_metric(metric):
+    # Calibration: with one-cell blocks every error is independent, so each
+    # block term equals the cell term, also when land counts as zero error.
+    mask = torch.tensor(
+        [[[True, True], [True, False]], [[True, False], [False, False]]]
+    )
+    ctx = equal_area_grid(mask)
+    pred = torch.tensor([[[[1.0, -2.0], [3.0, 9.0]], [[2.0, 9.0], [9.0, 9.0]]]])
+    target = torch.zeros_like(pred)
+    fn = build_loss_fn(
+        MultiscaleLossConfig(metric=metric, scales=[dict(block=1)]),
+        torch.device("cpu"),
+        2,
+        "constant",
+    )
+    cell = loss_fn_from_metric(metric)(pred, target, ctx)
+    torch.testing.assert_close(fn(pred, target, ctx), 2 * cell)
+
+
 @pytest.mark.parametrize(
     "value, match",
     [

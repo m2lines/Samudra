@@ -90,6 +90,7 @@ from samudra.utils.loss import (
     GradientLoss,
     LossFnWithContext,
     LossMetric,
+    MultiscaleLoss,
     loss_fn_from_metric,
 )
 from samudra.utils.profiler import Profiler
@@ -1641,7 +1642,46 @@ class GradientLossConfig(pydantic.BaseModel):
     )
 
 
-Loss = LossMetric | DynamicLossConfig | GradientLossConfig
+class MultiscaleScaleConfig(pydantic.BaseModel):
+    block: Literal["global"] | Annotated[int, Field(ge=1)] = Field(
+        description=(
+            "Block width in grid cells along each axis, or 'global' for one block "
+            "spanning the grid."
+        )
+    )
+    weight: float = Field(default=1.0, gt=0.0)
+
+
+class MultiscaleLossConfig(pydantic.BaseModel):
+    """A cell loss plus, for every channel, block-mean error terms (MultiscaleLoss).
+
+    Each scale adds the mean square of the area-weighted block-mean error,
+    scaled so that cell-to-cell noise scores the same at every block size and
+    errors shared across a block (a basin-wide bias, heat-content drift) score
+    more. With ``dynamic``, DynamicLoss then balances the channels' totals.
+    """
+
+    type: Literal["multiscale"] = "multiscale"
+    metric: LossMetric = "mse"
+    scales: list[MultiscaleScaleConfig] = Field(min_length=1)
+    dynamic: bool = False
+    limit: float | None = Field(
+        description="With dynamic: as DynamicLossConfig.limit.",
+        default=None,
+        ge=1.0,
+    )
+
+    @model_validator(mode="after")
+    def validate_scales(self) -> Self:
+        blocks = [scale.block for scale in self.scales]
+        if len(set(blocks)) != len(blocks):
+            raise ValueError(f"multiscale loss blocks must be unique, got {blocks}")
+        if self.limit is not None and not self.dynamic:
+            raise ValueError("multiscale loss limit applies only with dynamic: true")
+        return self
+
+
+Loss = LossMetric | DynamicLossConfig | GradientLossConfig | MultiscaleLossConfig
 
 
 def build_loss_fn(
@@ -1658,6 +1698,19 @@ def build_loss_fn(
             return DynamicLoss(
                 loss_fn=loss_fn,
                 limit=limit,
+                device=device,
+                num_channels=num_channels,
+            )
+        case MultiscaleLossConfig():
+            multiscale = MultiscaleLoss(
+                loss_fn_from_metric(loss_cfg.metric),
+                scales={scale.block: scale.weight for scale in loss_cfg.scales},
+            )
+            if not loss_cfg.dynamic:
+                return multiscale
+            return DynamicLoss(
+                loss_fn=multiscale,
+                limit=loss_cfg.limit,
                 device=device,
                 num_channels=num_channels,
             )
@@ -1781,9 +1834,10 @@ class TrainConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:
-        if self.validation_score == "validation_loss" and isinstance(
-            self.loss, DynamicLossConfig
-        ):
+        dynamic_loss = isinstance(self.loss, DynamicLossConfig) or (
+            isinstance(self.loss, MultiscaleLossConfig) and self.loss.dynamic
+        )
+        if self.validation_score == "validation_loss" and dynamic_loss:
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )

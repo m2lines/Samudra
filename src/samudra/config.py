@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
+import bisect
+import dataclasses
 import datetime
+import warnings
 from collections.abc import Sequence
 from functools import cached_property, partial
 from pathlib import Path
@@ -1672,6 +1675,85 @@ def build_loss_fn(
             assert_never(loss_cfg)
 
 
+class RolloutStage(BaseConfig):
+    """One stage of the training rollout curriculum."""
+
+    length: int = Field(
+        ge=1,
+        description="Model calls per training rollout, all backpropagated through.",
+    )
+    from_epoch: int = Field(
+        default=1,
+        ge=1,
+        description="First epoch of this stage (1-based). The stage lasts until the "
+        "next stage's `from_epoch`.",
+    )
+    batch_size: int | None = Field(
+        default=None,
+        ge=1,
+        description="Micro-batch size in this stage; defaults to the top-level "
+        "`batch_size`. Memory grows with rollout length times batch size, so long "
+        "stages can shrink it and raise `gradient_accumulation_steps` to keep the "
+        "effective batch. That keeps the batch each gradient averages over, but not "
+        "per-micro-batch statistics such as BatchNorm's (`norm: batch`).",
+    )
+    gradient_accumulation_steps: int | None = Field(
+        default=None,
+        ge=1,
+        description="Gradient accumulation in this stage; defaults to the top-level "
+        "`gradient_accumulation_steps`.",
+    )
+
+
+class RolloutCurriculum(BaseConfig):
+    """Training rollout lengths over epochs, as a list of stages.
+
+    Written in YAML either as one length (``steps: 4``) or as a list of stages
+    (``steps: [{length: 1}, {length: 4, from_epoch: 30}]``).
+    """
+
+    stages: list[RolloutStage] = Field(min_length=1)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def from_shorthand(cls, data: Any) -> Any:
+        if isinstance(data, int) and not isinstance(data, bool):
+            return {"stages": [{"length": data}]}
+        if isinstance(data, list):
+            return {"stages": data}
+        return data
+
+    @pydantic.model_validator(mode="after")
+    def validate_epochs(self) -> Self:
+        starts = [stage.from_epoch for stage in self.stages]
+        if starts[0] != 1:
+            raise ValueError(
+                f"the first stage must start at epoch 1, got from_epoch={starts[0]}"
+            )
+        if any(b <= a for a, b in zip(starts, starts[1:])):
+            raise ValueError(
+                f"stages' from_epoch must strictly increase, got {starts}; give every "
+                "stage after the first a from_epoch"
+            )
+        return self
+
+    def index_at(self, epoch: int) -> int:
+        """Index of the stage that trains ``epoch`` (1-based)."""
+        if epoch < 1:
+            raise ValueError(f"epochs are 1-based, got {epoch}")
+        return bisect.bisect_right([s.from_epoch for s in self.stages], epoch) - 1
+
+
+@dataclasses.dataclass(frozen=True)
+class TrainStage:
+    """A curriculum stage with its batch settings resolved; see `TrainConfig.stage_at`."""
+
+    index: int
+    length: int
+    batch_size: int
+    gradient_accumulation_steps: int
+
+
 class TrainConfig(TopLevelConfig):
     # Training parameters
     disk_mode: bool = True
@@ -1719,14 +1801,95 @@ class TrainConfig(TopLevelConfig):
 
     # Data parameters at root level
     data_stride: list[int] = [1]
-    steps: list[int] = [4]
-    step_transition: list[int] = []
+    steps: RolloutCurriculum = Field(
+        default=RolloutCurriculum.model_validate(4),
+        description=(
+            "Training rollout length: one number for a fixed length, or a list of "
+            "stages, each with its `length`, `from_epoch` and optionally its own "
+            "`batch_size` and `gradient_accumulation_steps`."
+        ),
+    )
     post_train_eval: "PostTrainEvalConfig | None" = None
 
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
     model: AnyModelConfig
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def from_legacy_steps(cls, data: Any) -> Any:
+        """Read the old parallel lists, ``steps: [1, 4]`` with ``step_transition``.
+
+        ``steps[i]`` trained from epoch ``step_transition[i - 1]``, so the
+        translation to stages is exact.
+        """
+        if not isinstance(data, dict):
+            return data
+        steps = data.get("steps")
+        transitions = data.get("step_transition", [])
+        if not (
+            isinstance(steps, list)
+            and all(isinstance(s, int) and not isinstance(s, bool) for s in steps)
+        ):
+            # New-form steps (for example a CLI `--steps=64` over an old YAML) with
+            # the old default `step_transition: []` mean one stage per entry.
+            if transitions:
+                raise ValueError(
+                    f"step_transition {transitions} only applies to steps written as "
+                    "a list of lengths; give each stage a from_epoch instead"
+                )
+            return {k: v for k, v in data.items() if k != "step_transition"}
+        if len(transitions) != len(steps) - 1:
+            raise ValueError(
+                f"legacy step_transition {transitions} needs one entry fewer than "
+                f"steps {steps}; write steps as a list of stages instead"
+            )
+        # FutureWarning, not DeprecationWarning: Python shows it to users by default.
+        warnings.warn(
+            "steps as a list of lengths with step_transition is deprecated; write "
+            "steps as one length or a list of {length, from_epoch} stages",
+            FutureWarning,
+            stacklevel=2,
+        )
+        starts = [1, *transitions]
+        rest = {k: v for k, v in data.items() if k != "step_transition"}
+        return {
+            **rest,
+            "steps": [
+                {"length": n, "from_epoch": e}
+                for n, e in zip(steps, starts, strict=True)
+            ],
+        }
+
+    @pydantic.model_validator(mode="after")
+    def warn_unreached_stages(self) -> Self:
+        # A warning, not an error: search rungs shorten `epochs` on purpose.
+        unreached = [s.length for s in self.steps.stages if s.from_epoch > self.epochs]
+        if unreached:
+            warnings.warn(
+                f"stages with lengths {unreached} start after the last epoch "
+                f"({self.epochs}) and never run",
+                stacklevel=2,
+            )
+        return self
+
+    def stage_at(self, epoch: int) -> TrainStage:
+        """The curriculum stage that trains ``epoch``, with its batch settings."""
+        index = self.steps.index_at(epoch)
+        stage = self.steps.stages[index]
+        return TrainStage(
+            index=index,
+            length=stage.length,
+            batch_size=(
+                self.batch_size if stage.batch_size is None else stage.batch_size
+            ),
+            gradient_accumulation_steps=(
+                self.gradient_accumulation_steps
+                if stage.gradient_accumulation_steps is None
+                else stage.gradient_accumulation_steps
+            ),
+        )
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:

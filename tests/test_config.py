@@ -681,6 +681,104 @@ def test_multi_source_preset_uses_one_step_rmse():
     assert cfg.validation_score == "one_step_rmse"
 
 
+def _train_config(**overrides) -> TrainConfig:
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        raw = yaml.safe_load(f)
+    return TrainConfig.model_validate({**raw, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"steps": [{"length": 1, "from_epoch": 2}]},
+        {"steps": [{"length": 1}, {"length": 2}]},
+        {
+            "steps": [
+                {"length": 1},
+                {"length": 2, "from_epoch": 9},
+                {"length": 4, "from_epoch": 9},
+            ]
+        },
+        {"steps": 0},
+        {"steps": [{"length": 1}, {"length": 2, "from_epoch": 3, "batch_size": 0}]},
+        {"steps": [1, 2], "step_transition": []},
+        {"steps": 4, "step_transition": [3]},
+    ],
+    ids=[
+        "first-stage-after-epoch-1",
+        "later-stage-without-from_epoch",
+        "from_epoch-not-increasing",
+        "zero-length",
+        "zero-stage-batch",
+        "legacy-transitions-wrong-count",
+        "transitions-with-new-form-steps",
+    ],
+)
+def test_train_config_rejects_inconsistent_curriculum(overrides):
+    with pytest.raises(ValidationError):
+        _train_config(**overrides)
+
+
+def test_stage_at_follows_from_epoch_and_defaults_to_top_level_batch():
+    cfg = _train_config(
+        epochs=100,
+        batch_size=4,
+        gradient_accumulation_steps=1,
+        steps=[
+            {"length": 1},
+            {"length": 16, "from_epoch": 30, "batch_size": 2},
+            {"length": 32, "from_epoch": 40, "gradient_accumulation_steps": 4},
+        ],
+    )
+
+    def resolved(epoch):
+        stage = cfg.stage_at(epoch)
+        return stage.length, stage.batch_size, stage.gradient_accumulation_steps
+
+    assert resolved(1) == resolved(29) == (1, 4, 1)
+    assert resolved(30) == resolved(39) == (16, 2, 1)
+    assert resolved(40) == resolved(10_000) == (32, 4, 4)
+    with pytest.raises(ValueError, match="1-based"):
+        cfg.stage_at(0)
+
+
+def test_legacy_parallel_lists_mean_the_same_stages():
+    with pytest.warns(FutureWarning, match="step_transition"):
+        legacy = _train_config(epochs=100, steps=[1, 4, 8], step_transition=[20, 30])
+    stages = _train_config(
+        epochs=100,
+        steps=[
+            {"length": 1},
+            {"length": 4, "from_epoch": 20},
+            {"length": 8, "from_epoch": 30},
+        ],
+    )
+    assert legacy.steps == stages.steps
+
+
+@pytest.mark.parametrize(
+    "arg,lengths",
+    [
+        ("--steps=64", [64]),
+        ('--steps=[{"length": 1}, {"length": 4, "from_epoch": 20}]', [1, 4]),
+    ],
+)
+def test_cli_sets_steps_as_a_length_or_stages(arg, lengths):
+    cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), arg])
+    assert [stage.length for stage in cfg.steps.stages] == lengths
+
+
+def test_new_form_steps_over_an_old_config_drop_its_empty_step_transition():
+    # An old YAML (`steps: [4]`, `step_transition: []`) with a `--steps=64` override.
+    cfg = _train_config(steps=64, step_transition=[])
+    assert [stage.length for stage in cfg.steps.stages] == [64]
+
+
+def test_stage_after_the_last_epoch_warns():
+    with pytest.warns(UserWarning, match="never run"):
+        _train_config(epochs=10, steps=[{"length": 1}, {"length": 4, "from_epoch": 11}])
+
+
 @pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])
 def test_residual_flag_selects_the_default_head_or_none(flag, expected):
     assert SamudraConfig.model_validate({"residual": flag}).residual == expected

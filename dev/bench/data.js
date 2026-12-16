@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797396935014,
+  "lastUpdate": 1797396942355,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -29325,6 +29325,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.2892537518478823",
             "extra": "mean: 12.343063307599971 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "f8000e5de0abbda5b34b588f371aed8819c97bf7",
+          "message": "Rollout curriculum as a list of stages, with per-stage batch size and accumulation (#999)\n\nA rollout curriculum lengthens training rollouts over epochs. Until now\nit was written as parallel lists (`steps` with `step_transition`), and\nevery stage used the same batch size, so long stages ran out of memory\nunless the whole run used a tiny batch. This PR makes `steps` either one\nlength or a list of stages. Each stage has its own `length` and\n`from_epoch`, and can set its own `batch_size` and\n`gradient_accumulation_steps` to keep the effective batch constant as\nrollouts lengthen. Old configs still load, translated exactly, with a\n`FutureWarning`. It also fixes resuming on a transition epoch, which\nused to restart in the previous stage. Written by Claude Opus 5.5\n(Claude Code), following the maintainer's design review on this PR.\n\n<details>\n<summary>Details</summary>\n\n### Usage\n```yaml\nsteps: 4                 # fixed rollout length (presets use this)\n\nbatch_size: 4            # or a curriculum: one entry per stage\ngradient_accumulation_steps: 1\nsteps:\n  - {length: 1}\n  - {length: 2,  from_epoch: 30}\n  - {length: 4,  from_epoch: 45}\n  - {length: 8,  from_epoch: 55}\n  - {length: 16, from_epoch: 62, batch_size: 2, gradient_accumulation_steps: 2}\n  - {length: 32, from_epoch: 67, batch_size: 1, gradient_accumulation_steps: 4}\n```\nA stage lasts from its `from_epoch` until the next stage's. A stage\nwithout `batch_size` or `gradient_accumulation_steps` uses the top-level\nvalues. On the command line, pass `--steps=64` or the stages as JSON:\n`--steps='[{\"length\": 1}, {\"length\": 4, \"from_epoch\": 20}]'`.\n\n### Changes\n- **Config (`RolloutStage`, `RolloutCurriculum`):**\n- The curriculum holds the stages and their one rule: `from_epoch`\nstarts at 1 and strictly increases.\n- A list of stages has no lengths to match, so the old rules (one fewer\ntransition than steps, per-stage lists of equal length, and first\nentries that must equal the top-level values) are gone rather than\nmoved.\n- An invalid curriculum can't be constructed, so the trainer doesn't\nneed to check the schedule again.\n- **`TrainConfig.stage_at(epoch)`:** returns a `TrainStage` with the\nbatch settings resolved. It's a pure function of the epoch, so a resumed\nrun enters the same stage as an unbroken one. Resuming on a transition\nepoch used to restart in the previous stage.\n- **Trainer:**\n- Enters a stage when `stage_at(epoch)` changes:\n`init_data_loaders(stage)` builds the loaders for its length and batch\nsize, and `train_one_epoch` uses its accumulation.\n- Removed: `get_current_step`, the per-stage lists, the in-place changes\nto the trainer's batch size and accumulation, and the unused\n`str_video`.\n- When a stage starts, it logs the stage's batch sizes to the log and to\nW&B, under the same `config/*batch_size` keys as before plus\n`config/curriculum_stage` and `config/rollout_length`. Before, they were\nlogged once at startup.\n- **Validation:** validation runs one step, so it keeps the top-level\n`batch_size` in every stage. Its loss is an unweighted mean of per-batch\nlosses, and changing its batch would move the checkpoint-selection\nscore.\n- **Old configs:** `steps: [1, 4]` with `step_transition: [20]` loads as\n`[{length: 1}, {length: 4, from_epoch: 20}]`, with a `FutureWarning`,\nwhich Python shows by default. A leftover `step_transition: []` is\nignored when `steps` is in the new form, so an old YAML with\n`--steps=64` still works. The presets, test configs, the quickstart\nnotebook and the Empire AI smoke test now use the new form.\n- **Warnings and docs:**\n- Loading a config warns when a stage starts after `epochs` and would\nnever run. It's a warning rather than an error because search rungs\nshorten `epochs` on purpose.\n- The \"Rollout curriculum\" section in `docs/train.md` notes that a\nconstant effective batch doesn't keep per-micro-batch statistics:\nBatchNorm (`norm: batch`) and the `dynamic` loss.\n\n### Tests\n- **`test_config.py`:**\n  - One rejection case for each invalid curriculum.\n  - `stage_at` at stage boundaries, with the top-level batch defaults.\n  - Old parallel lists equal the same stages.\n- `--steps` given as a length and as JSON stages on the CLI, including\nover an old config's empty `step_transition`.\n  - The warning for a stage that never runs.\n- **`test_trainer.py`:** on mock OM4 data, each stage's loader gives its\nrollout length and batch size, validation keeps its batch, and one\noptimizer step takes exactly the stage's accumulation in micro-batches,\nand a debug epoch with long accumulation still steps.\n- **Locally:** `test_config`, `test_trainer`, `test_datasets`,\n`test_normalized_delta`, `test_rust_data` and `test_quickstart_config`\ngive 210 passed, 1 skipped (CPU).\n\n### Review\nTwo `/code-review` passes. The first found that the trainer no longer\nre-checked a schedule changed after loading; that state can't be built\nnow that stages are a validated object. The second found that a leftover\n`step_transition: []` broke new-form steps, which is now fixed. Their\nother findings are addressed above: the BatchNorm caveat, the\nunreached-stage warning, a behavioural trainer test, a visible\ndeprecation warning, a loud error for epoch 0 and per-stage W&B batch\nsizes.\n\nCodeRabbit found that a debug epoch with accumulation of 5 or more ended\nafter four batches without an optimizer step. That bug is older than\nthis PR, but per-stage accumulation makes it easier to hit. Debug epochs\nnow cap `total_batches` at four, so the last batch always steps; a\ntrainer test covers it.\n\nLeft for a follow-up: the search probe runs only the first stage rather\nthan the heaviest.\n\n### Why now\nThe first user is an experiment that trains Δ-norm 2→1 (#984) with a\nGraphCast-style curriculum from 1 to 32 calls at a constant effective\nbatch of 32. It's tracked in a separate draft experiment PR and doesn't\nblock this one.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkxtY1ezR6h1ZHw7JS\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T04:31:10Z",
+          "tree_id": "cfe74b02a914403b73269c0e6c19400b2fc8c27e",
+          "url": "https://github.com/m2lines/Samudra/commit/f8000e5de0abbda5b34b588f371aed8819c97bf7"
+        },
+        "date": 1797396941939,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9933680539468127,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006970827436959159",
+            "extra": "mean: 1.006676222399983 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.316994686762535,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01328369296721453",
+            "extra": "mean: 3.154627007200008 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.060625718504103865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14489967795169603",
+            "extra": "mean: 16.494649872599997 sec\nrounds: 5"
           }
         ]
       }

@@ -94,3 +94,84 @@ def test_rollout_score_averages_normalized_rmse_over_times_and_channels(chunk_si
     assert not np.isfinite(
         aggregator.get_logs("rollout_val")["rollout_val/normalized_rmse/channel_mean"]
     )
+
+
+def test_rollout_global_mean_error_cancels_opposite_errors_that_rmse_counts():
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import torch
+    import xarray as xr
+
+    from samudra.aggregator.validate.rollout import RolloutValidationAggregator
+    from samudra.utils.output import ModelInferenceOutput
+
+    preprocessor = SimpleNamespace(
+        prognostic_mask=torch.ones((2, 1, 2), dtype=torch.bool),
+        unnormalize_tensor_prognostic=lambda x, **kwargs: x
+        * torch.tensor([2.0, 100.0]).reshape(1, 1, 2, 1, 1),
+    )
+    aggregator = RolloutValidationAggregator(
+        output_steps=1,
+        area_weights=torch.ones(1, 2),
+        preprocessor=cast(Any, preprocessor),
+        data_layout=cast(Any, None),
+        prognostic_var_names=cast(Any, ("zos", "hfds")),
+        distributed_reduce=False,
+    )
+    # zos errs +1 and -1 (cancelling); hfds errs +1 everywhere (shared).
+    prediction = torch.tensor([[[[1.0, -1.0]], [[1.0, 1.0]]]]).repeat(3, 1, 1, 1)
+    aggregator.record_batch(
+        ModelInferenceOutput(prediction, torch.zeros_like(prediction), xr.DataArray())
+    )
+    logs = aggregator.get_logs("v")
+    assert logs["v/weighted_rmse/zos"] == pytest.approx(2.0)
+    assert logs["v/global_mean_error/zos"] == pytest.approx(0.0)
+    assert logs["v/global_mean_error/hfds"] == pytest.approx(100.0)
+    assert logs["v/normalized_global_mean_error/channel_rms"] == pytest.approx(0.5**0.5)
+
+    prediction[0, 0, 0, 0] = float("nan")  # A NaN ocean value is not skipped.
+    aggregator.record_batch(
+        ModelInferenceOutput(
+            prediction[:1], torch.zeros_like(prediction[:1]), xr.DataArray()
+        )
+    )
+    assert not np.isfinite(aggregator.get_logs("v")["v/global_mean_error/zos"])
+
+
+def test_rollout_global_mean_error_skips_a_fully_dry_level():
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import torch
+    import xarray as xr
+
+    from samudra.aggregator.validate.rollout import RolloutValidationAggregator
+    from samudra.utils.output import ModelInferenceOutput
+
+    mask = torch.ones((2, 1, 2), dtype=torch.bool)
+    mask[1] = False  # thetao_1 has no ocean.
+    preprocessor = SimpleNamespace(
+        prognostic_mask=mask,
+        unnormalize_tensor_prognostic=lambda x, **kwargs: x.masked_fill(
+            ~mask, float("nan")
+        ),
+    )
+    aggregator = RolloutValidationAggregator(
+        output_steps=1,
+        area_weights=torch.ones(1, 2),
+        preprocessor=cast(Any, preprocessor),
+        data_layout=cast(
+            Any, SimpleNamespace(depth_levels=[5.0, 15.0], depth_thickness=[10.0, 10.0])
+        ),
+        prognostic_var_names=cast(Any, ("thetao_0", "thetao_1")),
+        distributed_reduce=False,
+    )
+    prediction = torch.zeros((3, 2, 1, 2))
+    aggregator.record_batch(
+        ModelInferenceOutput(prediction, torch.zeros_like(prediction), xr.DataArray())
+    )
+    logs = aggregator.get_logs("v")
+    assert logs["v/global_mean_error/thetao/depth_band/upper"] == 0.0
+    assert logs["v/normalized_global_mean_error/channel_rms"] == 0.0
+    assert "v/global_mean_error/thetao_1" not in logs

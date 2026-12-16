@@ -665,11 +665,18 @@ def test_rollout_checkpoint_selection_requires_supported_validation():
         TrainConfig.model_validate(data)
 
 
-def test_validation_loss_score_rejects_dynamic_weighting():
+@pytest.mark.parametrize(
+    "loss",
+    [
+        {"type": "dynamic"},
+        {"type": "multiscale", "scales": [{"block": "global"}], "dynamic": True},
+    ],
+)
+def test_validation_loss_score_rejects_dynamic_weighting(loss):
     value = TrainConfig.from_yaml_and_cli(
         [str(TEST_CONFIGS_DIR / DEFAULT_CONFIG)]
     ).model_dump()
-    value.update(loss={"type": "dynamic"}, validation_score="validation_loss")
+    value.update(loss=loss, validation_score="validation_loss")
     with pytest.raises(ValidationError, match="dynamically weighted"):
         TrainConfig.model_validate(value)
     value["validation_score"] = "one_step_rmse"

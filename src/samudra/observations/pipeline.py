@@ -82,6 +82,24 @@ class LoadedExample(TypedDict):
     coverage: torch.Tensor | None  # [batch, history+forecast, surface_channel, y, x]
     cached: torch.Tensor | None  # [batch, state_history, physical_channel, y, x]
     seed: int
+    # Later months of a multi-month example: each a dict of sample and auxiliary.
+    chain: list[dict[str, ForecastSample]]
+
+
+def chain_length(
+    sources: baseline.Sources, source: str, origin: str | int, month: int, months: int
+) -> int:
+    """Consecutive months, at most ``months``, that one example starting at ``month`` forecasts.
+
+    A chain stops early where its source has no further month (end of cohort or of
+    the replay horizon), as single-month replay does.
+    """
+    length = 1
+    while (
+        length < months and sources.layout(source, origin, month + length) is not None
+    ):
+        length += 1
+    return length
 
 
 def plan_update(
@@ -338,29 +356,41 @@ class UpdateLoader:
             else None
         )
         self.future: Future[LoadedUpdate] | None = None
-        self.request: tuple[str, list[LocalExample]] | None = None
+        self.request: tuple[str, list[LocalExample], int] | None = None
 
-    def read(self, source: str, plan: list[LocalExample]) -> LoadedUpdate:
+    def read(self, source: str, plan: list[LocalExample], months: int) -> LoadedUpdate:
         started = time.perf_counter()
         examples: list[LoadedExample] = []
         for item in plan:
-            sample = self.sources.load(source, item["origin"], item["month"])
-            if (
-                item["cached"] is not None
-                and item["start_lead"] != sample["start_lead"]
-            ):
-                raise ValueError("Replay state time differs from the planned target")
-            # Rank zero caches this example's final states for the next month, so
-            # they must land exactly on that month's first input time.
-            following = self.sources.layout(source, item["origin"], item["month"] + 1)
-            if (
-                following is not None
-                and following["start_lead"] != sample["next_start_lead"]
-            ):
-                raise ValueError("Replay boundary differs from next month's input time")
-            auxiliary = self.sources.auxiliary(
-                source, item["origin"], item["month"], sample
+            links: list[dict[str, ForecastSample]] = []
+            length = chain_length(
+                self.sources, source, item["origin"], item["month"], months
             )
+            for month in range(item["month"], item["month"] + length):
+                sample = self.sources.load(source, item["origin"], month)
+                if (
+                    month == item["month"]
+                    and item["cached"] is not None
+                    and item["start_lead"] != sample["start_lead"]
+                ):
+                    raise ValueError(
+                        "Replay state time differs from the planned target"
+                    )
+                # Each month's final states start the next month, in this chain or
+                # in the replay pool, so they must land exactly on its first input.
+                following = self.sources.layout(source, item["origin"], month + 1)
+                if (
+                    following is not None
+                    and following["start_lead"] != sample["next_start_lead"]
+                ):
+                    raise ValueError(
+                        "Replay boundary differs from next month's input time"
+                    )
+                auxiliary = self.sources.auxiliary(
+                    source, item["origin"], month, sample
+                )
+                links.append({"sample": sample, "auxiliary": auxiliary})
+            sample, auxiliary = links[0]["sample"], links[0]["auxiliary"]
             coverage = None
             if source != "obs":
                 assert item["coverage"] is not None
@@ -372,6 +402,7 @@ class UpdateLoader:
                     "coverage": coverage,
                     "cached": item["cached"],
                     "seed": item["seed"],
+                    "chain": links[1:],
                 }
             )
         result = LoadedUpdate(examples, time.perf_counter() - started)
@@ -387,13 +418,13 @@ class UpdateLoader:
             result.host = host  # Hold pinned buffers until the ready event completes.
         return result
 
-    def submit(self, source: str, plan: list[LocalExample]) -> None:
+    def submit(self, source: str, plan: list[LocalExample], months: int) -> None:
         if self.request is not None or self.future is not None:
             raise RuntimeError("Only one pending update is allowed")
         if self.executor is None:
-            self.request = (source, plan)
+            self.request = (source, plan, months)
         else:
-            self.future = self.executor.submit(self.read, source, plan)
+            self.future = self.executor.submit(self.read, source, plan, months)
 
     def consume(self) -> LoadedUpdate:
         if self.future is not None:
@@ -435,18 +466,32 @@ class Objective(torch.nn.Module):
     def forward(
         self, source: str, item: LoadedExample
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
-        loss, parts, states = baseline.objective(
-            self.model,
-            self.data,
-            source,
-            item["sample"],
-            item["auxiliary"],
-            item["seed"],
-            cached=item["cached"],
-            coverage=item["coverage"],
-            weights=self.weights,
-        )
-        return loss, {k: v.detach() for k, v in parts.items()}, states.detach()
+        """Mean loss over the example's months; gradients flow between them."""
+        links = [(item["sample"], item["auxiliary"])] + [
+            (link["sample"], link["auxiliary"]) for link in item["chain"]
+        ]
+        chained = len(links) > 1
+        losses: list[torch.Tensor] = []
+        totals: dict[str, torch.Tensor] = {}
+        states = item["cached"]
+        for sample, auxiliary in links:
+            loss, parts, states = baseline.objective(
+                self.model,
+                self.data,
+                source,
+                sample,
+                auxiliary,
+                item["seed"],
+                cached=states,
+                coverage=item["coverage"],
+                weights=self.weights,
+                keep_graph=chained,
+            )
+            losses.append(loss)
+            for key, value in parts.items():
+                totals[key] = totals.get(key, 0) + value.detach() / len(links)
+        assert states is not None
+        return torch.stack(losses).mean(), totals, states.detach()
 
 
 def train(
@@ -495,7 +540,9 @@ def train(
         if world.rank == 0 and state.pending_plan is None:
             state.pending_plan = plan_update(cfg, state, sources, state.updates)
         metadata, local = world.local_plan(state.pending_plan)
-        loader.submit(metadata["source"], local)
+        loader.submit(
+            metadata["source"], local, cfg.rollout_months_at(metadata["update"])
+        )
         for update in range(state.updates, limit):
             started = time.perf_counter()
             if metadata["update"] != update or metadata["source"] != cfg.source_at(
@@ -514,7 +561,11 @@ def train(
                 if world.rank == 0:
                     state.pending_plan = plan_update(cfg, state, sources, update + 1)
                 following, next_local = world.local_plan(state.pending_plan)
-                loader.submit(following["source"], next_local)
+                loader.submit(
+                    following["source"],
+                    next_local,
+                    cfg.rollout_months_at(following["update"]),
+                )
             elif world.rank == 0:
                 state.pending_plan = None
             if update == cfg.main_updates and not state.in_post_training:
@@ -555,18 +606,27 @@ def train(
                 gathered = world.gather_states(next_states)
                 if world.rank == 0:
                     assert gathered is not None
+                    months = cfg.rollout_months_at(update)
                     for planned, current in zip(
                         metadata["examples"], gathered, strict=True
                     ):
+                        # The states after the example's last forecast month.
+                        advance = chain_length(
+                            sources,
+                            source,
+                            planned["origin"],
+                            planned["month"],
+                            months,
+                        )
                         layout = sources.layout(
-                            source, planned["origin"], planned["month"] + 1
+                            source, planned["origin"], planned["month"] + advance
                         )
                         if layout is not None:
                             state.pools[source].add(
                                 ReplayEntry(
                                     source,
                                     planned["origin"],
-                                    planned["month"] + 1,
+                                    planned["month"] + advance,
                                     layout["start_lead"],
                                     planned["origin_update"],
                                     current,

@@ -18,12 +18,16 @@ set -euo pipefail
 : "${OOB_RUN_ROOT:?}" "${OOB_DATA_ROOT:?}" "${OOB_CODE:?}"
 mkdir -p "$OOB_RUN_ROOT/logs"
 unset SLURM_TRES_PER_TASK
+started=$(date +%s)
+OOB_DATA_ROOT=$(bash "$OOB_CODE/experiments/om4-obs-best/stage_data.sh" "$OOB_DATA_ROOT")
+echo "Staged OM4 to $OOB_DATA_ROOT in $(( $(date +%s) - started )) s"
+export OOB_DATA_ROOT
 image=ghcr.io/m2lines/ocean-emulator-physicsnemo@sha256:7d78e8fb9592abdf046d88e55004f15cfe34f0c8ee38b17d83e98cc05b6f82c4
 nvidia-smi --query-gpu=timestamp,memory.used,memory.total,utilization.gpu --format=csv -l 5 \
   > "$OOB_RUN_ROOT/logs/preflight-gpu-$SLURM_JOB_ID.csv" &
 export OOB_GPUS=1 OOB_SUFFIX=${OOB_SUFFIX:--preflight}
 srun --kill-on-bad-exit=1 --container-image="$image" --container-mount-home \
-  --container-mounts="$OOB_CODE:/oob-code:ro,/projects/ny/lz1955/multiscale:/projects/ny/lz1955/multiscale" \
+  --container-mounts="$OOB_CODE:/oob-code:ro,/projects/ny/lz1955/multiscale:/projects/ny/lz1955/multiscale,/tmp/oob-data:/tmp/oob-data" \
   --export=ALL bash -c '
     set -uo pipefail
     if [[ -z "${OOB_SKIP_TESTS:-}" ]]; then

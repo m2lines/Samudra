@@ -92,6 +92,7 @@ def tiny_objective(
     cached=None,
     coverage=None,
     weights=None,
+    keep_graph=False,
 ):
     marker = 1000 * (TinySources.names.index(source) + 1)
     if cached is not None:

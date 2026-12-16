@@ -8,6 +8,7 @@ Arms differ only in the fields ARMS lists; everything else is shared.
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -16,7 +17,7 @@ from samudra.observations.config import ObservationTrainConfig
 PRESET = Path(__file__).parents[2] / (
     "src/samudra/configs/observations/deterministic_mixed_large.yaml"
 )
-DATA = {
+DATA: dict[str, str | None] = {
     "observations": "obs",
     "daily": "obs/daily",
     "normalization": "obs",
@@ -24,13 +25,25 @@ DATA = {
     "cm4": None,
     "increment_rms": "om4_onedeg/OM4_increment_rms.zarr",
 }
-# name -> overrides. "fork" arms continue another arm's main.pt through post-training.
-ARMS = {
+FINE_TUNE = [2, 3, 4, 6]  # Months per example in each quarter of post-training.
+# name -> overrides. Fork arms (-rehearsal, -ft) continue a base arm's main.pt through
+# post-training, which a fork may change; everything before it is the parent's.
+ARMS: dict[str, dict[str, Any]] = {
     "om4obs": {"pretrain_mix": "om4-obs"},
     "obs": {"pretrain_mix": "obs"},
     "om4obs-rehearsal": {"pretrain_mix": "om4-obs", "post_training_mix": "om4-obs"},
     "om4obs-whole": {"pretrain_mix": "om4-obs", "residual": None},
     "om4cm4obs": {"pretrain_mix": "om4-cm4-obs", "cm4": "cm4_onedeg/CM4.zarr"},
+    "om4obs-ft": {"pretrain_mix": "om4-obs", "post_training_rollout_months": FINE_TUNE},
+    "obs-ft": {"pretrain_mix": "obs", "post_training_rollout_months": FINE_TUNE},
+    # Preflight only: the longest chain on the GPU after two main updates.
+    "chain-probe": {
+        "pretrain_mix": "om4-obs",
+        "post_training_rollout_months": [6],
+        "main_updates": 2,
+        "post_training_updates": 2,
+        "milestone_updates": [],
+    },
 }
 
 
@@ -46,7 +59,6 @@ def build(arm: str, data_root: str, run_root: str, fork: str | None) -> dict:
     cfg["data"] = data  # Python loading: no v3-pinned native or ERA5 caches.
     cfg["model"]["residual"] = residual
     cfg["model"]["forcing_mode"] = "per_source"  # shared_era5 needs a v3 ERA5 cache.
-    cfg.update(over)
     cfg.update(
         main_updates=4000,
         post_training_updates=1000,
@@ -57,6 +69,7 @@ def build(arm: str, data_root: str, run_root: str, fork: str | None) -> dict:
         measure_timing=True,
         fork_ckpt_path=fork,
     )
+    cfg.update(over)
     cfg.pop("post_training_scheduler", None)
     cfg["post_training_scheduler"] = {"type": "linear_cooldown", "final_lr": 1e-6}
     cfg["experiment"].update(

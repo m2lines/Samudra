@@ -154,11 +154,15 @@ def objective(
     cached: torch.Tensor | None = None,
     coverage: torch.Tensor | None = None,
     weights: ObservationLossConfig | None = None,
+    keep_graph: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
     """One forecast window plus separate initializer reconstruction/completion.
 
     Replay never sees the auxiliary branch's contemporaneous ocean observations.
-    Only its own detached physical history, future forcing and calendar advance it.
+    Only its own physical history, future forcing and calendar advance it. That
+    history is detached unless ``keep_graph``, which chains months within one
+    example: ``cached`` then carries gradients from the previous month, and the
+    returned states keep theirs for the next.
     """
     domain: Domain = "observation" if source == "obs" else "om4-family"
     loss_weights = weights or ObservationLossConfig()
@@ -187,7 +191,7 @@ def objective(
         prediction, initial = model.forecast(*args, domain=domain)
         replay_initial = initial
     else:
-        replay_initial = cached.detach().to(data.device)
+        replay_initial = (cached if keep_graph else cached.detach()).to(data.device)
         prediction, _ = model.continue_forecast(
             replay_initial,
             sample["forcing"][:, HISTORY_STEPS:],
@@ -245,8 +249,8 @@ def objective(
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Nonfinite {source} objective")
     boundary = sample["next_start_lead"] - sample["start_lead"]
-    next_states = states_at(replay_initial, prediction, boundary).detach()
-    return loss, parts, next_states
+    next_states = states_at(replay_initial, prediction, boundary)
+    return loss, parts, next_states if keep_graph else next_states.detach()
 
 
 @torch.no_grad()
@@ -314,6 +318,8 @@ def train(
             stopping=stopping,
         )
         return
+    if cfg.post_training_rollout_months != [1]:
+        raise ValueError("Multi-month post-training examples need engine: pipeline")
     total = cfg.total_updates
     checkpoints = CheckpointPaths(output)
     limit = total if stop_after is None else min(stop_after, total)

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797142996493,
+  "lastUpdate": 1797382363603,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14568,6 +14568,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.11229594496050976",
             "extra": "mean: 17.84846391620001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "7faaa69e1145d80056a44fbdb7050c66207115f3",
+          "message": "Run the observation native-cache tests in CI (#1055)\n\n`tests/test_observation_native.py` checks that the Rust readers for the\nobservation interval cache and the packed OM4 cache (added in #960)\nreturn the same values as the Python path. It needs the Rust extension,\nso the CPU job skips it, and the Rust integration job ran only\n`tests/test_rust_data.py`. As a result, those tests never ran in CI.\nThis PR adds the file to the Rust integration job. Written by Claude\nCode (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n- One-line change to `.github/workflows/test-rust-loader.yml`. That job\nalready installs `--extra rust`, so no new setup is needed.\n- These tests last ran on #960's branch, locally, before #1045 changed\nhow sources open their data. This PR's CI run is the first check of them\non current `main`.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T00:24:40Z",
+          "tree_id": "f415d871f2e15e831b9f5387a08f68fd053001b2",
+          "url": "https://github.com/m2lines/Samudra/commit/7faaa69e1145d80056a44fbdb7050c66207115f3"
+        },
+        "date": 1797382361384,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[LoaderVersion.OM4_TORCH-cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0109723093354037,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0021440780421945107",
+            "extra": "mean: 989.1467755999997 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.333383679202969,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007748939438891952",
+            "extra": "mean: 2.999546955600022 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.056443690344584775,
+            "unit": "iter/sec",
+            "range": "stddev: 0.2149333602227756",
+            "extra": "mean: 17.716772129799985 sec\nrounds: 5"
           }
         ]
       }

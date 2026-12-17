@@ -99,6 +99,10 @@ def forecast(model, data: Samples, trajectory) -> torch.Tensor:
     return torch.stack(out)
 
 
+def host(tensor: torch.Tensor) -> np.ndarray:
+    return tensor.detach().cpu().numpy().astype(np.float64)
+
+
 def to_device(trajectory, device):
     return {
         k: v.to(device) if isinstance(v, torch.Tensor) else v
@@ -164,12 +168,10 @@ def main() -> None:
     origins = [str(p) for p in pd.period_range(first, last, freq="M")]
     for number, origin in enumerate(origins):
         trajectory = data.trajectory(f"{origin}-01", steps=FORECAST_STEPS, split="test")
-        target = np.asarray(
-            trajectory["raw_surface"][0], dtype=np.float64
-        )  # [73,2,y,x]
+        target = host(trajectory["raw_surface"][0])  # [73,2,y,x]
         valid = np.isfinite(target) & surface_mask[None]
-        monthly = np.asarray(trajectory["monthly_targets"][0], dtype=np.float64)
-        matrix = np.asarray(trajectory["month_matrix"], dtype=np.float64)
+        monthly = host(trajectory["monthly_targets"][0])
+        matrix = host(trajectory["month_matrix"])
         predictions = {}
         device_trajectory = to_device(trajectory, device)
         for label, (model, _) in models.items():

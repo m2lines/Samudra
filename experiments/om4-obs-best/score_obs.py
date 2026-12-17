@@ -8,7 +8,7 @@ validation but on many origins the run never selected on. Outputs:
 
 - ``surface.parquet``: per model, origin, lead step and channel (SST, SSH), the
   area-weighted squared-error sum and weight. Baselines: persistence of the last
-  observed five days, monthly training climatology, and anomaly persistence
+  observed five days, monthly training climatology interpolated to each date, and anomaly persistence
   (climatology plus the last observed anomaly). Persistence fills cells unobserved
   in the last history interval with climatology.
 - ``interior.parquet``: calendar-month means of forecast T and S against monthly
@@ -110,14 +110,29 @@ def to_device(trajectory, device):
     }
 
 
+def seasonal(climatology: np.ndarray, dates: pd.DatetimeIndex) -> np.ndarray:
+    """Monthly climatology linearly interpolated to dates, months at mid-month.
+
+    A stepwise monthly climatology jumps at month boundaries, which handicaps
+    climatology and anomaly persistence by up to a month of seasonal change.
+    """
+    position = (dates.dayofyear.to_numpy() - 0.5) / (
+        365 + dates.is_leap_year.astype(int)
+    ) * 12 - 0.5
+    lower = np.floor(position).astype(int)
+    weight = (position - lower)[:, None, None, None]
+    return (1 - weight) * climatology[lower % 12] + weight * climatology[
+        (lower + 1) % 12
+    ]
+
+
 def baselines(trajectory, climatology: np.ndarray) -> dict[str, np.ndarray]:
     """Physical [73, 2, y, x] SST/SSH baseline forecasts."""
     raw = np.asarray(trajectory["raw"]["surface"], dtype=np.float64)
     midpoints = pd.DatetimeIndex(trajectory["raw"]["midpoints"])
-    months = midpoints.month.to_numpy() - 1
-    clim = climatology[months[HISTORY_STEPS:]]
+    clim = seasonal(climatology, midpoints[HISTORY_STEPS:])
     last = raw[LAST_HISTORY_STEP]
-    last_clim = climatology[months[LAST_HISTORY_STEP]]
+    last_clim = seasonal(climatology, midpoints[LAST_HISTORY_STEP:HISTORY_STEPS])[0]
     last = np.where(np.isfinite(last), last, last_clim)
     return {
         "persistence": np.broadcast_to(last, clim.shape),

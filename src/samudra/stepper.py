@@ -25,7 +25,13 @@ from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.models.base import BaseModel, RolloutLabel
 from samudra.utils.data import BatchPreprocessor
 from samudra.utils.device import get_device
-from samudra.utils.output import ModelInferenceOutput, TrainBatchOutput, ValBatchOutput
+from samudra.utils.loss import BandBiasPenalty
+from samudra.utils.output import (
+    ModelInferenceOutput,
+    RolloutLoss,
+    TrainBatchOutput,
+    ValBatchOutput,
+)
 from samudra.utils.wandb import get_record_to_wandb
 from samudra.utils.writer import ZarrWriter
 
@@ -38,15 +44,23 @@ def train_batch(
     loss_fn: Callable,
     rollout_label: RolloutLabel = "data",
     rollout_lambda: tuple[float, float] | None = None,
+    rollout_penalty: BandBiasPenalty | None = None,
 ) -> TrainBatchOutput:
-    loss_per_channel = model(
+    """The batch's training loss: the channel mean of ``loss_fn``, plus the penalty."""
+    out = model(
         batch,
         loss_fn=partial(loss_fn, ctx=batch.ctx),
         rollout_label=rollout_label,
         rollout_lambda=rollout_lambda,
+        rollout_penalty=rollout_penalty,
     )
-    loss = torch.mean(loss_per_channel)
-    return TrainBatchOutput(loss, loss_per_channel)
+    if rollout_penalty is None:
+        return TrainBatchOutput(torch.mean(out), out)
+    assert isinstance(out, RolloutLoss)
+    loss = torch.mean(out.loss_per_channel) + out.penalty
+    return TrainBatchOutput(
+        loss, out.loss_per_channel, out.penalty.detach(), out.band_error
+    )
 
 
 def loss_coordinates(

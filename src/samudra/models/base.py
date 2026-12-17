@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.utils.device import get_device
-from samudra.utils.output import ModelInferenceOutput
+from samudra.utils.loss import BandBiasPenalty
+from samudra.utils.output import ModelInferenceOutput, RolloutLoss
 
 RolloutLabel = Literal["data", "error_persistence", "blend"]
 ROLLOUT_LABELS: tuple[RolloutLabel, ...] = ("data", "error_persistence", "blend")
@@ -203,7 +204,18 @@ class BaseModel(torch.nn.Module):
         loss_fn=None,
         rollout_label: RolloutLabel = "data",
         rollout_lambda: tuple[float, float] | None = None,
-    ) -> torch.Tensor | list[torch.Tensor]:
+        rollout_penalty: BandBiasPenalty | None = None,
+    ) -> torch.Tensor | list[torch.Tensor] | RolloutLoss:
+        """Roll the model out over ``batch``.
+
+        Without ``loss_fn``, returns each step's prediction. With it, returns the
+        per-channel loss summed over steps. With ``rollout_penalty`` too, returns
+        a :class:`RolloutLoss`: the penalty needs every step's error before it
+        can be computed, so it can't be a per-step loss. The penalty compares
+        with the data, whatever ``rollout_label`` is.
+        """
+        if rollout_penalty is not None and loss_fn is None:
+            raise ValueError("rollout_penalty needs a loss_fn")
         if rollout_label not in ROLLOUT_LABELS:
             raise ValueError(
                 f"rollout_label must be one of {ROLLOUT_LABELS}, got {rollout_label!r}"
@@ -220,6 +232,7 @@ class BaseModel(torch.nn.Module):
             else None
         )
         outputs: list[torch.Tensor] = []
+        step_errors: list[torch.Tensor] = []
         loss = torch.tensor(torch.nan)
         prog_tensor, _ = batch.get_initial_input()
         for step in range(len(batch)):
@@ -249,14 +262,22 @@ class BaseModel(torch.nn.Module):
                     )
                 step_loss = loss_fn(*self.loss_coordinates(prog_tensor, pred, label))
                 loss = step_loss if step == 0 else loss + step_loss
+                if rollout_penalty is not None:
+                    step_errors.append(
+                        rollout_penalty.signed_errors(
+                            pred, batch.get_label(step), batch.ctx
+                        )
+                    )
 
             outputs.append(pred)
             prog_tensor = self._advance_prognostic_history(prog_tensor, pred)
 
         if loss_fn is None:
             return outputs
-        else:
+        if rollout_penalty is None:
             return loss
+        penalty, band_error = rollout_penalty(step_errors)
+        return RolloutLoss(loss, penalty, band_error)
 
     def inference(
         self,

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol, assert_never
 
 import torch
@@ -421,3 +421,150 @@ class MultiscaleLoss:
             wet = ctx.label_mask.to(device=pred.device, dtype=blocks.dtype)
             blocks = blocks * wet.mean(dim=(-2, -1))
         return loss + blocks.to(loss.dtype)
+
+
+class BandBiasPenalty:
+    """A penalty on the rollout-mean, signed heat-content error in depth bands.
+
+    A cell MSE barely sees a small error that the whole ocean shares, though it
+    adds up to a large error in heat content: a warm bias of 1e-5 °C per 5-day
+    step is several ZJ per year. Squaring each sample's mean error doesn't help
+    either. For a per-sample error e, E[e^2] = (E e)^2 + Var(e), and the
+    step-to-step jitter Var(e) dwarfs the persistent bias (E e)^2.
+
+    So, as NeuralGCM's bias loss does (Kochkov et al. 2024, §7.4), this averages
+    the signed error over every step of a training rollout and every sample in
+    the batch, and only then squares it. Zero-mean jitter cancels and the
+    persistent bias remains. One term per depth band, so the model can't trade
+    a warm upper ocean for a cool abyss.
+
+    Each band's error is its heat-content error in units of the whole ocean's
+    mean temperature: sum over the band's cells of (prediction - label) times
+    cell area, wet mask and the level's thickness inside the band, divided by
+    the whole ocean's volume. Bands therefore weigh by heat, not by
+    temperature: 1 ZJ costs the same in any band. Cell areas are proportional
+    to ``cos(lat)`` from the grid's 1-D latitudes, as in the rest of training.
+
+    The penalty is ``weight * sum_b (mean_error_b / scale)^2``.
+    """
+
+    def __init__(
+        self,
+        *,
+        channels: Sequence[int],
+        std: Float[torch.Tensor, " level"],
+        dz: Float[torch.Tensor, " level"],
+        band_edges_m: Sequence[float],
+        num_prognostic: int,
+        weight: float,
+        scale: float,
+    ):
+        """
+        Args:
+            channels: the variable's channel index at each level, top to bottom,
+                in the prognostic channel order.
+            std: the variable's normalization std at each level (physical units
+                per normalized unit), so that errors are in physical units.
+            dz: each level's thickness in meters.
+            band_edges_m: the bands' upper edges in meters, starting at 0 and
+                increasing. The last band extends to the bottom.
+            num_prognostic: the number of prognostic channels in one output step.
+            weight: the penalty's weight.
+            scale: the error scale, in the variable's units.
+        """
+        n = len(channels)
+        if n == 0 or std.shape != (n,) or dz.shape != (n,):
+            raise ValueError(
+                f"BandBiasPenalty needs one std and one thickness per level; got "
+                f"{n} channels, std {tuple(std.shape)} and dz {tuple(dz.shape)}"
+            )
+        edges = [float(e) for e in band_edges_m]
+        if not edges or edges[0] != 0 or any(b <= a for a, b in zip(edges, edges[1:])):
+            raise ValueError(
+                f"band_edges_m must start at 0 and increase, got {list(band_edges_m)}"
+            )
+        if weight <= 0 or scale <= 0:
+            raise ValueError(
+                f"weight and scale must be positive, got {weight}, {scale}"
+            )
+        dz64 = dz.to(torch.float64)
+        top = torch.cumsum(dz64, 0) - dz64
+        bottom = top + dz64
+        uppers = torch.tensor(edges, dtype=torch.float64)
+        lowers = torch.cat([uppers[1:], torch.tensor([torch.inf], dtype=torch.float64)])
+        # thickness[b, k]: the part of level k inside band b, in meters.
+        self.thickness = (
+            torch.minimum(bottom[None], lowers[:, None])
+            - torch.maximum(top[None], uppers[:, None])
+        ).clamp_min(0)
+        if bool((self.thickness.sum(dim=1) == 0).any()):
+            raise ValueError(
+                f"Every band must overlap a level; levels reach {float(bottom[-1])} m "
+                f"and band_edges_m are {edges}"
+            )
+        self.band_names = [f"{a:g}-{b:g}m" for a, b in zip(edges, edges[1:])] + [
+            f"{edges[-1]:g}m-bottom"
+        ]
+        self.channels = torch.as_tensor(list(channels), dtype=torch.long)
+        self.std = std.to(torch.float64)
+        self.dz = dz64
+        self.num_prognostic = num_prognostic
+        self.weight = float(weight)
+        self.scale = float(scale)
+
+    def signed_errors(
+        self,
+        pred: Float[torch.Tensor, "batch step*var lat lon"],
+        target: Float[torch.Tensor, "batch step*var lat lon"],
+        ctx: BatchGrid,
+    ) -> Float[torch.Tensor, "batch band"]:
+        """Each sample's signed band errors for one rollout step.
+
+        ``pred`` and ``target`` are normalized states with output steps stacked
+        time-major along the channel axis; output steps are averaged. Values on
+        land are ignored, including non-finite ones.
+        """
+        batch, channels, height, width = pred.shape
+        if channels % self.num_prognostic:
+            raise ValueError(
+                f"Expected a multiple of {self.num_prognostic} channels, got {channels}"
+            )
+        steps = channels // self.num_prognostic
+        lat = ctx.output_resolution_cpu[0]
+        if lat.ndim != 1 or lat.shape[0] != height:
+            raise ValueError(
+                "BandBiasPenalty needs 1-D latitudes matching the grid's rows, got "
+                f"latitudes of shape {tuple(lat.shape)} for a grid of shape "
+                f"{(height, width)}"
+            )
+        device = pred.device
+        lat = lat.to(device=device, dtype=torch.float64)
+        # A pole row has no area; cos(90°) isn't exactly 0 in floating point.
+        area = (
+            torch.cos(torch.deg2rad(lat)).clamp_min(0).masked_fill(lat.abs() >= 90, 0)
+        )
+        idx = self.channels.to(device)
+        wet = ctx.label_mask.to(device=device, dtype=torch.bool).reshape(
+            steps, self.num_prognostic, height, width
+        )[:, idx]
+        shape = (batch, steps, self.num_prognostic, height, width)
+        p = pred.reshape(shape)[:, :, idx].to(torch.float64).masked_fill(~wet, 0)
+        t = target.reshape(shape)[:, :, idx].to(torch.float64).masked_fill(~wet, 0)
+        weighted_area = wet * area[:, None]
+        # Per level: sum of area x error in physical units, and wet area.
+        level_error = ((p - t) * weighted_area).sum(dim=(-2, -1)) * self.std.to(device)
+        level_area = weighted_area.sum(dim=(-2, -1))
+        volume = (level_area * self.dz.to(device)).sum(dim=-1)  # (step,)
+        band_error = level_error @ self.thickness.to(device).T  # (batch, step, band)
+        safe = volume.clamp_min(torch.finfo(torch.float64).tiny)
+        return (band_error / safe[None, :, None]).mean(dim=1)
+
+    def __call__(
+        self, step_errors: Sequence[Float[torch.Tensor, "batch band"]]
+    ) -> tuple[Float[torch.Tensor, ""], Float[torch.Tensor, " band"]]:
+        """The penalty for one rollout, and the mean band errors (detached)."""
+        if not step_errors:
+            raise ValueError("BandBiasPenalty needs at least one rollout step")
+        mean_error = torch.stack(list(step_errors)).mean(dim=(0, 1))
+        penalty = self.weight * ((mean_error / self.scale) ** 2).sum()
+        return penalty.to(torch.float32), mean_error.detach()

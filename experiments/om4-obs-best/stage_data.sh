@@ -17,7 +17,7 @@ if [[ ! -f $dst/STAGED-v2 ]]; then
     [[ $(basename "$item") == daily ]] || ln -s "$item" "$dst/obs/$(basename "$item")"
   done
   daily=$(readlink -f "$src/obs/daily")
-  ls "$daily" | xargs -P 16 -I{} cp -rp "$daily/{}" "$dst/obs/daily/{}"
+  ls "$daily" | xargs -P 16 -I{} cp -r --preserve=timestamps "$daily/{}" "$dst/obs/daily/{}"
   diff <(cd "$daily" && find . -type f | sort | xargs stat -c '%n %s %Y') \
        <(cd "$dst/obs/daily" && find . -type f | sort | xargs stat -c '%n %s %Y') \
     > /dev/null || { echo "Daily copy differs from source" >&2; exit 1; }

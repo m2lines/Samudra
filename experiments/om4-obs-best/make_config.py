@@ -79,7 +79,7 @@ def build(arm: str, data_root: str, run_root: str, fork: str | None) -> dict:
         rand_seed=1729,
     )
     cfg["experiment"]["wandb"].update(
-        mode="online", project="observational-transfer", group="om4-obs-best-20261216"
+        mode="disabled", project="observational-transfer", group="om4-obs-best-20261216"
     )
     ObservationTrainConfig.model_validate(cfg)  # Fail here, not on a GPU.
     return cfg

@@ -89,6 +89,7 @@ from samudra.utils.location import (
     sibling_location,
 )
 from samudra.utils.loss import (
+    BandBiasPenalty,
     DynamicLoss,
     GradientLoss,
     LossFnWithContext,
@@ -1644,6 +1645,92 @@ class GradientLossConfig(pydantic.BaseModel):
     )
 
 
+class BandBiasPenaltyConfig(pydantic.BaseModel):
+    """A penalty on the rollout-mean, signed heat-content error per depth band.
+
+    Adds ``weight * steps * sum_b (mean_error_b / scale)^2`` to the training
+    loss, where ``mean_error_b`` is band b's heat-content error averaged over
+    every step of the training rollout and every sample of the micro-batch,
+    before squaring, in units of the whole ocean's mean temperature
+    (BandBiasPenalty). Averaging first keeps the persistent bias and cancels
+    step-to-step jitter, as NeuralGCM's bias loss does. Scaling by the rollout's
+    ``steps`` keeps its proportion to the (step-summed) data loss across a
+    curriculum. Composes with any ``loss``. Single-source training only: the
+    penalty converts errors to physical units with the primary source's std.
+    """
+
+    variable: str = Field(
+        default="thetao",
+        description="The 3-D prognostic variable whose content is penalized.",
+    )
+    band_edges_m: list[float] = Field(
+        default=[0.0, 700.0, 2000.0],
+        description=(
+            "Upper edges of the depth bands in meters, from 0, increasing; the "
+            "last band extends to the bottom."
+        ),
+    )
+    weight: float = Field(gt=0.0)
+    scale: float = Field(
+        default=1e-3,
+        gt=0.0,
+        description="Error scale, in the variable's units (whole-ocean mean).",
+    )
+    grad_norm_probe_batches: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Log the gradient norms of the data loss and of the penalty, "
+            "separately, on this many first training batches, to choose weight. "
+            "Costs two extra backward passes per probed batch; single process only."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_edges(self) -> Self:
+        edges = self.band_edges_m
+        if not edges or edges[0] != 0 or any(b <= a for a, b in zip(edges, edges[1:])):
+            raise ValueError(f"band_edges_m must start at 0 and increase, got {edges}")
+        return self
+
+    def build(self, data_layout: DataLayout, std: Sequence[float]) -> BandBiasPenalty:
+        """Build the penalty for ``data_layout``'s channels.
+
+        ``std`` is the normalization std of every prognostic channel, in the
+        layout's order.
+        """
+        names = list(data_layout.prognostic_var_names)
+        if len(std) != len(names):
+            raise ValueError(f"Expected {len(names)} stds, got {len(std)}")
+        levels: dict[int, int] = {}
+        for index, name in enumerate(names):
+            var, sep, suffix = name.rpartition("_")
+            if sep and suffix.isdigit() and var == self.variable:
+                levels[int(suffix)] = index
+        if not levels:
+            raise ValueError(
+                f"band_bias_penalty.variable {self.variable!r} has no depth levels "
+                f"among the prognostic channels {names}"
+            )
+        if sorted(levels) != list(range(len(levels))):
+            raise ValueError(
+                f"band_bias_penalty needs every level of {self.variable!r} from the "
+                f"surface down, got levels {sorted(levels)}"
+            )
+        channels = [levels[k] for k in range(len(levels))]
+        return BandBiasPenalty(
+            channels=channels,
+            std=torch.tensor([float(std[c]) for c in channels], dtype=torch.float64),
+            dz=torch.tensor(
+                data_layout.depth_thickness[: len(levels)], dtype=torch.float64
+            ),
+            band_edges_m=self.band_edges_m,
+            num_prognostic=len(names),
+            weight=self.weight,
+            scale=self.scale,
+        )
+
+
 Loss = LossMetric | DynamicLossConfig | GradientLossConfig
 
 
@@ -1787,6 +1874,13 @@ class TrainConfig(TopLevelConfig):
     gradient_accumulation_steps: int = 1
     scheduler: SchedulerConfig | None = None
     loss: Loss = "mse"
+    band_bias_penalty: BandBiasPenaltyConfig | None = Field(
+        default=None,
+        description=(
+            "Optional penalty on the rollout-mean signed heat-content error per "
+            "depth band (BandBiasPenaltyConfig), added to loss."
+        ),
+    )
     finetune: bool = False
     resume_ckpt_path: str | None = None
     debug: bool = False

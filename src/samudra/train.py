@@ -68,7 +68,7 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.loss import BandBiasPenalty, DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -199,6 +199,24 @@ class Trainer:
             num_channels=self.N_prog,
             pad_mode=cfg.model.pad,
         )
+
+        self.rollout_penalty: BandBiasPenalty | None = None
+        self.grad_norm_probe_batches = 0
+        if (penalty_cfg := cfg.band_bias_penalty) is not None:
+            if len(self.data_bundle.train_sources) > 1:
+                raise ValueError(
+                    "band_bias_penalty supports one training source: it converts "
+                    "errors to physical units with the primary source's std"
+                )
+            if penalty_cfg.grad_norm_probe_batches and self.distributed is not None:
+                raise ValueError(
+                    "band_bias_penalty.grad_norm_probe_batches needs a single "
+                    "process (backend cuda or cpu, without torchrun)"
+                )
+            self.rollout_penalty = penalty_cfg.build(
+                self.data_layout, prognostic_statistics.std.tolist()
+            )
+            self.grad_norm_probe_batches = penalty_cfg.grad_norm_probe_batches
 
         # Optimizer
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.learning_rate)
@@ -540,8 +558,12 @@ class Trainer:
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
                 batch_output: TrainBatchOutput = train_batch(
-                    self.model, batch, self.loss_fn
+                    self.model, batch, self.loss_fn, self.rollout_penalty
                 )
+                if self.num_batches_seen < self.grad_norm_probe_batches:
+                    probe_metrics = self._probe_grad_norms(batch_output)
+                else:
+                    probe_metrics = {}
 
                 # Scale loss by this accumulation cycle's actual microbatch count.
                 scaled_loss = batch_output.loss / r
@@ -579,6 +601,8 @@ class Trainer:
                     batch_output.loss_per_channel.detach()
                 )
                 metrics = {
+                    **probe_metrics,
+                    **self._band_penalty_metrics(batch_output),
                     "train/batch/loss": loss_value_reduce,
                     "train/batch/lr": lr,
                     "train/batch/ema_cur_decay": self._ema.cur_decay.item(),
@@ -684,6 +708,58 @@ class Trainer:
 
         logger.info(f"Aggregating train logs")
         return train_aggregator.get_logs()
+
+    def _band_penalty_metrics(self, output: TrainBatchOutput) -> dict[str, Any]:
+        """The band penalty and its rollout-mean band errors, averaged over ranks."""
+        if self.rollout_penalty is None:
+            return {}
+        assert output.penalty is not None and output.band_error is not None
+        band_error = all_reduce_mean(output.band_error.float())
+        return {
+            "train/batch/band_bias_penalty": all_reduce_mean(output.penalty),
+            **{
+                f"train/batch/band_bias/{name}": band_error[i]
+                for i, name in enumerate(self.rollout_penalty.band_names)
+            },
+        }
+
+    def _probe_grad_norms(self, output: TrainBatchOutput) -> dict[str, Any]:
+        """Gradient norms of the data loss and of the band penalty, separately.
+
+        For choosing the penalty's weight. Uses autograd.grad, which leaves
+        ``.grad`` alone, so the batch's own backward pass is unchanged.
+        """
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        data_loss = torch.mean(output.loss_per_channel)
+        penalty = output.loss - data_loss
+
+        def norm(loss: torch.Tensor) -> float:
+            grads = torch.autograd.grad(
+                loss, params, retain_graph=True, allow_unused=True
+            )
+            squares = [(g.double() ** 2).sum() for g in grads if g is not None]
+            return float(torch.stack(squares).sum().sqrt()) if squares else 0.0
+
+        data_norm, penalty_norm = norm(data_loss), norm(penalty)
+        ratio = penalty_norm / data_norm if data_norm > 0 else float("inf")
+        logger.info(
+            "Gradient-norm probe, batch %d: data %.4g, band penalty %.4g "
+            "(ratio %.4g); data loss %.4g, penalty %.4g, band errors %s",
+            self.num_batches_seen,
+            data_norm,
+            penalty_norm,
+            ratio,
+            float(data_loss.detach()),
+            float(penalty.detach()),
+            [f"{float(e):.3g}" for e in output.band_error]
+            if output.band_error is not None
+            else None,
+        )
+        return {
+            "train/probe/grad_norm_data": data_norm,
+            "train/probe/grad_norm_band_penalty": penalty_norm,
+            "train/probe/grad_norm_ratio": ratio,
+        }
 
     def _maybe_update_loss(self, output: TrainBatchOutput, batch: ModelBatch):
         if (update := getattr(self.loss_fn, "update", None)) is None:

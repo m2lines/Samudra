@@ -1692,12 +1692,15 @@ class MultiscaleLossConfig(pydantic.BaseModel):
 class BandBiasPenaltyConfig(pydantic.BaseModel):
     """A penalty on the rollout-mean, signed heat-content error per depth band.
 
-    Adds ``weight * sum_b (mean_error_b / scale)^2`` to the training loss, where
-    ``mean_error_b`` is band b's heat-content error averaged over every step of
-    the training rollout and every sample, before squaring, in units of the
-    whole ocean's mean temperature (BandBiasPenalty). Averaging first keeps the
-    persistent bias and cancels step-to-step jitter, as NeuralGCM's bias loss
-    does. Composes with any ``loss``.
+    Adds ``weight * steps * sum_b (mean_error_b / scale)^2`` to the training
+    loss, where ``mean_error_b`` is band b's heat-content error averaged over
+    every step of the training rollout and every sample of the micro-batch,
+    before squaring, in units of the whole ocean's mean temperature
+    (BandBiasPenalty). Averaging first keeps the persistent bias and cancels
+    step-to-step jitter, as NeuralGCM's bias loss does. Scaling by the rollout's
+    ``steps`` keeps its proportion to the (step-summed) data loss across a
+    curriculum. Composes with any ``loss``. Single-source training only: the
+    penalty converts errors to physical units with the primary source's std.
     """
 
     variable: str = Field(

@@ -434,18 +434,29 @@ class BandBiasPenalty:
 
     So, as NeuralGCM's bias loss does (Kochkov et al. 2024, §7.4), this averages
     the signed error over every step of a training rollout and every sample in
-    the batch, and only then squares it. Zero-mean jitter cancels and the
+    the micro-batch, and only then squares it. Zero-mean jitter cancels and the
     persistent bias remains. One term per depth band, so the model can't trade
     a warm upper ocean for a cool abyss.
+
+    The average covers one micro-batch on one rank: data-parallel ranks and
+    gradient-accumulation micro-batches each square their own mean, so with
+    one sample per rank the average is over that rollout's steps. Each rank's
+    squared mean still carries the variance of its own mean, which shrinks
+    with the rollout's length.
 
     Each band's error is its heat-content error in units of the whole ocean's
     mean temperature: sum over the band's cells of (prediction - label) times
     cell area, wet mask and the level's thickness inside the band, divided by
     the whole ocean's volume. Bands therefore weigh by heat, not by
     temperature: 1 ZJ costs the same in any band. Cell areas are proportional
-    to ``cos(lat)`` from the grid's 1-D latitudes, as in the rest of training.
+    to ``cos(lat)`` from the grid's 1-D latitudes, as the validation metrics
+    use. The volume counts every wet cell at its level's full thickness, as
+    the stores do (#973).
 
-    The penalty is ``weight * sum_b (mean_error_b / scale)^2``.
+    The penalty is ``weight * steps * sum_b (mean_error_b / scale)^2`` for a
+    rollout of ``steps`` steps. The data loss is a sum over steps, so scaling
+    by ``steps`` keeps the two in the same proportion at every rollout length
+    of a curriculum.
     """
 
     def __init__(
@@ -548,12 +559,18 @@ class BandBiasPenalty:
             steps, self.num_prognostic, height, width
         )[:, idx]
         shape = (batch, steps, self.num_prognostic, height, width)
-        p = pred.reshape(shape)[:, :, idx].to(torch.float64).masked_fill(~wet, 0)
-        t = target.reshape(shape)[:, :, idx].to(torch.float64).masked_fill(~wet, 0)
-        weighted_area = wet * area[:, None]
-        # Per level: sum of area x error in physical units, and wet area.
-        level_error = ((p - t) * weighted_area).sum(dim=(-2, -1)) * self.std.to(device)
-        level_area = weighted_area.sum(dim=(-2, -1))
+        dtype = torch.promote_types(
+            torch.promote_types(pred.dtype, target.dtype), torch.float32
+        )
+        p = pred.reshape(shape)[:, :, idx].to(dtype).masked_fill(~wet, 0)
+        t = target.reshape(shape)[:, :, idx].to(dtype).masked_fill(~wet, 0)
+        weighted_area = wet * area.to(dtype)[:, None]
+        # Per level: sum of area x error in physical units, and wet area. The
+        # sums accumulate in float64: the bias is a small fraction of the field.
+        level_error = ((p - t) * weighted_area).sum(
+            dim=(-2, -1), dtype=torch.float64
+        ) * self.std.to(device)
+        level_area = weighted_area.sum(dim=(-2, -1), dtype=torch.float64)
         volume = (level_area * self.dz.to(device)).sum(dim=-1)  # (step,)
         band_error = level_error @ self.thickness.to(device).T  # (batch, step, band)
         safe = volume.clamp_min(torch.finfo(torch.float64).tiny)
@@ -562,9 +579,13 @@ class BandBiasPenalty:
     def __call__(
         self, step_errors: Sequence[Float[torch.Tensor, "batch band"]]
     ) -> tuple[Float[torch.Tensor, ""], Float[torch.Tensor, " band"]]:
-        """The penalty for one rollout, and the mean band errors (detached)."""
+        """The penalty for one rollout, and the mean band errors (detached).
+
+        ``step_errors`` holds :meth:`signed_errors` for each rollout step.
+        """
         if not step_errors:
             raise ValueError("BandBiasPenalty needs at least one rollout step")
+        steps = len(step_errors)
         mean_error = torch.stack(list(step_errors)).mean(dim=(0, 1))
-        penalty = self.weight * ((mean_error / self.scale) ** 2).sum()
+        penalty = self.weight * steps * ((mean_error / self.scale) ** 2).sum()
         return penalty.to(torch.float32), mean_error.detach()

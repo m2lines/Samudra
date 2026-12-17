@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The 1° Δ-norm 2→1 backbone (../../rollout_error_persistence/onedeg_2to1/model.yaml)
+# with a heat budget closure: after every step, the change in global heat content
+# equals the newest input step's hfds times 5 days plus offset_zj_per_year. The
+# offset is OM4's geothermal heating (1.079 ZJ/yr, from hfgeou) plus the stored
+# data's own leftover with this flux alignment (+0.009 ZJ/yr), both measured by
+# the step-0 budget check on v2026-09 with true cell volumes. This arm spreads each step's shortfall over levels by learned shares (a softmax of 19 logits, starting from uniform), uniform within a level.
+# geometry resolves against experiment.data_root; build it with
+#   python -m samudra.conservation geometry OM4.zarr om4_onedeg_closure_geometry.npz \
+#     --native-static https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/raw/ocean_static_no_mask_table.zarr
+checkpointing: all
+residual:
+  scale: increment_rms
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+heat_budget_closure:
+  geometry: om4_onedeg_closure_geometry.npz
+  offset_zj_per_year: 1.088
+  spread: learned_level_shares
+
+unet:
+  ch_width: [280, 380, 480, 520]
+  dilation: [1, 2, 4, 8]
+  n_layers: [1, 1, 1, 1]
+
+  core_block:
+    block_type: "conv_next_block"
+    kernel_size: 3
+    activation: "capped_gelu"
+    upscale_factor: 2
+    norm: "batch"
+
+  down_sampling_block: "avg_pool"
+  up_sampling_block: "zonally_periodic_upsample"

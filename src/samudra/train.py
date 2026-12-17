@@ -203,6 +203,16 @@ class Trainer:
         self.rollout_penalty: BandBiasPenalty | None = None
         self.grad_norm_probe_batches = 0
         if (penalty_cfg := cfg.band_bias_penalty) is not None:
+            if len(self.data_bundle.train_sources) > 1:
+                raise ValueError(
+                    "band_bias_penalty supports one training source: it converts "
+                    "errors to physical units with the primary source's std"
+                )
+            if penalty_cfg.grad_norm_probe_batches and self.distributed is not None:
+                raise ValueError(
+                    "band_bias_penalty.grad_norm_probe_batches needs a single "
+                    "process (backend cuda or cpu, without torchrun)"
+                )
             self.rollout_penalty = penalty_cfg.build(
                 self.data_layout, prognostic_statistics.std.tolist()
             )
@@ -719,10 +729,6 @@ class Trainer:
         For choosing the penalty's weight. Uses autograd.grad, which leaves
         ``.grad`` alone, so the batch's own backward pass is unchanged.
         """
-        if self.distributed is not None:
-            raise ValueError(
-                "band_bias_penalty.grad_norm_probe_batches needs a single process"
-            )
         params = [p for p in self.model.parameters() if p.requires_grad]
         data_loss = torch.mean(output.loss_per_channel)
         penalty = output.loss - data_loss

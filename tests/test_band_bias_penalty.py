@@ -19,14 +19,16 @@ from tests.test_gradient_detaching import create_samudra_model  # noqa: F401 (fi
 H, W = 6, 8
 LAT = torch.linspace(-75.0, 75.0, H)
 LON = torch.linspace(0.0, 315.0, W)
-# Channel 0 is a surface field; channels 1-3 are the variable's levels 0-2,
-# spanning 0-10 m, 10-50 m and 50-150 m. Edges at 0 and 30 m split level 1.
-CHANNELS = [1, 2, 3]
+# Four channels per output step: a surface field and the variable's levels 0-2
+# (0-10 m, 10-50 m, 50-150 m), stored out of depth order. Edges at 0 and 30 m
+# split level 1. Each level has its own std.
+CHANNELS = [3, 1, 2]  # channel of level 0, 1, 2
 DZ = torch.tensor([10.0, 40.0, 100.0])
-STD = torch.tensor([2.0, 2.0, 2.0])
+STD = torch.tensor([1.5, 2.0, 3.0])
 EDGES = [0.0, 30.0]
 # Thickness of each level inside each band, worked out by hand.
 THICKNESS = np.array([[10.0, 20.0, 0.0], [0.0, 20.0, 100.0]])
+OUTPUT_STEPS = 2
 
 
 def make_penalty(weight=1.0, scale=1.0) -> BandBiasPenalty:
@@ -43,44 +45,59 @@ def make_penalty(weight=1.0, scale=1.0) -> BandBiasPenalty:
 
 def make_ctx() -> BatchGrid:
     mask = torch.ones(4, H, W, dtype=torch.bool)
-    mask[3, :, :3] = False  # the deepest level has land
-    mask[2, 0, 0] = False
+    mask[2, :, :3] = False  # level 2 (channel 2) has land
+    mask[1, 0, 0] = False  # level 1 (channel 1) has a little
+    # Output steps are stacked time-major, with the same mask at each step.
+    mask = mask.repeat(OUTPUT_STEPS, 1, 1)
     return BatchGrid(mask, (LAT, LON), (LAT, LON))
 
 
-def oracle_band_errors(physical_error: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Heat-content error per band over the whole ocean's volume, in numpy."""
+def oracle_band_errors(error: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Heat-content error per band over the whole ocean's volume, by loops in numpy.
+
+    ``error`` is normalized, (batch, output_steps * 4, lat, lon).
+    """
     area = np.cos(np.deg2rad(LAT.numpy().astype(np.float64)))[:, None]
-    level_area = np.array([(mask[c] * area).sum() for c in CHANNELS])
-    level_error = np.array(
-        [
-            (physical_error[..., i, :, :] * mask[c] * area).sum(axis=(-2, -1))
-            for i, c in enumerate(CHANNELS)
-        ]
-    ).T  # (batch, level)
-    volume = (level_area * DZ.numpy()).sum()
-    return level_error @ THICKNESS.T / volume
+    batch = error.shape[0]
+    out = np.zeros((batch, len(THICKNESS)))
+    for step in range(OUTPUT_STEPS):
+        volume = 0.0
+        heat = np.zeros((batch, len(THICKNESS)))
+        for level, channel in enumerate(CHANNELS):
+            c = step * 4 + channel
+            wet = mask[c] * area
+            volume += wet.sum() * float(DZ[level])
+            physical = error[:, c] * float(STD[level])
+            for band in range(len(THICKNESS)):
+                heat[:, band] += (physical * wet).sum(axis=(-2, -1)) * THICKNESS[
+                    band, level
+                ]
+        out += heat / volume / OUTPUT_STEPS
+    return out
 
 
 def test_signed_errors_match_an_independent_heat_content_oracle():
-    """Random errors, with land on some levels and a level split across bands."""
+    """Random errors; levels out of order, each with its own std and land; a level
+    split across bands; two output steps stacked time-major."""
     gen = torch.Generator().manual_seed(0)
     ctx = make_ctx()
-    target = torch.randn(3, 4, H, W, generator=gen, dtype=torch.float64)
-    pred = target + 0.1 * torch.randn(3, 4, H, W, generator=gen, dtype=torch.float64)
-    physical = ((pred - target)[:, CHANNELS] * STD[:, None, None]).numpy()
+    shape = (3, 4 * OUTPUT_STEPS, H, W)
+    target = torch.randn(shape, generator=gen, dtype=torch.float64)
+    pred = target + 0.1 * torch.randn(shape, generator=gen, dtype=torch.float64)
 
     got = make_penalty().signed_errors(pred, target, ctx)
 
     np.testing.assert_allclose(
-        got.numpy(), oracle_band_errors(physical, ctx.label_mask.numpy()), rtol=1e-10
+        got.numpy(),
+        oracle_band_errors((pred - target).numpy(), ctx.label_mask.numpy()),
+        rtol=1e-10,
     )
 
 
 def test_land_values_are_ignored():
     ctx = make_ctx()
-    target = torch.zeros(1, 4, H, W)
-    pred = torch.full((1, 4, H, W), 0.5, requires_grad=True)
+    target = torch.zeros(1, 4 * OUTPUT_STEPS, H, W)
+    pred = torch.full((1, 4 * OUTPUT_STEPS, H, W), 0.5, requires_grad=True)
     land = ~ctx.label_mask
     with torch.no_grad():
         target_nan = target.masked_fill(land, torch.nan)
@@ -96,7 +113,8 @@ def test_land_values_are_ignored():
 
 
 def test_penalty_averages_signed_errors_before_squaring():
-    """Errors that cancel over the rollout cost nothing; a persistent one costs its square."""
+    """Errors that cancel over the rollout cost nothing; a persistent one costs its
+    square, once per rollout step, as the step-summed data loss counts."""
     penalty = make_penalty(weight=3.0, scale=0.5)
     a = torch.tensor([[0.2, -0.1]], dtype=torch.float64)
 
@@ -106,7 +124,7 @@ def test_penalty_averages_signed_errors_before_squaring():
     assert float(cancelling) == 0.0
     torch.testing.assert_close(mean_error, a[0])
     assert float(persistent) == pytest.approx(
-        3.0 * ((0.2 / 0.5) ** 2 + (0.1 / 0.5) ** 2)
+        3.0 * 2 * ((0.2 / 0.5) ** 2 + (0.1 / 0.5) ** 2)
     )
 
 

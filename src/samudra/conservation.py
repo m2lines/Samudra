@@ -178,6 +178,37 @@ class HeatBudgetClosure(torch.nn.Module):
             init = torch.log(self.level_volume / self.level_volume.sum()).float()
             self.level_logits = torch.nn.Parameter(init)
 
+    def get_extra_state(self) -> dict:
+        # What the budget depends on, so a checkpoint can't load into a
+        # differently configured closure, or into a model without one.
+        return {
+            "spread": self.spread,
+            "offset_joules": self.offset_joules,
+            "step_seconds": self.step_seconds,
+            "flux_mean": self.flux_mean,
+            "flux_std": self.flux_std,
+            "volume_m3": float(self.volume.sum()),
+            "surface_area_m2": float(self.surface_area.sum()),
+            "wet_cells": int((self.volume > 0).sum()),
+        }
+
+    def set_extra_state(self, state: dict) -> None:
+        mine = self.get_extra_state()
+        differ = {
+            key: (state.get(key), value)
+            for key, value in mine.items()
+            if not (
+                state.get(key) == value
+                if isinstance(value, (str, int))
+                else np.isclose(state.get(key, np.nan), value, rtol=1e-9, atol=0.0)
+            )
+        }
+        if differ:
+            raise ValueError(
+                "This checkpoint's heat budget closure differs from this model's "
+                f"(checkpoint, model): {differ}"
+            )
+
     def level_shares(self) -> Float[torch.Tensor, " level"]:
         """Each level's share of the correction's heat."""
         if self.spread == "uniform":
@@ -283,7 +314,9 @@ def build_geometry(
 
     Returns the geometry and a summary of the volumes.
     """
-    grid_type = store.attrs.get("grid_type", "gaussian")
+    if "grid_type" not in store.attrs:
+        raise ValueError("The store has no grid_type attribute")
+    grid_type = store.attrs["grid_type"]
     if not is_rectilinear(grid_type):
         raise ValueError(
             f"build_geometry bins native cells by 1-D cell edges; a {grid_type!r} grid "
@@ -315,7 +348,11 @@ def build_geometry(
             np.mod(native_static.geolon.values.astype(np.float64) - lon_e[0], 360.0)
             + lon_e[0]
         )
-        ok = (wet_n > 0) & (dep_n > 0) & np.isfinite(glat) & np.isfinite(a_n)
+        ok = (wet_n > 0) & (dep_n > 0) & np.isfinite(a_n)
+        if not (np.isfinite(glat[ok]).all() and np.isfinite(glon[ok]).all()):
+            raise ValueError("Some native wet cells have no finite position")
+        if glat[ok].min() < lat_e[0] or glat[ok].max() > lat_e[-1]:
+            raise ValueError("Some native wet cells lie outside the store's latitudes")
         iy = np.clip(np.searchsorted(lat_e, glat[ok], side="right") - 1, 0, ny - 1)
         ix = np.clip(np.searchsorted(lon_e, glon[ok], side="right") - 1, 0, nx - 1)
         a, d = (a_n * wet_n)[ok], dep_n[ok]

@@ -1,0 +1,980 @@
+{
+ "_note": "How often OM4's own next temperature falls outside the range of its neighbours' current\ntemperatures, the discrete maximum principle that a conserving redistribution head would impose. For stencils\nof horizontal radius rh and vertical radius rv (cells), per level: the share of wet cells outside the range by\nmore than 1e-3 degC, the mean and 99th-percentile exceedance, and the same after a generous surface allowance\n(all of a step's surface heat flux put into the top level, applied to the top 100 m). OUT_FLAGS.npz holds the\nper-cell violation frequency for two stencils: the candidate flagged cells for a Huber term.",
+ "n_pairs": 365,
+ "stride": 13,
+ "levels_top_m": [
+  0.0,
+  5.0,
+  15.0,
+  30.0,
+  50.0,
+  80.0,
+  130.0,
+  200.0,
+  300.0,
+  450.0,
+  650.0,
+  900.0,
+  1200.0,
+  1600.0,
+  2100.0,
+  2700.0,
+  3500.0,
+  4500.0,
+  5500.0
+ ],
+ "configs": {
+  "rh1_rv1": {
+   "share_outside_all_levels": 0.01758,
+   "by_level": [
+    {
+     "share_outside": 0.12746,
+     "share_outside_after_surface_allowance": 0.01979,
+     "mean_exceedance_degC": 0.1347,
+     "p99_exceedance_degC": 0.9495
+    },
+    {
+     "share_outside": 0.08499,
+     "share_outside_after_surface_allowance": 0.00988,
+     "mean_exceedance_degC": 0.1035,
+     "p99_exceedance_degC": 0.8069
+    },
+    {
+     "share_outside": 0.03379,
+     "share_outside_after_surface_allowance": 0.00408,
+     "mean_exceedance_degC": 0.0626,
+     "p99_exceedance_degC": 0.4502
+    },
+    {
+     "share_outside": 0.01318,
+     "share_outside_after_surface_allowance": 0.00187,
+     "mean_exceedance_degC": 0.0538,
+     "p99_exceedance_degC": 0.4549
+    },
+    {
+     "share_outside": 0.00492,
+     "share_outside_after_surface_allowance": 0.00058,
+     "mean_exceedance_degC": 0.0561,
+     "p99_exceedance_degC": 0.5122
+    },
+    {
+     "share_outside": 0.00207,
+     "share_outside_after_surface_allowance": 0.00039,
+     "mean_exceedance_degC": 0.0593,
+     "p99_exceedance_degC": 0.5012
+    },
+    {
+     "share_outside": 0.00138,
+     "share_outside_after_surface_allowance": 0.00138,
+     "mean_exceedance_degC": 0.0428,
+     "p99_exceedance_degC": 0.3663
+    },
+    {
+     "share_outside": 0.00141,
+     "share_outside_after_surface_allowance": 0.00141,
+     "mean_exceedance_degC": 0.0319,
+     "p99_exceedance_degC": 0.3141
+    },
+    {
+     "share_outside": 0.00356,
+     "share_outside_after_surface_allowance": 0.00356,
+     "mean_exceedance_degC": 0.016,
+     "p99_exceedance_degC": 0.1672
+    },
+    {
+     "share_outside": 0.00168,
+     "share_outside_after_surface_allowance": 0.00168,
+     "mean_exceedance_degC": 0.0155,
+     "p99_exceedance_degC": 0.1216
+    },
+    {
+     "share_outside": 0.00055,
+     "share_outside_after_surface_allowance": 0.00055,
+     "mean_exceedance_degC": 0.0161,
+     "p99_exceedance_degC": 0.1765
+    },
+    {
+     "share_outside": 0.00052,
+     "share_outside_after_surface_allowance": 0.00052,
+     "mean_exceedance_degC": 0.0172,
+     "p99_exceedance_degC": 0.2047
+    },
+    {
+     "share_outside": 0.00035,
+     "share_outside_after_surface_allowance": 0.00035,
+     "mean_exceedance_degC": 0.0139,
+     "p99_exceedance_degC": 0.1261
+    },
+    {
+     "share_outside": 0.00029,
+     "share_outside_after_surface_allowance": 0.00029,
+     "mean_exceedance_degC": 0.018,
+     "p99_exceedance_degC": 0.1416
+    },
+    {
+     "share_outside": 0.00021,
+     "share_outside_after_surface_allowance": 0.00021,
+     "mean_exceedance_degC": 0.0184,
+     "p99_exceedance_degC": 0.2436
+    },
+    {
+     "share_outside": 0.00017,
+     "share_outside_after_surface_allowance": 0.00017,
+     "mean_exceedance_degC": 0.0098,
+     "p99_exceedance_degC": 0.109
+    },
+    {
+     "share_outside": 0.00059,
+     "share_outside_after_surface_allowance": 0.00059,
+     "mean_exceedance_degC": 0.0057,
+     "p99_exceedance_degC": 0.0458
+    },
+    {
+     "share_outside": 0.00094,
+     "share_outside_after_surface_allowance": 0.00094,
+     "mean_exceedance_degC": 0.0041,
+     "p99_exceedance_degC": 0.0284
+    },
+    {
+     "share_outside": 0.00115,
+     "share_outside_after_surface_allowance": 0.00115,
+     "mean_exceedance_degC": 0.0026,
+     "p99_exceedance_degC": 0.0159
+    }
+   ]
+  },
+  "rh2_rv1": {
+   "share_outside_all_levels": 0.00576,
+   "by_level": [
+    {
+     "share_outside": 0.04487,
+     "share_outside_after_surface_allowance": 0.00748,
+     "mean_exceedance_degC": 0.1277,
+     "p99_exceedance_degC": 1.0498
+    },
+    {
+     "share_outside": 0.0269,
+     "share_outside_after_surface_allowance": 0.00335,
+     "mean_exceedance_degC": 0.1034,
+     "p99_exceedance_degC": 0.9968
+    },
+    {
+     "share_outside": 0.00878,
+     "share_outside_after_surface_allowance": 0.00127,
+     "mean_exceedance_degC": 0.0533,
+     "p99_exceedance_degC": 0.5137
+    },
+    {
+     "share_outside": 0.00355,
+     "share_outside_after_surface_allowance": 0.00057,
+     "mean_exceedance_degC": 0.045,
+     "p99_exceedance_degC": 0.4957
+    },
+    {
+     "share_outside": 0.00149,
+     "share_outside_after_surface_allowance": 0.00019,
+     "mean_exceedance_degC": 0.0552,
+     "p99_exceedance_degC": 0.5792
+    },
+    {
+     "share_outside": 0.00072,
+     "share_outside_after_surface_allowance": 0.00014,
+     "mean_exceedance_degC": 0.0589,
+     "p99_exceedance_degC": 0.5815
+    },
+    {
+     "share_outside": 0.00055,
+     "share_outside_after_surface_allowance": 0.00055,
+     "mean_exceedance_degC": 0.0385,
+     "p99_exceedance_degC": 0.3163
+    },
+    {
+     "share_outside": 0.00063,
+     "share_outside_after_surface_allowance": 0.00063,
+     "mean_exceedance_degC": 0.0321,
+     "p99_exceedance_degC": 0.336
+    },
+    {
+     "share_outside": 0.00177,
+     "share_outside_after_surface_allowance": 0.00177,
+     "mean_exceedance_degC": 0.0146,
+     "p99_exceedance_degC": 0.1409
+    },
+    {
+     "share_outside": 0.00076,
+     "share_outside_after_surface_allowance": 0.00076,
+     "mean_exceedance_degC": 0.0165,
+     "p99_exceedance_degC": 0.121
+    },
+    {
+     "share_outside": 0.00016,
+     "share_outside_after_surface_allowance": 0.00016,
+     "mean_exceedance_degC": 0.0169,
+     "p99_exceedance_degC": 0.1806
+    },
+    {
+     "share_outside": 0.00017,
+     "share_outside_after_surface_allowance": 0.00017,
+     "mean_exceedance_degC": 0.0247,
+     "p99_exceedance_degC": 0.2775
+    },
+    {
+     "share_outside": 0.00012,
+     "share_outside_after_surface_allowance": 0.00012,
+     "mean_exceedance_degC": 0.0143,
+     "p99_exceedance_degC": 0.1589
+    },
+    {
+     "share_outside": 0.00014,
+     "share_outside_after_surface_allowance": 0.00014,
+     "mean_exceedance_degC": 0.0224,
+     "p99_exceedance_degC": 0.1545
+    },
+    {
+     "share_outside": 9e-05,
+     "share_outside_after_surface_allowance": 9e-05,
+     "mean_exceedance_degC": 0.0294,
+     "p99_exceedance_degC": 0.3214
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0177,
+     "p99_exceedance_degC": 0.1379
+    },
+    {
+     "share_outside": 0.00011,
+     "share_outside_after_surface_allowance": 0.00011,
+     "mean_exceedance_degC": 0.0045,
+     "p99_exceedance_degC": 0.0334
+    },
+    {
+     "share_outside": 0.00017,
+     "share_outside_after_surface_allowance": 0.00017,
+     "mean_exceedance_degC": 0.0036,
+     "p99_exceedance_degC": 0.027
+    },
+    {
+     "share_outside": 0.00025,
+     "share_outside_after_surface_allowance": 0.00025,
+     "mean_exceedance_degC": 0.0027,
+     "p99_exceedance_degC": 0.0114
+    }
+   ]
+  },
+  "rh3_rv1": {
+   "share_outside_all_levels": 0.00298,
+   "by_level": [
+    {
+     "share_outside": 0.0238,
+     "share_outside_after_surface_allowance": 0.00406,
+     "mean_exceedance_degC": 0.1225,
+     "p99_exceedance_degC": 1.0995
+    },
+    {
+     "share_outside": 0.01361,
+     "share_outside_after_surface_allowance": 0.00168,
+     "mean_exceedance_degC": 0.1037,
+     "p99_exceedance_degC": 1.0753
+    },
+    {
+     "share_outside": 0.0041,
+     "share_outside_after_surface_allowance": 0.00061,
+     "mean_exceedance_degC": 0.046,
+     "p99_exceedance_degC": 0.5252
+    },
+    {
+     "share_outside": 0.00167,
+     "share_outside_after_surface_allowance": 0.00027,
+     "mean_exceedance_degC": 0.0395,
+     "p99_exceedance_degC": 0.5127
+    },
+    {
+     "share_outside": 0.00075,
+     "share_outside_after_surface_allowance": 0.00011,
+     "mean_exceedance_degC": 0.0534,
+     "p99_exceedance_degC": 0.5792
+    },
+    {
+     "share_outside": 0.0004,
+     "share_outside_after_surface_allowance": 8e-05,
+     "mean_exceedance_degC": 0.0568,
+     "p99_exceedance_degC": 0.5849
+    },
+    {
+     "share_outside": 0.00031,
+     "share_outside_after_surface_allowance": 0.00031,
+     "mean_exceedance_degC": 0.0301,
+     "p99_exceedance_degC": 0.261
+    },
+    {
+     "share_outside": 0.00038,
+     "share_outside_after_surface_allowance": 0.00038,
+     "mean_exceedance_degC": 0.0298,
+     "p99_exceedance_degC": 0.319
+    },
+    {
+     "share_outside": 0.00112,
+     "share_outside_after_surface_allowance": 0.00112,
+     "mean_exceedance_degC": 0.0137,
+     "p99_exceedance_degC": 0.1264
+    },
+    {
+     "share_outside": 0.00048,
+     "share_outside_after_surface_allowance": 0.00048,
+     "mean_exceedance_degC": 0.0168,
+     "p99_exceedance_degC": 0.1197
+    },
+    {
+     "share_outside": 8e-05,
+     "share_outside_after_surface_allowance": 8e-05,
+     "mean_exceedance_degC": 0.0162,
+     "p99_exceedance_degC": 0.1602
+    },
+    {
+     "share_outside": 0.00011,
+     "share_outside_after_surface_allowance": 0.00011,
+     "mean_exceedance_degC": 0.029,
+     "p99_exceedance_degC": 0.3104
+    },
+    {
+     "share_outside": 7e-05,
+     "share_outside_after_surface_allowance": 7e-05,
+     "mean_exceedance_degC": 0.014,
+     "p99_exceedance_degC": 0.1505
+    },
+    {
+     "share_outside": 0.0001,
+     "share_outside_after_surface_allowance": 0.0001,
+     "mean_exceedance_degC": 0.0259,
+     "p99_exceedance_degC": 0.159
+    },
+    {
+     "share_outside": 6e-05,
+     "share_outside_after_surface_allowance": 6e-05,
+     "mean_exceedance_degC": 0.0354,
+     "p99_exceedance_degC": 0.3397
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0232,
+     "p99_exceedance_degC": 0.1392
+    },
+    {
+     "share_outside": 6e-05,
+     "share_outside_after_surface_allowance": 6e-05,
+     "mean_exceedance_degC": 0.0037,
+     "p99_exceedance_degC": 0.024
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0032,
+     "p99_exceedance_degC": 0.0131
+    },
+    {
+     "share_outside": 0.0001,
+     "share_outside_after_surface_allowance": 0.0001,
+     "mean_exceedance_degC": 0.003,
+     "p99_exceedance_degC": 0.0143
+    }
+   ]
+  },
+  "rh5_rv1": {
+   "share_outside_all_levels": 0.00133,
+   "by_level": [
+    {
+     "share_outside": 0.01073,
+     "share_outside_after_surface_allowance": 0.00179,
+     "mean_exceedance_degC": 0.1175,
+     "p99_exceedance_degC": 1.1857
+    },
+    {
+     "share_outside": 0.0059,
+     "share_outside_after_surface_allowance": 0.0007,
+     "mean_exceedance_degC": 0.1052,
+     "p99_exceedance_degC": 1.2137
+    },
+    {
+     "share_outside": 0.00164,
+     "share_outside_after_surface_allowance": 0.00024,
+     "mean_exceedance_degC": 0.0371,
+     "p99_exceedance_degC": 0.484
+    },
+    {
+     "share_outside": 0.0007,
+     "share_outside_after_surface_allowance": 0.00012,
+     "mean_exceedance_degC": 0.0366,
+     "p99_exceedance_degC": 0.537
+    },
+    {
+     "share_outside": 0.00034,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0459,
+     "p99_exceedance_degC": 0.5909
+    },
+    {
+     "share_outside": 0.0002,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0483,
+     "p99_exceedance_degC": 0.7166
+    },
+    {
+     "share_outside": 0.00017,
+     "share_outside_after_surface_allowance": 0.00017,
+     "mean_exceedance_degC": 0.0231,
+     "p99_exceedance_degC": 0.2195
+    },
+    {
+     "share_outside": 0.0002,
+     "share_outside_after_surface_allowance": 0.0002,
+     "mean_exceedance_degC": 0.0304,
+     "p99_exceedance_degC": 0.3842
+    },
+    {
+     "share_outside": 0.00059,
+     "share_outside_after_surface_allowance": 0.00059,
+     "mean_exceedance_degC": 0.0127,
+     "p99_exceedance_degC": 0.1191
+    },
+    {
+     "share_outside": 0.00024,
+     "share_outside_after_surface_allowance": 0.00024,
+     "mean_exceedance_degC": 0.0182,
+     "p99_exceedance_degC": 0.1201
+    },
+    {
+     "share_outside": 4e-05,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0147,
+     "p99_exceedance_degC": 0.0958
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.017,
+     "p99_exceedance_degC": 0.1301
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0162,
+     "p99_exceedance_degC": 0.1646
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0306,
+     "p99_exceedance_degC": 0.169
+    },
+    {
+     "share_outside": 4e-05,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0288,
+     "p99_exceedance_degC": 0.1875
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0254,
+     "p99_exceedance_degC": 0.1378
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0042,
+     "p99_exceedance_degC": 0.0216
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0027,
+     "p99_exceedance_degC": 0.0079
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0043,
+     "p99_exceedance_degC": 0.0157
+    }
+   ]
+  },
+  "rh2_rv2": {
+   "share_outside_all_levels": 0.00445,
+   "by_level": [
+    {
+     "share_outside": 0.0378,
+     "share_outside_after_surface_allowance": 0.00368,
+     "mean_exceedance_degC": 0.1299,
+     "p99_exceedance_degC": 1.0627
+    },
+    {
+     "share_outside": 0.02157,
+     "share_outside_after_surface_allowance": 0.00167,
+     "mean_exceedance_degC": 0.1067,
+     "p99_exceedance_degC": 1.0506
+    },
+    {
+     "share_outside": 0.00491,
+     "share_outside_after_surface_allowance": 0.00046,
+     "mean_exceedance_degC": 0.0485,
+     "p99_exceedance_degC": 0.5415
+    },
+    {
+     "share_outside": 0.00156,
+     "share_outside_after_surface_allowance": 0.00012,
+     "mean_exceedance_degC": 0.0242,
+     "p99_exceedance_degC": 0.2703
+    },
+    {
+     "share_outside": 0.00068,
+     "share_outside_after_surface_allowance": 9e-05,
+     "mean_exceedance_degC": 0.0296,
+     "p99_exceedance_degC": 0.3967
+    },
+    {
+     "share_outside": 0.00034,
+     "share_outside_after_surface_allowance": 8e-05,
+     "mean_exceedance_degC": 0.0361,
+     "p99_exceedance_degC": 0.3795
+    },
+    {
+     "share_outside": 0.00029,
+     "share_outside_after_surface_allowance": 0.00029,
+     "mean_exceedance_degC": 0.0297,
+     "p99_exceedance_degC": 0.2642
+    },
+    {
+     "share_outside": 0.00036,
+     "share_outside_after_surface_allowance": 0.00036,
+     "mean_exceedance_degC": 0.0206,
+     "p99_exceedance_degC": 0.1626
+    },
+    {
+     "share_outside": 0.00157,
+     "share_outside_after_surface_allowance": 0.00157,
+     "mean_exceedance_degC": 0.0121,
+     "p99_exceedance_degC": 0.1027
+    },
+    {
+     "share_outside": 0.00066,
+     "share_outside_after_surface_allowance": 0.00066,
+     "mean_exceedance_degC": 0.0143,
+     "p99_exceedance_degC": 0.0939
+    },
+    {
+     "share_outside": 8e-05,
+     "share_outside_after_surface_allowance": 8e-05,
+     "mean_exceedance_degC": 0.0111,
+     "p99_exceedance_degC": 0.0553
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0112,
+     "p99_exceedance_degC": 0.078
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0115,
+     "p99_exceedance_degC": 0.0797
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0224,
+     "p99_exceedance_degC": 0.177
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0319,
+     "p99_exceedance_degC": 0.2686
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0123,
+     "p99_exceedance_degC": 0.0842
+    },
+    {
+     "share_outside": 0.0001,
+     "share_outside_after_surface_allowance": 0.0001,
+     "mean_exceedance_degC": 0.0042,
+     "p99_exceedance_degC": 0.0334
+    },
+    {
+     "share_outside": 0.00016,
+     "share_outside_after_surface_allowance": 0.00016,
+     "mean_exceedance_degC": 0.0036,
+     "p99_exceedance_degC": 0.0294
+    },
+    {
+     "share_outside": 0.0002,
+     "share_outside_after_surface_allowance": 0.0002,
+     "mean_exceedance_degC": 0.0025,
+     "p99_exceedance_degC": 0.0088
+    }
+   ]
+  },
+  "rh3_rv2": {
+   "share_outside_all_levels": 0.00231,
+   "by_level": [
+    {
+     "share_outside": 0.01989,
+     "share_outside_after_surface_allowance": 0.00196,
+     "mean_exceedance_degC": 0.1251,
+     "p99_exceedance_degC": 1.1206
+    },
+    {
+     "share_outside": 0.01108,
+     "share_outside_after_surface_allowance": 0.00089,
+     "mean_exceedance_degC": 0.1084,
+     "p99_exceedance_degC": 1.1472
+    },
+    {
+     "share_outside": 0.0023,
+     "share_outside_after_surface_allowance": 0.00022,
+     "mean_exceedance_degC": 0.0419,
+     "p99_exceedance_degC": 0.534
+    },
+    {
+     "share_outside": 0.00075,
+     "share_outside_after_surface_allowance": 6e-05,
+     "mean_exceedance_degC": 0.0198,
+     "p99_exceedance_degC": 0.2866
+    },
+    {
+     "share_outside": 0.00033,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0247,
+     "p99_exceedance_degC": 0.3878
+    },
+    {
+     "share_outside": 0.00019,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0307,
+     "p99_exceedance_degC": 0.3473
+    },
+    {
+     "share_outside": 0.00016,
+     "share_outside_after_surface_allowance": 0.00016,
+     "mean_exceedance_degC": 0.0208,
+     "p99_exceedance_degC": 0.1927
+    },
+    {
+     "share_outside": 0.0002,
+     "share_outside_after_surface_allowance": 0.0002,
+     "mean_exceedance_degC": 0.0166,
+     "p99_exceedance_degC": 0.1555
+    },
+    {
+     "share_outside": 0.00099,
+     "share_outside_after_surface_allowance": 0.00099,
+     "mean_exceedance_degC": 0.0118,
+     "p99_exceedance_degC": 0.0958
+    },
+    {
+     "share_outside": 0.00041,
+     "share_outside_after_surface_allowance": 0.00041,
+     "mean_exceedance_degC": 0.015,
+     "p99_exceedance_degC": 0.0952
+    },
+    {
+     "share_outside": 4e-05,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0109,
+     "p99_exceedance_degC": 0.0402
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0103,
+     "p99_exceedance_degC": 0.058
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0097,
+     "p99_exceedance_degC": 0.0817
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0278,
+     "p99_exceedance_degC": 0.1409
+    },
+    {
+     "share_outside": 4e-05,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.038,
+     "p99_exceedance_degC": 0.2695
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0147,
+     "p99_exceedance_degC": 0.0926
+    },
+    {
+     "share_outside": 5e-05,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0031,
+     "p99_exceedance_degC": 0.0246
+    },
+    {
+     "share_outside": 4e-05,
+     "share_outside_after_surface_allowance": 4e-05,
+     "mean_exceedance_degC": 0.0032,
+     "p99_exceedance_degC": 0.014
+    },
+    {
+     "share_outside": 8e-05,
+     "share_outside_after_surface_allowance": 8e-05,
+     "mean_exceedance_degC": 0.0027,
+     "p99_exceedance_degC": 0.0092
+    }
+   ]
+  },
+  "rh5_rv2": {
+   "share_outside_all_levels": 0.00104,
+   "by_level": [
+    {
+     "share_outside": 0.00902,
+     "share_outside_after_surface_allowance": 0.0009,
+     "mean_exceedance_degC": 0.1197,
+     "p99_exceedance_degC": 1.2132
+    },
+    {
+     "share_outside": 0.00497,
+     "share_outside_after_surface_allowance": 0.00044,
+     "mean_exceedance_degC": 0.1099,
+     "p99_exceedance_degC": 1.2593
+    },
+    {
+     "share_outside": 0.00091,
+     "share_outside_after_surface_allowance": 0.0001,
+     "mean_exceedance_degC": 0.0348,
+     "p99_exceedance_degC": 0.596
+    },
+    {
+     "share_outside": 0.00031,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0152,
+     "p99_exceedance_degC": 0.2162
+    },
+    {
+     "share_outside": 0.00015,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0206,
+     "p99_exceedance_degC": 0.4096
+    },
+    {
+     "share_outside": 0.0001,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0199,
+     "p99_exceedance_degC": 0.5198
+    },
+    {
+     "share_outside": 9e-05,
+     "share_outside_after_surface_allowance": 9e-05,
+     "mean_exceedance_degC": 0.0157,
+     "p99_exceedance_degC": 0.1416
+    },
+    {
+     "share_outside": 0.00011,
+     "share_outside_after_surface_allowance": 0.00011,
+     "mean_exceedance_degC": 0.0149,
+     "p99_exceedance_degC": 0.1683
+    },
+    {
+     "share_outside": 0.00051,
+     "share_outside_after_surface_allowance": 0.00051,
+     "mean_exceedance_degC": 0.011,
+     "p99_exceedance_degC": 0.0822
+    },
+    {
+     "share_outside": 0.0002,
+     "share_outside_after_surface_allowance": 0.0002,
+     "mean_exceedance_degC": 0.0167,
+     "p99_exceedance_degC": 0.1023
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0094,
+     "p99_exceedance_degC": 0.0392
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0069,
+     "p99_exceedance_degC": 0.0373
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0099,
+     "p99_exceedance_degC": 0.0806
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.0642,
+     "p99_exceedance_degC": 0.1603
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0226,
+     "p99_exceedance_degC": 0.122
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.018,
+     "p99_exceedance_degC": 0.098
+    },
+    {
+     "share_outside": 3e-05,
+     "share_outside_after_surface_allowance": 3e-05,
+     "mean_exceedance_degC": 0.0031,
+     "p99_exceedance_degC": 0.0236
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0027,
+     "p99_exceedance_degC": 0.0079
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0038,
+     "p99_exceedance_degC": 0.009
+    }
+   ]
+  },
+  "rh8_rv2": {
+   "share_outside_all_levels": 0.0005,
+   "by_level": [
+    {
+     "share_outside": 0.00433,
+     "share_outside_after_surface_allowance": 0.00045,
+     "mean_exceedance_degC": 0.1096,
+     "p99_exceedance_degC": 1.2279
+    },
+    {
+     "share_outside": 0.00236,
+     "share_outside_after_surface_allowance": 0.00023,
+     "mean_exceedance_degC": 0.1097,
+     "p99_exceedance_degC": 1.2808
+    },
+    {
+     "share_outside": 0.00041,
+     "share_outside_after_surface_allowance": 5e-05,
+     "mean_exceedance_degC": 0.0289,
+     "p99_exceedance_degC": 0.502
+    },
+    {
+     "share_outside": 0.00015,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0118,
+     "p99_exceedance_degC": 0.1566
+    },
+    {
+     "share_outside": 8e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0188,
+     "p99_exceedance_degC": 0.3536
+    },
+    {
+     "share_outside": 7e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0104,
+     "p99_exceedance_degC": 0.1675
+    },
+    {
+     "share_outside": 6e-05,
+     "share_outside_after_surface_allowance": 6e-05,
+     "mean_exceedance_degC": 0.01,
+     "p99_exceedance_degC": 0.0531
+    },
+    {
+     "share_outside": 6e-05,
+     "share_outside_after_surface_allowance": 6e-05,
+     "mean_exceedance_degC": 0.0116,
+     "p99_exceedance_degC": 0.0891
+    },
+    {
+     "share_outside": 0.00026,
+     "share_outside_after_surface_allowance": 0.00026,
+     "mean_exceedance_degC": 0.0112,
+     "p99_exceedance_degC": 0.072
+    },
+    {
+     "share_outside": 0.0001,
+     "share_outside_after_surface_allowance": 0.0001,
+     "mean_exceedance_degC": 0.0186,
+     "p99_exceedance_degC": 0.1117
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0117,
+     "p99_exceedance_degC": 0.0156
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.0068,
+     "p99_exceedance_degC": 0.0273
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.0097,
+     "p99_exceedance_degC": 0.0476
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.0624,
+     "p99_exceedance_degC": 0.0
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0174,
+     "p99_exceedance_degC": 0.1296
+    },
+    {
+     "share_outside": 1e-05,
+     "share_outside_after_surface_allowance": 1e-05,
+     "mean_exceedance_degC": 0.0185,
+     "p99_exceedance_degC": 0.0919
+    },
+    {
+     "share_outside": 2e-05,
+     "share_outside_after_surface_allowance": 2e-05,
+     "mean_exceedance_degC": 0.0032,
+     "p99_exceedance_degC": 0.0118
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.003,
+     "p99_exceedance_degC": 0.0028
+    },
+    {
+     "share_outside": 0.0,
+     "share_outside_after_surface_allowance": 0.0,
+     "mean_exceedance_degC": 0.0046,
+     "p99_exceedance_degC": 0.0093
+    }
+   ]
+  }
+ }
+}

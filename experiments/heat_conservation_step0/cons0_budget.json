@@ -1,0 +1,1486 @@
+{
+ "_note": "Step 0 of the heat-conservation direction: what the stored OM4 data allow, before any training.\n\n    python conservation_step0.py budget  OM4.zarr VOL.npz OUT.json\n    python conservation_step0.py maxprin OM4.zarr VOL.npz OUT.json OUT_FLAGS.npz [STRIDE]\n\nbudget (0a). The stored data's own global heat budget, per 5-day step:\n    r_t = [H(t) - H(t-1)] - F_t dt,     F_t = sum(hfds * areacello * ocean_fraction_0) (+ geothermal)\nfor three volume weightings of H (the store's areacello x ocean_fraction x dz, the true partial-cell volumes\nfrom VOL.npz, and the earlier diagnostic's areacello x dz on wet cells) and three flux alignments (the flux\nstored at t, at t-1, and their mean). Then r_t is split as c + telescoping part + spikes + rest:\n    c                   the mean, ZJ/yr (also per decade)\n    lag1                lag-1 autocorrelation of r - c (a pure telescoping term gives about -0.5)\n    vr[k]               var(S_{t+k} - S_t) / (k var r), S the cumulative sum of r - c: 1 for a random walk,\n                        near 0 when the residual telescopes (cancels over time)\n    drift8y_zj          the largest |S_{t+584} - S_t|, the heat the residual could add over an 8-year rollout\n    spikes              steps whose deseasonalised residual has a robust z-score above 5, and the mean residual\n                        on the 6-day steps across leap years against the 5-day steps\nSalt is checked the same way, with no flux (total salt should not change).",
+ "n_steps": 4744,
+ "volume_m3": {
+  "true": 1.3355981613599706e+18,
+  "store": 1.4762137241024576e+18,
+  "old": 1.646979350417937e+18
+ },
+ "flux_mean_ZJ_per_year": 1.11,
+ "geothermal_ZJ_per_year": 1.079,
+ "heat": {
+  "true": {
+   "full": {
+    "dH_per_year": 2.196
+   },
+   "0-700": {
+    "dH_per_year": 2.377
+   },
+   "700-2000": {
+    "dH_per_year": -0.069
+   },
+   "2000+": {
+    "dH_per_year": -0.112
+   },
+   "r[t]": {
+    "c_per_year": 1.084,
+    "std_per_step_annualised": 28.356,
+    "c_by_decade": {
+     "1958": 1.158,
+     "1968": 1.049,
+     "1978": 1.13,
+     "1988": 1.108,
+     "1998": 1.107,
+     "2008": 1.015,
+     "2018": 0.955
+    },
+    "seasonal_peak_to_peak_annualised": 27.247,
+    "lag1": -0.2833,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.4641,
+     "73": 0.0429,
+     "292": 0.0108,
+     "584": 0.0067
+    },
+    "cumsum_range": 6.031,
+    "drift8y_max_abs": 2.71,
+    "drift8y_std": 0.77,
+    "random_walk_8y_std": 9.387,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      4230,
+      3.8,
+      1.394
+     ],
+     [
+      0,
+      -3.7,
+      -1.322
+     ],
+     [
+      4434,
+      -3.6,
+      -1.283
+     ],
+     [
+      1832,
+      3.5,
+      1.378
+     ],
+     [
+      771,
+      -3.5,
+      -1.341
+     ],
+     [
+      3429,
+      3.3,
+      1.278
+     ],
+     [
+      802,
+      3.3,
+      1.229
+     ],
+     [
+      2034,
+      -3.1,
+      -1.116
+     ]
+    ],
+    "slope_dH_on_F": 0.9595,
+    "corr_dH_F": 0.9746,
+    "leap_minus_other_per_step": -0.1989
+   },
+   "r[t+geo]": {
+    "c_per_year": 0.005,
+    "std_per_step_annualised": 28.356,
+    "c_by_decade": {
+     "1958": 0.079,
+     "1968": -0.03,
+     "1978": 0.051,
+     "1988": 0.029,
+     "1998": 0.028,
+     "2008": -0.065,
+     "2018": -0.124
+    },
+    "seasonal_peak_to_peak_annualised": 27.247,
+    "lag1": -0.2833,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.4641,
+     "73": 0.043,
+     "292": 0.0108,
+     "584": 0.0067
+    },
+    "cumsum_range": 6.031,
+    "drift8y_max_abs": 2.71,
+    "drift8y_std": 0.77,
+    "random_walk_8y_std": 9.387,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      4230,
+      3.8,
+      1.379
+     ],
+     [
+      0,
+      -3.7,
+      -1.337
+     ],
+     [
+      4434,
+      -3.6,
+      -1.298
+     ],
+     [
+      1832,
+      3.5,
+      1.363
+     ],
+     [
+      771,
+      -3.5,
+      -1.356
+     ],
+     [
+      3429,
+      3.3,
+      1.264
+     ],
+     [
+      802,
+      3.2,
+      1.211
+     ],
+     [
+      2034,
+      -3.1,
+      -1.131
+     ]
+    ],
+    "slope_dH_on_F": 0.9595,
+    "corr_dH_F": 0.9746,
+    "leap_minus_other_per_step": -0.2019
+   },
+   "r[t-1]": {
+    "c_per_year": 1.088,
+    "std_per_step_annualised": 30.258,
+    "c_by_decade": {
+     "1958": 1.082,
+     "1968": 1.063,
+     "1978": 1.156,
+     "1988": 0.984,
+     "1998": 1.132,
+     "2008": 1.157,
+     "2018": 0.996
+    },
+    "seasonal_peak_to_peak_annualised": 31.2,
+    "lag1": -0.2629,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.6063,
+     "73": 0.039,
+     "292": 0.0107,
+     "584": 0.0063
+    },
+    "cumsum_range": 5.598,
+    "drift8y_max_abs": 2.593,
+    "drift8y_std": 0.794,
+    "random_walk_8y_std": 10.017,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      2788,
+      4.3,
+      1.644
+     ],
+     [
+      4451,
+      -3.6,
+      -1.44
+     ],
+     [
+      2589,
+      -3.5,
+      -1.297
+     ],
+     [
+      3650,
+      3.4,
+      1.43
+     ],
+     [
+      771,
+      3.4,
+      1.512
+     ],
+     [
+      881,
+      -3.3,
+      -1.259
+     ],
+     [
+      3514,
+      -3.3,
+      -1.346
+     ],
+     [
+      2816,
+      3.2,
+      1.469
+     ]
+    ],
+    "slope_dH_on_F": 0.9561,
+    "corr_dH_F": 0.9711,
+    "leap_minus_other_per_step": 0.0145
+   },
+   "r[t-1+geo]": {
+    "c_per_year": 0.009,
+    "std_per_step_annualised": 30.258,
+    "c_by_decade": {
+     "1958": 0.003,
+     "1968": -0.016,
+     "1978": 0.077,
+     "1988": -0.095,
+     "1998": 0.053,
+     "2008": 0.078,
+     "2018": -0.083
+    },
+    "seasonal_peak_to_peak_annualised": 31.2,
+    "lag1": -0.2629,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.6063,
+     "73": 0.039,
+     "292": 0.0107,
+     "584": 0.0063
+    },
+    "cumsum_range": 5.598,
+    "drift8y_max_abs": 2.593,
+    "drift8y_std": 0.794,
+    "random_walk_8y_std": 10.017,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      2788,
+      4.3,
+      1.629
+     ],
+     [
+      4451,
+      -3.6,
+      -1.455
+     ],
+     [
+      2589,
+      -3.5,
+      -1.312
+     ],
+     [
+      3650,
+      3.4,
+      1.416
+     ],
+     [
+      771,
+      3.4,
+      1.498
+     ],
+     [
+      881,
+      -3.3,
+      -1.274
+     ],
+     [
+      3514,
+      -3.3,
+      -1.36
+     ],
+     [
+      2816,
+      3.2,
+      1.454
+     ]
+    ],
+    "slope_dH_on_F": 0.9561,
+    "corr_dH_F": 0.9711,
+    "leap_minus_other_per_step": 0.0115
+   },
+   "r[mid]": {
+    "c_per_year": 1.086,
+    "std_per_step_annualised": 12.96,
+    "c_by_decade": {
+     "1958": 1.12,
+     "1968": 1.056,
+     "1978": 1.143,
+     "1988": 1.046,
+     "1998": 1.119,
+     "2008": 1.086,
+     "2018": 0.976
+    },
+    "seasonal_peak_to_peak_annualised": 9.411,
+    "lag1": -0.3989,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.51,
+     "73": 0.1445,
+     "292": 0.0379,
+     "584": 0.0241
+    },
+    "cumsum_range": 3.222,
+    "drift8y_max_abs": 2.354,
+    "drift8y_std": 0.665,
+    "random_walk_8y_std": 4.29,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      3430,
+      -4.3,
+      -0.711
+     ],
+     [
+      2273,
+      -4.2,
+      -0.695
+     ],
+     [
+      506,
+      -4.0,
+      -0.674
+     ],
+     [
+      0,
+      -3.9,
+      -0.613
+     ],
+     [
+      1094,
+      -3.3,
+      -0.539
+     ],
+     [
+      351,
+      -3.3,
+      -0.58
+     ],
+     [
+      1016,
+      -3.3,
+      -0.572
+     ],
+     [
+      4598,
+      -3.3,
+      -0.529
+     ]
+    ],
+    "slope_dH_on_F": 1.0011,
+    "corr_dH_F": 0.9946,
+    "leap_minus_other_per_step": -0.0922
+   },
+   "r[mid+geo]": {
+    "c_per_year": 0.007,
+    "std_per_step_annualised": 12.96,
+    "c_by_decade": {
+     "1958": 0.041,
+     "1968": -0.023,
+     "1978": 0.064,
+     "1988": -0.033,
+     "1998": 0.04,
+     "2008": 0.007,
+     "2018": -0.103
+    },
+    "seasonal_peak_to_peak_annualised": 9.411,
+    "lag1": -0.3989,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.51,
+     "73": 0.1446,
+     "292": 0.0379,
+     "584": 0.0241
+    },
+    "cumsum_range": 3.223,
+    "drift8y_max_abs": 2.354,
+    "drift8y_std": 0.665,
+    "random_walk_8y_std": 4.29,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      3430,
+      -4.3,
+      -0.729
+     ],
+     [
+      2273,
+      -4.2,
+      -0.71
+     ],
+     [
+      506,
+      -4.0,
+      -0.688
+     ],
+     [
+      0,
+      -3.9,
+      -0.628
+     ],
+     [
+      1094,
+      -3.3,
+      -0.557
+     ],
+     [
+      351,
+      -3.3,
+      -0.595
+     ],
+     [
+      1016,
+      -3.3,
+      -0.587
+     ],
+     [
+      4598,
+      -3.3,
+      -0.546
+     ]
+    ],
+    "slope_dH_on_F": 1.0011,
+    "corr_dH_F": 0.9946,
+    "leap_minus_other_per_step": -0.0952
+   }
+  },
+  "store": {
+   "full": {
+    "dH_per_year": 1.727
+   },
+   "0-700": {
+    "dH_per_year": 2.404
+   },
+   "700-2000": {
+    "dH_per_year": -0.052
+   },
+   "2000+": {
+    "dH_per_year": -0.625
+   },
+   "r[t]": {
+    "c_per_year": 0.615,
+    "std_per_step_annualised": 29.125,
+    "c_by_decade": {
+     "1958": -0.173,
+     "1968": 0.106,
+     "1978": 0.782,
+     "1988": 0.991,
+     "1998": 0.898,
+     "2008": 0.918,
+     "2018": 0.958
+    },
+    "seasonal_peak_to_peak_annualised": 42.522,
+    "lag1": -0.2258,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.8407,
+     "73": 0.039,
+     "292": 0.074,
+     "584": 0.1206
+    },
+    "cumsum_range": 16.711,
+    "drift8y_max_abs": 8.293,
+    "drift8y_std": 3.348,
+    "random_walk_8y_std": 9.642,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      0,
+      -4.4,
+      -1.799
+     ],
+     [
+      4230,
+      3.6,
+      1.135
+     ],
+     [
+      771,
+      -3.4,
+      -1.263
+     ],
+     [
+      3429,
+      3.3,
+      1.106
+     ],
+     [
+      1398,
+      3.3,
+      1.255
+     ],
+     [
+      1832,
+      3.3,
+      1.2
+     ],
+     [
+      4451,
+      3.2,
+      1.058
+     ],
+     [
+      802,
+      3.2,
+      0.996
+     ]
+    ],
+    "slope_dH_on_F": 0.9352,
+    "corr_dH_F": 0.9732,
+    "leap_minus_other_per_step": -0.4174
+   },
+   "r[t+geo]": {
+    "c_per_year": -0.464,
+    "std_per_step_annualised": 29.126,
+    "c_by_decade": {
+     "1958": -1.252,
+     "1968": -0.974,
+     "1978": -0.297,
+     "1988": -0.089,
+     "1998": -0.181,
+     "2008": -0.162,
+     "2018": -0.121
+    },
+    "seasonal_peak_to_peak_annualised": 42.522,
+    "lag1": -0.2258,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.8409,
+     "73": 0.039,
+     "292": 0.074,
+     "584": 0.1205
+    },
+    "cumsum_range": 16.712,
+    "drift8y_max_abs": 8.293,
+    "drift8y_std": 3.348,
+    "random_walk_8y_std": 9.642,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      0,
+      -4.4,
+      -1.814
+     ],
+     [
+      4230,
+      3.6,
+      1.12
+     ],
+     [
+      771,
+      -3.4,
+      -1.278
+     ],
+     [
+      3429,
+      3.3,
+      1.091
+     ],
+     [
+      1398,
+      3.3,
+      1.241
+     ],
+     [
+      1832,
+      3.3,
+      1.186
+     ],
+     [
+      4451,
+      3.2,
+      1.043
+     ],
+     [
+      802,
+      3.2,
+      0.978
+     ]
+    ],
+    "slope_dH_on_F": 0.9352,
+    "corr_dH_F": 0.9732,
+    "leap_minus_other_per_step": -0.4203
+   },
+   "r[t-1]": {
+    "c_per_year": 0.62,
+    "std_per_step_annualised": 30.618,
+    "c_by_decade": {
+     "1958": -0.249,
+     "1968": 0.12,
+     "1978": 0.808,
+     "1988": 0.867,
+     "1998": 0.923,
+     "2008": 1.06,
+     "2018": 1.0
+    },
+    "seasonal_peak_to_peak_annualised": 34.968,
+    "lag1": -0.2295,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.8336,
+     "73": 0.0393,
+     "292": 0.0761,
+     "584": 0.1252
+    },
+    "cumsum_range": 18.674,
+    "drift8y_max_abs": 8.219,
+    "drift8y_std": 3.587,
+    "random_walk_8y_std": 10.136,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      2788,
+      4.3,
+      1.709
+     ],
+     [
+      4451,
+      -3.5,
+      -1.579
+     ],
+     [
+      771,
+      3.5,
+      1.59
+     ],
+     [
+      881,
+      -3.4,
+      -1.439
+     ],
+     [
+      4230,
+      -3.3,
+      -1.482
+     ],
+     [
+      2274,
+      3.3,
+      1.202
+     ],
+     [
+      488,
+      -3.2,
+      -1.142
+     ],
+     [
+      3650,
+      3.2,
+      1.139
+     ]
+    ],
+    "slope_dH_on_F": 0.9324,
+    "corr_dH_F": 0.9703,
+    "leap_minus_other_per_step": -0.204
+   },
+   "r[t-1+geo]": {
+    "c_per_year": -0.459,
+    "std_per_step_annualised": 30.619,
+    "c_by_decade": {
+     "1958": -1.328,
+     "1968": -0.959,
+     "1978": -0.271,
+     "1988": -0.212,
+     "1998": -0.156,
+     "2008": -0.019,
+     "2018": -0.079
+    },
+    "seasonal_peak_to_peak_annualised": 34.968,
+    "lag1": -0.2295,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 0.8337,
+     "73": 0.0393,
+     "292": 0.0761,
+     "584": 0.1252
+    },
+    "cumsum_range": 18.675,
+    "drift8y_max_abs": 8.219,
+    "drift8y_std": 3.587,
+    "random_walk_8y_std": 10.136,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      2788,
+      4.3,
+      1.694
+     ],
+     [
+      4451,
+      -3.5,
+      -1.594
+     ],
+     [
+      771,
+      3.5,
+      1.575
+     ],
+     [
+      881,
+      -3.4,
+      -1.454
+     ],
+     [
+      4230,
+      -3.3,
+      -1.497
+     ],
+     [
+      2274,
+      3.3,
+      1.187
+     ],
+     [
+      488,
+      -3.2,
+      -1.156
+     ],
+     [
+      3650,
+      3.2,
+      1.124
+     ]
+    ],
+    "slope_dH_on_F": 0.9324,
+    "corr_dH_F": 0.9703,
+    "leap_minus_other_per_step": -0.2069
+   },
+   "r[mid]": {
+    "c_per_year": 0.618,
+    "std_per_step_annualised": 14.179,
+    "c_by_decade": {
+     "1958": -0.211,
+     "1968": 0.113,
+     "1978": 0.795,
+     "1988": 0.929,
+     "1998": 0.91,
+     "2008": 0.989,
+     "2018": 0.979
+    },
+    "seasonal_peak_to_peak_annualised": 23.518,
+    "lag1": -0.1793,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 1.8346,
+     "73": 0.12,
+     "292": 0.3192,
+     "584": 0.5386
+    },
+    "cumsum_range": 16.181,
+    "drift8y_max_abs": 7.679,
+    "drift8y_std": 3.445,
+    "random_walk_8y_std": 4.694,
+    "n_spikes_z5": 2,
+    "top_spikes": [
+     [
+      0,
+      -5.7,
+      -1.09
+     ],
+     [
+      3430,
+      -5.2,
+      -1.024
+     ],
+     [
+      2273,
+      -4.1,
+      -0.685
+     ],
+     [
+      1094,
+      -3.9,
+      -0.811
+     ],
+     [
+      506,
+      -3.9,
+      -0.783
+     ],
+     [
+      507,
+      3.8,
+      0.442
+     ],
+     [
+      4598,
+      -3.5,
+      -0.746
+     ],
+     [
+      1016,
+      -3.4,
+      -0.702
+     ]
+    ],
+    "slope_dH_on_F": 0.976,
+    "corr_dH_F": 0.9935,
+    "leap_minus_other_per_step": -0.3107
+   },
+   "r[mid+geo]": {
+    "c_per_year": -0.462,
+    "std_per_step_annualised": 14.181,
+    "c_by_decade": {
+     "1958": -1.29,
+     "1968": -0.967,
+     "1978": -0.284,
+     "1988": -0.151,
+     "1998": -0.169,
+     "2008": -0.09,
+     "2018": -0.1
+    },
+    "seasonal_peak_to_peak_annualised": 23.518,
+    "lag1": -0.1792,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 1.835,
+     "73": 0.12,
+     "292": 0.3191,
+     "584": 0.5385
+    },
+    "cumsum_range": 16.182,
+    "drift8y_max_abs": 7.68,
+    "drift8y_std": 3.445,
+    "random_walk_8y_std": 4.694,
+    "n_spikes_z5": 2,
+    "top_spikes": [
+     [
+      0,
+      -5.7,
+      -1.104
+     ],
+     [
+      3430,
+      -5.2,
+      -1.041
+     ],
+     [
+      2273,
+      -4.1,
+      -0.7
+     ],
+     [
+      1094,
+      -3.9,
+      -0.828
+     ],
+     [
+      506,
+      -3.9,
+      -0.798
+     ],
+     [
+      507,
+      3.8,
+      0.427
+     ],
+     [
+      4598,
+      -3.5,
+      -0.763
+     ],
+     [
+      1016,
+      -3.4,
+      -0.717
+     ]
+    ],
+    "slope_dH_on_F": 0.976,
+    "corr_dH_F": 0.9935,
+    "leap_minus_other_per_step": -0.3136
+   }
+  },
+  "old": {
+   "full": {
+    "dH_per_year": 1.974
+   },
+   "r[t]": {
+    "c_per_year": 0.862,
+    "std_per_step_annualised": 56.083,
+    "c_by_decade": {
+     "1958": -0.246,
+     "1968": -0.07,
+     "1978": 0.791,
+     "1988": 1.404,
+     "1998": 1.413,
+     "2008": 1.082,
+     "2018": 2.465
+    },
+    "seasonal_peak_to_peak_annualised": 147.304,
+    "lag1": 0.5678,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 4.5607,
+     "73": 0.1215,
+     "292": 0.0953,
+     "584": 0.1287
+    },
+    "cumsum_range": 45.299,
+    "drift8y_max_abs": 18.157,
+    "drift8y_std": 6.66,
+    "random_walk_8y_std": 18.566,
+    "n_spikes_z5": 1,
+    "top_spikes": [
+     [
+      0,
+      -5.2,
+      -3.539
+     ],
+     [
+      1749,
+      -3.9,
+      -3.019
+     ],
+     [
+      1381,
+      3.6,
+      0.815
+     ],
+     [
+      626,
+      -3.6,
+      -1.438
+     ],
+     [
+      2860,
+      -3.4,
+      -1.613
+     ],
+     [
+      2477,
+      -3.4,
+      -2.613
+     ],
+     [
+      3011,
+      3.3,
+      2.173
+     ],
+     [
+      2843,
+      3.3,
+      0.539
+     ]
+    ],
+    "slope_dH_on_F": 0.7911,
+    "corr_dH_F": 0.8964,
+    "leap_minus_other_per_step": -1.5816
+   },
+   "r[t+geo]": {
+    "c_per_year": -0.217,
+    "std_per_step_annualised": 56.085,
+    "c_by_decade": {
+     "1958": -1.325,
+     "1968": -1.15,
+     "1978": -0.288,
+     "1988": 0.325,
+     "1998": 0.334,
+     "2008": 0.003,
+     "2018": 1.386
+    },
+    "seasonal_peak_to_peak_annualised": 147.304,
+    "lag1": 0.5678,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 4.5607,
+     "73": 0.1215,
+     "292": 0.0953,
+     "584": 0.1287
+    },
+    "cumsum_range": 45.3,
+    "drift8y_max_abs": 18.158,
+    "drift8y_std": 6.66,
+    "random_walk_8y_std": 18.566,
+    "n_spikes_z5": 1,
+    "top_spikes": [
+     [
+      0,
+      -5.2,
+      -3.553
+     ],
+     [
+      1749,
+      -3.9,
+      -3.034
+     ],
+     [
+      1381,
+      3.6,
+      0.8
+     ],
+     [
+      626,
+      -3.6,
+      -1.452
+     ],
+     [
+      2860,
+      -3.4,
+      -1.628
+     ],
+     [
+      2477,
+      -3.4,
+      -2.628
+     ],
+     [
+      3011,
+      3.3,
+      2.159
+     ],
+     [
+      2843,
+      3.3,
+      0.524
+     ]
+    ],
+    "slope_dH_on_F": 0.7911,
+    "corr_dH_F": 0.8964,
+    "leap_minus_other_per_step": -1.5845
+   },
+   "r[t-1]": {
+    "c_per_year": 0.867,
+    "std_per_step_annualised": 56.756,
+    "c_by_decade": {
+     "1958": -0.322,
+     "1968": -0.056,
+     "1978": 0.817,
+     "1988": 1.28,
+     "1998": 1.438,
+     "2008": 1.225,
+     "2018": 2.506
+    },
+    "seasonal_peak_to_peak_annualised": 137.982,
+    "lag1": 0.5703,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 4.4976,
+     "73": 0.1207,
+     "292": 0.098,
+     "584": 0.1348
+    },
+    "cumsum_range": 47.121,
+    "drift8y_max_abs": 18.34,
+    "drift8y_std": 6.897,
+    "random_walk_8y_std": 18.788,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      4679,
+      4.3,
+      1.697
+     ],
+     [
+      4491,
+      -3.5,
+      -1.476
+     ],
+     [
+      4554,
+      3.3,
+      2.159
+     ],
+     [
+      1453,
+      3.3,
+      0.72
+     ],
+     [
+      1954,
+      3.3,
+      2.173
+     ],
+     [
+      2,
+      -3.2,
+      -2.55
+     ],
+     [
+      4573,
+      -3.1,
+      -0.866
+     ],
+     [
+      798,
+      -3.1,
+      -2.679
+     ]
+    ],
+    "slope_dH_on_F": 0.7888,
+    "corr_dH_F": 0.8937,
+    "leap_minus_other_per_step": -1.3682
+   },
+   "r[t-1+geo]": {
+    "c_per_year": -0.213,
+    "std_per_step_annualised": 56.757,
+    "c_by_decade": {
+     "1958": -1.401,
+     "1968": -1.135,
+     "1978": -0.262,
+     "1988": 0.201,
+     "1998": 0.359,
+     "2008": 0.146,
+     "2018": 1.427
+    },
+    "seasonal_peak_to_peak_annualised": 137.982,
+    "lag1": 0.5704,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 4.4977,
+     "73": 0.1207,
+     "292": 0.098,
+     "584": 0.1348
+    },
+    "cumsum_range": 47.121,
+    "drift8y_max_abs": 18.34,
+    "drift8y_std": 6.897,
+    "random_walk_8y_std": 18.789,
+    "n_spikes_z5": 0,
+    "top_spikes": [
+     [
+      4679,
+      4.3,
+      1.683
+     ],
+     [
+      4491,
+      -3.5,
+      -1.491
+     ],
+     [
+      4554,
+      3.3,
+      2.144
+     ],
+     [
+      1453,
+      3.3,
+      0.705
+     ],
+     [
+      1954,
+      3.3,
+      2.159
+     ],
+     [
+      2,
+      -3.2,
+      -2.565
+     ],
+     [
+      4573,
+      -3.1,
+      -0.881
+     ],
+     [
+      798,
+      -3.1,
+      -2.694
+     ]
+    ],
+    "slope_dH_on_F": 0.7888,
+    "corr_dH_F": 0.8937,
+    "leap_minus_other_per_step": -1.3712
+   },
+   "r[mid]": {
+    "c_per_year": 0.864,
+    "std_per_step_annualised": 49.914,
+    "c_by_decade": {
+     "1958": -0.284,
+     "1968": -0.063,
+     "1978": 0.804,
+     "1988": 1.342,
+     "1998": 1.426,
+     "2008": 1.154,
+     "2018": 2.485
+    },
+    "seasonal_peak_to_peak_annualised": 127.876,
+    "lag1": 0.7946,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 5.6344,
+     "73": 0.1504,
+     "292": 0.1224,
+     "584": 0.1677
+    },
+    "cumsum_range": 45.648,
+    "drift8y_max_abs": 18.092,
+    "drift8y_std": 6.767,
+    "random_walk_8y_std": 16.524,
+    "n_spikes_z5": 1,
+    "top_spikes": [
+     [
+      0,
+      -5.1,
+      -2.829
+     ],
+     [
+      4679,
+      4.0,
+      0.966
+     ],
+     [
+      506,
+      -3.8,
+      -2.413
+     ],
+     [
+      1,
+      -3.8,
+      -2.346
+     ],
+     [
+      1705,
+      -3.7,
+      -0.725
+     ],
+     [
+      1824,
+      3.6,
+      0.221
+     ],
+     [
+      2870,
+      3.5,
+      1.948
+     ],
+     [
+      2843,
+      3.4,
+      0.152
+     ]
+    ],
+    "slope_dH_on_F": 0.8256,
+    "corr_dH_F": 0.9151,
+    "leap_minus_other_per_step": -1.4749
+   },
+   "r[mid+geo]": {
+    "c_per_year": -0.215,
+    "std_per_step_annualised": 49.916,
+    "c_by_decade": {
+     "1958": -1.363,
+     "1968": -1.143,
+     "1978": -0.275,
+     "1988": 0.263,
+     "1998": 0.347,
+     "2008": 0.074,
+     "2018": 1.406
+    },
+    "seasonal_peak_to_peak_annualised": 127.876,
+    "lag1": 0.7946,
+    "variance_ratio": {
+     "1": 1.0,
+     "8": 5.6344,
+     "73": 0.1504,
+     "292": 0.1223,
+     "584": 0.1677
+    },
+    "cumsum_range": 45.648,
+    "drift8y_max_abs": 18.092,
+    "drift8y_std": 6.767,
+    "random_walk_8y_std": 16.524,
+    "n_spikes_z5": 1,
+    "top_spikes": [
+     [
+      0,
+      -5.0,
+      -2.844
+     ],
+     [
+      4679,
+      4.0,
+      0.952
+     ],
+     [
+      506,
+      -3.8,
+      -2.427
+     ],
+     [
+      1,
+      -3.8,
+      -2.361
+     ],
+     [
+      1705,
+      -3.7,
+      -0.74
+     ],
+     [
+      1824,
+      3.6,
+      0.206
+     ],
+     [
+      2870,
+      3.5,
+      1.933
+     ],
+     [
+      2843,
+      3.4,
+      0.137
+     ]
+    ],
+    "slope_dH_on_F": 0.8256,
+    "corr_dH_F": 0.9151,
+    "leap_minus_other_per_step": -1.4778
+   }
+  }
+ },
+ "salt": {
+  "true": {
+   "c_per_year": 74.116,
+   "std_per_step_annualised": 7054.596,
+   "c_by_decade": {
+    "1958": 729.973,
+    "1968": -19.374,
+    "1978": 62.404,
+    "1988": -223.843,
+    "1998": 36.555,
+    "2008": -71.501,
+    "2018": -65.308
+   },
+   "seasonal_peak_to_peak_annualised": 21397.501,
+   "lag1": 0.7389,
+   "variance_ratio": {
+    "1": 1.0,
+    "8": 5.224,
+    "73": 0.4016,
+    "292": 0.2457,
+    "584": 0.1632
+   },
+   "cumsum_range": 10186.482,
+   "drift8y_max_abs": 7452.611,
+   "drift8y_std": 943.543,
+   "random_walk_8y_std": 2335.37,
+   "n_spikes_z5": 3,
+   "top_spikes": [
+    [
+     0,
+     14.1,
+     757.334
+    ],
+    [
+     1,
+     8.3,
+     455.563
+    ],
+    [
+     2,
+     7.6,
+     432.348
+    ],
+    [
+     2927,
+     3.8,
+     285.34
+    ],
+    [
+     2914,
+     -3.8,
+     -271.297
+    ],
+    [
+     6,
+     3.7,
+     283.063
+    ],
+    [
+     4,
+     3.6,
+     241.909
+    ],
+    [
+     1093,
+     -3.5,
+     -271.102
+    ]
+   ],
+   "mean_salinity_trend_psu_per_year": 2.5733183217751608e-06,
+   "relative_total_salt_trend_per_year": 7.411550291993483e-08
+  },
+  "store": {
+   "c_per_year": -240.42,
+   "std_per_step_annualised": 8374.247,
+   "c_by_decade": {
+    "1958": -127.243,
+    "1968": -393.037,
+    "1978": -213.512,
+    "1988": -323.88,
+    "1998": -191.385,
+    "2008": -265.558,
+    "2018": -95.834
+   },
+   "seasonal_peak_to_peak_annualised": 26682.003,
+   "lag1": 0.8919,
+   "variance_ratio": {
+    "1": 1.0,
+    "8": 6.419,
+    "73": 0.2784,
+    "292": 0.1932,
+    "584": 0.1652
+   },
+   "cumsum_range": 7797.083,
+   "drift8y_max_abs": 4148.566,
+   "drift8y_std": 1126.805,
+   "random_walk_8y_std": 2772.23,
+   "n_spikes_z5": 0,
+   "top_spikes": [
+    [
+     0,
+     4.8,
+     227.66
+    ],
+    [
+     2951,
+     -3.7,
+     -274.539
+    ],
+    [
+     561,
+     3.5,
+     136.07
+    ],
+    [
+     1386,
+     -3.5,
+     -183.805
+    ],
+    [
+     2895,
+     3.5,
+     128.984
+    ],
+    [
+     582,
+     -3.4,
+     -195.304
+    ],
+    [
+     3049,
+     3.4,
+     155.029
+    ],
+    [
+     1094,
+     -3.4,
+     -179.347
+    ]
+   ],
+   "mean_salinity_trend_psu_per_year": -8.347769420631715e-06,
+   "relative_total_salt_trend_per_year": -2.404200995404495e-07
+  }
+ }
+}

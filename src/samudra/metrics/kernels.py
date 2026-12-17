@@ -326,19 +326,39 @@ def layer_overlap_thickness(
     return overlap
 
 
+def zonal_section_volume(
+    wet: xr.DataArray, area: xr.DataArray, dz: xr.DataArray, lon_dim: str = "x"
+) -> xr.DataArray:
+    """Ocean volume behind each (row, level) cell of a zonal-mean section.
+
+    Sums `area * dz` along `lon_dim` over the cells where `wet` is true. Only a
+    zonal band where grid rows follow latitude, so rectilinear grids only.
+    """
+    return (area * dz).where(wet).sum(lon_dim)
+
+
 # --------------------------------------------------------------------------
 # Area-weighted reductions
 # --------------------------------------------------------------------------
 
 
 def area_weighted_mean(field: xr.DataArray, area: xr.DataArray) -> float:
-    """Area-weighted mean over the finite cells of `field`."""
+    """Area-weighted mean over the finite cells of `field`.
+
+    `area` may be any extensive cell weight that broadcasts against `field`,
+    such as the volumes from `zonal_section_volume`.
+    """
     mask = np.isfinite(field)
-    weighted_sum = (field.where(mask) * area).sum()
-    weight_sum = area.where(mask).sum()
-    if float(weight_sum.values) == 0.0:
+    # One `compute` for both sums: a lazy `field` would otherwise be read twice.
+    sums = xr.Dataset(
+        {
+            "weighted": (field.where(mask) * area).sum(),
+            "weight": area.where(mask).sum(),
+        }
+    ).compute()
+    if float(sums["weight"]) == 0.0:
         return float("nan")
-    return float((weighted_sum / weight_sum).values)
+    return float(sums["weighted"] / sums["weight"])
 
 
 def area_weighted_map_rmse(bias: xr.DataArray, area: xr.DataArray) -> float:
@@ -840,6 +860,20 @@ def series_residual_variance(series: pd.Series) -> float:
     if finite.size == 0:
         return float("nan")
     return float(np.var(finite))
+
+
+def timeseries_mae(
+    model: xr.DataArray, reference: xr.DataArray, time_dim: str = "time"
+) -> float:
+    """Mean absolute error between two scalar time series."""
+    return float(abs(model - reference).mean(time_dim))
+
+
+def timeseries_corr(
+    model: xr.DataArray, reference: xr.DataArray, time_dim: str = "time"
+) -> float:
+    """Pearson correlation between two scalar time series."""
+    return float(xr.corr(model, reference, dim=time_dim))
 
 
 # --------------------------------------------------------------------------

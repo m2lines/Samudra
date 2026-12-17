@@ -1322,7 +1322,8 @@ class Trainer:
                 new_ema_state_dict["ema_params"], prefix="module"
             )
         if fresh_closure_params and "ema_params" in new_ema_state_dict:
-            # Track the closure's new parameters from their initial values too.
+            # EMATracker.from_state requires every parameter. (A fine-tune then
+            # starts a fresh average anyway, after DDP setup.)
             for name, value in fresh_closure_params.items():
                 new_ema_state_dict["ema_params"][name.replace(".", "")] = (
                     value.clone().detach()

@@ -1226,7 +1226,14 @@ class HeatBudgetClosureConfig(BaseConfig):
         default=None,
         description="Each level's share of the heat, top down, for 'level_shares'.",
     )
-    step_days: float = Field(default=5.0, gt=0.0, description="One step's length.")
+    step_days: float = Field(
+        default=5.0,
+        gt=0.0,
+        description=(
+            "One step's length. Fixed: OM4's 16 six-day steps across leap-year "
+            "boundaries get a five-day budget."
+        ),
+    )
     variable: str = Field(default="thetao", description="The temperature variable.")
     flux_variable: str = Field(
         default="hfds", description="The surface heat flux, positive into the ocean."
@@ -1286,6 +1293,18 @@ class HeatBudgetClosureConfig(BaseConfig):
             raise ValueError(
                 f"The geometry in {path} was built for other latitudes than the "
                 "data source's"
+            )
+        wet = source.masks.prognostic[channels].numpy()
+        if wet.shape != geometry.volume.shape:
+            raise ValueError(
+                f"The geometry in {path} has shape {geometry.volume.shape}; the data "
+                f"source's {self.variable} levels have {wet.shape}"
+            )
+        mismatched = int(((geometry.volume > 0) != wet).sum())
+        if mismatched:
+            raise ValueError(
+                f"The geometry in {path} and the data source disagree on which cells "
+                f"are wet in {mismatched} cells: build it from this store"
             )
         step_seconds = self.step_days * 86400.0
         return HeatBudgetClosure(
@@ -2069,6 +2088,13 @@ class TrainConfig(TopLevelConfig):
             )
         if (residual := self.model.residual) is not None:
             residual.configure_data(self.data, self.data_stride)
+        if self.model.heat_budget_closure is not None and any(
+            stride != 1 for stride in self.data_stride
+        ):
+            raise ValueError(
+                "heat_budget_closure needs data_stride == [1]: its budget is one "
+                f"step of step_days, got data_stride={list(self.data_stride)}"
+            )
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:
                 raise ValueError(

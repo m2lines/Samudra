@@ -10,6 +10,7 @@ import torch
 import xarray as xr
 
 from samudra.conservation import RHO0_CP, HeatBudgetClosure, build_geometry
+from samudra.models.base import BaseModel
 
 N_LEVEL, NY, NX = 3, 4, 5
 N_PROG = 2 * N_LEVEL + 1  # thetao_0..2, so_0..2, zos
@@ -125,6 +126,26 @@ def test_rejects_more_than_one_output_step():
         closure(prog, bound, torch.cat([pred, pred], dim=1))
 
 
+class _TinyModel(BaseModel):
+    def __init__(self):
+        super().__init__(1, 1, 1, 1, "circular", gradient_detach_interval=0)
+        self.layer = torch.nn.Linear(1, 1)
+
+
+def test_checkpoints_record_whether_and_how_the_budget_was_closed():
+    with_closure = _TinyModel()
+    with_closure.set_heat_budget_closure(make_closure()[0])
+    state = with_closure.state_dict()
+    with pytest.raises(ValueError, match="trained with a heat budget closure"):
+        _TinyModel().load_state_dict(state)
+    with pytest.raises(ValueError, match="trained without a heat budget closure"):
+        with_closure.load_state_dict(_TinyModel().state_dict())
+    other = _TinyModel()
+    other.set_heat_budget_closure(make_closure(offset=1e20)[0])
+    with pytest.raises(ValueError, match="differs"):
+        other.load_state_dict(state)
+
+
 def _store_and_static():
     """A 2 x 2 store on 1-degree cells with three 100 m levels, and a native grid
     of four cells per store cell with known depths."""
@@ -137,7 +158,8 @@ def _store_and_static():
         np.array([[True, False], [True, True]]),
     ]
     store = xr.Dataset(
-        {f"mask_{k}": (("y", "x"), mask[k]) for k in range(3)}
+        attrs={"grid_type": "gaussian"},
+        data_vars={f"mask_{k}": (("y", "x"), mask[k]) for k in range(3)}
         | {
             "dz": ("lev", dz),
             "areacello": (("y", "x"), np.full((2, 2), 4.0)),
@@ -145,7 +167,7 @@ def _store_and_static():
             "lat": (("y", "x"), np.array([[0.5, 0.5], [1.5, 1.5]])),
             "lat_b": (("y_b", "x_b"), lat_b),
             "lon_b": (("y_b", "x_b"), lon_b),
-        }
+        },
     )
     centres = np.array([0.25, 0.75, 1.25, 1.75])
     glat, glon = np.meshgrid(centres, centres, indexing="ij")

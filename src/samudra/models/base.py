@@ -111,6 +111,17 @@ class BaseModel(torch.nn.Module):
         where it matches the head ``pred_residuals: true`` built. That head
         added each of several output steps to the input in the same slot.
         """
+        closure_key = f"{prefix}closure._extra_state"
+        if closure_key in state_dict and self.closure is None:
+            raise ValueError(
+                "This checkpoint was trained with a heat budget closure, but this "
+                "model has none: set model.heat_budget_closure as it was trained"
+            )
+        if closure_key not in state_dict and self.closure is not None:
+            raise ValueError(
+                "This checkpoint was trained without a heat budget closure, but this "
+                "model has one: drop model.heat_budget_closure, or fine-tune"
+            )
         marker_key = f"{prefix}_extra_state"
         head_key = f"{prefix}residual._extra_state"
         if f"{prefix}residual_scale" in state_dict:

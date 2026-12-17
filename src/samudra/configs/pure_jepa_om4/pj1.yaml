@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/PureJEPATrainConfig.json
+
+# PJ1: the first stable pure JEPA. Every default of PureJEPATrainConfig is this
+# recipe: 48 latent channels with per-pixel layer norm, normalized latent MSE,
+# VICReg on the online encoder (std >= 0.3), detached 192x4 readout decoder,
+# 36-step (6-month) BPTT, 20 epochs.
+name: PJ1
+data: !include data.yaml

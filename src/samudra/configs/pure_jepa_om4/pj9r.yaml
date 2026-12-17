@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/PureJEPATrainConfig.json
+
+# PJ9R: PJ1 + forcing-perturbation heat-response loss through the frozen decoder.
+# Learns the from-truth surface heat gain (~1.0 per step) without hurting the latent.
+name: PJ9R
+loss:
+  heat_response:
+    weight: 0.1
+    rows: 1
+    min_w_m2: 0.5
+    max_w_m2: 2.0
+data: !include data.yaml

@@ -28,6 +28,7 @@ from torch import nn
 from torch.nn import GELU
 
 from samudra.config_base import BaseConfig, TopLevelConfig
+from samudra.conservation import HeatBudgetClosure, joules_per_step, load_geometry
 from samudra.constants import (
     DataLayout,
     GridSize,
@@ -1189,7 +1190,131 @@ ResidualSetting = Annotated[
 ]
 
 
+class HeatBudgetClosureConfig(BaseConfig):
+    """Close the global heat budget of every predicted step (HeatBudgetClosure).
+
+    After each step, the change in global heat content is set to the surface
+    heat flux of the newest input step times ``step_days``, plus
+    ``offset_zj_per_year`` per step. The correction is spread over the ocean as
+    ``spread`` says. It runs in training and in rollouts, and gradients flow
+    through it. One output step only.
+    """
+
+    geometry: str = Field(
+        description=(
+            "An .npz written by `python -m samudra.conservation geometry`: each "
+            "cell's ocean volume per level (m^3), its ocean area at the surface "
+            "(m^2), and the latitudes they were built for. Relative paths resolve "
+            "against experiment.data_root."
+        ),
+    )
+    offset_zj_per_year: float = Field(
+        description=(
+            "Added to the budget, in ZJ/yr: the part of the stored data's heat "
+            "change that the surface flux doesn't explain, measured from the data "
+            "alone. Required, so that a zero is a choice."
+        ),
+    )
+    spread: Literal["uniform", "level_shares", "learned_level_shares"] = Field(
+        default="uniform",
+        description=(
+            "'uniform' shifts every wet cell's temperature equally; "
+            "'level_shares' gives each level a fixed share of the heat; "
+            "'learned_level_shares' learns the shares, starting from uniform."
+        ),
+    )
+    level_shares: list[float] | None = Field(
+        default=None,
+        description="Each level's share of the heat, top down, for 'level_shares'.",
+    )
+    step_days: float = Field(default=5.0, gt=0.0, description="One step's length.")
+    variable: str = Field(default="thetao", description="The temperature variable.")
+    flux_variable: str = Field(
+        default="hfds", description="The surface heat flux, positive into the ocean."
+    )
+
+    @model_validator(mode="after")
+    def check_shares(self) -> Self:
+        if (self.spread == "level_shares") != (self.level_shares is not None):
+            raise ValueError(
+                "level_shares goes with, and only with, spread 'level_shares'"
+            )
+        return self
+
+    def build(
+        self,
+        *,
+        source: CanonicalSource,
+        prognostic_var_names: Sequence[str],
+        boundary_var_names: Sequence[str],
+        input_steps: int,
+        data_root: ResolvedLocation,
+    ) -> HeatBudgetClosure:
+        """Build the layer for one source's channels, statistics and grid."""
+        names = list(prognostic_var_names)
+        levels: dict[int, int] = {}
+        for index, name in enumerate(names):
+            var, sep, suffix = name.rpartition("_")
+            if sep and suffix.isdigit() and var == self.variable:
+                levels[int(suffix)] = index
+        if not levels or sorted(levels) != list(range(len(levels))):
+            raise ValueError(
+                f"heat_budget_closure needs every level of {self.variable!r} from the "
+                f"surface down among the prognostic channels, got {sorted(levels)}"
+            )
+        boundary = list(boundary_var_names)
+        if self.flux_variable not in boundary:
+            raise ValueError(
+                f"heat_budget_closure needs {self.flux_variable!r} among the boundary "
+                f"channels {boundary}"
+            )
+        channels = [levels[k] for k in range(len(levels))]
+        theta_std = source.statistics([names[c] for c in channels]).std
+        flux_stats = source.statistics([self.flux_variable])
+        path = Path(self.geometry)
+        if not path.is_absolute():
+            if not isinstance(data_root, LocalLocation):
+                raise ValueError(
+                    "heat_budget_closure.geometry must be an absolute local path when "
+                    f"the data root is not local, got {self.geometry!r}"
+                )
+            path = data_root.path / path
+        geometry = load_geometry(path)
+        lat = source.resolution[0].numpy()
+        if geometry.lat.shape != lat.shape or not np.allclose(
+            geometry.lat, lat, atol=1e-6
+        ):
+            raise ValueError(
+                f"The geometry in {path} was built for other latitudes than the "
+                "data source's"
+            )
+        step_seconds = self.step_days * 86400.0
+        return HeatBudgetClosure(
+            theta_channels=channels,
+            theta_std=torch.tensor(np.asarray(theta_std, dtype=np.float64)),
+            num_prognostic=len(names),
+            flux_channel=boundary.index(self.flux_variable),
+            flux_mean=float(flux_stats.mean[0]),
+            flux_std=float(flux_stats.std[0]),
+            num_boundary=len(boundary),
+            input_steps=input_steps,
+            volume=geometry.volume,
+            surface_area=geometry.surface_area,
+            step_seconds=step_seconds,
+            offset_joules=joules_per_step(self.offset_zj_per_year, step_seconds),
+            spread=self.spread,
+            level_shares=self.level_shares,
+        )
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
+    heat_budget_closure: HeatBudgetClosureConfig | None = Field(
+        default=None,
+        description=(
+            "Close the global heat budget of every predicted step, inside the "
+            "model (HeatBudgetClosureConfig). Omit it for no closure."
+        ),
+    )
     residual: ResidualSetting = Field(
         default=None,
         description=(

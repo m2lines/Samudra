@@ -100,7 +100,18 @@ class Eval:
             input_steps=self.input_steps,
             grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
             statistics=self.source.statistics(self.prognostic_var_names),
-        ).to(self.device)
+        )
+        if (closure_cfg := cfg.model.heat_budget_closure) is not None:
+            self.model.set_heat_budget_closure(
+                closure_cfg.build(
+                    source=self.source,
+                    prognostic_var_names=self.prognostic_var_names,
+                    boundary_var_names=self.boundary_var_names,
+                    input_steps=self.input_steps,
+                    data_root=cfg.experiment.resolved_data_root,
+                )
+            )
+        self.model = self.model.to(self.device)
 
         get_model_summary(self.model, None, cfg.debug)
 

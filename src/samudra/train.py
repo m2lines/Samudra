@@ -30,6 +30,7 @@ from samudra.aggregator.loss import (
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.backend import init_train_backend
 from samudra.config import TrainConfig, build_loss_fn
+from samudra.conservation import HeatBudgetClosure
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
     BoundaryVarNames,
@@ -189,7 +190,23 @@ class Trainer:
             input_steps=self.input_steps,
             grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
             statistics=prognostic_statistics,
-        ).to(self.device)
+        )
+        if (closure_cfg := cfg.model.heat_budget_closure) is not None:
+            if len(self.data_bundle.train_sources) > 1:
+                raise ValueError(
+                    "heat_budget_closure supports one training source: it counts heat "
+                    "on the primary source's grid"
+                )
+            self.model.set_heat_budget_closure(
+                closure_cfg.build(
+                    source=self.primary_source,
+                    prognostic_var_names=self.prognostic_var_names,
+                    boundary_var_names=self.boundary_var_names,
+                    input_steps=self.input_steps,
+                    data_root=cfg.experiment.resolved_data_root,
+                )
+            )
+        self.model = self.model.to(self.device)
 
         self.nets_dir = cfg.experiment.nets_dir
         self.network = self.model.__class__.__name__
@@ -1285,6 +1302,16 @@ class Trainer:
         # Load model state
         model_state_dict = checkpoint["model"]
         new_state_dict = remove_module_prefix(model_state_dict)
+        closure = getattr(self.model, "closure", None)
+        fresh_closure_params: dict[str, torch.Tensor] = {}
+        if finetune and isinstance(closure, HeatBudgetClosure):
+            # A fine-tune may add a heat budget closure to a model trained
+            # without one; its learned spread then starts from its initial value.
+            for name, value in closure.state_dict(prefix="closure.").items():
+                if name not in new_state_dict:
+                    logger.info(f"{name} is not in the checkpoint; starting it fresh")
+                    new_state_dict[name] = value
+                    fresh_closure_params[name] = value
         self.model.load_state_dict(new_state_dict)
 
         # Load EMA state
@@ -1294,6 +1321,12 @@ class Trainer:
             new_ema_state_dict["ema_params"] = remove_module_prefix(
                 new_ema_state_dict["ema_params"], prefix="module"
             )
+        if fresh_closure_params and "ema_params" in new_ema_state_dict:
+            # Track the closure's new parameters from their initial values too.
+            for name, value in fresh_closure_params.items():
+                new_ema_state_dict["ema_params"][name.replace(".", "")] = (
+                    value.clone().detach()
+                )
         self._ema = EMATracker.from_state(new_ema_state_dict, self.model)
 
         if not finetune:

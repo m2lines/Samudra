@@ -9,6 +9,7 @@ from typing import Literal
 
 import torch
 
+from samudra.conservation import HeatBudgetClosure
 from samudra.constants import Boundary, Prognostic
 from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
@@ -80,6 +81,18 @@ class BaseModel(torch.nn.Module):
         self.gradient_detach_interval = gradient_detach_interval
         # None predicts full states; a head predicts increments on the input.
         self.residual = residual
+        # None leaves the global heat budget free; set_heat_budget_closure adds one.
+        self.closure: HeatBudgetClosure | None = None
+
+    def set_heat_budget_closure(self, closure: HeatBudgetClosure) -> None:
+        """Close the global heat budget of every step this model predicts.
+
+        Set it before building the optimizer and loading a checkpoint: a learned
+        spread has parameters, which train and save with the model's.
+        """
+        if self.closure is not None:
+            raise ValueError("This model already has a heat budget closure")
+        self.closure = closure
 
     def get_extra_state(self) -> dict[str, bool]:
         # Whether the model predicts increments; the head records which head.
@@ -246,6 +259,8 @@ class BaseModel(torch.nn.Module):
 
             decodings = self.forward_once(prog_tensor, boundary_tensor, batch.ctx)
             pred = self._assemble_prediction(prog_tensor, decodings)
+            if self.closure is not None:
+                pred = self.closure(prog_tensor, boundary_tensor, pred)
 
             if loss_fn is not None:
                 label = batch.get_label(step)
@@ -306,6 +321,8 @@ class BaseModel(torch.nn.Module):
 
             decodings = self.forward_once(prog_tensor, boundary_tensor, dataset.ctx)
             pred = self._assemble_prediction(prog_tensor, decodings)
+            if self.closure is not None:
+                pred = self.closure(prog_tensor, boundary_tensor, pred)
 
             pred_tensor[step] = pred[0]
             prog_tensor = self._advance_prognostic_history(prog_tensor, pred)

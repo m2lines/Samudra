@@ -2,16 +2,35 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import NamedTuple
+
 import torch
 import xarray as xr
 
 from samudra.utils.ctx import BatchGrid
 
 
+class RolloutLoss(NamedTuple):
+    """A rollout's per-channel loss (summed over steps) and its rollout penalty."""
+
+    loss_per_channel: torch.Tensor
+    penalty: torch.Tensor
+    band_error: torch.Tensor
+    """The penalty's rollout-mean signed error per band, detached."""
+
+
 class TrainBatchOutput:
-    def __init__(self, loss: torch.Tensor, loss_per_channel: torch.Tensor):
+    def __init__(
+        self,
+        loss: torch.Tensor,
+        loss_per_channel: torch.Tensor,
+        penalty: torch.Tensor | None = None,
+        band_error: torch.Tensor | None = None,
+    ):
         self.loss = loss
         self.loss_per_channel = loss_per_channel
+        self.penalty = penalty
+        self.band_error = band_error
 
 
 class ValBatchOutput(TrainBatchOutput):

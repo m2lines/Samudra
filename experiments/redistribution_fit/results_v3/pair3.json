@@ -1,0 +1,115 @@
+{
+ "_note": "Gate 3, third pass: surface heat first, then redistribution.\n\nPass 2 found OM4 puts up to ~14 kW/m2 of river heat into river-mouth cells (Amazon)\nthat its own step carries away laterally; adding surface heat after the\nredistribution, down its own column only, forced unbalanced plans to cancel it.\nHere x = R(theta + S(flux, gate)), and new extremes are judged against the range of\ntheta + S. Penalties are on the volume-mean squared imbalance at 1e3 and 1e5\n(pass 2 used 0.03 and 1, about 1e-3 of the data loss: no effect); \"bal128\" fits\nwith 128 iterations throughout.\n\nPass 2 docstring follows.\n\nGate 3, second pass: does the no-network fit's skill survive a balanced plan?\n\nThe first pass (fit_redistribution.py) removed 75-96% of persistence's error, but\nits fitted plans were far from balanced (cells receiving up to 1.6x their volume),\nwhich is what lets the operator create new extremes. Here, per OM4 step pair:\n\n  free8      : 8 iterations, 4 substeps, no penalty (the first pass's best)\n  free8@128  : free8's fitted logits re-scored with 128 iterations (balanced)\n  pen{lam}   : 8 iterations, 4 substeps, loss + lam * volume-mean (received/V - 1)^2\n  it32       : 32 iterations, 4 substeps, no penalty\n\nand for each: RMSE (whole, by band), share of persistence MSE removed, imbalance\n(max, 99th percentile, volume-mean |received/V - 1|), and new extremes: the share of\nwet cells whose temperature leaves the range of the previous step's wet cells\nwithin 4 cells / 4 levels (the reach of 4 substeps), and the largest excursion, set\nagainst OM4's own next step on the same test. The surface input is added after the\nredistribution, so the extremes test is applied to the redistribution alone (before\nsurface input) and, for OM4, to theta_{t+1} minus the column heat added uniformly.\n\n    python fit_redistribution_v2.py OM4.zarr GEOMETRY.npz OUT.json   (env ONLY_PAIR)\n",
+ "fit_steps": 300,
+ "reach": 4,
+ "pairs": {
+  "2010.80": {
+   "persistence": {
+    "rmse": 0.06049728489296915,
+    "0-700": 0.14349875417876395,
+    "700-2000": 0.02860221113238552,
+    "2000+": 0.007059621652630535
+   },
+   "om4_extremes": {
+    "share_new_extreme": 0.00024306448176503181,
+    "max_excursion_C": 1.1844350155379573
+   },
+   "om4_extremes_raw": {
+    "share_new_extreme": 0.0011641510063782334,
+    "max_excursion_C": 1.5597690641880035
+   },
+   "max_abs_flux_Wm2": 4431.60595703125,
+   "free8": {
+    "rmse": 0.012954822574584425,
+    "0-700": 0.028044062202667343,
+    "700-2000": 0.008402602306338375,
+    "2000+": 0.005600468550047127,
+    "mse_removed_vs_persistence": 0.9541445277220786,
+    "imb_max": 0.18526859242530058,
+    "imb_p99": 0.037013571709394455,
+    "imb_vmean": 0.0010092991713772472,
+    "share_new_extreme": 0.002339673461392522,
+    "max_excursion_C": 3.309231347266884,
+    "seconds": 45.6
+   },
+   "free8@128": {
+    "rmse": 0.04529653968186864,
+    "0-700": 0.1080386657514526,
+    "700-2000": 0.019489504127975486,
+    "2000+": 0.006329692016964139,
+    "mse_removed_vs_persistence": 0.4393932988213587,
+    "imb_max": 0.013075935880921707,
+    "imb_p99": 0.003862551413476467,
+    "imb_vmean": 0.00029249312452008105,
+    "share_new_extreme": 0.0005259290337562561,
+    "max_excursion_C": 0.2230383551937294,
+    "seconds": 46.8
+   },
+   "pen1000": {
+    "rmse": 0.01807730358736597,
+    "0-700": 0.04068242822713252,
+    "700-2000": 0.011056410108626312,
+    "2000+": 0.005558254671899766,
+    "mse_removed_vs_persistence": 0.9107114983675862,
+    "imb_max": 0.15560195065409532,
+    "imb_p99": 0.009787767194211483,
+    "imb_vmean": 0.0001204105025334866,
+    "share_new_extreme": 0.0009011864895001054,
+    "max_excursion_C": 2.806473933488043,
+    "seconds": 79.9
+   },
+   "pen1000@128": {
+    "rmse": 0.02955477286478641,
+    "0-700": 0.07057170404501349,
+    "700-2000": 0.011469524651132755,
+    "2000+": 0.005846810752359259,
+    "mse_removed_vs_persistence": 0.7613378855255433,
+    "imb_max": 0.01086366464878774,
+    "imb_p99": 0.002902863547205925,
+    "imb_vmean": 7.488109186740999e-05,
+    "share_new_extreme": 0.0002245859068352729,
+    "max_excursion_C": 0.23154705758781802,
+    "seconds": 81.1
+   },
+   "pen100000": {
+    "rmse": 0.031016060972483515,
+    "0-700": 0.07169218942223839,
+    "700-2000": 0.01685009563206434,
+    "2000+": 0.007435789883136502,
+    "mse_removed_vs_persistence": 0.7371539133672934,
+    "imb_max": 0.0715174167324042,
+    "imb_p99": 0.00032872651354409754,
+    "imb_vmean": 3.946798618021837e-06,
+    "share_new_extreme": 2.1321446183719672e-05,
+    "max_excursion_C": 0.12342554069266454,
+    "seconds": 80.0
+   },
+   "pen100000@128": {
+    "rmse": 0.031465450407011326,
+    "0-700": 0.0728787214045042,
+    "700-2000": 0.01685769987520151,
+    "2000+": 0.0074408701971245455,
+    "mse_removed_vs_persistence": 0.7294820189768937,
+    "imb_max": 0.003345208275753464,
+    "imb_p99": 0.00020044103439431638,
+    "imb_vmean": 2.2948179317227113e-06,
+    "share_new_extreme": 1.4214297152648214e-05,
+    "max_excursion_C": 0.03432508248320687,
+    "seconds": 81.2
+   },
+   "bal128": {
+    "rmse": 0.017818426232949033,
+    "0-700": 0.04059155971929295,
+    "700-2000": 0.010524766506908543,
+    "2000+": 0.0047412253606091545,
+    "mse_removed_vs_persistence": 0.9132505122844143,
+    "imb_max": 0.033211333478116445,
+    "imb_p99": 0.006020747125148773,
+    "imb_vmean": 0.00039284955062087183,
+    "share_new_extreme": 0.0009566222433932126,
+    "max_excursion_C": 0.37816818460520096,
+    "seconds": 538.7
+   }
+  }
+ }
+}

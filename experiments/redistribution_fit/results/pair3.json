@@ -1,0 +1,49 @@
+{
+ "_note": "Gate 3 of the heat-conservation plan: how well can the conserving redistribution\noperator (samudra.redistribution) reproduce OM4's own 5-day temperature steps, with\nno network at all?\n\n    python fit_redistribution.py OM4.zarr GEOMETRY.npz OUT.json\n\nFor a few OM4 step pairs (theta_t -> theta_{t+1}, surface flux hfds_t), the 26\nneighbour proposals of every cell and the surface gate are fitted directly by Adam\nto minimise the volume-weighted squared error against theta_{t+1}. That is the best\none-step temperature any level C head could produce with this stencil, iteration\ncount and substep count. Reported per configuration and pair, against persistence\n(theta_t, plus the surface heat added uniformly over each column's top 50 m):\n\n  - volume-weighted RMSE (degC), whole ocean and by depth band (0-700, 700-2000, 2000+ m)\n  - the fraction of persistence's mean squared error the fit removes\n  - imbalance after fitting (how far from the maximum principle the fitted plan is)\n  - global heat error of the fitted step vs OM4's (should be the store's own budget residual)\n",
+ "n_gate_levels": 4,
+ "fit_steps": 300,
+ "pairs": {
+  "2010.80": {
+   "persistence": {
+    "rmse": 0.06678937548558034,
+    "0-700": 0.15970801814754784,
+    "700-2000": 0.02860221113238552,
+    "2000+": 0.007059621652630535
+   },
+   "om4_minus_flux_heat_ZJ": 0.15825420421367123,
+   "it8_sub1": {
+    "rmse": 0.023467607958361537,
+    "0-700": 0.05213389750182393,
+    "700-2000": 0.015971527747591367,
+    "2000+": 0.006453747983543618,
+    "mse_removed_vs_persistence": 0.8765409634075085,
+    "imbalance_max": 0.5123291640153382,
+    "heat_error_vs_om4_ZJ": -0.15825420421367123,
+    "heat_change_minus_flux_ZJ": 0.0,
+    "seconds": 32.1
+   },
+   "it8_sub4": {
+    "rmse": 0.013588848352033318,
+    "0-700": 0.0298279296231532,
+    "700-2000": 0.00840343959031533,
+    "2000+": 0.0056007275885476175,
+    "mse_removed_vs_persistence": 0.9586047472261228,
+    "imbalance_max": 0.2195257059283835,
+    "heat_error_vs_om4_ZJ": -0.15825420420937628,
+    "heat_change_minus_flux_ZJ": 4.294967296e-12,
+    "seconds": 38.7
+   },
+   "it16_sub4": {
+    "rmse": 0.013649813067984807,
+    "0-700": 0.02995952720255773,
+    "700-2000": 0.008565877319684155,
+    "2000+": 0.005498171297784952,
+    "mse_removed_vs_persistence": 0.9582324845022138,
+    "imbalance_max": 0.48587737001447573,
+    "heat_error_vs_om4_ZJ": -0.15825420420937628,
+    "heat_change_minus_flux_ZJ": 4.294967296e-12,
+    "seconds": 70.5
+   }
+  }
+ }
+}

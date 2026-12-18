@@ -1,0 +1,84 @@
+{
+ "_note": "Gate 3, second pass: does the no-network fit's skill survive a balanced plan?\n\nThe first pass (fit_redistribution.py) removed 75-96% of persistence's error, but\nits fitted plans were far from balanced (cells receiving up to 1.6x their volume),\nwhich is what lets the operator create new extremes. Here, per OM4 step pair:\n\n  free8      : 8 iterations, 4 substeps, no penalty (the first pass's best)\n  free8@128  : free8's fitted logits re-scored with 128 iterations (balanced)\n  pen{lam}   : 8 iterations, 4 substeps, loss + lam * volume-mean (received/V - 1)^2\n  it32       : 32 iterations, 4 substeps, no penalty\n\nand for each: RMSE (whole, by band), share of persistence MSE removed, imbalance\n(max, 99th percentile, volume-mean |received/V - 1|), and new extremes: the share of\nwet cells whose temperature leaves the range of the previous step's wet cells\nwithin 4 cells / 4 levels (the reach of 4 substeps), and the largest excursion, set\nagainst OM4's own next step on the same test. The surface input is added after the\nredistribution, so the extremes test is applied to the redistribution alone (before\nsurface input) and, for OM4, to theta_{t+1} minus the column heat added uniformly.\n\n    python fit_redistribution_v2.py OM4.zarr GEOMETRY.npz OUT.json   (env ONLY_PAIR)\n",
+ "fit_steps": 300,
+ "reach": 4,
+ "pairs": {
+  "2010.55": {
+   "persistence": {
+    "rmse": 0.06038800382483224,
+    "0-700": 0.14258794423289847,
+    "700-2000": 0.029946860421987333,
+    "2000+": 0.007386962739997156
+   },
+   "om4_extremes": {
+    "share_new_extreme": 0.001513822702690959,
+    "max_excursion_C": 102.9644638602743
+   },
+   "free8": {
+    "rmse": 0.018041726540028113,
+    "0-700": 0.042046040491863765,
+    "700-2000": 0.007936366213512774,
+    "2000+": 0.005663799216357091,
+    "mse_removed_vs_persistence": 0.9107404189654067,
+    "imb_max": 0.4813080537224783,
+    "imb_p99": 0.03817678242921829,
+    "imb_vmean": 0.0009696821446240492,
+    "share_new_extreme": 0.0025074020959436893,
+    "max_excursion_C": 22.217913266577252,
+    "seconds": 40.7
+   },
+   "free8@128": {
+    "rmse": 0.04704865423429972,
+    "0-700": 0.11232195318607174,
+    "700-2000": 0.019949069364099712,
+    "2000+": 0.0066095705919943515,
+    "mse_removed_vs_persistence": 0.39299388911042166,
+    "imb_max": 0.015491421021543772,
+    "imb_p99": 0.003635835601016879,
+    "imb_vmean": 0.00028023417603896566,
+    "share_new_extreme": 0.0005245076026767492,
+    "max_excursion_C": 0.3461115380073174,
+    "seconds": 41.8
+   },
+   "pen0.03": {
+    "rmse": 0.018041721458817793,
+    "0-700": 0.04204660655601357,
+    "700-2000": 0.007936754887621952,
+    "2000+": 0.005662007580706641,
+    "mse_removed_vs_persistence": 0.9107404692429274,
+    "imb_max": 0.48130611147130564,
+    "imb_p99": 0.03815633803606033,
+    "imb_vmean": 0.0009687245877707531,
+    "share_new_extreme": 0.0025059806648641825,
+    "max_excursion_C": 22.217883600806587,
+    "seconds": 74.8
+   },
+   "pen1.0": {
+    "rmse": 0.018044850602567126,
+    "0-700": 0.04206841832822311,
+    "700-2000": 0.007958658607636188,
+    "2000+": 0.005607346300540969,
+    "mse_removed_vs_persistence": 0.9107095043347632,
+    "imb_max": 0.4812430407061029,
+    "imb_p99": 0.03735557943582535,
+    "imb_vmean": 0.0009398470625544772,
+    "share_new_extreme": 0.002498873509466648,
+    "max_excursion_C": 22.216917853266985,
+    "seconds": 75.1
+   },
+   "it32": {
+    "rmse": 0.019687787329881686,
+    "0-700": 0.04632609689024954,
+    "700-2000": 0.008444134862228786,
+    "2000+": 0.005223354212812945,
+    "mse_removed_vs_persistence": 0.8937099843353526,
+    "imb_max": 0.3126851229547123,
+    "imb_p99": 0.014204911887645721,
+    "imb_vmean": 0.0007451227112489767,
+    "share_new_extreme": 0.0016929227858781815,
+    "max_excursion_C": 18.063841572809675,
+    "seconds": 134.4
+   }
+  }
+ }
+}

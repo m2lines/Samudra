@@ -6,13 +6,10 @@ import contextlib
 import datetime
 import gc
 import logging
-import math
 import os
-import tempfile
 import time
 import warnings
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any
 
 import dask
@@ -28,8 +25,22 @@ from samudra.aggregator.loss import (
 )
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.backend import init_train_backend
-from samudra.callbacks import BatchEnd, Callback, EpochEnd, SearchStatus, WandBLogging
-from samudra.config import TrainConfig, TrainStage, build_loss_fn
+from samudra.callbacks import (
+    BatchEnd,
+    Callback,
+    Checkpoint,
+    EpochEnd,
+    RolloutValidation,
+    SearchStatus,
+    Validation,
+    WandBLogging,
+)
+from samudra.config import (
+    RolloutValidationConfig,
+    TrainConfig,
+    TrainStage,
+    build_loss_fn,
+)
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
     BoundaryVarNames,
@@ -42,7 +53,7 @@ from samudra.datasets import (
     TrainBatchLoader,
     TrainingWindows,
 )
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
+from samudra.emulator import Emulator
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import (
     TrainBatchOutput,
@@ -71,7 +82,6 @@ from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
-    should_run_on_epoch_freq,
 )
 from samudra.utils.samplers import (
     DistributedEquivalenceGroupBatchSampler,
@@ -85,6 +95,38 @@ logger = logging.getLogger(__name__)
 
 # A debug run trains on this many batches per epoch.
 DEBUG_TRAIN_BATCHES = 4
+
+
+def checkpoint_monitor(
+    validation_score: str, rollout_validation: RolloutValidationConfig | None
+) -> tuple[str, int, dict[str, Any]]:
+    """What a checkpoint monitors for ``validation_score``.
+
+    Returns the log key of the score, how often (in epochs) it is computed, and
+    the identity that a resumed run compares to keep its best score.
+    """
+    identity: dict[str, Any] = {"metric": validation_score}
+    if validation_score == "validation_loss":
+        return "val/mean/loss", 1, identity
+    if validation_score == "one_step_rmse":
+        return "val/reduced/normalized_rmse/channel_mean", 1, identity
+    if validation_score != "rollout_rmse":
+        raise ValueError(f"Unknown validation_score {validation_score!r}")
+    if rollout_validation is None:
+        raise ValueError(
+            "rollout_rmse checkpoint selection requires rollout_validation"
+        )
+    label = "rollout_val"
+    if rollout_validation.days:
+        label += f"/{max(rollout_validation.days)}d"
+        identity["horizon"] = {"days": max(rollout_validation.days)}
+    else:
+        identity["horizon"] = {"model_steps": rollout_validation.model_steps}
+    return (
+        f"{label}/normalized_rmse/channel_mean",
+        rollout_validation.frequency,
+        identity,
+    )
 
 
 class Trainer:
@@ -236,17 +278,45 @@ class Trainer:
             )
 
         self.num_batches_seen = 0
-        self.validation_score = cfg.validation_score
         self.rollout_validation = cfg.rollout_validation
-        self.best_validation_score = float("inf")
         self.train_progress = TrainProgress()
+
+        # Run in list order, on every rank. Validation adds the metrics the
+        # checkpoint monitors, and the loggers report what the others added.
+        monitor, monitor_every, identity = checkpoint_monitor(
+            cfg.validation_score, cfg.rollout_validation
+        )
+        self.checkpoint = Checkpoint(
+            self.ckpt_paths,
+            monitor=monitor,
+            identity=identity,
+            monitor_every=monitor_every,
+            save_every=cfg.save_freq,
+        )
+        self.callbacks: list[Callback] = [Validation()]
+        if cfg.rollout_validation is not None:
+            self.callbacks.append(RolloutValidation(cfg.rollout_validation.frequency))
+        self.callbacks.append(self.checkpoint)
+        if cfg.experiment.search is not None:
+            self.callbacks.append(
+                SearchStatus(
+                    cfg.experiment.output_dir, cfg.experiment.search, self.checkpoint
+                )
+            )
+        self.callbacks += [
+            WandBLogging(self.wandb_logger),
+            cfg.profiler.build(cfg.experiment.output_dir, self.device),
+        ]
+
         loaded_checkpoint = False
         if cfg.resume_ckpt_path is not None:
+            saved = Checkpoint.read(cfg.resume_ckpt_path, self.device)
             if cfg.finetune:
-                self.load_checkpoint(cfg.resume_ckpt_path, finetune=True)
+                self.load_state_dict(saved, finetune=True)
                 self.start_epoch = 1
             else:
-                self.load_checkpoint(cfg.resume_ckpt_path)
+                self.load_state_dict(saved)
+                self.checkpoint.restore(saved)
                 if not self.wandb_logger.enabled and is_main_process():
                     warnings.warn(
                         "This checkpoint had wandb enabled, \
@@ -279,11 +349,9 @@ class Trainer:
         self.stage_at = cfg.stage_at
         # The curriculum stage the data loaders were built for; see init_data_loaders.
         self.stage: TrainStage | None = None
-        self.save_freq = cfg.save_freq
         self.validation_image_log_freq = cfg.validation_image_log_freq
         self._rollout_validation_pg: torch.distributed.ProcessGroup | None = None
         self.output_dir = cfg.experiment.output_dir
-        self.search_run = cfg.experiment.search
         self.debug = cfg.debug
         self.data_stride: list[int] = cfg.data_stride
         # Validation always runs one step, so it keeps one batch size for every
@@ -296,11 +364,6 @@ class Trainer:
         self.masked_fill_value: float = cfg.data.masked_fill_value
         self.delayed_loss_estimate: bool = cfg.delayed_loss_estimate
 
-        # Run in list order, on every rank.
-        self.callbacks: list[Callback] = [WandBLogging(self.wandb_logger)]
-        if self.search_run is not None:
-            self.callbacks.append(SearchStatus(self.output_dir, self.search_run))
-        self.callbacks.append(cfg.profiler.build(self.output_dir, self.device))
         self.validation_images_enabled = self._sync_flag_from_main(
             self.wandb_logger.enabled
         )
@@ -350,49 +413,18 @@ class Trainer:
 
             start_epoch_train_time = time.perf_counter()
             train_stats = self.train_one_epoch(epoch)
-            end_epoch_train_time = time.perf_counter()
-            val_stats = self.validate_one_epoch(epoch)
-            end_epoch_val_time = time.perf_counter()
+            train_seconds = time.perf_counter() - start_epoch_train_time
+            logger.info(f"Achieved Train Loss = {train_stats['train/mean/loss']:.3f}")
 
-            if self.rollout_validation is not None and should_run_on_epoch_freq(
-                epoch,
-                self.rollout_validation.frequency,
-            ):
-                rollout_val_stats = self.validate_rollout_one_epoch(epoch)
-                end_epoch_rollout_val_time = time.perf_counter()
-            else:
-                rollout_val_stats = {}
-                end_epoch_rollout_val_time = None
-
-            train_loss = train_stats["train/mean/loss"]
-            v_loss = val_stats["val/mean/loss"]
-
-            logger.info(f"Achieved Train Loss = {train_loss:.3f}")
-            logger.info(f"Achieved Validation Loss = {v_loss:.3f}")
-            time_elapsed = time.perf_counter() - start_epoch_train_time
-            if is_main_process():
-                checkpoint_score = self.validation_checkpoint_score(
-                    epoch, val_stats, rollout_val_stats
-                )
-                self.save_all_checkpoints(epoch, checkpoint_score)
-
-            log_stats = {
+            logs = {
                 **train_stats,
-                **val_stats,
-                **rollout_val_stats,
                 "epoch": epoch,
-                "epoch_train_seconds": end_epoch_train_time - start_epoch_train_time,
-                "epoch_validation_seconds": end_epoch_val_time - end_epoch_train_time,
-                "epoch_total_seconds": time_elapsed,
+                "epoch_train_seconds": train_seconds,
+                # Validation callbacks add the seconds they take.
+                "epoch_total_seconds": train_seconds,
                 **self.train_progress.to_metrics(),
             }
-
-            if end_epoch_rollout_val_time is not None:
-                log_stats["epoch_rollout_validation_seconds"] = (
-                    end_epoch_rollout_val_time - end_epoch_val_time
-                )
-
-            epoch_end = EpochEnd(epoch, train_stats, val_stats, log_stats)
+            epoch_end = EpochEnd(epoch, train_stats, logs)
             for callback in self.callbacks:
                 callback.on_epoch_end(self, epoch_end)
 
@@ -653,7 +685,7 @@ class Trainer:
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
 
-        with torch.no_grad(), self._test_context():
+        with torch.no_grad(), self.eval_weights():
             for batch_index, batch in enumerate(
                 metric_logger.log_every(self.val_loader, 1, header)
             ):
@@ -769,7 +801,7 @@ class Trainer:
                 else self.model
             )
             logs: dict[str, Any] = {}
-            with torch.no_grad(), self._test_context():
+            with torch.no_grad(), self.eval_weights():
                 aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
                 labels_by_step: dict[int, str] = {}
                 for spec in specs:
@@ -967,120 +999,30 @@ class Trainer:
             seed=worker_seed + 1,
         )
 
-    def validation_checkpoint_score(
-        self, epoch: int, val_stats: dict[str, Any], rollout_val_stats: dict[str, Any]
-    ) -> float | None:
-        if self.validation_score == "validation_loss":
-            return float(val_stats["val/mean/loss"])
-        if self.validation_score == "one_step_rmse":
-            return float(val_stats["val/reduced/normalized_rmse/channel_mean"])
-        assert self.rollout_validation is not None
-        if not should_run_on_epoch_freq(epoch, self.rollout_validation.frequency):
-            if self.search_run is not None and epoch == self.search_run.target_epochs:
-                raise ValueError("Rollout validation must run at every rung endpoint")
-            return None
-        label = "rollout_val"
-        if self.rollout_validation.days:
-            label += f"/{max(self.rollout_validation.days)}d"
-        # Fail loudly if a scheduled rollout did not produce the selected score.
-        return float(rollout_val_stats[f"{label}/normalized_rmse/channel_mean"])
+    def state_dict(self, *, include_ema_params: bool = True) -> dict[str, Any]:
+        """The state a resumed run needs: weights, optimizer, EMA, progress.
 
-    def validation_checkpoint_identity(self) -> dict[str, Any]:
-        identity: dict[str, Any] = {"metric": self.validation_score}
-        if self.validation_score == "rollout_rmse":
-            assert self.rollout_validation is not None
-            identity["horizon"] = (
-                {"days": max(self.rollout_validation.days)}
-                if self.rollout_validation.days
-                else {"model_steps": self.rollout_validation.model_steps}
-            )
-        return identity
+        The tensors alias the live model, so serialize them before changing it.
+        ``include_ema_params=False`` leaves out the EMA's copy of the weights,
+        for a checkpoint whose model weights are already the EMA's.
+        """
+        state: dict[str, Any] = {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "ema": self._ema.get_state(include_ema_params=include_ema_params),
+            "num_batches_seen": self.num_batches_seen,
+            "train_progress": self.train_progress.state_dict(),
+            "wandb_id": self.wandb_id,
+            "wandb_name": self.wandb_name,
+        }
+        if state_dict_fn := getattr(self.loss_fn, "state_dict", None):
+            state["loss_fn_state"] = state_dict_fn()
+        if self.scheduler:
+            state["scheduler"] = self.scheduler.state_dict()
+        return state
 
-    def save_all_checkpoints(self, epoch: int, v_loss: float | None):
-        with self._test_context():
-            is_best_validation_score = False
-            if (
-                v_loss is not None
-                and math.isfinite(v_loss)
-                and v_loss <= self.best_validation_score
-            ):
-                logger.info(
-                    f"Epoch validation checkpoint score ({v_loss:.3f}) is lower than "
-                    f"previous best score ({self.best_validation_score:.3f})."
-                )
-                logger.info(
-                    "Saving best validation checkpoint to "
-                    f"{self.ckpt_paths.best_validation_checkpoint_path}"
-                )
-                self.best_validation_score = v_loss
-                is_best_validation_score = True
-            if is_best_validation_score:
-                self.save_checkpoint(
-                    epoch, self.ckpt_paths.best_validation_checkpoint_path
-                )
-
-        logger.info(
-            f"Saving latest checkpoint to {self.ckpt_paths.latest_checkpoint_path}"
-        )
-        self.save_checkpoint(epoch, self.ckpt_paths.latest_checkpoint_path)
-        if epoch > 0 and epoch % self.save_freq == 0:
-            path = self.ckpt_paths.latest_checkpoint_path_with_epoch(epoch)
-            logger.info(f"Saving per-epoch checkpoint to {path}")
-            self.save_checkpoint(epoch, path)
-
-        logger.info(
-            f"Saving latest EMA checkpoint to {self.ckpt_paths.ema_checkpoint_path}"
-        )
-        self.save_checkpoint(
-            epoch,
-            self.ckpt_paths.ema_checkpoint_path,
-            for_inference=True,
-        )
-
-    def save_checkpoint(
-        self,
-        epoch: int,
-        checkpoint_path: Path,
-        for_inference: bool = False,
-    ):
-        # Serialize before restoring raw weights: state_dict tensors alias the
-        # live model, and copying them would require another full model allocation.
-        context = self._ema_context() if for_inference else contextlib.nullcontext()
-        with context:
-            # Create temporary file in the same directory as the target
-            temp_dir = os.path.dirname(checkpoint_path)
-            with tempfile.NamedTemporaryFile(dir=temp_dir, delete=False) as tmp:
-                temporary_location = tmp.name
-                checkpoint = {
-                    "format_version": CHECKPOINT_FORMAT,
-                    "model": self.model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
-                    "epoch": epoch,
-                    "best_validation_score": self.best_validation_score,
-                    "validation_checkpoint_identity": self.validation_checkpoint_identity(),
-                    "ema": self._ema.get_state(include_ema_params=not for_inference),
-                    "num_batches_seen": self.num_batches_seen,
-                    "train_progress": self.train_progress.state_dict(),
-                    "wandb_id": self.wandb_id,
-                    "wandb_name": self.wandb_name,
-                }
-                loss_state: dict[str, Any] | None = None
-                if state_dict_fn := getattr(self.loss_fn, "state_dict", None):
-                    loss_state = state_dict_fn()
-
-                if loss_state is not None:
-                    checkpoint["loss_fn_state"] = loss_state
-                if self.scheduler:
-                    checkpoint["scheduler"] = self.scheduler.state_dict()
-
-                torch.save(checkpoint, temporary_location)
-                os.replace(temporary_location, checkpoint_path)
-
-    def load_checkpoint(self, checkpoint_path, finetune=False):
-        logger.info(f"Loading checkpoint from {checkpoint_path}")
-        checkpoint = migrate_checkpoint(
-            torch.load(checkpoint_path, map_location=torch.device(self.device))
-        )
+    def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
+        """Restore a saved state. A fine-tune takes only the weights and EMA."""
 
         # Remove module prefix from state dict
         def remove_module_prefix(state_dict, prefix="module."):
@@ -1129,15 +1071,6 @@ class Trainer:
             logger.info(f"Wandb name: {self.wandb_name}")
             logger.info(f"Optimizer LR: {self.optimizer.param_groups[-1]['lr']}")
 
-            saved_identity = checkpoint.get(
-                "validation_checkpoint_identity", {"metric": "validation_loss"}
-            )
-            self.best_validation_score = (
-                checkpoint["best_validation_score"]
-                if saved_identity == self.validation_checkpoint_identity()
-                else float("inf")
-            )
-
     def is_wandb_enabled(self):
         return self.wandb_logger.enabled and is_main_process()
 
@@ -1151,23 +1084,21 @@ class Trainer:
         return bool(synced.item())
 
     @contextlib.contextmanager
-    def _test_context(self):
-        """
-        The context for running validation/inference.
-        In this context, the stepper uses the EMA model if
-        `self.test_using_ema` is True.
+    def eval_weights(self):
+        """The weights validation and inference use: the EMA's, if configured.
+
+        Inside this context the model holds the EMA weights when
+        ``test_using_ema`` is set, and its own weights otherwise.
         """
         if self.test_using_ema:
-            with self._ema_context():
+            with self.ema_weights():
                 yield
         else:
             yield
 
     @contextlib.contextmanager
-    def _ema_context(self):
-        """
-        A context where the stepper uses the EMA model.
-        """
+    def ema_weights(self):
+        """A context in which the model holds the EMA weights."""
         self._ema.store(parameters=self.model.parameters())
         self._ema.copy_to(model=self.model)
         try:

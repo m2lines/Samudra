@@ -56,7 +56,7 @@ nav:
       - Rust data loader: rust-data-loader.md
   - API Reference:
       - Models:
-          - Base Model: models/base.md
+          - Emulator: models/emulator.md
           - Samudra: models/samudra.md
           - samudra-multi: models/samudra_multi.md
           - Modules: models/modules.md

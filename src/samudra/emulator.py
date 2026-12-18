@@ -2,53 +2,71 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# TODO: Need to return step-wise losses for logging
+"""The emulator: a network, plus what turns one forward pass into a forecast."""
 
 import logging
+from typing import Any
 
 import torch
 
 from samudra.constants import Boundary, Prognostic
+from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
-
-logger = logging.getLogger(__name__)
-
-from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
 
+logger = logging.getLogger(__name__)
 
-class BaseModel(torch.nn.Module):
-    """Abstract base model for neural ocean emulators.
+# The version of the checkpoint layout this code saves. Version 0, saved before
+# the emulator existed, stored the network's weights at the top level of the
+# model's state; `upgrade_checkpoint` reads it.
+CHECKPOINT_FORMAT = 1
 
-    Provides shared functionality for all ocean emulator models, including
-    residual prediction, ocean masking, and gradient detaching for multi-step
-    autoregressive rollouts.
+
+class Emulator(torch.nn.Module):
+    """A network, with what turns one forward pass into a forecast.
+
+    The network is any module whose ``forward(prognostic, boundary, grid)``
+    maps the current state and forcing to the next state. Its inputs are
+    normalized and stacked by time into channels, ``(batch, steps * channels,
+    lat, lon)``, and it returns ``(batch, output_steps * prognostic_channels,
+    lat, lon)``. A network doesn't mask land, add a residual or roll out.
+
+    The emulator does those: it zeroes land in the network's output, adds an
+    optional residual head (predicting increments on the newest input), and
+    feeds predictions back in as input history. ``forward`` runs a training
+    rollout over a batch and ``inference`` a free-running one; both call
+    ``step``.
     """
 
     def __init__(
         self,
-        in_channels,
-        out_channels,
-        input_steps,
-        last_kernel_size,
-        pad,
+        network: torch.nn.Module,
+        *,
+        out_channels: int,
+        input_steps: int,
         gradient_detach_interval: int,
         residual: ResidualHead | None = None,
     ) -> None:
         super().__init__()
-        assert last_kernel_size % 2 != 0, "Cannot use even kernel sizes!"
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.N_pad = int((last_kernel_size - 1) / 2)
-        self.pad: str = pad
         if input_steps < 1:
             raise ValueError(f"input_steps must be positive, got {input_steps}")
+        self.network = network
+        self.out_channels = out_channels
         self.input_steps = input_steps
         self.gradient_detach_interval = gradient_detach_interval
         # None predicts full states; a head predicts increments on the input.
         self.residual = residual
+
+    def step(
+        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+    ) -> Prognostic:
+        """One model call: the next ``output_steps`` states, normalized."""
+        decodings = torch.where(
+            ctx.label_mask, self.network(prognostic, boundary, ctx), 0.0
+        )
+        return self._assemble_prediction(prognostic, decodings)
 
     def get_extra_state(self) -> dict[str, bool]:
         # Whether the model predicts increments; the head records which head.
@@ -133,11 +151,6 @@ class BaseModel(torch.nn.Module):
         """Drop the oldest predicted span and append the new prediction block."""
         return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
 
-    def forward_once(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
-    ) -> Prognostic:
-        raise NotImplementedError()
-
     def forward(
         self,
         batch: ModelBatch,
@@ -155,8 +168,7 @@ class BaseModel(torch.nn.Module):
                 ):
                     prog_tensor = prog_tensor.detach()
 
-            decodings = self.forward_once(prog_tensor, boundary_tensor, batch.ctx)
-            pred = self._assemble_prediction(prog_tensor, decodings)
+            pred = self.step(prog_tensor, boundary_tensor, batch.ctx)
 
             if loss_fn is not None:
                 step_loss = loss_fn(
@@ -197,8 +209,7 @@ class BaseModel(torch.nn.Module):
                 steps_completed + step,
             ).to(device=prog_tensor.device)
 
-            decodings = self.forward_once(prog_tensor, boundary_tensor, dataset.ctx)
-            pred = self._assemble_prediction(prog_tensor, decodings)
+            pred = self.step(prog_tensor, boundary_tensor, dataset.ctx)
 
             pred_tensor[step] = pred[0]
             prog_tensor = self._advance_prognostic_history(prog_tensor, pred)
@@ -214,3 +225,48 @@ class BaseModel(torch.nn.Module):
             final_prognostic=prog_tensor,
         )
         return inference_output
+
+
+def upgrade_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """A checkpoint in the layout this code loads, from any layout it has saved.
+
+    Format 0, saved before the emulator existed, stored the network's weights
+    at the top level of the model's state (``unet.*``, ``decoder.*``); format 1
+    stores them under ``network.``. The residual head (``residual.*``) and the
+    model's extra state keep their keys. The EMA names its weights after the
+    parameters with the dots removed, so ``unetlayers0...`` (or, from older
+    trackers under DDP, ``moduleunetlayers0...``) becomes
+    ``networkunetlayers0...``. The optimizer keys its state by parameter
+    position, which is unchanged, and the loss state has no parameter names.
+    """
+    version = checkpoint.get("format_version", 0)
+    if version == CHECKPOINT_FORMAT:
+        return checkpoint
+    if version != 0:
+        raise ValueError(
+            f"This checkpoint has format {version}; this version of samudra reads "
+            f"formats 0 to {CHECKPOINT_FORMAT}. Load it with a newer samudra"
+        )
+    upgraded = dict(checkpoint)
+    upgraded["model"] = {
+        _format_1_key(key.removeprefix("module.")): value
+        for key, value in checkpoint["model"].items()
+    }
+    ema = checkpoint.get("ema")
+    if ema is not None and (ema_params := ema.get("ema_params")) is not None:
+        upgraded["ema"] = {
+            **ema,
+            "ema_params": {
+                # Older trackers kept DDP's prefix, without its dot.
+                "network" + name.removeprefix("module"): value
+                for name, value in ema_params.items()
+            },
+        }
+    upgraded["format_version"] = CHECKPOINT_FORMAT
+    return upgraded
+
+
+def _format_1_key(key: str) -> str:
+    if key == "_extra_state" or key.startswith("residual."):
+        return key
+    return f"network.{key}"

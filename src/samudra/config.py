@@ -36,8 +36,8 @@ from samudra.constants import (
     build_llc_layout,
     build_om4_layout,
 )
+from samudra.emulator import Emulator
 from samudra.models import Samudra, SamudraMini, SamudraMulti
-from samudra.models.base import BaseModel
 from samudra.models.modules import (
     AvgPool,
     BilinearUpsample,
@@ -1252,7 +1252,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
     )
 
-    @abc.abstractmethod
     def build(
         self,
         prog_channels: int,
@@ -1261,8 +1260,35 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         input_steps: int,
         grid_sizes: list[GridSize],
         statistics: ChannelStatistics | None = None,
-    ) -> BaseModel:
-        pass
+    ) -> Emulator:
+        """The network this config describes, wrapped in an emulator."""
+        network = self.build_network(
+            prog_channels=prog_channels,
+            boundary_channels=boundary_channels,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            grid_sizes=grid_sizes,
+        )
+        return Emulator(
+            network,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            gradient_detach_interval=self.gradient_detach_interval,
+            residual=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
+        )
+
+    @abc.abstractmethod
+    def build_network(
+        self,
+        prog_channels: int,
+        boundary_channels: int,
+        out_channels: int,
+        input_steps: int,
+        grid_sizes: list[GridSize],
+    ) -> torch.nn.Module:
+        """The network alone: stacked state and forcing to the next state."""
 
 
 class SamudraConfig(BaseModelConfig):
@@ -1276,14 +1302,13 @@ class SamudraConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> Samudra:
         if len(grid_sizes) != 1:
             raise ValueError(
@@ -1297,9 +1322,6 @@ class SamudraConfig(BaseModelConfig):
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             unet=self.unet.build(
@@ -1309,9 +1331,7 @@ class SamudraConfig(BaseModelConfig):
             ),
             pos_channels=self.pos_channels,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
             grid_size=grid_sizes[0],
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 
@@ -1337,14 +1357,13 @@ class SamudraMultiConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> SamudraMulti:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
@@ -1386,20 +1405,11 @@ class SamudraMultiConfig(BaseModelConfig):
 
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
         return SamudraMulti(
-            in_channels=total_in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
             encoder=encoder,
             processor=processor,
             decoder=decoder,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 
@@ -1434,14 +1444,13 @@ class SamudraMiniConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> SamudraMini:
         if self.add_3d_coordinates:
             raise ValueError(
@@ -1465,20 +1474,12 @@ class SamudraMiniConfig(BaseModelConfig):
         )
         return SamudraMini(
             in_channels=in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
             input_embedding_dim=self.embedding_dim,
             coordinate_embedding_dim=self.coordinate_embedding_dim,
             queries_dim=self.queries_dim,
             query_chunk_size=self.query_chunk_size,
             perceiver_io=perceiver_io,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 

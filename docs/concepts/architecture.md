@@ -58,11 +58,12 @@ The emulator autoregressively predicts future ocean states. During training, sho
 
 ### Models
 
-All models inherit from a common base class (`samudra.models.base`) that provides configuration for:
+Each model is a *network* (the architecture, one forward pass) wrapped in an
+`Emulator` (`samudra.emulator`), which adds:
 
 - Residual prediction (predict the change, not the absolute state)
 - Ocean masking (land vs. ocean)
-- Gradient detaching for multi-step rollouts
+- Autoregressive rollout, with gradient detaching for multi-step training
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 

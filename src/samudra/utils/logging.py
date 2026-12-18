@@ -26,7 +26,7 @@ _SAMUDRA_HANDLER = "_samudra_managed_handler"
 
 if TYPE_CHECKING:
     from samudra.datasets import ModelBatch, TrainBatchLoader
-    from samudra.models.base import BaseModel
+    from samudra.emulator import Emulator
     from samudra.utils.ctx import BatchGrid
 
 
@@ -235,25 +235,25 @@ class MetricLogger:
         )
 
 
-class _ForwardOnceWrapper(torch.nn.Module):
-    """Wrapper that redirects forward() to forward_once() for torchinfo summary."""
+class _StepWrapper(torch.nn.Module):
+    """Wrapper that redirects forward() to the emulator's step for torchinfo summary."""
 
     def __init__(
         self,
-        model: "BaseModel | DistributedDataParallel",
+        model: "Emulator | DistributedDataParallel",
         ctx: "BatchGrid",
     ) -> None:
         super().__init__()
-        self._underlying: BaseModel = getattr(model, "module", model)  # type: ignore
+        self._underlying: Emulator = getattr(model, "module", model)  # type: ignore
         self._ctx = ctx
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
         # Get the underlying model (handles DDP wrapping)
-        return self._underlying.forward_once(prognostic, boundary, self._ctx)
+        return self._underlying.step(prognostic, boundary, self._ctx)
 
 
 def get_model_summary(
-    model: "BaseModel | DistributedDataParallel",
+    model: "Emulator | DistributedDataParallel",
     batch: "ModelBatch | None",
     debug: bool,
 ) -> None:
@@ -265,9 +265,9 @@ def get_model_summary(
     if batch is not None:
         # ModelBatch is a complex wrapper that torchinfo cannot traverse.
         # Extract the initial prognostic + boundary and wrap the model to
-        # use forward_once.
+        # use the emulator's step.
         prog_tensor, boundary_tensor = batch.get_initial_input()
-        wrapper = _ForwardOnceWrapper(model, batch.ctx)
+        wrapper = _StepWrapper(model, batch.ctx)
         logger.info(
             summary(
                 wrapper,

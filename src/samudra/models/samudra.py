@@ -7,18 +7,16 @@ import torch.nn as nn
 import torch.utils.checkpoint
 
 from samudra.constants import Boundary, GridSize, Prognostic
-from samudra.models.base import BaseModel
 from samudra.models.modules.unet_backbone import UNetBackbone
-from samudra.models.residual import ResidualHead
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import autocast
 
 
-class Samudra(BaseModel):
+class Samudra(nn.Module):
     """Samudra ocean emulator using a ConvNeXt U-Net backbone.
 
-    Implements the Samudra (and Samudra 2) model architecture for
-    single-scale ocean emulation.
+    Implements the Samudra (and Samudra 2) network architecture for
+    single-scale ocean emulation. Wrap it in an ``Emulator`` to roll it out.
     """
 
     def __init__(
@@ -30,21 +28,14 @@ class Samudra(BaseModel):
         unet: UNetBackbone,
         pos_channels: int,
         add_3d_coordinates: nn.Module | None,
-        input_steps: int,
         grid_size: GridSize,
-        gradient_detach_interval: int,
         use_bfloat16: bool,
-        residual: ResidualHead | None = None,
     ):
-        super().__init__(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            residual=residual,
-            last_kernel_size=last_kernel_size,
-            pad=pad,
-            gradient_detach_interval=gradient_detach_interval,
-        )
+        super().__init__()
+        if last_kernel_size % 2 == 0:
+            raise ValueError(f"last_kernel_size must be odd, got {last_kernel_size}")
+        self.N_pad = (last_kernel_size - 1) // 2
+        self.pad = pad
 
         if pos_channels > 0:
             self.positional_params = nn.Parameter(torch.empty(pos_channels, *grid_size))
@@ -58,7 +49,7 @@ class Samudra(BaseModel):
 
         self.use_bfloat16 = use_bfloat16
 
-    def forward_once(
+    def forward(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
         # Samudra is a single-scale model; fuse prognostic + boundary into
@@ -85,6 +76,4 @@ class Samudra(BaseModel):
         # TODO(jder): would be nice to keep inputs in bfloat16 and
         # have the convolution use float32 internally & in output dtype.
         fts = fts.to(torch.float32)
-        fts = self.decoder(fts)
-
-        return torch.where(ctx.label_mask, fts, 0.0)
+        return self.decoder(fts)

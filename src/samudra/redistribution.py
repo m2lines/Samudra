@@ -22,14 +22,17 @@ guarantees:
 
 * **Sources send exactly what they hold**, Σ_q T[p→q] = V_p. Then Σ_q V_q θ'_q =
   Σ_p V_p θ_p: global heat is conserved exactly, for any T that meets it.
-* **Destinations receive exactly what they hold**, Σ_p T[p→q] = V_q. Then each
-  θ'_q is a weighted average of its neighbours' θ_p: no new extremes
-  (a discrete maximum principle), the property real advection and mixing have.
+* **Destinations receive what they hold**, Σ_p T[p→q] = V_q. Then each θ'_q is
+  a weighted average of its neighbours' θ_p: no new extremes (a discrete
+  maximum principle), the property real advection and mixing have.
 
 A few Sinkhorn iterations scale the network's proposals to meet both. They end on
 the first condition, so conservation is exact however many iterations run; the
-second holds to the iterations' residual, which :meth:`Redistribution.imbalance`
-reports. Applying the plan ``substeps`` times reaches ``substeps`` cells; water at
+second holds to the iterations' residual. With E = :meth:`Redistribution.imbalance`,
+each substep overshoots its neighbourhood's range by at most E × max |θ − c|, and
+the bound is tight. Eight iterations leave E around 1e-2 for proposals of unit
+spread (0.3 °C at |θ − c| = 30 °C) and more for sharper ones, so the iteration
+count is a real trade-off between cost and that bound. Applying the plan ``substeps`` times reaches ``substeps`` cells; water at
 1 m/s crosses about four 1° cells in five days.
 
 The surface heat flux enters separately, through :func:`surface_input`: each
@@ -187,6 +190,21 @@ class Redistribution(torch.nn.Module):
         log_t_stay = log_u + k_stay + log_v_dest
         return log_t_move, log_t_stay
 
+    def transport(
+        self, logits: Float[torch.Tensor, "batch offset level lat lon"]
+    ) -> tuple[
+        Float[torch.Tensor, "batch offset level lat lon"],
+        Float[torch.Tensor, "batch level lat lon"],
+    ]:
+        """The plan as volumes (m³), each wet cell's outflow rescaled to sum to its
+        volume exactly: log space loses about |logit| × 1e-16 of it.
+        """
+        log_t_move, log_t_stay = self.plan(logits)
+        t_move, t_stay = log_t_move.exp(), log_t_stay.exp()
+        sent = t_stay + t_move.sum(dim=1)
+        scale = torch.where(self.wet, self.volume / sent.clamp_min(1e-300), 0.0)
+        return t_move * scale[:, None], t_stay * scale
+
     @staticmethod
     def _source_scale(k_move, k_stay, log_v_dest, log_v, neg):
         sent = [k_stay + log_v_dest]
@@ -200,10 +218,10 @@ class Redistribution(torch.nn.Module):
         """The largest |received / V − 1| over wet cells: how far the plan is
         from the maximum principle.
         """
-        log_t_move, log_t_stay = self.plan(logits)
-        received = log_t_stay.exp()
+        t_move, t_stay = self.transport(logits)
+        received = t_stay
         for o, offset in enumerate(OFFSETS):
-            received = received + _unshift(log_t_move[:, o].exp(), offset, 0.0)
+            received = received + _unshift(t_move[:, o], offset, 0.0)
         ratio = torch.where(self.wet, received / self.volume.clamp_min(1e-300), 1.0)
         return (ratio - 1).abs().amax(dim=(-3, -2, -1))
 
@@ -219,8 +237,7 @@ class Redistribution(torch.nn.Module):
                 f"{tuple(self.volume.shape)}"
             )
         dtype = theta.dtype
-        log_t_move, log_t_stay = self.plan(logits)
-        t_move, t_stay = log_t_move.exp(), log_t_stay.exp()
+        t_move, t_stay = self.transport(logits)
         x = theta.to(torch.float64)
         for _ in range(self.substeps):
             ref = self.mean(x)
@@ -236,7 +253,8 @@ class Redistribution(torch.nn.Module):
     ) -> Float[torch.Tensor, "batch 1 1 1"]:
         """The ocean's volume-weighted mean temperature."""
         v = self.volume
-        return ((theta * v).sum(dim=(-3, -2, -1)) / v.sum())[:, None, None, None]
+        wet_theta = torch.where(self.wet, theta, 0.0)  # land may hold NaN
+        return ((wet_theta * v).sum(dim=(-3, -2, -1)) / v.sum())[:, None, None, None]
 
 
 def surface_input(
@@ -257,6 +275,8 @@ def surface_input(
     n_gate = gate_logits.shape[1]
     if not 1 <= n_gate <= volume.shape[0]:
         raise ValueError(f"Need 1 to {volume.shape[0]} gate levels, got {n_gate}")
+    if bool(((surface_area > 0) & (volume[0] <= 0)).any()):
+        raise ValueError("Some columns have surface area but a dry top level")
     v = volume[:n_gate].to(torch.float64)
     wet: Bool[torch.Tensor, "gate lat lon"] = v > 0
     logits = torch.where(

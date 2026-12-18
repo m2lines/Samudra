@@ -108,14 +108,13 @@ def test_gradients_reach_the_logits_in_float32():
 
 def test_surface_input_adds_each_columns_flux_to_its_top_levels():
     volume, theta, _ = grid()
-    area = torch.full((Y, X), 2e10, dtype=torch.float64)
+    area = torch.where(volume[0] > 0, 2e10, 0.0).to(torch.float64)
     flux = torch.randn(2, Y, X, dtype=torch.float64) * 100
     gate = torch.randn(2, 2, Y, X, dtype=torch.float64)
     out = surface_input(
         theta, flux, gate, volume=volume, surface_area=area, step_seconds=432000.0
     )
     added = RHO0_CP * ((out - theta) * volume).sum(dim=1)
-    wet_column = volume[0] > 0
-    expected = torch.where(wet_column, flux * area * 432000.0, 0.0)
+    expected = flux * area * 432000.0
     torch.testing.assert_close(added, expected, rtol=1e-9, atol=1e3)
     assert torch.equal(out[:, 2:], theta[:, 2:])

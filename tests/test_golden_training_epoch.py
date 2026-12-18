@@ -49,7 +49,7 @@ def reference_epoch(
     accumulation: int,
     delayed_loss_estimate: bool,
 ) -> None:
-    rollout = ReferenceRollout(model)
+    rollout = ReferenceRollout.of(model)
     model.train()
     optimizer.zero_grad()
     total = len(batches)

@@ -5,47 +5,100 @@
 """The training and inference rollouts of `samudra.models.base.BaseModel`, verbatim.
 
 The library refactor (docs/design/library-rfc.md) moves these loops out of the
-model, into an emulator and a training objective. This copy is what the moved code
-is checked against in `tests/test_golden_rollout.py`, so the refactor can't change
-the numbers a model produces or trains on without a test failing.
+model, into an emulator and a training objective, and moves the residual head
+with them. This copy is what the moved code is checked against in
+`tests/test_golden_rollout.py`, so the refactor can't change the numbers a model
+produces or trains on without a test failing.
 
-    source : m2lines/Samudra, src/samudra/models/base.py
+    source : m2lines/Samudra, src/samudra/models/base.py and models/residual.py
     commit : f8000e5de
     symbols: BaseModel.loss_coordinates, _assemble_prediction,
-             _advance_prognostic_history, forward, inference
+             _advance_prognostic_history, forward, inference;
+             ResidualHead._step_scale, forward, increments
 
-The methods are unmodified, apart from this header and the imports. Wrap a
-model in `ReferenceRollout(model)` to run them: the wrapper resolves these
-methods, and the helpers they call through `self`, from this copy, and forwards
-only the model's state (`residual`, `out_channels`, `gradient_detach_interval`,
-`forward_once`). Don't tidy the methods: the moment they change they stop being
-the reference.
+The methods are unmodified, apart from this header, the imports, and the residual
+head's methods becoming those of a plain class. Don't tidy them: the moment they
+change they stop being the reference.
+
+`ReferenceRollout` runs them from explicit parts, so nothing it computes comes
+from the code under test except the network's one-step function: build it with
+`ReferenceRollout.of(model)` for a model of today's code, or from its parts once
+the model is split. It zeroes land cells in each network output, as every model
+does at the end of `forward_once` today, so it works whether the network or the
+emulator masks.
 """
 
 import logging
+from collections.abc import Callable
 
 import torch
 
-from samudra.constants import Prognostic
+from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
 
 logger = logging.getLogger(__name__)
 
+Step = Callable[[Prognostic, Boundary, BatchGrid], Prognostic]
+
+
+class ReferenceResidualHead:
+    def __init__(self, scale: torch.Tensor, output_steps: int):
+        self.scale = scale.detach().clone().float()
+        self.output_steps = output_steps
+
+    def _step_scale(self) -> torch.Tensor:
+        # Channels are time-major: output_steps blocks of one value per variable.
+        return self.scale.repeat(self.output_steps).view(1, -1, 1, 1)
+
+    def __call__(self, prognostic: Prognostic, decoding: Prognostic) -> Prognostic:
+        n_var = self.scale.numel()
+        batch, _, *grid = decoding.shape
+        increments = (decoding * self._step_scale()).reshape(
+            batch, self.output_steps, n_var, *grid
+        )
+        steps = prognostic[:, -n_var:].unsqueeze(1) + increments.cumsum(dim=1)
+        return steps.flatten(1, 2)
+
+    def increments(
+        self, prognostic: Prognostic, prediction: Prognostic, states: Prognostic
+    ) -> Prognostic:
+        n_var = self.scale.numel()
+        anchors = torch.cat((prognostic[:, -n_var:], prediction[:, :-n_var]), dim=1)
+        return (states - anchors) / self._step_scale()
+
 
 class ReferenceRollout:
-    _FORWARDED = frozenset(
-        {"residual", "out_channels", "gradient_detach_interval", "forward_once"}
-    )
+    def __init__(
+        self,
+        *,
+        step: Step,
+        residual: ReferenceResidualHead | None,
+        out_channels: int,
+        gradient_detach_interval: int,
+    ):
+        def forward_once(prognostic, boundary, ctx):
+            return torch.where(ctx.label_mask, step(prognostic, boundary, ctx), 0.0)
 
-    def __init__(self, model: torch.nn.Module):
-        self._model = model
+        self.forward_once = forward_once
+        self.residual = residual
+        self.out_channels = out_channels
+        self.gradient_detach_interval = gradient_detach_interval
 
-    def __getattr__(self, name: str):
-        if name not in self._FORWARDED:
-            raise AttributeError(f"the reference rollout doesn't read {name!r}")
-        return getattr(self._model, name)
+    @classmethod
+    def of(cls, model) -> "ReferenceRollout":
+        """The reference rollout of a `BaseModel` from today's code."""
+        head = model.residual
+        return cls(
+            step=model.forward_once,
+            residual=None
+            if head is None
+            else ReferenceResidualHead(head.scale, head.output_steps),
+            out_channels=model.out_channels,
+            gradient_detach_interval=model.gradient_detach_interval,
+        )
 
     def loss_coordinates(
         self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic

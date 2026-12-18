@@ -61,7 +61,7 @@ FIRST, LAST = "2015-01", "2021-12"
 CLIMATOLOGY_YEARS = range(1994, 2014)  # Twenty training years.
 SLOTS = 73
 LEADS = {5: 30, 17: 90, 72: 365}  # step index -> lead day (end of step)
-MAP_DEPTHS = (0, 5, 9, 12)  # 2.5, 65, 225, 550 m
+MAP_DEPTHS = (0, 5, 9, 12)  # 2.5, 105, 550, 1400 m
 MAP_CHANNELS = (
     [TEMPERATURE_OFFSET + d for d in MAP_DEPTHS]
     + [SALINITY_OFFSET + d for d in MAP_DEPTHS]

@@ -29,9 +29,9 @@ import torch
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
-from samudra.stepper import TrainBatchOutput
 from samudra.utils.device import using_gpu
 from samudra.utils.distributed import is_main_process
+from samudra.utils.output import TrainBatchOutput
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainBatchProgress

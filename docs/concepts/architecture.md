@@ -50,8 +50,8 @@ The emulator autoregressively predicts future ocean states. During training, sho
                  ▼                          ▼
           ┌─────────────┐          ┌──────────────┐
           │   Stepper   │◀────────▶│  Aggregator  │
-          │ train_batch │          │  Metrics     │
-          │ validate    │          │  Plotting    │
+          │ validate    │          │  Metrics     │
+          │ rollout     │          │  Plotting    │
           │ inference   │          └──────────────┘
           └─────────────┘
 ```
@@ -63,7 +63,7 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 
 - Residual prediction (predict the change, not the absolute state)
 - Ocean masking (land vs. ocean)
-- Autoregressive rollout, with gradient detaching for multi-step training
+- Input history: feeding each prediction back in as the next input
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 
@@ -71,13 +71,19 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 
 **samudra-multi** (`samudra.models.samudra_multi`) uses an encoder → processor → decoder architecture, supporting multi-scale training on different resolutions simultaneously.
 
+### Objective
+
+An *objective* (`samudra.objective`) turns an emulator and a batch into the
+loss training minimizes. `Rollout` rolls the emulator out over the batch's
+steps, sums the per-step losses, and cuts the gradient every `detach_every`
+steps. It also refreshes the dynamic loss's channel weights after each batch.
+
 ### Stepper
 
-The `Stepper` class (`samudra.stepper`) coordinates model execution:
+`samudra.stepper` holds the evaluation-side loops:
 
-- `train_batch` — single training step with loss computation
-- `validate_batch` — validation without gradient updates
-- `inference` — long autoregressive rollouts
+- `validate_batch` — one-step validation without gradient updates
+- `validate_rollout`, `run_rollout` — long autoregressive rollouts
 
 ### Data Pipeline
 
@@ -96,9 +102,8 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 `samudra.train` orchestrates the full training process:
 
 - Initializes the model, optimizer, and learning rate scheduler
-- Runs the training loop: for each epoch, iterates over batches via `Stepper.train_batch`
-- Performs multi-step autoregressive rollouts (K steps) with gradient detaching
-- Runs validation at configured intervals via `Stepper.validate_batch`
+- Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Runs validation and checkpointing as callbacks at the end of each epoch
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption
 - Applies EMA (Exponential Moving Average) to model weights

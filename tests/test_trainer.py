@@ -727,19 +727,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
         assert val_dataset.sources[0].grid_size == trainer.primary_source.grid_size
 
-        class PerfectModel(Emulator):
-            def __init__(self):
-                super().__init__(
-                    torch.nn.Identity(),
-                    out_channels=0,
-                    input_steps=1,
-                    gradient_detach_interval=0,
-                )
-
-            def forward(self, batch, loss_fn=None):
-                return [batch.get_label(0)]
-
-        trainer.model = PerfectModel()
+        trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
         val_logs = trainer.validate_one_epoch(epoch=1)
 
@@ -773,19 +761,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         assert trainer.output_steps == 1
         assert trainer.model.out_channels == label.shape[1]
 
-        class PerfectOneStepModel(Emulator):
-            def __init__(self):
-                super().__init__(
-                    torch.nn.Identity(),
-                    out_channels=0,
-                    input_steps=1,
-                    gradient_detach_interval=0,
-                )
-
-            def forward(self, batch, loss_fn=None):
-                return [batch.get_label(0)]
-
-        trainer.model = PerfectOneStepModel()
+        trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
         validation_logs = trainer.validate_one_epoch(epoch=2)
 
@@ -837,6 +813,16 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
     assert trainer.val_loader._host_loader.multiprocessing_context is None
     assert trainer.train_loader._host_loader.persistent_workers is False
     assert trainer.val_loader._host_loader.persistent_workers is False
+
+
+class Persistence(Emulator):
+    """Predicts that the newest state persists."""
+
+    def __init__(self, channels):
+        super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
+
+    def step(self, prognostic, boundary, ctx):
+        return prognostic[:, -self.out_channels :]
 
 
 def checkpoint_for(validation_score, rollout_validation=None, **kwargs):

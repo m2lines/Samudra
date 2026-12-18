@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from torch.nn.parallel import DistributedDataParallel
 from torchinfo import summary
 
 from samudra.constants import Boundary, Prognostic
@@ -240,20 +239,19 @@ class _StepWrapper(torch.nn.Module):
 
     def __init__(
         self,
-        model: "Emulator | DistributedDataParallel",
+        model: "Emulator",
         ctx: "BatchGrid",
     ) -> None:
         super().__init__()
-        self._underlying: Emulator = getattr(model, "module", model)  # type: ignore
+        self._underlying = model
         self._ctx = ctx
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        # Get the underlying model (handles DDP wrapping)
         return self._underlying.step(prognostic, boundary, self._ctx)
 
 
 def get_model_summary(
-    model: "Emulator | DistributedDataParallel",
+    model: "Emulator",
     batch: "ModelBatch | None",
     debug: bool,
 ) -> None:

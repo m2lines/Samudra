@@ -515,6 +515,13 @@ class GpuDataLoadingConfig(BaseConfig):
         """
         if not isinstance(data, dict):
             return data
+        if dropped := sorted(k for k in data if k in _REMOVED_KVIKIO_KEYS):
+            warnings.warn(
+                f"Ignoring data.loading.{', data.loading.'.join(dropped)}: no loader "
+                "reads them; remove them from the config",
+                UserWarning,
+                stacklevel=2,
+            )
         return {k: v for k, v in data.items() if k not in _REMOVED_KVIKIO_KEYS}
 
     def build_source_backend(self) -> "TrainingSourceBackend":

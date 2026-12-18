@@ -520,7 +520,7 @@ def test_data_config_rejects_multiple_data_layouts(tmp_path):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
 
 
-def test_data_config_accepts_gpu_loading():
+def test_data_config_accepts_settings_from_saved_run_configs():
     cfg = DataConfig.model_validate(
         {
             "sources": [
@@ -541,15 +541,22 @@ def test_data_config_accepts_gpu_loading():
             ],
             "loading": {
                 "type": "gpu",
+                # Saved run configs carry these settings, which no loader read.
                 "kvikio_task_size": 32 * 1024 * 1024,
                 "kvikio_num_threads": 4,
             },
+            "loader_version": "om4-torch",
         }
     )
 
     assert isinstance(cfg.loading, GpuDataLoadingConfig)
-    assert cfg.loading.kvikio_task_size == 32 * 1024 * 1024
-    assert cfg.loading.kvikio_num_threads == 4
+
+
+def test_data_config_rejects_unknown_loader_version():
+    with pytest.raises(ValueError, match="loader_version"):
+        DataConfig.model_validate(
+            {"sources": [{"data_location": "data.zarr"}], "loader_version": "dask"}
+        )
 
 
 def test_train_config_allows_cli_override_for_cpu_loading_options(tmp_path):

@@ -31,7 +31,8 @@ import xarray as xr
 from samudra.config import SamudraConfig, SamudraMiniConfig, SamudraMultiConfig
 from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.emulator import Emulator
-from samudra.stepper import train_batch, validate_batch
+from samudra.objective import Rollout
+from samudra.stepper import validate_batch
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource, ChannelStatistics
 from samudra.utils.loss import loss_fn_from_metric
@@ -242,8 +243,8 @@ def assert_close_by_name(got: dict, want: dict) -> None:
         torch.testing.assert_close(value, want[name], msg=prefixed)
 
 
-def production_training_loss(model, batch, loss_fn) -> torch.Tensor:
-    return train_batch(model, batch, loss_fn).loss
+def production_training_loss(model, batch, loss_fn, detach_every) -> torch.Tensor:
+    return Rollout(loss_fn, detach_every=detach_every).loss(model, batch).loss
 
 
 def production_validation_loss(model, batch, loss_fn) -> torch.Tensor:
@@ -257,11 +258,15 @@ def test_training_rollout_matches_reference(case: Case):
     loss_fn = loss_fn_from_metric("mse")
 
     production = copy.deepcopy(model)
-    loss = production_training_loss(production, batch, loss_fn)
+    loss = production_training_loss(
+        production, batch, loss_fn, case.gradient_detach_interval
+    )
     loss.backward()
 
     reference = copy.deepcopy(model)
-    loss_per_channel = ReferenceRollout.of(reference).forward(
+    loss_per_channel = ReferenceRollout.of(
+        reference, detach_every=case.gradient_detach_interval
+    ).forward(
         batch, loss_fn=partial(loss_fn, ctx=batch.ctx)
     )
     assert isinstance(loss_per_channel, torch.Tensor)

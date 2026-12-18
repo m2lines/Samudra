@@ -107,6 +107,8 @@ class HeatBudgetClosure(torch.nn.Module):
     ) -> None:
         super().__init__()
         n_level = len(theta_channels)
+        if len(set(theta_channels)) != n_level:
+            raise ValueError(f"Temperature channels repeat: {list(theta_channels)}")
         if n_level == 0 or theta_std.shape != (n_level,):
             raise ValueError(
                 f"Need one std per temperature level; got {n_level} channels and "
@@ -175,7 +177,8 @@ class HeatBudgetClosure(torch.nn.Module):
             shares = torch.as_tensor(list(level_shares), dtype=torch.float64)
             if shares.shape != (n_level,) or bool((shares < 0).any()):
                 raise ValueError(f"Need {n_level} non-negative level shares")
-            if not torch.isclose(shares.sum(), torch.tensor(1.0, dtype=torch.float64)):
+            # Exactly, to rounding: the shortfall left over is (sum - 1) times it.
+            if abs(float(shares.sum()) - 1.0) > 1e-12:
                 raise ValueError(
                     f"Level shares must sum to 1, got {float(shares.sum())}"
                 )
@@ -235,7 +238,9 @@ class HeatBudgetClosure(torch.nn.Module):
         """The predicted step's change in global heat content (J)."""
         newest = prognostic[:, -self.num_prognostic :]
         idx = self.theta_channels
-        delta = (prediction[:, idx] - newest[:, idx]).to(torch.float64)
+        delta = prediction[:, idx].to(torch.float64) - newest[:, idx].to(torch.float64)
+        # Land may hold anything, NaN included; it carries no volume.
+        delta = torch.where(self.volume > 0, delta, 0.0)
         per_level = (delta * self.volume).sum(dim=(-2, -1))  # (batch, level)
         return RHO0_CP * (per_level * self.theta_std).sum(dim=-1)
 
@@ -246,6 +251,7 @@ class HeatBudgetClosure(torch.nn.Module):
         flux = self.flux_mean + self.flux_std * boundary[:, self.flux_index].to(
             torch.float64
         )
+        flux = torch.where(self.surface_area > 0, flux, 0.0)
         watts = (flux * self.surface_area).sum(dim=(-2, -1))
         return watts * self.step_seconds + self.offset_joules
 

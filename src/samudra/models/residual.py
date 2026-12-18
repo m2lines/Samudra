@@ -38,7 +38,7 @@ class ResidualHead(torch.nn.Module):
 
     The head saves its scale kind and scale with the model's state, and
     loading a state saved by a different head raises, naming the
-    ``model.residual`` setting the checkpoint was trained with. ``BaseModel``
+    ``model.residual`` setting the checkpoint was trained with. ``Emulator``
     handles checkpoints with no head, or from before heads were recorded.
     """
 

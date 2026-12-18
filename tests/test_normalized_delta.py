@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.datasets import ModelBatch
-from samudra.models.base import BaseModel
+from samudra.emulator import Emulator
 from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.stepper import train_batch, validate_batch
 from samudra.train import Trainer
@@ -47,14 +47,14 @@ CPU_BACKEND = pytest.mark.parametrize("backend", ["cpu"], indirect=True)
 mse = loss_fn_from_metric("mse")
 
 
-class ConstantModel(BaseModel):
+class ConstantNetwork(torch.nn.Module):
     """Emits a fixed network output, so its loss can be computed by hand."""
 
-    def __init__(self, output: torch.Tensor | None, **kwargs) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, output: torch.Tensor | None) -> None:
+        super().__init__()
         self.output = output
 
-    def forward_once(self, prognostic, boundary, ctx):
+    def forward(self, prognostic, boundary, ctx):
         return self.output
 
 
@@ -63,7 +63,7 @@ def residual_model(
     output_steps: int = 1,
     n_channels: int = N,
     output: torch.Tensor | None = None,
-) -> BaseModel:
+) -> Emulator:
     """A model with a scaled head (q), an unscaled head (ones), or none."""
     if q is None:
         residual = None
@@ -72,16 +72,18 @@ def residual_model(
         residual = ResidualHead(
             scale=q, output_steps=output_steps, scale_kind=scale_kind
         )
-    return ConstantModel(
-        output,
-        in_channels=2 * n_channels,
+    return Emulator(
+        ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
         residual=residual,
     )
+
+
+def head(model: Emulator) -> ResidualHead:
+    assert model.residual is not None
+    return model.residual
 
 
 def wet_mse(d, target, wet):
@@ -112,8 +114,8 @@ def test_matches_the_reference_normalized_delta_objective():
 
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
-    # forward_once zeroes land before assembly.
-    pred = model._assemble_prediction(prognostic, torch.where(wet, d_ours, 0.0))
+    # The emulator zeroes land before assembly.
+    pred = head(model)(prognostic, torch.where(wet, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
     ours.sum().backward()
 
@@ -140,7 +142,7 @@ def test_chained_two_heads_match_the_two_head_objective():
 
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
-    pred = model._assemble_prediction(prognostic, torch.where(wet2, d_ours, 0.0))
+    pred = head(model)(prognostic, torch.where(wet2, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
     ours.sum().backward()
 
@@ -189,7 +191,7 @@ def test_an_unscaled_head_trains_any_loss_as_on_states():
     label = torch.randn(B, 2 * N, H, W, generator=g)
     d = torch.randn(B, 2 * N, H, W, generator=g)
     model = residual_model(torch.ones(N), output_steps=2)
-    pred = model._assemble_prediction(prognostic, d)
+    pred = head(model)(prognostic, d)
 
     mae = loss_fn_from_metric("mae")
     wet2 = grid(torch.cat((wet, wet)))

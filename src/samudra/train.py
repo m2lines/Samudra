@@ -42,7 +42,7 @@ from samudra.datasets import (
     TrainBatchLoader,
     TrainingWindows,
 )
-from samudra.models.base import BaseModel
+from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import (
     TrainBatchOutput,
@@ -100,7 +100,7 @@ class Trainer:
     scheduling, EMA, and Weights & Biases logging.
     """
 
-    model: BaseModel | nn.parallel.DistributedDataParallel
+    model: Emulator | nn.parallel.DistributedDataParallel
 
     def __init__(self, cfg: TrainConfig) -> None:
         cfg.prepare_output_dirs()
@@ -190,7 +190,6 @@ class Trainer:
         ).to(self.device)
 
         self.nets_dir = cfg.experiment.nets_dir
-        self.network = self.model.__class__.__name__
 
         # Loss function
         self.loss_fn: LossFnWithContext = build_loss_fn(
@@ -1143,6 +1142,7 @@ class Trainer:
             with tempfile.NamedTemporaryFile(dir=temp_dir, delete=False) as tmp:
                 temporary_location = tmp.name
                 checkpoint = {
+                    "format_version": CHECKPOINT_FORMAT,
                     "model": self.model.state_dict(),
                     "optimizer": self.optimizer.state_dict(),
                     "epoch": epoch,
@@ -1168,7 +1168,9 @@ class Trainer:
 
     def load_checkpoint(self, checkpoint_path, finetune=False):
         logger.info(f"Loading checkpoint from {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path, map_location=torch.device(self.device))
+        checkpoint = migrate_checkpoint(
+            torch.load(checkpoint_path, map_location=torch.device(self.device))
+        )
 
         # Remove module prefix from state dict
         def remove_module_prefix(state_dict, prefix="module."):

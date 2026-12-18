@@ -22,7 +22,7 @@ from samudra.aggregator import InferenceEvaluatorAggregator
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.constants import DataLayout
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.models.base import BaseModel
+from samudra.emulator import Emulator
 from samudra.utils.data import BatchPreprocessor
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput, TrainBatchOutput, ValBatchOutput
@@ -41,20 +41,20 @@ def train_batch(
 
 
 def loss_coordinates(
-    model: BaseModel | torch.nn.parallel.DistributedDataParallel,
+    model: Emulator | torch.nn.parallel.DistributedDataParallel,
     prognostic: torch.Tensor,
     prediction: torch.Tensor,
     label: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The prediction and label in the units the model's loss compares."""
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-        model = cast(BaseModel, model.module)
+        model = cast(Emulator, model.module)
     return model.loss_coordinates(prognostic, prediction, label)
 
 
 @torch.no_grad()
 def validate_batch(
-    model: BaseModel | torch.nn.parallel.DistributedDataParallel,
+    model: Emulator | torch.nn.parallel.DistributedDataParallel,
     batch: ModelBatch,
     loss_fn: Callable,
 ) -> ValBatchOutput:
@@ -119,7 +119,7 @@ def _record_rollout_horizon_batch(
 
 @torch.no_grad()
 def validate_rollout(
-    model: BaseModel,
+    model: Emulator,
     dataset: InferenceDataset,
     aggregators_by_step: Mapping[int, RolloutValidationAggregator],
     epoch: int,
@@ -173,7 +173,7 @@ def validate_rollout(
 
 @torch.no_grad()
 def run_rollout(
-    model: BaseModel,
+    model: Emulator,
     dataset: InferenceDataset,
     inf_aggregator: InferenceEvaluatorAggregator,
     epoch: int,

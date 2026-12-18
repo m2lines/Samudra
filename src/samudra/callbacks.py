@@ -99,7 +99,13 @@ class Callback:
 
 
 class Validation(Callback):
-    """One-step validation: adds ``val/...`` metrics to the epoch's logs."""
+    """One-step validation: adds ``val/...`` metrics to the epoch's logs.
+
+    For now it runs ``Trainer.validate_one_epoch``, which needs the trainer's
+    validation loader (rebuilt at each curriculum stage), loss and EMA weights.
+    The body moves here once the trainer takes a data object and this callback
+    can be given its data directly.
+    """
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
         start = time.perf_counter()
@@ -112,7 +118,11 @@ class Validation(Callback):
 
 
 class RolloutValidation(Callback):
-    """Every ``frequency`` epochs, adds ``rollout_val/...`` metrics to the logs."""
+    """Every ``frequency`` epochs, adds ``rollout_val/...`` metrics to the logs.
+
+    Like ``Validation``, it runs the trainer's method until the trainer takes a
+    data object.
+    """
 
     def __init__(self, frequency: int) -> None:
         self.frequency = frequency

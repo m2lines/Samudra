@@ -520,39 +520,63 @@ def test_data_config_rejects_multiple_data_layouts(tmp_path):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
 
 
-def test_data_config_accepts_settings_from_saved_run_configs():
-    with pytest.warns(
-        UserWarning, match="kvikio_num_threads, data.loading.kvikio_task_size"
-    ):
-        cfg = DataConfig.model_validate(
-            {
-                "sources": [
-                    {
-                        "type": "om4",
-                        "train_time": {
-                            "start": "1975-01-03",
-                            "end": "2013-09-30",
-                        },
-                        "val_time": {
-                            "start": "2013-10-05",
-                            "end": "2014-10-05",
-                        },
-                        "data_location": "data.zarr",
-                        "data_means_location": "means.zarr",
-                        "data_stds_location": "stds.zarr",
-                    }
-                ],
-                "loading": {
-                    "type": "gpu",
-                    # Saved run configs carry these settings, which no loader read.
-                    "kvikio_task_size": 32 * 1024 * 1024,
-                    "kvikio_num_threads": 4,
-                },
-                "loader_version": "om4-torch",
-            }
-        )
+def test_data_config_accepts_gpu_loading():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            "loading": {
+                "type": "gpu",
+                "kvikio_task_size": 32 * 1024 * 1024,
+                "kvikio_num_threads": 4,
+            },
+        }
+    )
 
     assert isinstance(cfg.loading, GpuDataLoadingConfig)
+    assert cfg.loading.kvikio_task_size == 32 * 1024 * 1024
+    assert cfg.loading.kvikio_num_threads == 4
+
+
+def test_data_config_accepts_loader_version_from_saved_run_configs():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            # Saved run configs carry the only loader version there was.
+            "loader_version": "om4-torch",
+        }
+    )
+
+    assert "loader_version" not in cfg.model_dump()
 
 
 def test_data_config_rejects_unknown_loader_version():

@@ -497,32 +497,12 @@ class CpuDataLoadingConfig(BaseConfig):
         )
 
 
-_REMOVED_KVIKIO_KEYS = ("kvikio_task_size", "kvikio_num_threads")
-
-
 class GpuDataLoadingConfig(BaseConfig):
     type: Literal["gpu"] = "gpu"
+    kvikio_task_size: int = Field(default=64 * 1024 * 1024, gt=0)
+    kvikio_num_threads: int = Field(default=8, gt=0)
     pin_mem: bool = True
     concurrent_compute: bool = False
-
-    @pydantic.model_validator(mode="before")
-    @classmethod
-    def drop_kvikio_settings(cls, data: Any) -> Any:
-        """Accept the kvikio settings saved run configs still carry.
-
-        No loader ever read ``kvikio_task_size`` or ``kvikio_num_threads``, so
-        dropping them changes nothing a run did.
-        """
-        if not isinstance(data, dict):
-            return data
-        if dropped := sorted(k for k in data if k in _REMOVED_KVIKIO_KEYS):
-            warnings.warn(
-                f"Ignoring data.loading.{', data.loading.'.join(dropped)}: no loader "
-                "reads them; remove them from the config",
-                UserWarning,
-                stacklevel=2,
-            )
-        return {k: v for k, v in data.items() if k not in _REMOVED_KVIKIO_KEYS}
 
     def build_source_backend(self) -> "TrainingSourceBackend":
         from samudra.data_backend import PythonSourceBackend

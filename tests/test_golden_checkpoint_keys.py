@@ -37,6 +37,7 @@ import numpy as np
 import pytest
 import torch
 
+from samudra.emulator import migrate_checkpoint
 from samudra.config import TrainConfig
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.ema import EMATracker
@@ -102,7 +103,7 @@ def state_dict_layout(variant: Variant) -> dict[str, Any]:
             statistics=statistics,
         )
     return {
-        "model": type(model).__name__,
+        "model": type(model.network).__name__,
         "state_dict": {
             key: describe(value) for key, value in model.state_dict().items()
         },
@@ -128,10 +129,22 @@ def record() -> dict[str, Any]:
 def upgrade(layout: dict[str, Any]) -> dict[str, Any]:
     """The recorded layout, as the current code lays it out.
 
-    The identity until the refactor's key adapter exists; then it applies the
-    adapter to the recorded keys and names.
+    Runs the recorded keys and names through `migrate_checkpoint`, the adapter
+    every checkpoint load uses, keeping their order.
     """
-    return layout
+    checkpoint = migrate_checkpoint(
+        {
+            "model": layout["state_dict"],
+            "ema": {"ema_params": dict.fromkeys(layout["ema"])},
+        }
+    )
+    order = migrate_checkpoint({"model": dict.fromkeys(layout["parameter_order"])})
+    return {
+        **layout,
+        "state_dict": checkpoint["model"],
+        "parameter_order": list(order["model"]),
+        "ema": sorted(checkpoint["ema"]["ema_params"]),
+    }
 
 
 @pytest.fixture(scope="module")

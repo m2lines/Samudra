@@ -1225,7 +1225,10 @@ class HeatBudgetClosureConfig(BaseConfig):
     )
     level_shares: list[float] | None = Field(
         default=None,
-        description="Each level's share of the heat, top down, for 'level_shares'.",
+        description=(
+            "Each level's share of the heat, top down, for 'level_shares'. They "
+            "must sum to 1 to within 1e-12."
+        ),
     )
     step_days: float = Field(
         default=5.0,

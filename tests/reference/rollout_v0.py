@@ -88,7 +88,7 @@ class ReferenceRollout:
         self.gradient_detach_interval = gradient_detach_interval
 
     @classmethod
-    def of(cls, model) -> "ReferenceRollout":
+    def of(cls, model, *, detach_every: int = 0) -> "ReferenceRollout":
         """The reference rollout of an `Emulator`, around its network."""
         head = model.residual
         return cls(
@@ -97,7 +97,7 @@ class ReferenceRollout:
             if head is None
             else ReferenceResidualHead(head.scale, head.output_steps),
             out_channels=model.out_channels,
-            gradient_detach_interval=model.gradient_detach_interval,
+            gradient_detach_interval=detach_every,
         )
 
     def loss_coordinates(

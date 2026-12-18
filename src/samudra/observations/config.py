@@ -11,6 +11,7 @@ from pydantic import Field, model_validator
 from samudra.config import ExperimentConfig, RustDataLoadingConfig, TrainBackendConfig
 from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.models.surface_initialized import SurfaceInitializedConfig
+from samudra.observations.constants import MAX_REPLAY_MONTHS
 from samudra.utils.location import LocalLocation, Location, UnresolvedLocation
 from samudra.utils.schedule import LinearCooldownSchedulerConfig, SchedulerConfig
 
@@ -31,6 +32,10 @@ class ObservationDataConfig(BaseConfig):
     normalization: Location = UnresolvedLocation(path="obs")
     om4: Location | None = None
     cm4: Location | None = None
+    # The OM4 increment RMS store whose per-channel typical five-day change sets
+    # the residual head's q (e.g. om4_onedeg/OM4_increment_rms.zarr); required
+    # exactly when model.residual is set.
+    increment_rms: Location | None = None
     era5_cache: Location | None = None
     era5_proof_sha256: str | None = None
     native_observations: Location | None = None
@@ -91,6 +96,15 @@ class ObservationTrainConfig(TopLevelConfig):
     scheduler: SchedulerConfig | None = None
     post_training_scheduler: SchedulerConfig | None = None
     post_training_learning_rate: float | None = Field(default=None, gt=0)
+    # Sources cycled during post-training. The default specializes to observations;
+    # a mix that keeps a pretraining source rehearses it, which limits forgetting.
+    post_training_mix: Mix = "obs"
+    post_training_rollout_months: list[int] = Field(
+        default_factory=lambda: [1],
+        description="Calendar months each post-training example forecasts with "
+        "gradients flowing between months, as equal-length stages in order "
+        "(e.g. [2, 3, 4, 6]). The main phase always uses one month.",
+    )
     weight_decay: float = Field(default=0.01, ge=0)
     gradient_clip: float = Field(default=1.0, gt=0)
     # β₂ = 0.95 rather than PyTorch's 0.999. In practice, this prevents spikes
@@ -121,6 +135,15 @@ class ObservationTrainConfig(TopLevelConfig):
 
     @model_validator(mode="after")
     def validate_recipe(self) -> Self:
+        months = self.post_training_rollout_months
+        if not months or not all(1 <= m <= MAX_REPLAY_MONTHS for m in months):
+            raise ValueError(
+                f"post_training_rollout_months must lie in [1, {MAX_REPLAY_MONTHS}]"
+            )
+        if len(months) > max(self.post_training_updates, 1):
+            raise ValueError("More rollout stages than post-training updates")
+        if not set(MIXES[self.post_training_mix]) <= set(MIXES[self.pretrain_mix]):
+            raise ValueError("post_training_mix may only use pretraining sources")
         if (self.data.native_om4 is None) != (
             self.data.native_om4_proof_sha256 is None
         ):
@@ -181,6 +204,10 @@ class ObservationTrainConfig(TopLevelConfig):
                 self.data.era5_cache is None or self.data.era5_proof_sha256 is None
             ):
                 raise ValueError("Shared ERA5 OM4 requires a verified interval cache")
+        if (self.model.residual is None) != (self.data.increment_rms is None):
+            raise ValueError(
+                "model.residual: increment_rms and data.increment_rms go together"
+            )
         for source in MIXES[self.pretrain_mix]:
             if source != "obs" and getattr(self.data, source) is None:
                 raise ValueError(
@@ -195,8 +222,20 @@ class ObservationTrainConfig(TopLevelConfig):
     def source_at(self, update: int) -> str:
         if not 0 <= update < self.total_updates:
             raise ValueError("Update outside the training plan")
+        if update >= self.main_updates:
+            cycle = MIXES[self.post_training_mix]
+            return cycle[(update - self.main_updates) % len(cycle)]
         cycle = MIXES[self.pretrain_mix]
-        return "obs" if update >= self.main_updates else cycle[update % len(cycle)]
+        return cycle[update % len(cycle)]
+
+    def rollout_months_at(self, update: int) -> int:
+        """Months one example forecasts, with gradients, at this optimizer update."""
+        self.source_at(update)  # Validates the range.
+        if update < self.main_updates:
+            return 1
+        stages = self.post_training_rollout_months
+        offset = update - self.main_updates
+        return stages[offset * len(stages) // self.post_training_updates]
 
     def prepare_output_dirs(self) -> None:
         self.experiment.nets_dir.mkdir(parents=True, exist_ok=True)

@@ -111,11 +111,29 @@ def test_scientific_identity_ignores_stop_controls_but_tracks_recipe(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("post_training_mix", "post_sources"),
+    [("obs", ["obs"] * 4), ("om4-obs", ["obs", "om4", "obs", "om4"])],
+)
+def test_post_training_cycles_its_own_mix(tmp_path, post_training_mix, post_sources):
+    cfg = config(
+        tmp_path,
+        data=ObservationDataConfig(om4=UnresolvedLocation(path="om4")),
+        pretrain_mix="om4-obs",
+        post_training_mix=post_training_mix,
+        main_updates=3,
+        post_training_updates=4,
+    )
+    sources = [cfg.source_at(update) for update in range(cfg.total_updates)]
+    assert sources == ["obs", "om4", "obs", *post_sources]
+
+
+@pytest.mark.parametrize(
     "override",
     [
         {"fresh_examples": 9},
         {"gradient_accumulation_steps": 0},
         {"pretrain_mix": "om4-cm4"},
+        {"post_training_mix": "om4-obs"},  # om4 is not a pretraining source.
         {"main_updates": 0},
         {"post_training_learning_rate": 1e-8},
         {"scheduler": {"type": "linear_cooldown", "final_lr": 0.1}},
@@ -214,6 +232,7 @@ def test_entrypoint_reuses_backend_logger_and_checkpoint_layout(tmp_path, monkey
             device=device,
             grid={"names": np.array(["test"])},
             trajectory=lambda *args, **kwargs: {},
+            increment_scale=None,
         )
 
     def objective(model, data, source, sample, auxiliary, seed, **kwargs):

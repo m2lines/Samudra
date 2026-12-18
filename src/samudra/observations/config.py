@@ -91,6 +91,9 @@ class ObservationTrainConfig(TopLevelConfig):
     scheduler: SchedulerConfig | None = None
     post_training_scheduler: SchedulerConfig | None = None
     post_training_learning_rate: float | None = Field(default=None, gt=0)
+    # Sources cycled during post-training. The default specializes to observations;
+    # a mix that keeps a pretraining source rehearses it, which limits forgetting.
+    post_training_mix: Mix = "obs"
     weight_decay: float = Field(default=0.01, ge=0)
     gradient_clip: float = Field(default=1.0, gt=0)
     # β₂ = 0.95 rather than PyTorch's 0.999. In practice, this prevents spikes
@@ -121,6 +124,8 @@ class ObservationTrainConfig(TopLevelConfig):
 
     @model_validator(mode="after")
     def validate_recipe(self) -> Self:
+        if not set(MIXES[self.post_training_mix]) <= set(MIXES[self.pretrain_mix]):
+            raise ValueError("post_training_mix may only use pretraining sources")
         if (self.data.native_om4 is None) != (
             self.data.native_om4_proof_sha256 is None
         ):
@@ -195,8 +200,11 @@ class ObservationTrainConfig(TopLevelConfig):
     def source_at(self, update: int) -> str:
         if not 0 <= update < self.total_updates:
             raise ValueError("Update outside the training plan")
+        if update >= self.main_updates:
+            cycle = MIXES[self.post_training_mix]
+            return cycle[(update - self.main_updates) % len(cycle)]
         cycle = MIXES[self.pretrain_mix]
-        return "obs" if update >= self.main_updates else cycle[update % len(cycle)]
+        return cycle[update % len(cycle)]
 
     def prepare_output_dirs(self) -> None:
         self.experiment.nets_dir.mkdir(parents=True, exist_ok=True)

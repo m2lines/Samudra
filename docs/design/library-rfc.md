@@ -305,8 +305,8 @@ them, as they do today.
 ### Trainer
 
 The trainer is the loop and the state that is part of the math: the optimizer, the learning-rate
-schedule, the exponential moving average (EMA) of the weights, gradient clipping, and distributed
-data parallel (DDP).
+schedule, the exponential moving average (EMA) of the weights, gradient clipping, and how the
+work is split across GPUs (see [Parallelism](#parallelism)).
 
 ```python
 trainer = sm.Trainer(
@@ -315,6 +315,7 @@ trainer = sm.Trainer(
     schedule=sm.schedules.Cosine(),
     ema=sm.EMA(decay=0.999),
     grad_clip=1.0,
+    mesh=sm.parallel.mesh(data=-1),                  # optional; one process by default
     callbacks=[sm.callbacks.WandB(project="..."), sm.callbacks.Checkpoint(dir, monitor="val/score")],
 )
 trainer.fit(epochs=70)
@@ -326,6 +327,48 @@ trainer.fit(epochs=70)
   read.
 - **It would fight our own machinery.** Our samplers, curriculum stages, and DDP setup are
   specialized and would clash with Lightning's own.
+
+### Parallelism
+
+Today the trainer wraps the model in distributed data parallel (DDP) and nothing else. That
+won't stretch to two things we need:
+
+- **Ensembles whose members are spread across GPUs.** A large model, or many members, won't fit
+  one GPU.
+- **Training on the full LLC4320 simulation,** about 3 PB at 1/48°, where both the data and
+  each sample's grid are too large for plain data parallelism.
+
+So the trainer takes a PyTorch
+[`DeviceMesh`](https://pytorch.org/docs/stable/distributed.html#devicemesh): the processes
+arranged in a grid with named dimensions. Every parallel strategy is a statement about one
+dimension of that mesh:
+
+```python
+mesh = sm.parallel.mesh(data=-1, ensemble=4)        # a torch DeviceMesh; -1 = the remaining ranks
+trainer = sm.Trainer(emulator, sm.objectives.EnsembleCRPS(members=8, mesh=mesh), data, mesh=mesh)
+```
+
+| Dimension | What is split | Built on | When |
+| --- | --- | --- | --- |
+| `data` | Batches. Loaders shard by a rank's position on this dimension only, so all ranks in one ensemble group read the same batch | DDP (today's behavior, the default); FSDP2 `fully_shard` for models too large to replicate | `data` alone in step 5; FSDP2 after the hackathon |
+| `ensemble` | Members of one initial condition. Each rank computes `members / ensemble` of them | `torch.distributed.nn.functional.all_gather`, which carries gradients, inside `EnsembleCRPS` | After the hackathon |
+| `space` | The grid of one sample, for 1/48° fields | DTensor shards tensors but doesn't exchange the halo cells a convolution needs at a shard's edge. PhysicsNeMo's `ShardTensor` does, and we already build a PhysicsNeMo container | Evaluated for LLC4320 after the hackathon |
+
+Gradients are averaged over the whole mesh, because every rank's loss is part of the same
+objective. Three consequences for the other objects:
+
+- **Only the trainer and the objects that communicate ever see the mesh.** The trainer, the data
+  loaders, and objectives such as `EnsembleCRPS` do. Networks and emulators don't, so a model
+  author never writes distributed code.
+- **YAML gains an optional `parallel:` block** (`data: -1, ensemble: 4`). Today DDP turns on from
+  the launcher's environment (torchrun or Slurm). Without a `parallel:` block that stays the
+  behavior: the mesh is one `data` dimension over all ranks.
+- **A parallel result must match a serial one.** Each strategy gets a test that runs two or four
+  CPU processes (the `gloo` backend) and checks the result against one process. For example,
+  ensemble-parallel CRPS must give the same loss and gradients as all members on one rank.
+
+The mesh is how we keep this extensible: a new strategy adds a dimension rather than a new
+trainer.
 
 ### Callbacks
 
@@ -547,7 +590,7 @@ before the next starts.
 | 2 | Golden tests and benchmark baseline | Dec 23 |
 | 3 | `Network` / `Emulator` split; `Grid` with 2-D coordinates; checkpoint key adapter | Dec 30 |
 | 4 | `Objective` and `Rollout`; rebase #1067 onto it as label policies | Jan 4 |
-| 5 | `Trainer` with callbacks and a configurable optimizer | Jan 6 |
+| 5 | `Trainer` with callbacks, a configurable optimizer, and a `DeviceMesh` with a `data` dimension (DDP, as today) | Jan 6 |
 | 6 | Public API: `import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()` | Jan 8 (freeze) |
 | 7 | Colab quickstart rewrite; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
 | 8 | Open registries; split `config.py` into a package | After the freeze if needed |
@@ -555,7 +598,8 @@ before the next starts.
 After the hackathon:
 
 - variables read from data;
-- ensembles across ranks;
+- the `ensemble` mesh dimension and FSDP2 on `data`;
+- spatial sharding (`space`) and streaming data for the full LLC4320 simulation;
 - diffusion and flow-matching examples;
 - an optional WeatherNext 2 network adapter (`samudra[hf]`);
 - observation training on the core;
@@ -564,19 +608,21 @@ After the hackathon:
 The holidays and a single maintainer-reviewer make review time the bottleneck. If the schedule
 slips, step 8 waits: notebook users pass objects directly and don't need the registries.
 
-## Open questions
+## Decisions
 
-1. **Names.** Are `Variables`, `Grid`, `Normalizer`, `OceanData`, `Emulator`, `Objective`, and
-   `Rollout` right? `Emulator` was chosen over ACE's `Stepper` as clearer to newcomers. The
-   docs will note the correspondence for SamudrACE.
-2. **History layout.** Networks receive history stacked into channels,
-   `(batch, steps × channels, lat, lon)`, as they do today. An explicit time axis would be clearer
-   but would change every existing network. Keep stacked channels for now?
-3. **Validation.** Is validation a callback (proposed) or a trainer built-in? As a callback, a
-   user can replace it, and its ordering relative to checkpointing is explicit.
-4. **Distributed ensembles.** Should `EnsembleCRPS` spread members across ranks, as
-   StochasticSamudra does, or keep all members of an initial condition on one rank? The second is
-   simpler and fits most 1° runs.
-5. **Hugging Face Hub.** Should `Emulator` gain `from_pretrained` and `push_to_hub` through
-   `huggingface_hub`'s mixin, so the hackathon can start from
-   `sm.Emulator.from_pretrained("m2lines/samudra2-1deg")`? This is a light dependency.
+Settled in review on 2026-12-18:
+
+1. **Names.** `Variables`, `Grid`, `Normalizer`, `OceanData`, `Emulator`, `Objective`, and
+   `Rollout` stay. `Emulator` was chosen over ACE's `Stepper` as clearer to newcomers. The docs
+   will note the correspondence for SamudrACE.
+2. **History layout.** Networks keep receiving history stacked into channels,
+   `(batch, steps × channels, lat, lon)`, as today, so existing networks don't change. An accessor
+   for reading the history by step, or an explicit time axis, can come later.
+3. **Validation** is a callback. A user can replace it, and its ordering relative to
+   checkpointing is explicit.
+4. **Distributed training** must not trade away real multi-GPU training, for ensembles or for
+   LLC4320 at scale. It is built on PyTorch's `DeviceMesh` (see [Parallelism](#parallelism)).
+   The design reserves the `ensemble` and `space` dimensions now, and implements them after the
+   hackathon.
+5. **Hugging Face Hub** (`from_pretrained`, `push_to_hub`) is deferred until we have talked with
+   our contacts at Hugging Face.

@@ -42,7 +42,7 @@ from samudra.datasets import (
     TrainBatchLoader,
     TrainingWindows,
 )
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, upgrade_checkpoint
+from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import (
     TrainBatchOutput,
@@ -1168,7 +1168,7 @@ class Trainer:
 
     def load_checkpoint(self, checkpoint_path, finetune=False):
         logger.info(f"Loading checkpoint from {checkpoint_path}")
-        checkpoint = upgrade_checkpoint(
+        checkpoint = migrate_checkpoint(
             torch.load(checkpoint_path, map_location=torch.device(self.device))
         )
 

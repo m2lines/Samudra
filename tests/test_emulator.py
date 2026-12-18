@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, upgrade_checkpoint
+from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
 from samudra.utils.ctx import BatchGrid
 
 
@@ -30,7 +30,7 @@ def test_step_zeroes_land_in_the_network_output():
     torch.testing.assert_close(out, wet.float().unsqueeze(0))
 
 
-def test_upgrade_checkpoint_moves_format_0_weights_under_network():
+def test_migrate_checkpoint_moves_format_0_weights_under_network():
     weight, scale = torch.ones(1), torch.ones(2)
     saved = {
         "model": {
@@ -46,24 +46,24 @@ def test_upgrade_checkpoint_moves_format_0_weights_under_network():
         "epoch": 4,
     }
 
-    upgraded = upgrade_checkpoint(saved)
+    migrated = migrate_checkpoint(saved)
 
-    assert list(upgraded["model"]) == [
+    assert list(migrated["model"]) == [
         "network.unet.layers.0.weight",
         "network.decoder.weight",
         "_extra_state",
         "residual._extra_state",
     ]
-    assert list(upgraded["ema"]["ema_params"]) == [
+    assert list(migrated["ema"]["ema_params"]) == [
         "networkunetlayers0weight",
         "networkdecoderweight",
     ]
-    assert upgraded["ema"]["num_updates"] == 3
-    assert upgraded["epoch"] == 4
-    assert upgraded["format_version"] == CHECKPOINT_FORMAT
-    assert upgrade_checkpoint(upgraded) is upgraded
+    assert migrated["ema"]["num_updates"] == 3
+    assert migrated["epoch"] == 4
+    assert migrated["format_version"] == CHECKPOINT_FORMAT
+    assert migrate_checkpoint(migrated) is migrated
 
 
-def test_upgrade_checkpoint_rejects_a_newer_format():
+def test_migrate_checkpoint_rejects_a_newer_format():
     with pytest.raises(ValueError, match="newer samudra"):
-        upgrade_checkpoint({"format_version": CHECKPOINT_FORMAT + 1, "model": {}})
+        migrate_checkpoint({"format_version": CHECKPOINT_FORMAT + 1, "model": {}})

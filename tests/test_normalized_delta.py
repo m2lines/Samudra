@@ -81,6 +81,11 @@ def residual_model(
     )
 
 
+def head(model: Emulator) -> ResidualHead:
+    assert model.residual is not None
+    return model.residual
+
+
 def wet_mse(d, target, wet):
     """Per-channel MSE over wet cells, like the default ``mse``."""
     squared = F.mse_loss(d * wet, target * wet, reduction="none")
@@ -110,7 +115,7 @@ def test_matches_the_reference_normalized_delta_objective():
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
     # The emulator zeroes land before assembly.
-    pred = model._assemble_prediction(prognostic, torch.where(wet, d_ours, 0.0))
+    pred = head(model)(prognostic, torch.where(wet, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
     ours.sum().backward()
 
@@ -137,7 +142,7 @@ def test_chained_two_heads_match_the_two_head_objective():
 
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
-    pred = model._assemble_prediction(prognostic, torch.where(wet2, d_ours, 0.0))
+    pred = head(model)(prognostic, torch.where(wet2, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
     ours.sum().backward()
 
@@ -186,7 +191,7 @@ def test_an_unscaled_head_trains_any_loss_as_on_states():
     label = torch.randn(B, 2 * N, H, W, generator=g)
     d = torch.randn(B, 2 * N, H, W, generator=g)
     model = residual_model(torch.ones(N), output_steps=2)
-    pred = model._assemble_prediction(prognostic, d)
+    pred = head(model)(prognostic, d)
 
     mae = loss_fn_from_metric("mae")
     wet2 = grid(torch.cat((wet, wet)))

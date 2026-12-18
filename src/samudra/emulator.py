@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # The version of the checkpoint layout this code saves. Version 0, saved before
 # the emulator existed, stored the network's weights at the top level of the
-# model's state; `upgrade_checkpoint` reads it.
+# model's state; `migrate_checkpoint` reads it.
 CHECKPOINT_FORMAT = 1
 
 
@@ -63,10 +63,11 @@ class Emulator(torch.nn.Module):
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
         """One model call: the next ``output_steps`` states, normalized."""
-        decodings = torch.where(
-            ctx.label_mask, self.network(prognostic, boundary, ctx), 0.0
-        )
-        return self._assemble_prediction(prognostic, decodings)
+        network_output = self.network(prognostic, boundary, ctx)
+        decodings = torch.where(ctx.label_mask, network_output, 0.0)
+        if self.residual is None:
+            return decodings
+        return self.residual(prognostic, decodings)
 
     def get_extra_state(self) -> dict[str, bool]:
         # Whether the model predicts increments; the head records which head.
@@ -137,13 +138,6 @@ class Emulator(torch.nn.Module):
             self.residual.increments(prognostic, prediction, prediction),
             self.residual.increments(prognostic, prediction, label),
         )
-
-    def _assemble_prediction(
-        self, prognostic: Prognostic, decoding: Prognostic
-    ) -> Prognostic:
-        if self.residual is None:
-            return decoding
-        return self.residual(prognostic, decoding)
 
     def _advance_prognostic_history(
         self, prognostic: Prognostic, prediction: Prognostic
@@ -227,7 +221,7 @@ class Emulator(torch.nn.Module):
         return inference_output
 
 
-def upgrade_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
+def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
     """A checkpoint in the layout this code loads, from any layout it has saved.
 
     Format 0, saved before the emulator existed, stored the network's weights
@@ -247,14 +241,14 @@ def upgrade_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
             f"This checkpoint has format {version}; this version of samudra reads "
             f"formats 0 to {CHECKPOINT_FORMAT}. Load it with a newer samudra"
         )
-    upgraded = dict(checkpoint)
-    upgraded["model"] = {
+    migrated = dict(checkpoint)
+    migrated["model"] = {
         _format_1_key(key.removeprefix("module.")): value
         for key, value in checkpoint["model"].items()
     }
     ema = checkpoint.get("ema")
     if ema is not None and (ema_params := ema.get("ema_params")) is not None:
-        upgraded["ema"] = {
+        migrated["ema"] = {
             **ema,
             "ema_params": {
                 # Older trackers kept DDP's prefix, without its dot.
@@ -262,8 +256,8 @@ def upgrade_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
                 for name, value in ema_params.items()
             },
         }
-    upgraded["format_version"] = CHECKPOINT_FORMAT
-    return upgraded
+    migrated["format_version"] = CHECKPOINT_FORMAT
+    return migrated
 
 
 def _format_1_key(key: str) -> str:

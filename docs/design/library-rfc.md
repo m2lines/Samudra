@@ -185,8 +185,9 @@ biogeochemical data needs no code change.
 - wet masks;
 - the grid type (`gaussian`, `tripolar`, `llc`).
 
-A batch carries two grids: the one its inputs are on and the one its labels are on.
-They differ in samudra-multi, which reads a 1/4° input and predicts onto a 1° label grid.
+A batch carries its grid, and the grid can change from batch to batch: samudra-multi trains
+one model on several resolutions. A batch also keeps its input grid and its label grid apart.
+The loaders can already pair a fine input with a coarse label, though no training run does yet.
 
 Carrying 2-D coordinates matters for two reasons. The project rule is not to assume a
 rectilinear grid. And mesh-based networks, such as graph networks or WeatherNext 2's icosahedral
@@ -210,8 +211,8 @@ do now, and the Emulator uses the `Normalizer` only to return physical units fro
 
 ### OceanData
 
-`OceanData` holds one or more source pairs, each an input source and a label source, which
-are the same source except in multi-resolution training. Each source brings its `Variables`,
+`OceanData` holds one or more source pairs, each an input source and a label source. They are
+the same source in every training run today; the pairing is there for cross-resolution training. Each source brings its `Variables`,
 `Grid`, `Normalizer`, and its train, validation, and test splits. `OceanData` builds loaders for
 a requested `Window` (see [Objective](#objective)). It is a thin adapter over today's
 `DataBundle`, `TrainingWindows`, samplers, and loading backends, which stay as they are.

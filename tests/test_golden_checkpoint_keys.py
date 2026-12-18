@@ -4,20 +4,28 @@
 
 """Golden test: the state-dict layout that trained checkpoints are saved in.
 
-A checkpoint stores the model's state dict, so renaming or reshaping a parameter
-stops old checkpoints from loading. The library refactor (docs/design/library-rfc.md)
-splits the model into a network and an emulator, which changes these keys on
-purpose; a key adapter must then map every key recorded here onto the new layout.
-This test records the layout each bundled model preset builds today, so that
-change is visible in review and the adapter can be tested against all of it.
+A checkpoint stores the model's state dict, its EMA weights, and the optimizer
+state, so renaming, reshaping or reordering parameters stops old checkpoints from
+loading. For each bundled model preset, `tests/golden/checkpoint_keys.json`
+records the layout today's code (commit f8000e5de) saves:
+
+- the state dict's keys and shapes;
+- the parameters in order, because the optimizer stores its state by position;
+- the EMA's parameter names, which keep `_checkpoint_wrapped_module` where
+  activation checkpointing wraps a module, unlike the state dict.
+
+The library refactor (docs/design/library-rfc.md) splits the model into a network
+and an emulator, which changes this layout on purpose. Its key adapter replaces
+`upgrade` below, and this test then checks the adapter maps every recorded layout
+onto the one the new code builds. The record stays as it is: it is the old layout.
 
 The presets are built on the meta device, so no parameter memory is allocated. A
 residual head checks its scale's values when it's built, which meta tensors can't
 do, so the residual variant is the small test model on the CPU.
 
-To regenerate the record after an intended change:
-
-    uv run python -m tests.test_golden_checkpoint_keys
+Regenerate it (`uv run python -m tests.test_golden_checkpoint_keys`) only from
+code that still saves the old layout, for example after a preset's architecture
+changes on purpose before the refactor lands.
 """
 
 import dataclasses
@@ -31,6 +39,7 @@ import torch
 
 from samudra.config import TrainConfig
 from samudra.utils.data import ChannelStatistics
+from samudra.utils.ema import EMATracker
 
 RECORD = pathlib.Path(__file__).parent / "golden" / "checkpoint_keys.json"
 TEST_CONFIG = str(pathlib.Path(__file__).parent / "configs" / "train_default.yaml")
@@ -97,6 +106,10 @@ def state_dict_layout(variant: Variant) -> dict[str, Any]:
         "state_dict": {
             key: describe(value) for key, value in model.state_dict().items()
         },
+        "parameter_order": [name for name, _ in model.named_parameters()],
+        "ema": sorted(
+            EMATracker(model).get_state(include_ema_params=True)["ema_params"]
+        ),
     }
 
 
@@ -112,21 +125,27 @@ def record() -> dict[str, Any]:
     return {name: state_dict_layout(variant) for name, variant in VARIANTS.items()}
 
 
+def upgrade(layout: dict[str, Any]) -> dict[str, Any]:
+    """The recorded layout, as the current code lays it out.
+
+    The identity until the refactor's key adapter exists; then it applies the
+    adapter to the recorded keys and names.
+    """
+    return layout
+
+
 @pytest.fixture(scope="module")
 def recorded() -> dict[str, Any]:
-    return json.loads(RECORD.read_text())
-
-
-def test_record_covers_every_variant(recorded: dict[str, Any]):
-    assert recorded.keys() == VARIANTS.keys()
+    record = json.loads(RECORD.read_text())
+    assert record.keys() == VARIANTS.keys(), "the record and VARIANTS disagree"
+    return record
 
 
 @pytest.mark.parametrize("name", VARIANTS)
 def test_checkpoint_layout_is_unchanged(name: str, recorded: dict[str, Any]):
-    assert state_dict_layout(VARIANTS[name]) == recorded[name], (
-        f"{name}'s state dict changed, so its saved checkpoints won't load as they "
-        "are. If that's intended, add a key adapter and regenerate the record: "
-        "uv run python -m tests.test_golden_checkpoint_keys"
+    assert state_dict_layout(VARIANTS[name]) == upgrade(recorded[name]), (
+        f"{name}'s checkpoint layout changed, so its saved checkpoints won't load "
+        "as they are: extend the key adapter in `upgrade`, don't rerecord"
     )
 
 

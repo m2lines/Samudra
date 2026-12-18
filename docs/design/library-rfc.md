@@ -185,23 +185,37 @@ biogeochemical data needs no code change.
 - wet masks;
 - the grid type (`gaussian`, `tripolar`, `llc`).
 
-It replaces `BatchGrid` and the separate area-weight helpers. Carrying 2-D coordinates matters
-for two reasons. The project rule is not to assume a rectilinear grid. And mesh-based networks,
-such as graph networks or WeatherNext 2's icosahedral mesh, need real coordinates to build their
-graphs.
+A batch carries two grids: the one its inputs are on and the one its labels are on.
+They differ in samudra-multi, which reads a 1/4° input and predicts onto a 1° label grid.
+
+Carrying 2-D coordinates matters for two reasons. The project rule is not to assume a
+rectilinear grid. And mesh-based networks, such as graph networks or WeatherNext 2's icosahedral
+mesh, need real coordinates to build their graphs.
+
+**Before the hackathon, `Grid` wraps today's `BatchGrid`.** It keeps the 1-D `lat`/`lon`
+accessors that `SamudraMini`, `SamudraMulti`, and the 3-D coordinate layer read today. Those
+accessors raise on a non-rectilinear grid instead of guessing. Moving those models to 2-D
+coordinates changes model code, so it is its own pull request after the hackathon. The existing
+type alias `samudra.constants.Grid` (a `lat lon` tensor) is renamed so the two don't collide.
 
 ### Normalizer
 
-`Normalizer` maps between physical and normalized units using per-channel statistics. It replaces
-`BatchPreprocessor`. Everything a user sees from `forecast()` is in physical units;
-everything a network sees is normalized.
+`Normalizer` maps between physical and normalized units using per-channel statistics. Everything
+a user sees from `forecast()` is in physical units; everything a network sees is normalized.
+
+**Normalization stays in the loader.** Today the loading backends normalize deduplicated planes,
+with `normalize_before_mask` and `masked_fill_value`, before a batch exists. Moving that into the
+Emulator would change both the numbers and the throughput. So batches arrive normalized, as they
+do now, and the Emulator uses the `Normalizer` only to return physical units from `forecast()`.
 
 ### OceanData
 
-`OceanData` bundles a source's `Variables`, `Grid`, `Normalizer`, and its train, validation, and
-test splits, and builds loaders for a requested `Window` (see [Objective](#objective)). It is a
-thin adapter over today's `DataBundle`, `TrainingWindows`, samplers, and loading backends, which
-stay as they are. `sm.data.om4(...)` and `sm.data.llc(...)` are convenience constructors.
+`OceanData` holds one or more source pairs, each an input source and a label source, which
+are the same source except in multi-resolution training. Each source brings its `Variables`,
+`Grid`, `Normalizer`, and its train, validation, and test splits. `OceanData` builds loaders for
+a requested `Window` (see [Objective](#objective)). It is a thin adapter over today's
+`DataBundle`, `TrainingWindows`, samplers, and loading backends, which stay as they are.
+`sm.data.om4(...)` and `sm.data.llc(...)` are convenience constructors.
 
 ### Network
 
@@ -222,34 +236,58 @@ That is all a model author writes. Several things it doesn't have to handle:
 
 - **No base class.** A network doesn't subclass anything.
 - **No rollout logic.** It never sees a batch, a loss, a rollout, or a residual.
+- **No masking.** The emulator zeroes land cells in the output. Today every model ends with the
+  same `torch.where(label_mask, out, 0)`, so moving it changes no numbers.
 - **Noise is an explicit argument.** A network that takes noise says so with a `noise_shape`
-  attribute, and the emulator draws the noise. FGN-style models and FiLM conditioning then need
-  no side channel.
+  attribute, part of the protocol (`None` for deterministic networks), and the emulator draws
+  the noise. FGN-style models and FiLM conditioning then need no side channel.
 - **Existing models move with little change.** `Samudra`, `SamudraMulti`, and `SamudraMini`
-  already have this shape as `forward_once`, so they move with little change.
+  already have this shape as `forward_once`.
+
+The emulator runs one forward pass on zeros when it is built. A network whose channel counts
+don't match the data and the number of input steps fails there, with the expected and actual
+shapes, not partway into training.
 
 ### Emulator
 
 An `Emulator` wraps a network with what turns one forward pass into a forecast:
 
-- normalization;
+- the output mask;
 - an optional residual head (predicting increments on the input);
 - the input history: how many past states go in and how outputs shift into it;
-- the random generator for stochastic networks.
+- the random generator for stochastic networks;
+- conversion to physical units for `forecast()`.
 
 ```python
 class Emulator(nn.Module):
     def __init__(self, network, data, *, residual=None, input_steps=1, output_steps=1): ...
 
-    def step(self, state, forcing, *, generator=None) -> Tensor:
+    def step(self, state, forcing, grid, *, generator=None) -> Tensor:
         """One model call: the next `output_steps` states, normalized."""
+
+    def loss_coordinates(self, state, prediction, label) -> tuple[Tensor, Tensor]:
+        """The prediction and label in the units the network predicts."""
 
     def rollout(self, initial, forcings, steps, *, generator=None) -> Iterator[Tensor]:
         """Feed each prediction back in. Streams, so long rollouts fit in memory."""
 
-    def forecast(self, split, steps, *, start=None, members=1) -> xr.Dataset:
-        """Convenience: rollout from data, returned in physical units with coordinates."""
+    def forecast(self, split, steps, *, start=None, members=1, store=None) -> xr.Dataset:
+        """Convenience: rollout from data, in physical units with coordinates."""
 ```
+
+**`step` takes the grid from the batch,** because one model can see batches on different grids
+(samudra-multi).
+
+**`loss_coordinates` is today's `BaseModel.loss_coordinates`.** With a residual head, losses
+compare increments, not states: the network's output against the label expressed as an
+increment. That is what the Δ-norm `increment_rms` recipe trains on. Without a head it returns
+the prediction and label unchanged. Objectives call it, so a new objective gets residual
+training right without knowing about heads.
+
+**`rollout` reads forcing lazily,** one step at a time as today's `InferenceDataset` serves it,
+and hands the final state from one chunk to the next. A nine-year rollout at 1/4° is about
+180 GB, so `forecast()` either returns a short rollout in memory or streams a long one into the
+Zarr `store`.
 
 Other kinds of models subclass `Emulator` and override `step`:
 
@@ -271,14 +309,25 @@ class Objective(Protocol):
     def loss(self, emulator: Emulator, batch: Batch, *, epoch: int) -> LossOutput:
         """A scalar to minimize, plus a per-channel breakdown for logging."""
 
-    def after_optimizer_step(self) -> None:
+    def after_batch(self, emulator: Emulator, batch: Batch, output: LossOutput) -> None:
         """Optional: update internal state, e.g. dynamic loss weights."""
 ```
 
-**`Rollout` is today's objective, extracted from `BaseModel.forward`.** Its settings:
+**The trainer calls `loss` through DDP.** DDP synchronizes gradients only for work done inside
+its own `forward`, which is why today's model owns the rollout. The trainer wraps the emulator
+and the objective in a private module whose `forward` is `objective.loss(emulator, batch)` and
+gives that module to DDP. An objective therefore calls `emulator.step` freely and never sees DDP.
+Validation and the dynamic loss's refresh pass go through the same module.
+
+**`after_batch` runs after every micro-batch,** where today's `_maybe_update_loss` runs, not
+after each optimizer step. With gradient accumulation the two differ, and the dynamic loss
+weights would change.
+
+**`Rollout` is today's objective, extracted from `BaseModel.forward`.** Its loss is the sum of the
+per-step losses, as today. Its settings:
 
 - `loss`: the per-channel loss;
-- `steps`: a fixed rollout length, or a curriculum of stages;
+- `steps`: the rollout length, which the curriculum can change by epoch;
 - `detach_every`: how often to cut the gradient. This is today's `gradient_detach_interval`, a
   training choice that has been living on the model.
 - `label`: the label policy. `Data()` is today's default. `ErrorPersistence()` and `Blend(λ)` are
@@ -291,16 +340,19 @@ class Objective(Protocol):
 - `Denoising` for diffusion;
 - `FlowMatching`.
 
-**Curriculum stages stay where they are today.** The trainer asks `objective.window(epoch)` and
-rebuilds the loaders when the window changes, as it does now. Per-stage batch size and gradient
-accumulation come along unchanged.
+**One curriculum, owned by the trainer.** Today a `rollout_stages` entry sets the rollout
+length, batch size, and gradient accumulation together, so they stay together: the trainer's
+`Curriculum` gives all three for an epoch. The objective turns the length into a `Window`, and
+the trainer rebuilds the loaders when the window changes, as it does now.
 
 ### Loss
 
-A `Loss` compares a prediction and a label per channel, with a grid for area weighting. Today's
-losses keep their behavior: MSE, the dynamic variance-weighted loss, gradient losses, and the
-multiscale loss. Losses with state (dynamic weights) expose `state_dict()` so checkpoints carry
-them, as they do today.
+A `Loss` compares a prediction and a label and returns one value per channel: a vector of
+length `output_steps × variables`, time-major, the layout that logging and the dynamic weights
+read. A scalar loss is rejected when the objective is built. Today's losses keep their behavior:
+the MSE and other metric losses, the dynamic variance-weighted loss, and the gradient loss. None
+of them weights by cell area today; area weighting is a new option, off by default. Losses with
+state (the dynamic weights) expose `state_dict()` so checkpoints carry them, as they do today.
 
 ### Trainer
 
@@ -315,11 +367,14 @@ trainer = sm.Trainer(
     schedule=sm.schedules.Cosine(),
     ema=sm.EMA(decay=0.999),
     grad_clip=1.0,
-    mesh=sm.parallel.mesh(data=-1),                  # optional; one process by default
     callbacks=[sm.callbacks.WandB(project="..."), sm.callbacks.Checkpoint(dir, monitor="val/score")],
 )
 trainer.fit(epochs=70)
 ```
+
+Under `torchrun` or Slurm the trainer uses DDP, as it does today. Validation, checkpointing and
+`forecast()` during training use the EMA weights through `trainer.eval_weights()`, a context that
+swaps them in and back out, as today's `_test_context` does.
 
 `fit` follows scikit-learn and Keras. We don't depend on PyTorch Lightning:
 
@@ -338,10 +393,15 @@ won't stretch to two things we need:
 - **Training on the full LLC4320 simulation,** about 3 PB at 1/48°, where both the data and
   each sample's grid are too large for plain data parallelism.
 
-So the trainer takes a PyTorch
+So the trainer will take a PyTorch
 [`DeviceMesh`](https://pytorch.org/docs/stable/distributed.html#devicemesh): the processes
 arranged in a grid with named dimensions. Every parallel strategy is a statement about one
-dimension of that mesh:
+dimension of that mesh.
+
+**The mesh lands after the hackathon.** Before then, DDP works exactly as today, but behind the
+seam the mesh needs: DDP wraps the objective's loss (see [Objective](#objective)), and only the
+trainer and the loaders know about ranks. The `mesh=` argument is reserved, and anything but
+`None` raises `NotImplementedError`.
 
 ```python
 mesh = sm.parallel.mesh(data=-1, ensemble=4)        # a torch DeviceMesh; -1 = the remaining ranks
@@ -350,12 +410,17 @@ trainer = sm.Trainer(emulator, sm.objectives.EnsembleCRPS(members=8, mesh=mesh),
 
 | Dimension | What is split | Built on | When |
 | --- | --- | --- | --- |
-| `data` | Batches. Loaders shard by a rank's position on this dimension only, so all ranks in one ensemble group read the same batch | DDP (today's behavior, the default); FSDP2 `fully_shard` for models too large to replicate | `data` alone in step 5; FSDP2 after the hackathon |
+| `data` | Batches. Loaders shard by a rank's position on this dimension only, so all ranks in one ensemble group read the same batch | DDP (today's behavior, the default); FSDP2 `fully_shard` for models too large to replicate | Today's DDP until the hackathon; the mesh and FSDP2 after |
 | `ensemble` | Members of one initial condition. Each rank computes `members / ensemble` of them | `torch.distributed.nn.functional.all_gather`, which carries gradients, inside `EnsembleCRPS` | After the hackathon |
 | `space` | The grid of one sample, for 1/48° fields | DTensor shards tensors but doesn't exchange the halo cells a convolution needs at a shard's edge. PhysicsNeMo's `ShardTensor` does, and we already build a PhysicsNeMo container | Evaluated for LLC4320 after the hackathon |
 
-Gradients are averaged over the whole mesh, because every rank's loss is part of the same
-objective. Three consequences for the other objects:
+**How gradients combine depends on the dimension.** Over `data`, each rank's gradient is
+averaged, as DDP does. Over `ensemble`, every rank computes the same loss from the gathered
+members, and the backward pass of `all_gather` sums each member's gradient back to the rank that
+made it. Over `space`, each rank holds part of one sample, so gradients are summed. The objective
+that does the communication states which rule it relies on, and its test checks it.
+
+Consequences for the other objects:
 
 - **Only the trainer and the objects that communicate ever see the mesh.** The trainer, the data
   loaders, and objectives such as `EnsembleCRPS` do. Networks and emulators don't, so a model
@@ -366,6 +431,14 @@ objective. Three consequences for the other objects:
 - **A parallel result must match a serial one.** Each strategy gets a test that runs two or four
   CPU processes (the `gloo` backend) and checks the result against one process. For example,
   ensemble-parallel CRPS must give the same loss and gradients as all members on one rank.
+  Four things today stand in the way, and the mesh work fixes them first:
+  - Distributed setup hard-codes NCCL, and the `auto` backend silently falls back to one GPU.
+    Both must accept `gloo`, and a requested backend that can't start must fail.
+  - `SyncBatchNorm` doesn't run on CPU, and batch norm is the default. The CPU tests use group
+    or layer norm; batch norm is covered by a GPU test.
+  - A generator per rank gives each rank its own noise. Noise is drawn from a seed keyed by
+    sample and member, so the same member gets the same noise wherever it runs.
+  - The dynamic loss and logged means reduce over all ranks; they must reduce over `data` only.
 
 The mesh is how we keep this extensible: a new strategy adds a dimension rather than a new
 trainer.
@@ -384,9 +457,18 @@ class Callback:
     def on_fit_end(self, trainer): ...
 ```
 
-**Callbacks run in list order.** Validation is a callback that adds metrics; a later
-`Checkpoint(monitor=...)` reads them to choose the best checkpoint. Today's rollout validation
-and checkpoint selection keep their behavior, and the "best checkpoint" score keeps its name.
+**Callbacks run in list order, on every rank.** Validation is a callback that adds metrics; a
+later `Checkpoint(monitor=...)` reads them to choose the best checkpoint. Today's rollout
+validation and checkpoint selection keep their behavior, and the "best checkpoint" score keeps
+its name. Validation communicates between ranks, so every rank runs every callback in the same
+order; a callback that should act once checks `trainer.is_main_process`.
+
+**Callbacks with state save it.** A callback may define `state_dict()` and `load_state_dict()`,
+and checkpoints carry them. Resuming then restores what today's checkpoints restore: the best
+score so far and which checkpoint earned it, the W&B run id, and training progress.
+
+**W&B stays a multiton for now.** The aggregators reach it through the global logger, so the
+W&B callback configures that logger rather than replacing it, until the aggregators retire.
 
 **What moves out of `Trainer` into callbacks:**
 
@@ -415,14 +497,22 @@ losses, objectives, data sources, and normalization layers.
 **External packages register in one of two ways:**
 
 - a Python entry point in the `samudra.plugins` group, found automatically when `samudra` starts;
-- a `plugins: [my_package]` list in YAML, imported before validation.
+- a `plugins: [my_package]` list in YAML.
 
-So `samudra train my_model.yaml` works for a model that lives in another repository.
+So `samudra train my_model.yaml` works for a model that lives in another repository. Loading
+then has two phases: read the YAML's `plugins:` and import them, then build the command-line
+parser and validate, because today the parser is built from the config classes before the YAML
+is read.
+
+**The JSON schemas cover the built-in types only.** The schema generator walks fixed type
+annotations, and a schema that depended on which plugins happen to be installed would differ
+between machines.
 
 **Existing YAML keeps working.** Model configs have no `type:` key today; pydantic picks the class
-from the fields present. A compatibility shim infers the type for existing YAML and for the
-`config.yaml` saved with past runs: `unet:` means `samudra`; `encoder:`/`processor:`/`decoder:`
-means `samudra_multi`. New presets write `type:` explicitly.
+from the fields present. For YAML without `type:`, including the `config.yaml` saved with every
+past run, the loader validates against today's closed union to pick the class, then records its
+`type:`. That reproduces today's choice exactly, including for `SamudraMini` and for configs
+whose fields fit more than one class. New presets write `type:` explicitly.
 
 **`config.py` splits into a package by domain:** data, models, training, and evaluation. It is
 re-exported from `samudra.config` so imports keep working.
@@ -437,19 +527,24 @@ design is wrong.
 
 ```python
 class TinyCNN(nn.Module):
-    def __init__(self, variables: sm.Variables, width: int = 64):
+    noise_shape = None                        # deterministic
+
+    def __init__(self, in_channels: int, out_channels: int, width: int = 64):
         super().__init__()
-        c_in = variables.num_input_channels
         self.net = nn.Sequential(
-            nn.Conv2d(c_in, width, 3, padding=1), nn.GELU(),
-            nn.Conv2d(width, variables.num_output_channels, 3, padding=1),
+            nn.Conv2d(in_channels, width, 3, padding=1), nn.GELU(),
+            nn.Conv2d(width, out_channels, 3, padding=1),
         )
 
     def forward(self, prognostic, forcing, grid, noise=None):
-        return self.net(torch.cat([prognostic, forcing], dim=1)) * grid.output_mask
+        return self.net(torch.cat([prognostic, forcing], dim=1))
 
-emulator = sm.Emulator(TinyCNN(data.variables), data, residual=True)
+channels = data.variables.channels(input_steps=2, output_steps=1)
+network = TinyCNN(channels.inputs, channels.outputs)
+emulator = sm.Emulator(network, data, input_steps=2, output_steps=1, residual=True)
 ```
+
+If the channel counts and steps disagree, building the emulator fails with both shapes.
 
 </details>
 
@@ -498,8 +593,8 @@ class DiffusionEmulator(sm.Emulator):
         super().__init__(denoiser, data, **kw)
         self.sampler = sampler
 
-    def step(self, state, forcing, *, generator=None):
-        return self.sampler(self.network, condition=(state, forcing), grid=self.grid,
+    def step(self, state, forcing, grid, *, generator=None):
+        return self.sampler(self.network, condition=(state, forcing), grid=grid,
                             generator=generator)
 
 trainer = sm.Trainer(DiffusionEmulator(denoiser, data, sampler), sm.objectives.Denoising(), data)
@@ -525,30 +620,61 @@ fields that exist today:
 
 | YAML | Object |
 | --- | --- |
-| `data:` | `OceanData` |
+| `data:`, `data_stride` | `OceanData` |
 | `model:` | `Network`, wrapped in an `Emulator` with `model.residual` and `data.input_steps`/`output_steps` |
-| `loss:`, `steps:`, `model.gradient_detach_interval` | `Rollout(loss, steps, detach_every)` |
-| `learning_rate`, `scheduler:`, `ema_decay`, `gradient_accumulation_steps` | `Trainer` arguments |
-| `experiment.wandb:`, `save_freq`, `rollout_validation:`, `validation_score`, `profiler:` | Callbacks |
+| `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval` | `Rollout(loss, detach_every)` |
+| `steps:`, `rollout_stages:`, `batch_size`, `gradient_accumulation_steps` | The trainer's `Curriculum` |
+| `learning_rate`, `scheduler:`, `ema_decay`, `faster_decay_at_start`, `test_using_ema`, `use_bfloat16`, `model.checkpointing` | `Trainer` arguments (activation checkpointing stays a network setting) |
+| `experiment.wandb:`, `save_freq`, `rollout_validation:`, `validation_score`, `profiler:`, `experiment.search` | Callbacks |
+| `finetune`, `resume_ckpt_path`, `preemptible`, `debug`, `post_train_eval` | Handled by `TrainConfig.build()` and the CLI before and after `fit()` |
+
+Two couplings survive and stay in the config layer, which sees everything at once: the gradient
+loss reads `model.pad`, and `residual.scale: increment_rms` requires the data source to have an
+increment-RMS store. Both are checked when the config is validated, as today.
 
 `samudra train config.yaml` becomes, in effect, `TrainConfig.from_yaml_and_cli(...).build().fit()`.
 
 `gradient_detach_interval` stays readable under `model:` for compatibility, but it configures the
 objective. New YAML can put it under the objective.
 
+**Runs built in Python write no `config.yaml`,** so `samudra eval` can't rebuild them. Evaluate
+them in Python, with `emulator.forecast()` and `samudra.metrics`. A checkpoint that records how
+to rebuild its emulator belongs with the Hugging Face Hub discussion (see
+[Decisions](#decisions)).
+
 ## Compatibility promises
 
 | Kept | How it's tested |
 | --- | --- |
 | Bundled YAML presets and `samudra train/eval/viz/metrics` | Existing config and CLI tests |
-| Trained checkpoints (paper Samudra 2; the published Δ-norm fine-tunes) | Golden tests: load, then reproduce a short rollout |
-| Training numerics | Golden test: one training step on a tiny CPU model gives the same loss and gradients |
+| Trained checkpoints that load on main today (paper Samudra 2; models trained with `model.residual`) | Golden tests: the state-dict layout of every bundled preset; load the paper checkpoint and reproduce a short rollout |
+| Training numerics | Golden tests: training and inference rollouts match a frozen copy of today's code, in loss, gradients, and predictions; a trainer step with gradient accumulation and both `delayed_loss_estimate` settings |
 | W&B metric names and the checkpoint-selection score | Callback tests |
 | Training throughput | Benchmarks before and after each PR that touches the loop |
 
-**Checkpoints.** Today they store a flat `BaseModel` state dict (`unet.*`, `decoder.*`,
-`residual.*`). The emulator stores the network and the residual head separately. A key adapter
-loads the flat form. Checkpoints written by the new code record a format version.
+**Checkpoints.** Today they store a flat `BaseModel` state dict. The emulator stores the network
+and the residual head separately, so one key adapter, used by both training and evaluation,
+loads the old form. It has to map:
+
+- the network's weights (`unet.*`, `decoder.*`, `encoder.*`, …), with any `module.` prefix that
+  DDP added;
+- the model's `_extra_state` marker and `residual._extra_state`, keeping today's rules for
+  checkpoints saved before heads were recorded (the head has no weights, only this state);
+- the EMA weights, which are keyed by parameter names with the dots removed, including
+  `_checkpoint_wrapped_module` when activation checkpointing is on;
+- the optimizer state, which is keyed by parameter order, so the emulator must register
+  parameters in today's order;
+- the loss state (`loss_fn_state`).
+
+A golden test resumes a checkpoint saved by today's code and takes one optimizer step.
+Checkpoints written by the new code record a format version.
+
+Checkpoints from the Δ-norm experiment branches saved their scale as `residual_scale`, which main
+already refuses. They are not covered; evaluate them with the code they were trained with.
+
+**GPU paths.** GPU tests and benchmarks don't run on pull requests, so bf16, flash attention,
+`SyncBatchNorm`, DDP, and activation checkpointing aren't covered by CI on a PR. Before each pull
+request that moves the model or the loop merges, its author runs the GPU golden tests by hand.
 
 **Not kept.** Private internals: the `BaseModel` subclassing contract, `stepper.py`'s module
 functions, and the `Trainer`'s attributes. Moved public-looking symbols keep a re-export with a
@@ -588,25 +714,34 @@ before the next starts.
 | 0 | This RFC | Dec 22 |
 | 1 | Housekeeping: file verified bugs as issues, remove dead code, fix docs drift, triage old TODOs | Dec 22 |
 | 2 | Golden tests and benchmark baseline | Dec 23 |
-| 3 | `Network` / `Emulator` split; `Grid` with 2-D coordinates; checkpoint key adapter | Dec 30 |
-| 4 | `Objective` and `Rollout`; rebase #1067 onto it as label policies | Jan 4 |
-| 5 | `Trainer` with callbacks, a configurable optimizer, and a `DeviceMesh` with a `data` dimension (DDP, as today) | Jan 6 |
-| 6 | Public API: `import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()` | Jan 8 (freeze) |
-| 7 | Colab quickstart rewrite; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
-| 8 | Open registries; split `config.py` into a package | After the freeze if needed |
+| 3 | `Network` / `Emulator` split; `Grid` wrapping today's `BatchGrid`; checkpoint key adapter | Dec 30 |
+| 4 | `Trainer` with callbacks and a configurable optimizer; the rollout still runs in the model | Jan 4 |
+| 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss | Jan 6 |
+| 6 | Public API (`import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()`) and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
+| 7 | Quickstart polish; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
+
+The trainer comes before the objective because DDP has to wrap the objective's loss: moving the
+rollout out of the model only works once the trainer owns that wrapping.
+
+**The freeze covers what hackathon users touch:** the `Network` protocol, `Emulator.step` and
+`forecast`, `Rollout`, and `Trainer.fit` with callbacks. Everything else in `samudra` stays
+provisional.
 
 After the hackathon:
 
+- the error-persistence and blended labels (#1067) as label policies;
+- open registries, and `config.py` split into a package;
+- `Grid` with 2-D coordinates in every model;
+- the `DeviceMesh`: the `data` dimension, then `ensemble`, and FSDP2 on `data`;
 - variables read from data;
-- the `ensemble` mesh dimension and FSDP2 on `data`;
 - spatial sharding (`space`) and streaming data for the full LLC4320 simulation;
 - diffusion and flow-matching examples;
 - an optional WeatherNext 2 network adapter (`samudra[hf]`);
 - observation training on the core;
 - `samudra.viz` as plain plotting functions.
 
-The holidays and a single maintainer-reviewer make review time the bottleneck. If the schedule
-slips, step 8 waits: notebook users pass objects directly and don't need the registries.
+The holidays and a single maintainer-reviewer make review time the bottleneck, which is why the
+list before the freeze is short.
 
 ## Decisions
 
@@ -621,8 +756,13 @@ Settled in review on 2026-12-18:
 3. **Validation** is a callback. A user can replace it, and its ordering relative to
    checkpointing is explicit.
 4. **Distributed training** must not trade away real multi-GPU training, for ensembles or for
-   LLC4320 at scale. It is built on PyTorch's `DeviceMesh` (see [Parallelism](#parallelism)).
-   The design reserves the `ensemble` and `space` dimensions now, and implements them after the
-   hackathon.
+   LLC4320 at scale. It will be built on PyTorch's `DeviceMesh` (see
+   [Parallelism](#parallelism)). Before the hackathon, DDP keeps today's behavior behind the
+   seam the mesh needs; the mesh and its dimensions come after.
 5. **Hugging Face Hub** (`from_pretrained`, `push_to_hub`) is deferred until we have talked with
    our contacts at Hugging Face.
+6. **Scope before the freeze** (after an adversarial review of this RFC). The mesh, 2-D grids in
+   models, registries, the `config.py` split, and the #1067 label policies move to after the
+   hackathon. The freeze covers only the surface hackathon users touch.
+7. **Checkpoints promised** are those main loads today. The Δ-norm branch checkpoints, which
+   main already refuses, are not.

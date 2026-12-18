@@ -107,8 +107,13 @@ class HeatBudgetClosure(torch.nn.Module):
     ) -> None:
         super().__init__()
         n_level = len(theta_channels)
-        if len(set(theta_channels)) != n_level:
-            raise ValueError(f"Temperature channels repeat: {list(theta_channels)}")
+        if len(set(theta_channels)) != n_level or not all(
+            0 <= c < num_prognostic for c in theta_channels
+        ):
+            raise ValueError(
+                f"Temperature channels must be distinct, in [0, {num_prognostic}): "
+                f"{list(theta_channels)}"
+            )
         if n_level == 0 or theta_std.shape != (n_level,):
             raise ValueError(
                 f"Need one std per temperature level; got {n_level} channels and "

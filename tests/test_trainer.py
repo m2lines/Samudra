@@ -13,8 +13,9 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 import torch
+from pydantic import ValidationError
 
-from samudra.callbacks import Callback, EpochEnd, SearchStatus
+from samudra.callbacks import Callback, Checkpoint, EpochEnd, SearchStatus
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
@@ -26,6 +27,7 @@ from samudra.datasets import InferenceDataset, TorchBatchLoader
 from samudra.emulator import CHECKPOINT_FORMAT, Emulator
 from samudra.train import (
     Trainer,
+    checkpoint_monitor,
     run_training,
     should_log_validation_images,
     should_run_on_epoch_freq,
@@ -175,7 +177,9 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
         executor="local",
         code_commit="f" * 40,
     )
-    trainer.callbacks.append(SearchStatus(trainer.output_dir, trainer.search_run))
+    trainer.callbacks.append(
+        SearchStatus(trainer.output_dir, trainer.search_run, trainer.checkpoint)
+    )
 
     trainer.run()
 
@@ -516,7 +520,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     prog, boundary, _label = dataset[0]
     prog = prog.to(trainer.device)
     boundary = boundary.to(trainer.device)
-    trainer.best_validation_score = 10
+    trainer.checkpoint.best_score = 10
     trainer.train_progress.sample_windows_seen = 2
     trainer.train_progress.model_examples_seen = 4
     trainer.train_progress.output_grid_cells_seen = 24
@@ -535,6 +539,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     out2 = model.step(prog, boundary, ctx)
 
     assert torch.allclose(out, out2)
+    assert trainer.checkpoint.best_score == 10
     assert trainer.train_progress.sample_windows_seen == 2
     assert trainer.train_progress.model_examples_seen == 4
     assert trainer.train_progress.output_grid_cells_seen == 24
@@ -557,8 +562,7 @@ def checkpoint_trainer():
             parameter.fill_(6.0)
     trainer._ema(cast(Emulator, trainer.model))
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
-    trainer.validation_score = "validation_loss"
-    trainer.best_validation_score = 1.0
+    trainer.callbacks = []
     trainer.num_batches_seen = 1
     trainer.train_progress = TrainProgress()
     trainer.wandb_id = None
@@ -830,14 +834,32 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
     assert trainer.val_loader._host_loader.persistent_workers is False
 
 
+def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
+    monitor, every, identity = checkpoint_monitor(validation_score, rollout_validation)
+    paths = SimpleNamespace(
+        best_validation_checkpoint_path="best",
+        latest_checkpoint_path="latest",
+        ema_checkpoint_path="ema",
+        latest_checkpoint_path_with_epoch=lambda epoch: f"epoch{epoch}",
+    )
+    return Checkpoint(
+        cast(Any, paths),
+        monitor=monitor,
+        identity=identity,
+        monitor_every=every,
+        save_every=kwargs.get("save_every", 100),
+    )
+
+
 @pytest.mark.parametrize("metric", ["validation_loss", "rollout_rmse"])
 def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatch):
     from samudra.config import RolloutValidationConfig
 
+    checkpoint = checkpoint_for(
+        metric, RolloutValidationConfig(days=[90, 360], frequency=1)
+    )
+    checkpoint.best_score = 2.5
     trainer = cast(Any, object.__new__(Trainer))
-    trainer.validation_score = metric
-    trainer.rollout_validation = RolloutValidationConfig(days=[90, 360], frequency=1)
-    trainer.best_validation_score = 2.5
     trainer.epochs = 2
     trainer.train_progress = TrainProgress()
     trainer.wandb_id = None
@@ -845,7 +867,8 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     trainer.device = "cpu"
     trainer.world_size = 1
     monkeypatch.setattr("samudra.callbacks.using_gpu", lambda: False)
-    status = SearchStatus(Path("unused"), cast(Any, SimpleNamespace(model_dump=dict)))
+    search_run = cast(Any, SimpleNamespace(model_dump=dict))
+    status = SearchStatus(Path("unused"), search_run, checkpoint)
     timings = {
         "epoch_train_seconds": 1.0,
         "epoch_validation_seconds": 1.0,
@@ -853,7 +876,7 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     }
     summary = status._summary(
         trainer,
-        EpochEnd(2, {}, {}, timings),
+        EpochEnd(2, {}, timings),
         train_loss=0.2,
         validation_loss=0.1,
     )
@@ -865,23 +888,17 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
         assert summary["validation_checkpoint_identity"]["horizon"] == {"days": 360}
 
 
-def test_rollout_checkpoint_selection_and_skipped_epochs():
+def test_rollout_checkpoint_selection_and_skipped_epochs(monkeypatch):
     import contextlib
 
     from samudra.config import RolloutValidationConfig
 
-    trainer = cast(Any, object.__new__(Trainer))
-    trainer.validation_score = "rollout_rmse"
-    trainer.search_run = None
-    trainer.rollout_validation = RolloutValidationConfig(days=[360, 90], frequency=2)
-    trainer.best_validation_score = float("inf")
-    trainer.save_freq = 100
-    trainer._test_context = contextlib.nullcontext
-    trainer.ckpt_paths = SimpleNamespace(
-        best_validation_checkpoint_path="best",
-        latest_checkpoint_path="latest",
-        ema_checkpoint_path="ema",
+    monkeypatch.setattr("samudra.callbacks.is_main_process", lambda: True)
+    checkpoint = checkpoint_for(
+        "rollout_rmse", RolloutValidationConfig(days=[360, 90], frequency=2)
     )
+    trainer = cast(Any, object.__new__(Trainer))
+    trainer.eval_weights = contextlib.nullcontext
     saved = []
     trainer.save_checkpoint = lambda epoch, path, **kwargs: saved.append((epoch, path))
     for epoch, one_step, rollout in [
@@ -891,28 +908,20 @@ def test_rollout_checkpoint_selection_and_skipped_epochs():
         (5, 0.01, 5.0),
         (7, 0.0, float("nan")),
     ]:
-        stats = (
-            {}
-            if rollout is None
-            else {
-                "rollout_val/360d/normalized_rmse/channel_mean": rollout,
-                "rollout_val/90d/normalized_rmse/channel_mean": 0.01,
-            }
-        )
-        score = trainer.validation_checkpoint_score(
-            epoch, {"val/mean/loss": one_step}, stats
-        )
-        trainer.save_all_checkpoints(epoch, score)
+        logs = {"val/mean/loss": one_step}
+        if rollout is not None:
+            logs["rollout_val/360d/normalized_rmse/channel_mean"] = rollout
+            logs["rollout_val/90d/normalized_rmse/channel_mean"] = 0.01
+        checkpoint.on_epoch_end(trainer, EpochEnd(epoch, {}, logs))
     assert [(epoch, path) for epoch, path in saved if path == "best"] == [
         (1, "best"),
         (3, "best"),
     ]
-    assert trainer.best_validation_score == 3.0
+    assert checkpoint.best_score == 3.0
     assert len([path for _, path in saved if path == "latest"]) == 5
+    # A scheduled rollout epoch without its score fails loudly.
     with pytest.raises(KeyError):
-        trainer.validation_checkpoint_score(9, {"val/mean/loss": 0.0}, {})
-    trainer.validation_score = "validation_loss"
-    assert trainer.validation_checkpoint_score(9, {"val/mean/loss": 0.5}, {}) == 0.5
+        checkpoint.on_epoch_end(trainer, EpochEnd(9, {}, {"val/mean/loss": 0.0}))
 
 
 @pytest.mark.parametrize(
@@ -923,19 +932,29 @@ def test_rollout_checkpoint_selection_and_skipped_epochs():
         ({"metric": "rollout_rmse", "horizon": {"days": 360}}, 2.5),
     ],
 )
-def test_resume_resets_incompatible_validation_score(
-    monkeypatch, saved_identity, expected
-):
+def test_resume_resets_incompatible_validation_score(saved_identity, expected):
     from samudra.config import RolloutValidationConfig
 
+    checkpoint = checkpoint_for("rollout_rmse", RolloutValidationConfig(days=[360]))
+    saved: dict[str, Any] = {"best_validation_score": 2.5}
+    if saved_identity is not None:
+        saved["validation_checkpoint_identity"] = saved_identity
+    checkpoint.load_state_dict(saved)
+    assert checkpoint.best_score == expected
+    # Checkpoints without an identity scored validation loss.
+    validation = checkpoint_for("validation_loss")
+    validation.load_state_dict({"best_validation_score": 2.5})
+    assert validation.best_score == 2.5
+
+
+def test_resume_restores_callback_state(monkeypatch):
     trainer = cast(Any, object.__new__(Trainer))
-    trainer.validation_score = "rollout_rmse"
-    trainer.rollout_validation = RolloutValidationConfig(days=[360])
     trainer.device = "cpu"
     trainer.model = torch.nn.Linear(1, 1)
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
     trainer.loss_fn = object()
+    trainer.callbacks = [checkpoint_for("validation_loss")]
     checkpoint = {
         "format_version": CHECKPOINT_FORMAT,
         "model": trainer.model.state_dict(),
@@ -943,19 +962,12 @@ def test_resume_resets_incompatible_validation_score(
         "epoch": 2,
         "ema": {},
         "best_validation_score": 2.5,
-        "best_inf_loss": 3.0,
     }
-    if saved_identity is not None:
-        checkpoint["validation_checkpoint_identity"] = saved_identity
     monkeypatch.setattr(torch, "load", lambda *args, **kwargs: checkpoint)
     monkeypatch.setattr(EMATracker, "from_state", lambda *args, **kwargs: None)
     trainer.load_checkpoint("unused.pt")
-    assert trainer.best_validation_score == expected
+    assert trainer.callbacks[0].best_score == 2.5
     assert trainer.start_epoch == 3
-    trainer.validation_score = "validation_loss"
-    checkpoint.pop("validation_checkpoint_identity", None)
-    trainer.load_checkpoint("unused.pt")
-    assert trainer.best_validation_score == 2.5
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -983,7 +995,7 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
         monkeypatch.setattr(trainer, "validate_rollout_one_epoch", capture_rollout)
         trainer.run()
         score = recorded["rollout_val/normalized_rmse/channel_mean"]
-        assert trainer.best_validation_score == pytest.approx(score)
+        assert trainer.checkpoint.best_score == pytest.approx(score)
         checkpoint = torch.load(
             trainer.ckpt_paths.best_validation_checkpoint_path, map_location="cpu"
         )
@@ -995,21 +1007,32 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
 
 
 def test_one_step_rmse_selection_ignores_weighted_loss():
-    trainer = cast(Any, object.__new__(Trainer))
-    trainer.validation_score = "one_step_rmse"
-    stats = {"val/mean/loss": 0.01, "val/reduced/normalized_rmse/channel_mean": 2.0}
-    assert trainer.validation_checkpoint_score(1, stats, {}) == 2.0
+    monitor, every, _ = checkpoint_monitor("one_step_rmse", None)
+    assert (monitor, every) == ("val/reduced/normalized_rmse/channel_mean", 1)
 
 
-def test_search_trainer_rejects_skipped_rollout_at_rung_endpoint():
-    from samudra.config import RolloutValidationConfig
-
-    trainer = cast(Any, object.__new__(Trainer))
-    trainer.validation_score = "rollout_rmse"
-    trainer.rollout_validation = RolloutValidationConfig(days=[90], frequency=2)
-    trainer.search_run = SimpleNamespace(target_epochs=2)
-    with pytest.raises(ValueError, match="every rung endpoint"):
-        trainer.validation_checkpoint_score(2, {}, {})
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_search_config_rejects_skipped_rollout_at_rung_endpoint(train_config):
+    data = train_config.model_dump(mode="json")
+    data["validation_score"] = "rollout_rmse"
+    data["rollout_validation"] = {"days": [90], "frequency": 2}
+    data["experiment"]["search"] = {
+        "name": "search",
+        "candidate": "a",
+        "rung": 0,
+        "target_epochs": 2,
+        "executor": "local",
+        "code_commit": "f" * 40,
+    }
+    with pytest.raises(ValidationError, match="every rung endpoint"):
+        TrainConfig.model_validate(data)
+    data["experiment"]["search"]["target_epochs"] = 3
+    TrainConfig.model_validate(data)
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

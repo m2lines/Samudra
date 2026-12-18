@@ -95,6 +95,7 @@ from samudra.utils.loss import (
     LossMetric,
     loss_fn_from_metric,
 )
+from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.schedule import SchedulerConfig
 from samudra.utils.train import CheckpointPaths
 
@@ -1913,6 +1914,15 @@ class TrainConfig(TopLevelConfig):
             if len(self.data.sources) != 1:
                 raise ValueError(
                     "rollout_rmse checkpoint selection requires a single data source"
+                )
+            search = self.experiment.search
+            if search is not None and not should_run_on_epoch_freq(
+                search.target_epochs, self.rollout_validation.frequency
+            ):
+                raise ValueError(
+                    "Rollout validation must run at every rung endpoint: epoch "
+                    f"{search.target_epochs} is not a rollout_validation epoch "
+                    f"(every {self.rollout_validation.frequency}, from epoch 1)"
                 )
         return self
 

@@ -269,8 +269,10 @@ def surface_input(
     """Add each column's surface heat, flux × area × step, to its top levels.
 
     ``gate_logits`` has one channel per level that can take heat, from the
-    surface down; each column's heat is shared over its wet levels among those by
-    a softmax. The column's heat change is exactly its flux times the step.
+    surface down. Each column's heat is shared over its wet levels among those in
+    proportion to volume × exp(logit), so equal logits warm those levels equally
+    (sharing by count would heat a thin partial cell far more than a full one).
+    The column's heat change is exactly its flux times the step.
     """
     n_gate = gate_logits.shape[1]
     if not 1 <= n_gate <= volume.shape[0]:
@@ -280,7 +282,9 @@ def surface_input(
     v = volume[:n_gate].to(torch.float64)
     wet: Bool[torch.Tensor, "gate lat lon"] = v > 0
     logits = torch.where(
-        wet, gate_logits.to(torch.float64), torch.finfo(torch.float64).min
+        wet,
+        gate_logits.to(torch.float64) + v.clamp_min(1e-300).log(),
+        torch.finfo(torch.float64).min,
     )
     share = torch.where(wet, torch.softmax(logits, dim=1), 0.0)
     joules = flux.to(torch.float64) * surface_area.to(torch.float64) * step_seconds

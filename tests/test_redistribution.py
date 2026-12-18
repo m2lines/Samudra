@@ -118,3 +118,18 @@ def test_surface_input_adds_each_columns_flux_to_its_top_levels():
     expected = flux * area * 432000.0
     torch.testing.assert_close(added, expected, rtol=1e-9, atol=1e3)
     assert torch.equal(out[:, 2:], theta[:, 2:])
+
+
+def test_neutral_gate_warms_a_columns_gate_levels_equally():
+    volume, theta, _ = grid()
+    volume[1] *= 1e-6  # a thin partial cell under the surface one
+    area = torch.where(volume[0] > 0, 2e10, 0.0).to(torch.float64)
+    flux = torch.full((2, Y, X), 100.0, dtype=torch.float64)
+    gate = torch.zeros(2, 2, Y, X, dtype=torch.float64)
+    out = surface_input(
+        theta, flux, gate, volume=volume, surface_area=area, step_seconds=432000.0
+    )
+    rise = out[:, :2] - theta[:, :2]
+    wet = volume[:2] > 0
+    both = wet.all(0)
+    torch.testing.assert_close(rise[:, 0][:, both], rise[:, 1][:, both])

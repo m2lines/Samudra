@@ -18,11 +18,15 @@ N_BOUND = 2  # tauuo, hfds
 INPUT_STEPS = 2
 
 
-def make_closure(spread="uniform", level_shares=None, offset=0.0, dtype=torch.float64):
+def make_closure(
+    spread="uniform", level_shares=None, offset=0.0, dtype=torch.float64, swap=False
+):
     rng = np.random.default_rng(0)
     volume = rng.uniform(1.0, 3.0, (N_LEVEL, NY, NX)) * 1e12
     volume[:, 0, 0] = 0.0  # a land column
     volume[2, 1, :] = 0.0  # a ridge at depth
+    if swap:  # different cells, same totals and wet mask
+        volume[0, 2, 2], volume[0, 3, 3] = volume[0, 3, 3], volume[0, 2, 2]
     area = np.where(volume[0] > 0, rng.uniform(1.0, 2.0, (NY, NX)) * 1e10, 0.0)
     closure = HeatBudgetClosure(
         theta_channels=[0, 1, 2],
@@ -140,10 +144,27 @@ def test_checkpoints_record_whether_and_how_the_budget_was_closed():
         _TinyModel().load_state_dict(state)
     with pytest.raises(ValueError, match="trained without a heat budget closure"):
         with_closure.load_state_dict(_TinyModel().state_dict())
-    other = _TinyModel()
-    other.set_heat_budget_closure(make_closure(offset=1e20)[0])
+
+
+@pytest.mark.parametrize(
+    "spread,shares,other",
+    [
+        ("uniform", None, dict(offset=1e20)),
+        ("level_shares", [0.7, 0.3, 0.0], dict(level_shares=[0.5, 0.5, 0.0])),
+        ("uniform", None, dict(swap=True)),
+    ],
+    ids=["offset", "fixed shares", "cell volumes"],
+)
+def test_checkpoints_refuse_a_differently_configured_closure(spread, shares, other):
+    trained = _TinyModel()
+    trained.set_heat_budget_closure(make_closure(spread, shares)[0])
+    other.setdefault("spread", spread)
+    if "level_shares" not in other:
+        other["level_shares"] = shares
+    loading = _TinyModel()
+    loading.set_heat_budget_closure(make_closure(**other)[0])
     with pytest.raises(ValueError, match="differs"):
-        other.load_state_dict(state)
+        loading.load_state_dict(trained.state_dict())
 
 
 def _store_and_static():
@@ -208,7 +229,7 @@ def test_geometry_from_native_bathymetry_keeps_the_native_volume():
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
-def test_trainer_runs_with_the_closure_and_learns_its_shares(train_config, tmp_path):
+def test_a_fine_tune_adds_the_closure_and_learns_its_shares(train_config, tmp_path):
     from samudra.config import HeatBudgetClosureConfig
     from samudra.train import Trainer
     from samudra.utils.multiton import MultitonScope
@@ -227,6 +248,13 @@ def test_trainer_runs_with_the_closure_and_learns_its_shares(train_config, tmp_p
         lat=source.resolution[0].numpy(),
     )
     train_config.epochs = 1
+    with MultitonScope():
+        base = Trainer(train_config)
+        base.run()
+    # Fine-tune the full training checkpoint (with EMA parameters) with a closure.
+    train_config.finetune = True
+    train_config.resume_ckpt_path = str(base.nets_dir / "ckpt.pt")
+    train_config.experiment.name += "-closure"
     train_config.model.heat_budget_closure = HeatBudgetClosureConfig(
         geometry=str(tmp_path / "geometry.npz"),
         offset_zj_per_year=0.0,

@@ -1203,11 +1203,14 @@ class Trainer:
         if finetune and isinstance(closure, HeatBudgetClosure):
             # A fine-tune may add a heat budget closure to a model trained
             # without one; its learned spread then starts from its initial value.
+            params = dict(closure.named_parameters(prefix="closure"))
             for name, value in closure.state_dict(prefix="closure.").items():
                 if name not in new_state_dict:
                     logger.info(f"{name} is not in the checkpoint; starting it fresh")
                     new_state_dict[name] = value
-                    fresh_closure_params[name] = value
+                    # The EMA tracks parameters, not the closure's recorded settings.
+                    if name in params:
+                        fresh_closure_params[name] = params[name].detach()
         self.model.load_state_dict(new_state_dict)
 
         # Load EMA state

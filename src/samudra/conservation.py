@@ -24,6 +24,7 @@ float64, since one step's heat change is about 1e-5 of the ocean's heat content.
 """
 
 import dataclasses
+import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -155,6 +156,11 @@ class HeatBudgetClosure(torch.nn.Module):
         self.register_buffer(
             "volume", torch.from_numpy(volume.astype(np.float64)), persistent=False
         )
+        # Binds a checkpoint to the exact cell volumes and areas it trained with.
+        self.geometry_sha256 = hashlib.sha256(
+            np.ascontiguousarray(volume, dtype=np.float64).tobytes()
+            + np.ascontiguousarray(surface_area, dtype=np.float64).tobytes()
+        ).hexdigest()
         self.register_buffer(
             "surface_area",
             torch.from_numpy(surface_area.astype(np.float64)),
@@ -190,6 +196,10 @@ class HeatBudgetClosure(torch.nn.Module):
             "volume_m3": float(self.volume.sum()),
             "surface_area_m2": float(self.surface_area.sum()),
             "wet_cells": int((self.volume > 0).sum()),
+            "geometry_sha256": self.geometry_sha256,
+            "level_shares": (
+                self.shares.tolist() if self.spread == "level_shares" else None
+            ),
         }
 
     def set_extra_state(self, state: dict) -> None:
@@ -198,9 +208,9 @@ class HeatBudgetClosure(torch.nn.Module):
             key: (state.get(key), value)
             for key, value in mine.items()
             if not (
-                state.get(key) == value
-                if isinstance(value, (str, int))
-                else np.isclose(state.get(key, np.nan), value, rtol=1e-9, atol=0.0)
+                np.isclose(state.get(key, np.nan), value, rtol=1e-9, atol=0.0)
+                if isinstance(value, float)
+                else state.get(key) == value
             )
         }
         if differ:
@@ -321,6 +331,11 @@ def build_geometry(
         raise ValueError(
             f"build_geometry bins native cells by 1-D cell edges; a {grid_type!r} grid "
             "needs a different assignment"
+        )
+    if store.dz.ndim != 1:
+        raise ValueError(
+            f"build_geometry needs one thickness per level; this store's dz has dims "
+            f"{store.dz.dims}"
         )
     dz = store.dz.values.astype(np.float64)
     top = np.concatenate([[0.0], np.cumsum(dz)[:-1]])

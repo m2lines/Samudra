@@ -7,11 +7,9 @@ import datetime
 import gc
 import logging
 import os
-import tempfile
 import time
 import warnings
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any
 
 import dask
@@ -55,7 +53,7 @@ from samudra.datasets import (
     TrainBatchLoader,
     TrainingWindows,
 )
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
+from samudra.emulator import Emulator
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import (
     TrainBatchOutput,
@@ -312,11 +310,13 @@ class Trainer:
 
         loaded_checkpoint = False
         if cfg.resume_ckpt_path is not None:
+            saved = Checkpoint.read(cfg.resume_ckpt_path, self.device)
             if cfg.finetune:
-                self.load_checkpoint(cfg.resume_ckpt_path, finetune=True)
+                self.load_state_dict(saved, finetune=True)
                 self.start_epoch = 1
             else:
-                self.load_checkpoint(cfg.resume_ckpt_path)
+                self.load_state_dict(saved)
+                self.checkpoint.restore(saved)
                 if not self.wandb_logger.enabled and is_main_process():
                     warnings.warn(
                         "This checkpoint had wandb enabled, \
@@ -999,53 +999,30 @@ class Trainer:
             seed=worker_seed + 1,
         )
 
-    def save_checkpoint(
-        self,
-        epoch: int,
-        checkpoint_path: Path,
-        for_inference: bool = False,
-    ):
-        # Serialize before restoring raw weights: state_dict tensors alias the
-        # live model, and copying them would require another full model allocation.
-        context = self._ema_context() if for_inference else contextlib.nullcontext()
-        with context:
-            # Create temporary file in the same directory as the target
-            temp_dir = os.path.dirname(checkpoint_path)
-            with tempfile.NamedTemporaryFile(dir=temp_dir, delete=False) as tmp:
-                temporary_location = tmp.name
-                checkpoint = {
-                    "format_version": CHECKPOINT_FORMAT,
-                    "model": self.model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
-                    "epoch": epoch,
-                    "ema": self._ema.get_state(include_ema_params=not for_inference),
-                    "num_batches_seen": self.num_batches_seen,
-                    "train_progress": self.train_progress.state_dict(),
-                    "wandb_id": self.wandb_id,
-                    "wandb_name": self.wandb_name,
-                }
-                loss_state: dict[str, Any] | None = None
-                if state_dict_fn := getattr(self.loss_fn, "state_dict", None):
-                    loss_state = state_dict_fn()
+    def state_dict(self, *, include_ema_params: bool = True) -> dict[str, Any]:
+        """The state a resumed run needs: weights, optimizer, EMA, progress.
 
-                if loss_state is not None:
-                    checkpoint["loss_fn_state"] = loss_state
-                if self.scheduler:
-                    checkpoint["scheduler"] = self.scheduler.state_dict()
-                for callback in self.callbacks:
-                    state = callback.state_dict()
-                    if clash := state.keys() & checkpoint.keys():
-                        raise ValueError(f"{callback} saves keys already used: {clash}")
-                    checkpoint.update(state)
+        The tensors alias the live model, so serialize them before changing it.
+        ``include_ema_params=False`` leaves out the EMA's copy of the weights,
+        for a checkpoint whose model weights are already the EMA's.
+        """
+        state: dict[str, Any] = {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "ema": self._ema.get_state(include_ema_params=include_ema_params),
+            "num_batches_seen": self.num_batches_seen,
+            "train_progress": self.train_progress.state_dict(),
+            "wandb_id": self.wandb_id,
+            "wandb_name": self.wandb_name,
+        }
+        if state_dict_fn := getattr(self.loss_fn, "state_dict", None):
+            state["loss_fn_state"] = state_dict_fn()
+        if self.scheduler:
+            state["scheduler"] = self.scheduler.state_dict()
+        return state
 
-                torch.save(checkpoint, temporary_location)
-                os.replace(temporary_location, checkpoint_path)
-
-    def load_checkpoint(self, checkpoint_path, finetune=False):
-        logger.info(f"Loading checkpoint from {checkpoint_path}")
-        checkpoint = migrate_checkpoint(
-            torch.load(checkpoint_path, map_location=torch.device(self.device))
-        )
+    def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
+        """Restore a saved state. A fine-tune takes only the weights and EMA."""
 
         # Remove module prefix from state dict
         def remove_module_prefix(state_dict, prefix="module."):
@@ -1094,9 +1071,6 @@ class Trainer:
             logger.info(f"Wandb name: {self.wandb_name}")
             logger.info(f"Optimizer LR: {self.optimizer.param_groups[-1]['lr']}")
 
-            for callback in self.callbacks:
-                callback.load_state_dict(checkpoint)
-
     def is_wandb_enabled(self):
         return self.wandb_logger.enabled and is_main_process()
 
@@ -1117,16 +1091,14 @@ class Trainer:
         ``test_using_ema`` is set, and its own weights otherwise.
         """
         if self.test_using_ema:
-            with self._ema_context():
+            with self.ema_weights():
                 yield
         else:
             yield
 
     @contextlib.contextmanager
-    def _ema_context(self):
-        """
-        A context where the stepper uses the EMA model.
-        """
+    def ema_weights(self):
+        """A context in which the model holds the EMA weights."""
         self._ema.store(parameters=self.model.parameters())
         self._ema.copy_to(model=self.model)
         try:

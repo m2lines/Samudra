@@ -13,10 +13,13 @@ Order matters at the end of an epoch: validation callbacks add their metrics to
 them, and loggers come last.
 """
 
+import contextlib
 import datetime
 import logging
 import math
+import os
 import socket
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from samudra.datasets import ModelBatch
+from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.stepper import TrainBatchOutput
 from samudra.utils.device import using_gpu
 from samudra.utils.distributed import is_main_process
@@ -93,13 +97,6 @@ class Callback:
     def on_fit_end(self, trainer: "Trainer") -> None:
         pass
 
-    def state_dict(self) -> dict[str, Any]:
-        """State to save in checkpoints, under top-level keys of its own."""
-        return {}
-
-    def load_state_dict(self, checkpoint: dict[str, Any]) -> None:
-        """Restore state from a checkpoint (the whole checkpoint) on resume."""
-
 
 class Validation(Callback):
     """One-step validation: adds ``val/...`` metrics to the epoch's logs."""
@@ -132,7 +129,7 @@ class RolloutValidation(Callback):
 
 
 class Checkpoint(Callback):
-    """Saves checkpoints each epoch, and keeps the one with the lowest score.
+    """Writes and reads checkpoint files, and keeps the one with the best score.
 
     Every epoch saves the latest checkpoint, the latest EMA weights for
     inference, and every ``save_every`` epochs a numbered copy. On every
@@ -140,9 +137,10 @@ class Checkpoint(Callback):
     finite and no worse than the best so far, that epoch is also saved as the
     best, with the EMA weights if training validates with them.
 
-    ``identity`` names what the score measures. A resumed run keeps its best
-    score only if the checkpoint's identity matches; otherwise the first scored
-    epoch becomes the best.
+    A checkpoint holds the trainer's ``state_dict()``, the epoch, and the best
+    score so far with its ``identity``, which names what the score measures. A
+    resumed run keeps its best score only if the identity matches; otherwise
+    the first scored epoch becomes the best.
     """
 
     def __init__(
@@ -181,29 +179,56 @@ class Checkpoint(Callback):
                     f"{self.paths.best_validation_checkpoint_path}"
                 )
                 self.best_score = score
-                trainer.save_checkpoint(
-                    epoch, self.paths.best_validation_checkpoint_path
-                )
+                self.save(trainer, epoch, self.paths.best_validation_checkpoint_path)
 
         logger.info(f"Saving latest checkpoint to {self.paths.latest_checkpoint_path}")
-        trainer.save_checkpoint(epoch, self.paths.latest_checkpoint_path)
+        self.save(trainer, epoch, self.paths.latest_checkpoint_path)
         if epoch > 0 and epoch % self.save_every == 0:
             path = self.paths.latest_checkpoint_path_with_epoch(epoch)
             logger.info(f"Saving per-epoch checkpoint to {path}")
-            trainer.save_checkpoint(epoch, path)
+            self.save(trainer, epoch, path)
 
         logger.info(f"Saving latest EMA checkpoint to {self.paths.ema_checkpoint_path}")
-        trainer.save_checkpoint(
-            epoch, self.paths.ema_checkpoint_path, for_inference=True
-        )
+        self.save(trainer, epoch, self.paths.ema_checkpoint_path, for_inference=True)
 
-    def state_dict(self) -> dict[str, Any]:
-        return {
-            "best_validation_score": self.best_score,
-            "validation_checkpoint_identity": self.identity,
-        }
+    def save(
+        self,
+        trainer: "Trainer",
+        epoch: int,
+        path: Path,
+        *,
+        for_inference: bool = False,
+    ) -> None:
+        """Atomically write a checkpoint of ``trainer`` after ``epoch``.
 
-    def load_state_dict(self, checkpoint: dict[str, Any]) -> None:
+        ``for_inference`` saves the EMA weights as the model's, without the
+        EMA's separate copy.
+        """
+        # The state aliases the live weights, so write it before restoring the
+        # raw ones: copying would allocate another whole model.
+        weights = trainer.ema_weights() if for_inference else contextlib.nullcontext()
+        with (
+            weights,
+            tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp,
+        ):
+            checkpoint = {
+                "format_version": CHECKPOINT_FORMAT,
+                "epoch": epoch,
+                **trainer.state_dict(include_ema_params=not for_inference),
+                "best_validation_score": self.best_score,
+                "validation_checkpoint_identity": self.identity,
+            }
+            torch.save(checkpoint, tmp.name)
+            os.replace(tmp.name, path)
+
+    @staticmethod
+    def read(path: str | Path, device: torch.device | str) -> dict[str, Any]:
+        """A checkpoint file, in the layout this version of samudra loads."""
+        logger.info(f"Loading checkpoint from {path}")
+        return migrate_checkpoint(torch.load(path, map_location=torch.device(device)))
+
+    def restore(self, checkpoint: dict[str, Any]) -> None:
+        """Resume with the best score of a checkpoint ``read`` returned."""
         # Checkpoints from before scores had identities scored validation loss.
         saved = checkpoint.get(
             "validation_checkpoint_identity", {"metric": "validation_loss"}

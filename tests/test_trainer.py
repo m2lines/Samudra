@@ -24,19 +24,19 @@ from samudra.config import (
     TrainConfig,
 )
 from samudra.datasets import InferenceDataset, TorchBatchLoader
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator
+from samudra.emulator import Emulator
 from samudra.train import (
     Trainer,
     checkpoint_monitor,
     run_training,
     should_log_validation_images,
-    should_run_on_epoch_freq,
 )
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.train_progress import TrainProgress
 from tests.conftest import DEFAULT_CONFIG, SAMUDRA_MULTI_CONFIG, TrainPair
 
@@ -169,7 +169,7 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
     history_path = trainer.output_dir / "search_metrics.parquet"
     history_path.unlink(missing_ok=True)
     (trainer.output_dir / "search_worker_status.json").unlink(missing_ok=True)
-    trainer.search_run = SearchRunConfig(
+    search_run = SearchRunConfig(
         name="agent-observable-search",
         candidate="perceiver",
         rung=0,
@@ -178,7 +178,7 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
         code_commit="f" * 40,
     )
     trainer.callbacks.append(
-        SearchStatus(trainer.output_dir, trainer.search_run, trainer.checkpoint)
+        SearchStatus(trainer.output_dir, search_run, trainer.checkpoint)
     )
 
     trainer.run()
@@ -533,8 +533,10 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     out = model.step(prog, boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        trainer.save_checkpoint(1, Path(tmpdir) / "test.pt")
-        trainer.load_checkpoint(Path(tmpdir) / "test.pt")
+        trainer.checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
+        saved = Checkpoint.read(Path(tmpdir) / "test.pt", trainer.device)
+        trainer.load_state_dict(saved)
+        trainer.checkpoint.restore(saved)
 
     out2 = model.step(prog, boundary, ctx)
 
@@ -562,7 +564,6 @@ def checkpoint_trainer():
             parameter.fill_(6.0)
     trainer._ema(cast(Emulator, trainer.model))
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
-    trainer.callbacks = []
     trainer.num_batches_seen = 1
     trainer.train_progress = TrainProgress()
     trainer.wandb_id = None
@@ -589,7 +590,9 @@ def test_checkpoint_saves_raw_or_ema_weights(
 
     monkeypatch.setattr(torch, "save", save_without_model_copy)
     checkpoint_path = tmp_path / "checkpoint.pt"
-    trainer.save_checkpoint(1, checkpoint_path, for_inference=for_inference)
+    checkpoint_for("validation_loss").save(
+        trainer, 1, checkpoint_path, for_inference=for_inference
+    )
     checkpoint = torch.load(checkpoint_path, weights_only=True)
 
     # Check serialized weights, including frozen parameters and BatchNorm buffers.
@@ -637,7 +640,9 @@ def test_checkpoint_save_failure_restores_raw_weights(
 
     monkeypatch.setattr(torch, "save", fail_save)
     with pytest.raises(OSError, match="simulated checkpoint write failure"):
-        trainer.save_checkpoint(1, checkpoint_path, for_inference=True)
+        checkpoint_for("validation_loss").save(
+            trainer, 1, checkpoint_path, for_inference=True
+        )
 
     for name, value in trainer.model.state_dict().items():
         torch.testing.assert_close(value, raw[name], rtol=0, atol=0)
@@ -900,7 +905,7 @@ def test_rollout_checkpoint_selection_and_skipped_epochs(monkeypatch):
     trainer = cast(Any, object.__new__(Trainer))
     trainer.eval_weights = contextlib.nullcontext
     saved = []
-    trainer.save_checkpoint = lambda epoch, path, **kwargs: saved.append((epoch, path))
+    checkpoint.save = lambda trainer, epoch, path, **kwargs: saved.append((epoch, path))
     for epoch, one_step, rollout in [
         (1, 1.0, 4.0),
         (2, 0.1, None),
@@ -939,35 +944,33 @@ def test_resume_resets_incompatible_validation_score(saved_identity, expected):
     saved: dict[str, Any] = {"best_validation_score": 2.5}
     if saved_identity is not None:
         saved["validation_checkpoint_identity"] = saved_identity
-    checkpoint.load_state_dict(saved)
+    checkpoint.restore(saved)
     assert checkpoint.best_score == expected
     # Checkpoints without an identity scored validation loss.
     validation = checkpoint_for("validation_loss")
-    validation.load_state_dict({"best_validation_score": 2.5})
+    validation.restore({"best_validation_score": 2.5})
     assert validation.best_score == 2.5
 
 
-def test_resume_restores_callback_state(monkeypatch):
+def test_load_state_dict_resumes_after_the_saved_epoch():
     trainer = cast(Any, object.__new__(Trainer))
     trainer.device = "cpu"
     trainer.model = torch.nn.Linear(1, 1)
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
     trainer.loss_fn = object()
-    trainer.callbacks = [checkpoint_for("validation_loss")]
-    checkpoint = {
-        "format_version": CHECKPOINT_FORMAT,
-        "model": trainer.model.state_dict(),
-        "optimizer": trainer.optimizer.state_dict(),
-        "epoch": 2,
-        "ema": {},
-        "best_validation_score": 2.5,
-    }
-    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: checkpoint)
-    monkeypatch.setattr(EMATracker, "from_state", lambda *args, **kwargs: None)
-    trainer.load_checkpoint("unused.pt")
-    assert trainer.callbacks[0].best_score == 2.5
+    ema = EMATracker(trainer.model, decay=0.5)
+    trainer.load_state_dict(
+        {
+            "model": trainer.model.state_dict(),
+            "optimizer": trainer.optimizer.state_dict(),
+            "epoch": 2,
+            "ema": ema.get_state(include_ema_params=True),
+            "num_batches_seen": 7,
+        }
+    )
     assert trainer.start_epoch == 3
+    assert trainer.num_batches_seen == 7
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 import torch
 
-from samudra.callbacks import Callback, SearchStatus
+from samudra.callbacks import Callback, EpochEnd, SearchStatus
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
@@ -839,20 +839,23 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     trainer.rollout_validation = RolloutValidationConfig(days=[90, 360], frequency=1)
     trainer.best_validation_score = 2.5
     trainer.epochs = 2
-    trainer.search_run = SimpleNamespace(model_dump=lambda: {})
     trainer.train_progress = TrainProgress()
     trainer.wandb_id = None
     trainer.wandb_name = None
     trainer.device = "cpu"
     trainer.world_size = 1
-    monkeypatch.setattr("samudra.train.using_gpu", lambda: False)
-    summary = trainer._search_summary(
-        2,
+    monkeypatch.setattr("samudra.callbacks.using_gpu", lambda: False)
+    status = SearchStatus(Path("unused"), cast(Any, SimpleNamespace(model_dump=dict)))
+    timings = {
+        "epoch_train_seconds": 1.0,
+        "epoch_validation_seconds": 1.0,
+        "epoch_total_seconds": 2.0,
+    }
+    summary = status._summary(
+        trainer,
+        EpochEnd(2, {}, {}, timings),
         train_loss=0.2,
         validation_loss=0.1,
-        train_seconds=1.0,
-        validation_seconds=1.0,
-        total_seconds=2.0,
     )
     assert summary["validation_loss"] == 0.1
     assert summary["best_validation_score"] == 2.5

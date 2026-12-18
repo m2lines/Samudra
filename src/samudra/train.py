@@ -574,6 +574,8 @@ class Trainer:
             batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
             for callback in self.callbacks:
                 callback.on_batch_end(self, batch_end)
+            # Don't keep this batch on the device through the next one's forward pass.
+            del batch_end
 
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)

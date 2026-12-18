@@ -30,7 +30,7 @@ import xarray as xr
 
 from samudra.config import SamudraConfig, SamudraMiniConfig, SamudraMultiConfig
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.models.base import BaseModel
+from samudra.emulator import Emulator
 from samudra.stepper import train_batch, validate_batch
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource, ChannelStatistics
@@ -140,7 +140,7 @@ def source() -> CanonicalSource:
     )
 
 
-def build_model(case: Case) -> BaseModel:
+def build_model(case: Case) -> Emulator:
     common: dict[str, Any] = {
         "gradient_detach_interval": case.gradient_detach_interval,
         "residual": None if case.residual is None else {"scale": case.residual},

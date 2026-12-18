@@ -24,6 +24,7 @@ import subprocess
 import pytest
 import torch
 
+from samudra.emulator import migrate_checkpoint
 from samudra.train import Trainer
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
@@ -87,7 +88,10 @@ def test_write_v0_checkpoint(train_config):
 
 
 def test_resume_from_v0_checkpoint(train_config):
-    saved = torch.load(CHECKPOINT, map_location="cpu", weights_only=True)
+    raw = torch.load(CHECKPOINT, map_location="cpu", weights_only=True)
+    assert "format_version" not in raw, "the fixture must stay a format 0 checkpoint"
+    # Key names go through the adapter; test_golden_checkpoint_keys checks it.
+    saved = migrate_checkpoint(raw)
     train_config.resume_ckpt_path = str(CHECKPOINT)
     train_config.data.loading.num_workers = 0
 
@@ -143,6 +147,6 @@ def test_resume_from_v0_checkpoint(train_config):
         trainer.train_one_epoch(trainer.start_epoch, max_optimizer_steps=steps + 1)
         assert trainer.train_progress.optimizer_steps == steps + 1
         assert not torch.equal(
-            trainer.model.state_dict()["decoder.weight"],
-            saved["model"]["decoder.weight"],
+            trainer.model.state_dict()["network.decoder.weight"],
+            raw["model"]["decoder.weight"],
         )

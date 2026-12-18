@@ -36,7 +36,11 @@ count is a real trade-off between cost and that bound. Applying the plan ``subst
 1 m/s crosses about four 1° cells in five days.
 
 The surface heat flux enters separately, through :func:`surface_input`: each
-column's flux times the step, shared over its top levels by learned weights.
+column's flux times the step, shared over its top levels by learned weights. Add
+it *before* redistributing, ``Redistribution(surface_input(θ, ...), logits)``, so a
+step can carry surface heat sideways. OM4's river mouths take up to ~20 kW/m² that
+leaves the cell within a step; added afterwards, down its own column only, that
+heat can be cancelled only by an unbalanced plan.
 
 Everything is in physical units (°C, m³, J); land cells and the domain's edges
 take part in nothing. The stencil is a 3 × 3 × 3 box on a rectilinear grid,

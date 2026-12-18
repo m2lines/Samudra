@@ -31,7 +31,7 @@ Two steps:
 
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +68,7 @@ MAP_CHANNELS = (
     + [0, SSH_CHANNEL]
 )
 READERS = 48
+LEAP_GAP = timedelta(days=1)
 
 
 def slot(midpoint) -> int:
@@ -98,13 +99,16 @@ def cache(checkpoint: Path, data_root: str, out: Path) -> None:
         first = type(om4.midpoints[0])(origin.year, origin.month, 1)
         start = int(np.searchsorted(om4.bounds[:, 1], first, side="right"))
         stop = start + FORECAST_STEPS
-        if om4.bounds[start, 0] > first or stop > len(om4.bounds):
+        if om4.bounds[start, 0] - first > LEAP_GAP or stop > len(om4.bounds):
             raise ValueError(f"OM4 does not cover {origin}")
-        if (
+        # OM4 re-anchors each year on January 3, so the step across a leap year's
+        # end is six days; its five-day-centred bounds then leave a one-day gap.
+        gaps = (
             om4.bounds[start - HISTORY_STEPS + 1 : stop, 0]
-            != om4.bounds[start - HISTORY_STEPS : stop - 1, 1]
-        ).any():
-            raise ValueError(f"OM4 has a gap in the {origin} window")
+            - om4.bounds[start - HISTORY_STEPS : stop - 1, 1]
+        )
+        if any(gap not in (timedelta(0), LEAP_GAP) for gap in gaps):
+            raise ValueError(f"OM4 has a gap in the {origin} window: {set(gaps)}")
         starts[str(origin)] = start
     lo = min(starts.values()) - HISTORY_STEPS
     hi = max(starts.values()) + FORECAST_STEPS

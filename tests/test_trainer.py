@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 import torch
 
+from samudra.callbacks import Callback, SearchStatus
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
@@ -146,7 +147,7 @@ def test_trainer__mini_2step(trainer_pair: TrainPair, caplog, monkeypatch):
     caplog.set_level(logging.INFO)
     _, trainer = trainer_pair
     monkeypatch.setattr(
-        "samudra.train.write_training_summary",
+        "samudra.callbacks.write_training_summary",
         lambda *args, **kwargs: pytest.fail(
             "ordinary training must not emit search summaries"
         ),
@@ -174,6 +175,7 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
         executor="local",
         code_commit="f" * 40,
     )
+    trainer.callbacks.append(SearchStatus(trainer.output_dir, trainer.search_run))
 
     trainer.run()
 
@@ -193,6 +195,63 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
     stages = [event["stage"] for event in worker_status["history"]]
     assert stages.count("first_batch") == 1
     assert stages.count("optimizer_step") == 1
+
+
+class RecordingCallback(Callback):
+    def __init__(self, name: str, events: list[tuple[str, str, int | None]]) -> None:
+        self.name, self.events = name, events
+
+    def on_fit_start(self, trainer):
+        self.events.append((self.name, "fit_start", None))
+
+    def on_epoch_start(self, trainer, epoch):
+        self.events.append((self.name, "epoch_start", epoch))
+
+    def on_batch_end(self, trainer, end):
+        self.events.append((self.name, "batch_end", trainer.num_batches_seen))
+
+    def on_epoch_end(self, trainer, end):
+        self.events.append((self.name, "epoch_end", end.epoch))
+
+    def on_fit_end(self, trainer):
+        self.events.append((self.name, "fit_end", None))
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_callbacks_see_every_event_in_order(trainer_pair: TrainPair):
+    _, trainer = trainer_pair
+    trainer.epochs = 2
+    events: list[tuple[str, str, int | None]] = []
+    trainer.callbacks += [
+        RecordingCallback("a", events),
+        RecordingCallback("b", events),
+    ]
+
+    trainer.run()
+
+    # Each event reaches the callbacks in list order.
+    assert [name for name, _, _ in events] == ["a", "b"] * (len(events) // 2)
+    a = [(event, value) for name, event, value in events if name == "a"]
+    # Batches are numbered by how many the trainer has seen, so a contiguous
+    # 1..N between the epoch markers means every batch was reported once.
+    batches = [value for event, value in a if event == "batch_end"]
+    assert batches == list(range(1, trainer.num_batches_seen + 1))
+    collapsed = [entry for entry in a if entry[0] != "batch_end"]
+    assert collapsed == [
+        ("fit_start", None),
+        ("epoch_start", 1),
+        ("epoch_end", 1),
+        ("epoch_start", 2),
+        ("epoch_end", 2),
+        ("fit_end", None),
+    ]
+    for epoch in (1, 2):
+        start = a.index(("epoch_start", epoch))
+        assert a[start + 1][0] == "batch_end", "each epoch reports its batches"
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

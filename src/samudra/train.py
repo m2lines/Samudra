@@ -8,7 +8,6 @@ import gc
 import logging
 import math
 import os
-import socket
 import tempfile
 import time
 import warnings
@@ -29,6 +28,7 @@ from samudra.aggregator.loss import (
 )
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.backend import init_train_backend
+from samudra.callbacks import BatchEnd, Callback, EpochEnd, SearchStatus, WandBLogging
 from samudra.config import TrainConfig, TrainStage, build_loss_fn
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
@@ -53,7 +53,6 @@ from samudra.stepper import (
     validate_rollout,
 )
 from samudra.utils.data import BatchPreprocessor
-from samudra.utils.device import using_gpu
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -80,11 +79,6 @@ from samudra.utils.samplers import (
 )
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
-from samudra.utils.training_summary import (
-    write_search_metrics,
-    write_search_worker_status,
-    write_training_summary,
-)
 from samudra.utils.wandb import WandBLogger
 
 logger = logging.getLogger(__name__)
@@ -302,7 +296,11 @@ class Trainer:
         self.masked_fill_value: float = cfg.data.masked_fill_value
         self.delayed_loss_estimate: bool = cfg.delayed_loss_estimate
 
-        self.profiler = cfg.profiler.build(self.output_dir, self.device)
+        # Run in list order, on every rank.
+        self.callbacks: list[Callback] = [WandBLogging(self.wandb_logger)]
+        if self.search_run is not None:
+            self.callbacks.append(SearchStatus(self.output_dir, self.search_run))
+        self.callbacks.append(cfg.profiler.build(self.output_dir, self.device))
         self.validation_images_enabled = self._sync_flag_from_main(
             self.wandb_logger.enabled
         )
@@ -333,9 +331,8 @@ class Trainer:
     def _run(self) -> None:
         logger.info(f"Starting training")
 
-        self.wandb_logger.watch(self.model, log="all")
-
-        self.profiler.start()
+        for callback in self.callbacks:
+            callback.on_fit_start(self)
 
         start_time = time.perf_counter()
         for epoch in range(self.start_epoch, self.epochs + 1):
@@ -348,6 +345,8 @@ class Trainer:
                 self.train_sampler.set_epoch(epoch)
             if hasattr(self.val_sampler, "set_epoch"):
                 self.val_sampler.set_epoch(epoch)
+            for callback in self.callbacks:
+                callback.on_epoch_start(self, epoch)
 
             start_epoch_train_time = time.perf_counter()
             train_stats = self.train_one_epoch(epoch)
@@ -376,20 +375,6 @@ class Trainer:
                     epoch, val_stats, rollout_val_stats
                 )
                 self.save_all_checkpoints(epoch, checkpoint_score)
-                if self.search_run is not None:
-                    write_training_summary(
-                        self.output_dir,
-                        self._search_summary(
-                            epoch,
-                            train_loss=float(train_loss),
-                            validation_loss=float(v_loss),
-                            train_seconds=end_epoch_train_time - start_epoch_train_time,
-                            validation_seconds=end_epoch_val_time
-                            - end_epoch_train_time,
-                            total_seconds=time_elapsed,
-                            diagnostics={**train_stats, **val_stats},
-                        ),
-                    )
 
             log_stats = {
                 **train_stats,
@@ -407,23 +392,15 @@ class Trainer:
                     end_epoch_rollout_val_time - end_epoch_val_time
                 )
 
-            if is_main_process():
-                if self.search_run is not None:
-                    write_search_metrics(
-                        self.output_dir,
-                        {
-                            **self.search_run.model_dump(),
-                            "train_loss": float(train_loss),
-                            "validation_loss": float(v_loss),
-                            **log_stats,
-                        },
-                    )
-                self.wandb_logger.log(log_stats, step=self.num_batches_seen)
+            epoch_end = EpochEnd(epoch, train_stats, val_stats, log_stats)
+            for callback in self.callbacks:
+                callback.on_epoch_end(self, epoch_end)
 
         total_time = time.perf_counter() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
         logger.info(f"Training time {total_time_str}")
-        self.wandb_logger.finish()
+        for callback in self.callbacks:
+            callback.on_fit_end(self)
 
     def probe_optimizer_step(self) -> None:
         """Exercise the real loader and training path through one optimizer update."""
@@ -440,54 +417,6 @@ class Trainer:
             raise RuntimeError("Probe completed without an optimizer update")
         logger.info("Optimizer-step probe completed")
         self.finish()
-
-    def _search_summary(
-        self,
-        epoch: int,
-        *,
-        train_loss: float,
-        validation_loss: float,
-        train_seconds: float,
-        validation_seconds: float,
-        total_seconds: float,
-        diagnostics: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Build the small local result consumed by an active search."""
-        assert self.search_run is not None
-        scalar_diagnostics: dict[str, int | float] = {}
-        for name, value in (diagnostics or {}).items():
-            if isinstance(value, torch.Tensor):
-                if value.numel() != 1:
-                    continue
-                value = value.item()
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                scalar_diagnostics[name] = value
-        return {
-            **scalar_diagnostics,
-            "epoch": epoch,
-            "complete": epoch == self.epochs,
-            "train_loss": train_loss,
-            "validation_loss": validation_loss,
-            "best_validation_score": float(self.best_validation_score),
-            "validation_checkpoint_identity": self.validation_checkpoint_identity(),
-            "epoch_train_seconds": train_seconds,
-            "epoch_validation_seconds": validation_seconds,
-            "epoch_total_seconds": total_seconds,
-            "optimizer_steps": self.train_progress.optimizer_steps,
-            "wandb_id": self.wandb_id,
-            "wandb_name": self.wandb_name,
-            "hostname": socket.gethostname(),
-            "torch_version": torch.__version__,
-            "device": str(self.device),
-            "cuda_device_name": (
-                torch.cuda.get_device_name(self.device) if using_gpu() else None
-            ),
-            "world_size": self.world_size,
-            "completed_at": datetime.datetime.now(datetime.UTC).isoformat(),
-            **self.search_run.model_dump(),
-        }
 
     def train_one_epoch(self, epoch, *, max_optimizer_steps: int | None = None):
         self.model.train(True)
@@ -642,35 +571,14 @@ class Trainer:
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
 
-            self.wandb_logger.log(metrics, step=self.num_batches_seen)
-
-            if self.search_run is not None and is_main_process():
-                status_metrics = {
-                    "batches_seen": self.num_batches_seen,
-                    "optimizer_steps": self.train_progress.optimizer_steps,
-                    "loss": float(loss_value_reduce),
-                    "data_load_seconds": metric_logger.meters["data_load_time"].value,
-                    "data_wait_seconds": metric_logger.meters["data_wait_time"].value,
-                    "batch_seconds": batch_progress.batch_seconds,
-                }
-                if self.num_batches_seen == 1:
-                    write_search_worker_status(
-                        self.output_dir, "first_batch", **status_metrics
-                    )
-                if (
-                    batch_progress.optimizer_stepped
-                    and self.train_progress.optimizer_steps == 1
-                ):
-                    write_search_worker_status(
-                        self.output_dir, "optimizer_step", **status_metrics
-                    )
+            batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
+            for callback in self.callbacks:
+                callback.on_batch_end(self, batch_end)
 
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
             self._maybe_update_loss(batch_output, batch)
-
-            self.profiler.after_batch(self.num_batches_seen)
 
             if (
                 max_optimizer_steps is not None

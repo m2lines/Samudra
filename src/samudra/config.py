@@ -95,13 +95,13 @@ from samudra.utils.loss import (
     LossMetric,
     loss_fn_from_metric,
 )
-from samudra.utils.profiler import Profiler
 from samudra.utils.schedule import SchedulerConfig
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
     from samudra.data_backend import TrainingSourceBackend
     from samudra.datasets import TrainBatchLoader, TrainingWindows
+    from samudra.utils.profiler import Profiler
     from samudra.utils.samplers import BatchSchedule
 
 
@@ -1548,12 +1548,15 @@ class ProfilerConfig(BaseConfig):
     # (None = no snapshots)
     cuda_snapshot_frequency: int | None = None
 
-    def build(self, output_dir: Path, device: torch.device) -> Profiler:
+    def build(self, output_dir: Path, device: torch.device) -> "Profiler":
         if self.cuda_snapshot_frequency is not None and device.type != "cuda":
             raise ValueError(
                 "cuda_snapshot_frequency is only supported on CUDA devices, got "
                 f"{device.type}"
             )
+        # Imported here: the profiler is a callback, and callbacks import config.
+        from samudra.utils.profiler import Profiler
+
         return Profiler(output_dir, self.cuda_snapshot_frequency)
 
 

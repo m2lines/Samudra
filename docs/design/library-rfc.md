@@ -446,27 +446,36 @@ trainer.
 
 ### Callbacks
 
-A callback observes training through a small, fixed set of events:
+A callback observes training through a small, fixed set of events. The batch and epoch events
+carry small records rather than positional arguments, so fields can be added after the freeze
+without breaking anyone's callback:
 
 ```python
 class Callback:
     def on_fit_start(self, trainer): ...
     def on_epoch_start(self, trainer, epoch): ...
-    def on_batch_end(self, trainer, batch, output): ...
-    def on_validation_end(self, trainer, metrics): ...
-    def on_epoch_end(self, trainer, metrics): ...
+    def on_batch_end(self, trainer, end: BatchEnd): ...   # batch, output, progress, logs
+    def on_epoch_end(self, trainer, end: EpochEnd): ...   # epoch, train_logs, logs
     def on_fit_end(self, trainer): ...
 ```
 
-**Callbacks run in list order, on every rank.** Validation is a callback that adds metrics; a
-later `Checkpoint(monitor=...)` reads them to choose the best checkpoint. Today's rollout
-validation and checkpoint selection keep their behavior, and the "best checkpoint" score keeps
-its name. Validation communicates between ranks, so every rank runs every callback in the same
-order; a callback that should act once checks `trainer.is_main_process`.
+**Callbacks run in list order, on every rank.** At the end of an epoch, validation callbacks add
+their metrics to `end.logs`, a later `Checkpoint(monitor=...)` reads its score from them, and the
+loggers report what the others added. Today's rollout validation and checkpoint selection keep
+their behavior, and the "best checkpoint" score keeps its name. Validation communicates between
+ranks, so every rank runs every callback in the same order; a callback that should act once
+checks `is_main_process()`.
 
-**Callbacks with state save it.** A callback may define `state_dict()` and `load_state_dict()`,
-and checkpoints carry them. Resuming then restores what today's checkpoints restore: the best
-score so far and which checkpoint earned it, the W&B run id, and training progress.
+**Only `Checkpoint` touches checkpoint files.** Callbacks have no generic saved state. The
+trainer exposes what a resumed run needs the PyTorch way, `trainer.state_dict()` and
+`trainer.load_state_dict()`, without any file I/O. `Checkpoint` writes that state with the epoch
+and its own best score, reads files back (`Checkpoint.read`, which migrates old layouts), and
+restores its best score on resume. Resuming is wired explicitly in one place.
+
+**Validation callbacks call the trainer, for now.** One-step validation needs the validation
+loader (rebuilt at each curriculum stage), the loss and the EMA weights, so `Validation` and
+`RolloutValidation` run the trainer's validation methods until the trainer takes a data object.
+Then they are built with their data, and the bodies move into them.
 
 **W&B stays a multiton for now.** The aggregators reach it through the global logger, so the
 W&B callback configures that logger rather than replacing it, until the aggregators retire.
@@ -474,7 +483,7 @@ W&B callback configures that logger rather than replacing it, until the aggregat
 **What moves out of `Trainer` into callbacks:**
 
 - W&B logging;
-- checkpoint writing;
+- checkpoint writing and reading;
 - one-step and rollout validation;
 - architecture-search status files;
 - the profiler;
@@ -713,12 +722,12 @@ before the next starts.
 | # | Pull request | Target |
 | --- | --- | --- |
 | 0 | This RFC | Dec 22 |
-| 1 | Housekeeping: file verified bugs as issues, remove dead code, fix docs drift, triage old TODOs | Dec 22 |
-| 2 | Golden tests and benchmark baseline | Dec 23 |
-| 3 | `Network` / `Emulator` split; `Grid` wrapping today's `BatchGrid`; checkpoint key adapter | Dec 30 |
-| 4 | `Trainer` with callbacks and a configurable optimizer; the rollout still runs in the model | Jan 4 |
+| 1 | Housekeeping: file verified bugs as issues, remove dead code, fix docs drift, triage old TODOs (#1092) | Dec 22 |
+| 2 | Golden tests (#1093): kept as an unmerged experiment record; each refactoring PR runs them and reports the result | Dec 23 |
+| 3 | `Network` / `Emulator` split; checkpoint key migration (#1094). `Grid` moves to step 6 | Dec 30 |
+| 4 | `Trainer` with callbacks: W&B, search status and profiler as callbacks (#1095); validation and checkpointing as callbacks (#1096); a configurable optimizer (#1097); then a `Trainer` built from objects. The rollout still runs in the model | Jan 4 |
 | 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss | Jan 6 |
-| 6 | Public API (`import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()`) and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
+| 6 | Public API (`import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()`), `Grid` wrapping today's `BatchGrid`, and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
 | 7 | Quickstart polish; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
 
 The trainer comes before the objective because DDP has to wrap the objective's loss: moving the

@@ -89,10 +89,10 @@ class ReferenceRollout:
 
     @classmethod
     def of(cls, model) -> "ReferenceRollout":
-        """The reference rollout of a `BaseModel` from today's code."""
+        """The reference rollout of an `Emulator`, around its network."""
         head = model.residual
         return cls(
-            step=model.forward_once,
+            step=model.network,
             residual=None
             if head is None
             else ReferenceResidualHead(head.scale, head.output_steps),

@@ -51,11 +51,6 @@ class _TargetGenPair:
         )
 
 
-def get_gen_shape(gen_data: dict[str, torch.Tensor]):
-    for name in gen_data:
-        return gen_data[name].shape
-
-
 class TimeMeanAggregator:
     _image_captions = {
         "bias_map": "{name} time-mean bias (generated - reference) [{units}]",

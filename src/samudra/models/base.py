@@ -2,8 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# TODO: Need to return step-wise losses for logging
-
 import logging
 
 import torch

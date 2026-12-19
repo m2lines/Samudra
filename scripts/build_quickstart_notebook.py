@@ -494,9 +494,9 @@ loss, and the trainer with its callbacks.
 
 By the end of this notebook, you will be able to:
 
-1. Select OM4 variables and dates with `sm.data.om4(...)`.
+1. Select OM4 variables and dates with `sam.data.om4(...)`.
 2. Build Samudra 2's network and wrap it in an emulator.
-3. Train it with `sm.Trainer` and watch the loss in a progress bar.
+3. Train it with `sam.Trainer` and watch the loss in a progress bar.
 4. Make a forecast as an `xarray.Dataset` and plot it.
 
 The [YAML quickstart](https://colab.research.google.com/github/m2lines/Samudra/blob/main/notebooks/samudra-quickstart.ipynb)
@@ -521,7 +521,7 @@ API_DATA_MD = """\
 
 ### 2. Choose the data
 
-`sm.data.om4` selects a published OM4 dataset, its variables and its training
+`sam.data.om4` selects a published OM4 dataset, its variables and its training
 and validation dates, and streams them anonymously from the m2lines bucket on
 the Open Storage Network (OSN). Only the chunks a batch needs are read.
 
@@ -535,9 +535,9 @@ the Open Storage Network (OSN). Only the chunks a batch needs are read.
 """
 
 API_DATA_PY = """\
-import samudra as sm
+import samudra as sam
 
-data = sm.data.om4(
+data = sam.data.om4(
     "om4_twodeg",
     prognostic="thermo_dynamic_5",
     forcing="tau_hfds",
@@ -556,15 +556,15 @@ API_MODEL_MD = """\
 
 A *network* is any `torch.nn.Module` that maps the current state and forcing
 to the next state, `data.in_channels` channels in and `data.out_channels` out.
-`sm.models.samudra2` builds Samudra 2's ConvNeXt U-Net. An *emulator* wraps
+`sam.models.samudra2` builds Samudra 2's ConvNeXt U-Net. An *emulator* wraps
 the network with what turns one forward pass into a forecast: it zeroes land,
 feeds each prediction back in as the next input, and converts forecasts to
 physical units. To try your own architecture, replace `network`.
 """
 
 API_MODEL_PY = """\
-network = sm.models.samudra2(data)
-emulator = sm.Emulator.for_data(network, data)
+network = sam.models.samudra2(data)
+emulator = sam.Emulator.for_data(network, data)
 
 parameters = sum(p.numel() for p in network.parameters())
 print(f"Samudra 2 network: {parameters / 1e6:.1f} M parameters")
@@ -584,14 +584,14 @@ losses.
 API_TRAIN_PY = """\
 import torch
 
-trainer = sm.Trainer(
+trainer = sam.Trainer(
     emulator,
-    sm.objective.Rollout(sm.losses.mse),
+    sam.objective.Rollout(sam.losses.mse),
     data,
-    curriculum=sm.Curriculum.constant(length=1, batch_size=8),
+    curriculum=sam.Curriculum.constant(length=1, batch_size=8),
     callbacks=[
-        sm.callbacks.Validation(data, sm.losses.mse),
-        sm.callbacks.ProgressBar(),
+        sam.callbacks.Validation(data, sam.losses.mse),
+        sam.callbacks.ProgressBar(),
     ],
     device="cuda" if torch.cuda.is_available() else "cpu",
 )
@@ -627,12 +627,12 @@ API_NEXT_MD = """\
 ## Next steps
 
 - Train for more epochs and over more years, and raise the rollout length with
-  `sm.Curriculum.from_stages(...)`.
+  `sam.Curriculum.from_stages(...)`.
 - Swap in your own network: any module whose `forward(prognostic, forcing,
   grid)` takes `data.in_channels` channels and returns `data.out_channels`.
-- Use Samudra 2's loss, `sm.losses.DynamicLoss`, which weights each channel so
+- Use Samudra 2's loss, `sam.losses.DynamicLoss`, which weights each channel so
   it contributes about equally.
-- Write a callback: subclass `sm.Callback` and override `on_epoch_end`.
+- Write a callback: subclass `sam.Callback` and override `on_epoch_end`.
 - Read the [Python quickstart](https://m2lines.github.io/Samudra/docs/getting-started/python-quickstart/)
   and the rest of the [Samudra documentation](https://m2lines.github.io/Samudra/docs/).
 

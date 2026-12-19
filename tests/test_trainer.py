@@ -48,8 +48,10 @@ from samudra.utils.train_progress import TrainProgress
 from tests.conftest import (
     DEFAULT_CONFIG,
     SAMUDRA_MULTI_CONFIG,
+    TEST_CONFIGS_DIR,
     TEST_DATA_LAYOUT,
     TrainPair,
+    cache_dir,
 )
 
 
@@ -710,6 +712,44 @@ def test_fit_closes_training_loaders():
     trainer._fit = lambda: None
     trainer.fit(1)
     assert trainer.loaders.closed
+
+
+def test_fit_trains_through_the_configured_epoch_unless_given_one():
+    trainer = cast(Any, Trainer.__new__(Trainer))
+    trainer.loaders = None
+    trainer._fit = lambda: None
+
+    trainer.epochs = 0
+    with pytest.raises(ValueError, match="no configured number of epochs"):
+        trainer.fit()
+    trainer.epochs = 3
+    trainer.fit()
+    assert trainer.epochs == 3
+    trainer.fit(5)
+    assert trainer.epochs == 5
+
+
+@pytest.mark.parametrize("data_source", ["mock-om4"], indirect=True)
+def test_from_yaml_applies_overrides(data_source, pytestconfig, tmp_path):
+    with MultitonScope():
+        trainer = Trainer.from_yaml(
+            TEST_CONFIGS_DIR / DEFAULT_CONFIG,
+            [
+                "--experiment.data_root",
+                str(cache_dir(pytestconfig) / data_source.name),
+                "--experiment.base_output_dir",
+                str(tmp_path),
+                "--backend",
+                "cpu",
+                "--epochs",
+                "3",
+                "--learning_rate",
+                "0.5",
+            ],
+        )
+
+    assert trainer.epochs == 3
+    assert trainer.optimizer.param_groups[0]["lr"] == 0.5
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

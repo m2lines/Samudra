@@ -207,7 +207,8 @@ class Trainer:
         )
 
         # Optimizer
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.learning_rate)
+        self.optimizer = cfg.optimizer.build(cfg.learning_rate)(self.model.parameters())
+        self.grad_clip = cfg.grad_clip
 
         # Scheduler
         self.scheduler = None
@@ -486,7 +487,7 @@ class Trainer:
                 if optimizer_stepped:
                     torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(),
-                        1.0,
+                        self.grad_clip,
                         error_if_nonfinite=True,
                     )
                     self.optimizer.step()

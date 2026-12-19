@@ -5,7 +5,7 @@
 import abc
 import datetime
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
@@ -1741,6 +1741,38 @@ class RolloutCurriculum(BaseConfig):
         return self
 
 
+class OptimizerConfig(BaseConfig):
+    """The optimizer. The learning rate is the top-level ``learning_rate``."""
+
+    type: Literal["adam", "adamw"] = Field(
+        default="adam",
+        description="``adam``, or ``adamw`` for decoupled weight decay.",
+    )
+    betas: tuple[float, float] = Field(
+        default=(0.9, 0.999),
+        description=(
+            "Decay rates of the moving averages of the gradient and its square. "
+            "A lower second rate (such as 0.95) adapts faster to sudden large "
+            "gradients."
+        ),
+    )
+    eps: float = Field(default=1e-8, gt=0)
+    weight_decay: float = Field(default=0.0, ge=0)
+
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        """A function from parameters to the optimizer this config describes."""
+        optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[self.type]
+        return partial(
+            optimizer,
+            lr=learning_rate,
+            betas=self.betas,
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+        )
+
+
 class TrainConfig(TopLevelConfig):
     # Training parameters
     disk_mode: bool = True
@@ -1771,6 +1803,15 @@ class TrainConfig(TopLevelConfig):
     preemptible: bool = True
     batch_size: int = 2
     learning_rate: float = 2e-4
+    optimizer: OptimizerConfig = OptimizerConfig()
+    grad_clip: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            "The largest gradient norm an optimizer step uses; larger gradients "
+            "are scaled down to it. A non-finite norm stops training."
+        ),
+    )
     gradient_accumulation_steps: int = 1
     scheduler: SchedulerConfig | None = None
     loss: Loss = "mse"

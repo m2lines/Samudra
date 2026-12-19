@@ -302,9 +302,8 @@ TRAIN_MD = """\
 
 The normal `Trainer` handles normalization, masking, dynamic
 variance-weighted loss, validation, and checkpointing. The small wrapper below
-adds one `tqdm` bar for the training batches and another for the validation
-batches. Each completed bar shows its final loss and elapsed time while keeping
-the output focused on progress, warnings, and errors.
+adds a `tqdm` bar for the training batches, which shows its final loss and
+elapsed time, and a callback that records each epoch's losses for the table.
 
 Warnings and errors remain visible. The final table presents the run settings,
 losses, and saved checkpoint separately.
@@ -314,6 +313,7 @@ TRAIN_PY = """\
 import logging
 
 from IPython.display import Markdown, display
+from samudra.callbacks import Callback
 from samudra.train import Trainer
 from samudra.utils.multiton import MultitonScope
 from tqdm.auto import tqdm
@@ -346,28 +346,16 @@ class ColabTrainer(Trainer):
         finally:
             self.train_loader = original_loader
 
-    def validate_one_epoch(self, epoch):
-        original_loader = self.val_loader
-        try:
-            with tqdm(
-                original_loader,
-                total=len(original_loader),
-                desc=f"Validating epoch {epoch}/{self.epochs}",
-                unit="batch",
-                dynamic_ncols=True,
-                leave=True,
-            ) as progress:
-                self.val_loader = progress
-                stats = super().validate_one_epoch(epoch)
-                self.quickstart_val_loss = float(stats["val/mean/loss"])
-                progress.set_postfix(loss=f"{self.quickstart_val_loss:.4f}")
-                return stats
-        finally:
-            self.val_loader = original_loader
+
+# Runs after validation, so the epoch's logs hold the validation loss.
+class RecordLosses(Callback):
+    def on_epoch_end(self, trainer, end):
+        trainer.quickstart_val_loss = float(end.logs["val/mean/loss"])
 
 
 with MultitonScope():
     trainer = ColabTrainer(cfg)
+    trainer.callbacks.append(RecordLosses())
     trainer.run()
 
 display(Markdown(

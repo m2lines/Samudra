@@ -38,7 +38,7 @@ uv run samudra train samudra_multi_om4/train.yaml
 
 The `samudra_om4/train.yaml` preset runs a 360-day autoregressive validation
 rollout every epoch, within the existing one-year validation split. With two
-roughly five-day outputs per model call, this is about 35 calls. Validation
+roughly five-day outputs per model call, this is about 36 calls. Validation
 runs on rank 0 and streams one model call's targets at a time.
 
 The best-validation checkpoint minimizes
@@ -59,8 +59,13 @@ validation_score: rollout_rmse
 
 For multiple horizons, checkpoint selection uses the longest horizon. If
 `frequency` is increased, only rollout epochs can replace the best-validation
-checkpoint; latest and periodic checkpoints continue to be saved. A requested
-day horizon must fit the configured validation split.
+checkpoint; latest and periodic checkpoints continue to be saved.
+
+Day horizons are measured from the newest input state, so the validation split
+must hold all `input_steps` states plus the requested days. Only whole model
+calls are scored: a horizon that ends partway through a call's outputs rounds
+down, with a warning. W&B receives the leads actually scored as
+`rollout_val/360d/first_lead_days` and `rollout_val/360d/last_lead_days`.
 
 To use single-step checkpoint selection and disable rollout validation,
 set `validation_score: one_step_rmse` and

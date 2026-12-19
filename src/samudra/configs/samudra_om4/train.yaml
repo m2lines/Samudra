@@ -7,7 +7,7 @@
 debug: false
 disk_mode: true
 save_freq: 5
-# Roughly one year (~35 model calls with two five-day outputs per call).
+# Roughly one year (~36 model calls with two five-day outputs per call).
 rollout_validation:
   days: [360]
   frequency: 1

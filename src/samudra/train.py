@@ -827,7 +827,7 @@ class Trainer:
                 specs = [
                     RolloutValidationSpec.from_day_horizon(
                         days=days,
-                        start_time=rollout_src.time.values[0],
+                        start_time=rollout_src.time.values[self.input_steps - 1],
                         target_times=target_times,
                         output_steps=self.output_steps,
                     )
@@ -876,6 +876,13 @@ class Trainer:
                         f"model steps ({spec.target_timesteps} target timesteps) "
                         f"for {spec.label}."
                     )
+                    if spec.last_lead_days is not None:
+                        logs[f"rollout_val/{spec.label}/first_lead_days"] = (
+                            spec.first_lead_days
+                        )
+                        logs[f"rollout_val/{spec.label}/last_lead_days"] = (
+                            spec.last_lead_days
+                        )
                     rollout_aggregator = RolloutValidationAggregator(
                         output_steps=self.output_steps,
                         area_weights=self.primary_source.spherical_area_weights.to(
@@ -901,7 +908,7 @@ class Trainer:
                     epoch=epoch,
                     num_model_steps=max_model_steps,
                     # Keep validation target materialization small. A 360-day
-                    # rollout with two input steps is 35 model steps; loading that full
+                    # rollout with two output steps is 36 model steps; loading that full
                     # target block at once can stall on large Zarr data.
                     num_model_steps_forward=self.rollout_validation.steps_forward,
                 )
@@ -1080,8 +1087,10 @@ class Trainer:
         identity: dict[str, Any] = {"metric": self.validation_score}
         if self.validation_score == "rollout_rmse":
             assert self.rollout_validation is not None
+            # "origin" separates these scores from ones saved when day horizons were
+            # measured from the oldest input state and so covered fewer leads.
             identity["horizon"] = (
-                {"days": max(self.rollout_validation.days)}
+                {"days": max(self.rollout_validation.days), "origin": "newest_input"}
                 if self.rollout_validation.days
                 else {"model_steps": self.rollout_validation.model_steps}
             )

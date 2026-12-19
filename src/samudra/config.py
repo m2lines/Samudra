@@ -1573,8 +1573,9 @@ class RolloutValidationConfig(BaseConfig):
         default_factory=list,
         description=(
             "Forecast-day horizons to run over val_time for raw-field rollout "
-            "validation, e.g. [30, 90, 180, 360]. Takes precedence over "
-            "model_steps."
+            "validation, e.g. [30, 90, 180, 360], measured from the newest input "
+            "state. A horizon that is not a whole number of model calls rounds "
+            "down. Takes precedence over model_steps."
         ),
     )
     steps_forward: int = Field(

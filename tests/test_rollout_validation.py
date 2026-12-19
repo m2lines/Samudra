@@ -29,6 +29,8 @@ def test_rollout_validation_spec_resolves_day_horizon_to_model_steps():
         label="3d",
         model_steps=1,
         target_timesteps=2,
+        first_lead_days=1.0,
+        last_lead_days=2.0,  # Day 3 is the first half of the next model call.
     )
 
 

@@ -84,5 +84,6 @@ forecast.thetao.isel(time=-1, lev=0).plot()
 - **Your own callbacks.** Subclass `sam.Callback` and override any of
   `on_fit_start`, `on_epoch_start`, `on_batch_end`, `on_epoch_end` and
   `on_fit_end`.
-- **YAML runs.** The [Quick Start](quick-start.md) trains the same model from a
-  YAML config, which `sam.Trainer.from_config(cfg)` also builds.
+- **YAML runs.** The [Quick Start](quick-start.md) trains from a YAML config.
+  `sam.Trainer.from_yaml("samudra_om4/train.yaml").fit()` builds a trainer from
+  a config or a packaged preset and trains it for the config's epochs.

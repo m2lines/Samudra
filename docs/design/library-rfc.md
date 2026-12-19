@@ -32,14 +32,14 @@ not by rewriting it.
 The whole proposal in one example:
 
 ```python
-import samudra as sm
+import samudra as sam
 
-data = sm.data.om4("om4_twodeg", prognostic="thermo_dynamic_5", forcing="tau_hfds",
-                   train=("1975-01-03", "1975-03-24"), val=("1975-03-29", "1975-04-28"))
-network = sm.models.Samudra2(data.variables)       # any nn.Module with the Network signature
-emulator = sm.Emulator(network, data, residual=True)
-trainer = sm.Trainer(emulator, sm.objectives.Rollout(steps=1), data,
-                     callbacks=[sm.callbacks.ProgressBar()])
+data = sam.data.om4("om4_twodeg", prognostic="thermo_dynamic_5", forcing="tau_hfds",
+                    train=("1975-01-03", "1975-03-24"), val=("1975-03-29", "1975-04-28"))
+network = sam.models.Samudra2(data.variables)      # any nn.Module with the Network signature
+emulator = sam.Emulator(network, data, residual=True)
+trainer = sam.Trainer(emulator, sam.objectives.Rollout(steps=1), data,
+                      callbacks=[sam.callbacks.ProgressBar()])
 trainer.fit(epochs=1)
 
 forecast = emulator.forecast(data.val, steps=6)    # xr.Dataset in physical units
@@ -216,7 +216,7 @@ the same source in every training run today; the pairing is there for cross-reso
 `Grid`, `Normalizer`, and its train, validation, and test splits. `OceanData` builds loaders for
 a requested `Window` (see [Objective](#objective)). It is a thin adapter over today's
 `DataBundle`, `TrainingWindows`, samplers, and loading backends, which stay as they are.
-`sm.data.om4(...)` and `sm.data.llc(...)` are convenience constructors.
+`sam.data.om4(...)` and `sam.data.llc(...)` are convenience constructors.
 
 ### Network
 
@@ -362,13 +362,13 @@ schedule, the exponential moving average (EMA) of the weights, gradient clipping
 work is split across GPUs (see [Parallelism](#parallelism)).
 
 ```python
-trainer = sm.Trainer(
+trainer = sam.Trainer(
     emulator, objective, data,
     optimizer=partial(torch.optim.Adam, lr=6e-4),   # configurable, Adam by default
-    schedule=sm.schedules.Cosine(),
-    ema=sm.EMA(decay=0.999),
+    schedule=sam.schedules.Cosine(),
+    ema=sam.EMA(decay=0.999),
     grad_clip=1.0,
-    callbacks=[sm.callbacks.WandB(project="..."), sm.callbacks.Checkpoint(dir, monitor="val/score")],
+    callbacks=[sam.callbacks.WandB(project="..."), sam.callbacks.Checkpoint(dir, monitor="val/score")],
 )
 trainer.fit(epochs=70)
 ```
@@ -405,8 +405,8 @@ trainer and the loaders know about ranks. The `mesh=` argument is reserved, and 
 `None` raises `NotImplementedError`.
 
 ```python
-mesh = sm.parallel.mesh(data=-1, ensemble=4)        # a torch DeviceMesh; -1 = the remaining ranks
-trainer = sm.Trainer(emulator, sm.objectives.EnsembleCRPS(members=8, mesh=mesh), data, mesh=mesh)
+mesh = sam.parallel.mesh(data=-1, ensemble=4)        # a torch DeviceMesh; -1 = the remaining ranks
+trainer = sam.Trainer(emulator, sam.objectives.EnsembleCRPS(members=8, mesh=mesh), data, mesh=mesh)
 ```
 
 | Dimension | What is split | Built on | When |
@@ -494,7 +494,7 @@ W&B callback configures that logger rather than replacing it, until the aggregat
 **Config classes register under a name.** For example:
 
 ```python
-@sm.register_model("samudra")
+@sam.register_model("samudra")
 class SamudraConfig(ModelConfig):
     unet: UNetBackboneConfig = UNetBackboneConfig()
     def build(self, data: OceanData) -> nn.Module: ...
@@ -551,7 +551,7 @@ class TinyCNN(nn.Module):
 
 channels = data.variables.channels(input_steps=2, output_steps=1)
 network = TinyCNN(channels.inputs, channels.outputs)
-emulator = sm.Emulator(network, data, input_steps=2, output_steps=1, residual=True)
+emulator = sam.Emulator(network, data, input_steps=2, output_steps=1, residual=True)
 ```
 
 If the channel counts and steps disagree, building the emulator fails with both shapes.
@@ -570,7 +570,7 @@ class ErrorPersistence(LabelPolicy):
             return label
         return label + (model_input.newest - data_input.newest).repeat_to(label)
 
-objective = sm.objectives.Rollout(loss, steps=4, label=ErrorPersistence())
+objective = sam.objectives.Rollout(loss, steps=4, label=ErrorPersistence())
 ```
 
 The network, the emulator, and the trainer don't change.
@@ -585,8 +585,8 @@ class NoisyUNet(nn.Module):
     noise_shape = (32,)                       # the emulator draws (batch, 32) per member
     def forward(self, prognostic, forcing, grid, noise=None): ...   # FiLM on `noise`
 
-objective = sm.objectives.EnsembleCRPS(members=4, steps=2)
-trainer = sm.Trainer(sm.Emulator(NoisyUNet(...), data), objective, data)
+objective = sam.objectives.EnsembleCRPS(members=4, steps=2)
+trainer = sam.Trainer(sam.Emulator(NoisyUNet(...), data), objective, data)
 ```
 
 `EnsembleCRPS` folds members into the batch dimension, grouped by initial condition, and gathers
@@ -598,7 +598,7 @@ them across ranks before scoring. It is the only class that needs to know about 
 <summary>A diffusion emulator</summary>
 
 ```python
-class DiffusionEmulator(sm.Emulator):
+class DiffusionEmulator(sam.Emulator):
     def __init__(self, denoiser, data, sampler, **kw):
         super().__init__(denoiser, data, **kw)
         self.sampler = sampler
@@ -607,7 +607,7 @@ class DiffusionEmulator(sm.Emulator):
         return self.sampler(self.network, condition=(state, forcing), grid=grid,
                             generator=generator)
 
-trainer = sm.Trainer(DiffusionEmulator(denoiser, data, sampler), sm.objectives.Denoising(), data)
+trainer = sam.Trainer(DiffusionEmulator(denoiser, data, sampler), sam.objectives.Denoising(), data)
 ```
 
 </details>
@@ -616,7 +616,7 @@ trainer = sm.Trainer(DiffusionEmulator(denoiser, data, sampler), sm.objectives.D
 <summary>A callback</summary>
 
 ```python
-class PrintLoss(sm.Callback):
+class PrintLoss(sam.Callback):
     def on_epoch_end(self, trainer, metrics):
         print(f"epoch {trainer.epoch}: train {metrics['train/mean/loss']:.4f}")
 ```
@@ -727,7 +727,7 @@ before the next starts.
 | 3 | `Network` / `Emulator` split; checkpoint key migration (#1094). `Grid` moves to step 6 | Dec 30 |
 | 4 | `Trainer` with callbacks: W&B, search status and profiler as callbacks (#1095); validation and checkpointing as callbacks (#1096); a configurable optimizer (#1097); then a `Trainer` built from objects. The rollout still runs in the model | Jan 4 |
 | 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss | Jan 6 |
-| 6 | Public API (`import samudra as sm`, `sm.data.om4(...)`, `Emulator.forecast()`), `Grid` wrapping today's `BatchGrid`, and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
+| 6 | Public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`), `Grid` wrapping today's `BatchGrid`, and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
 | 7 | Quickstart polish; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
 
 The trainer comes before the objective because DDP has to wrap the objective's loss: moving the
@@ -776,3 +776,10 @@ Settled in review on 2026-12-18:
    hackathon. The freeze covers only the surface hackathon users touch.
 7. **Checkpoints promised** are those main loads today. The Δ-norm branch checkpoints, which
    main already refuses, are not.
+
+Settled on 2026-12-19, while building the public API:
+
+8. **The import alias is `import samudra as sam`.** `sm` is already the established alias for
+   `statsmodels.api`, which ocean users often have open in the same notebook. `sam` is not
+   claimed as an import alias, is easy to say, and reads as Samudra. Every example in the docs
+   uses it so that it becomes the convention, and downstream libraries keep `sam` as the root.

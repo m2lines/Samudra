@@ -30,7 +30,7 @@ import torch
 
 from samudra.config import DynamicLossConfig, build_loss_fn
 from samudra.datasets import ModelBatch
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.ema import EMATracker
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
@@ -108,7 +108,8 @@ def test_training_epoch_matches_reference(
     train_config.data.loading.num_workers = 0
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
+        trainer_loss_fn = trainer.objective.loss_fn  # type: ignore[attr-defined]
         trainer.init_data_loaders(train_config.stage_at(1))
         batches = list(trainer.train_loader)
         assert len(batches) % ACCUMULATION, (
@@ -125,7 +126,7 @@ def test_training_epoch_matches_reference(
         loss_fn = build_loss_fn(
             train_config.loss,
             device=torch.device("cpu"),
-            num_channels=len(trainer.prognostic_var_names),
+            num_channels=len(trainer.data.layout.prognostic_var_names),
             pad_mode=train_config.model.pad,
         )
         assert isinstance(loss_fn, DynamicLoss)
@@ -165,9 +166,9 @@ def test_training_epoch_matches_reference(
         torch.testing.assert_close(trainer.model.state_dict(), model.state_dict())
         torch.testing.assert_close(trainer._ema._ema_params, ema._ema_params)
         assert int(trainer._ema.num_updates) == int(ema.num_updates)
-        assert isinstance(trainer.loss_fn, DynamicLoss)
+        assert isinstance(trainer_loss_fn, DynamicLoss)
         torch.testing.assert_close(
-            trainer.loss_fn.loss_scale_per_channel(), loss_fn.loss_scale_per_channel()
+            trainer_loss_fn.loss_scale_per_channel(), loss_fn.loss_scale_per_channel()
         )
         torch.testing.assert_close(
             trainer.optimizer.state_dict()["state"], optimizer.state_dict()["state"]

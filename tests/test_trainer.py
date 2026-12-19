@@ -982,6 +982,7 @@ def test_rollout_day_horizon_starts_at_newest_input(
             (3, 1, 15, 3, 15),
             (2, 2, 20, 2, 20),
             (2, 2, 15, 1, 10),  # 15 days is one and a half model calls.
+            (3, 2, 15, 1, 10),  # The same, but the data ends mid-call.
         ]:
             logs = validate(input_steps, output_steps, days)
             case = (input_steps, output_steps, days)

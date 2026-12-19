@@ -821,9 +821,9 @@ class Trainer:
                 return {}
 
             if self.rollout_validation.days:
-                target_times = rollout_dataset.get_target_time(
-                    0, available_steps
-                ).values
+                # All times after the initial inputs, even if the last few don't fill
+                # a model call: the horizon has to fit the data, then rounds down.
+                target_times = rollout_src.time.values[self.input_steps :]
                 specs = [
                     RolloutValidationSpec.from_day_horizon(
                         days=days,

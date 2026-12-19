@@ -17,9 +17,7 @@ class OnesNetwork(torch.nn.Module):
 def test_step_zeroes_land_in_the_network_output():
     wet = torch.tensor([[[True, False], [False, True]], [[True, True], [False, False]]])
     resolution = (torch.arange(2.0), torch.arange(2.0))
-    emulator = Emulator(
-        OnesNetwork(), out_channels=2, input_steps=1, gradient_detach_interval=0
-    )
+    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
 
     out = emulator.step(
         torch.zeros(1, 2, 2, 2),

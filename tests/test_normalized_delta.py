@@ -26,7 +26,8 @@ from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.models.residual import ResidualHead, ResidualScale
-from samudra.stepper import train_batch, validate_batch
+from samudra.objective import Rollout
+from samudra.stepper import validate_batch
 from samudra.train import Trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import ChannelStatistics
@@ -76,7 +77,6 @@ def residual_model(
         ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
-        gradient_detach_interval=0,
         residual=residual,
     )
 
@@ -178,7 +178,7 @@ def test_training_and_validation_losses_compare_increments_in_units_of_q():
     batch = one_step_batch(prognostic, label, wet)
 
     expected = reference_loss(prognostic[:, N:], d, label, wet, Q).mean()
-    trained = train_batch(model, batch, mse).loss
+    trained = Rollout(mse).loss(model, batch).loss
     validated = validate_batch(model, batch, mse).loss
     torch.testing.assert_close(trained, expected, rtol=1e-4, atol=0)
     torch.testing.assert_close(validated, expected, rtol=1e-4, atol=0)

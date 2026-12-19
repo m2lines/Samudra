@@ -1274,7 +1274,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             network,
             out_channels=out_channels,
             input_steps=input_steps,
-            gradient_detach_interval=self.gradient_detach_interval,
             residual=self._build_residual(
                 prog_channels, out_channels, input_steps, statistics
             ),

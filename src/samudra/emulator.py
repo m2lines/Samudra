@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from samudra.constants import Boundary, Prognostic
-from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.datasets import InferenceDataset
 from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
@@ -35,9 +35,9 @@ class Emulator(torch.nn.Module):
 
     The emulator does those: it zeroes land in the network's output, adds an
     optional residual head (predicting increments on the newest input), and
-    feeds predictions back in as input history. ``forward`` runs a training
-    rollout over a batch and ``inference`` a free-running one; both call
-    ``step``.
+    feeds predictions back in as input history (``advance_history``).
+    ``inference`` runs a free-running rollout; training rollouts are an
+    objective's job (``samudra.objective.Rollout``). Both call ``step``.
     """
 
     def __init__(
@@ -46,7 +46,6 @@ class Emulator(torch.nn.Module):
         *,
         out_channels: int,
         input_steps: int,
-        gradient_detach_interval: int,
         residual: ResidualHead | None = None,
     ) -> None:
         super().__init__()
@@ -55,7 +54,6 @@ class Emulator(torch.nn.Module):
         self.network = network
         self.out_channels = out_channels
         self.input_steps = input_steps
-        self.gradient_detach_interval = gradient_detach_interval
         # None predicts full states; a head predicts increments on the input.
         self.residual = residual
 
@@ -139,44 +137,11 @@ class Emulator(torch.nn.Module):
             self.residual.increments(prognostic, prediction, label),
         )
 
-    def _advance_prognostic_history(
+    def advance_history(
         self, prognostic: Prognostic, prediction: Prognostic
     ) -> Prognostic:
         """Drop the oldest predicted span and append the new prediction block."""
         return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
-
-    def forward(
-        self,
-        batch: ModelBatch,
-        loss_fn=None,
-    ) -> torch.Tensor | list[torch.Tensor]:
-        outputs: list[torch.Tensor] = []
-        loss = torch.tensor(torch.nan)
-        prog_tensor, _ = batch.get_initial_input()
-        for step in range(len(batch)):
-            _, boundary_tensor = batch.get_input(step)
-            if step > 0:
-                if (
-                    self.gradient_detach_interval > 0
-                    and step % self.gradient_detach_interval == 0
-                ):
-                    prog_tensor = prog_tensor.detach()
-
-            pred = self.step(prog_tensor, boundary_tensor, batch.ctx)
-
-            if loss_fn is not None:
-                step_loss = loss_fn(
-                    *self.loss_coordinates(prog_tensor, pred, batch.get_label(step))
-                )
-                loss = step_loss if step == 0 else loss + step_loss
-
-            outputs.append(pred)
-            prog_tensor = self._advance_prognostic_history(prog_tensor, pred)
-
-        if loss_fn is None:
-            return outputs
-        else:
-            return loss
 
     def inference(
         self,
@@ -206,7 +171,7 @@ class Emulator(torch.nn.Module):
             pred = self.step(prog_tensor, boundary_tensor, dataset.ctx)
 
             pred_tensor[step] = pred[0]
-            prog_tensor = self._advance_prognostic_history(prog_tensor, pred)
+            prog_tensor = self.advance_history(prog_tensor, pred)
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+from tqdm.auto import tqdm
 
 from samudra.aggregator import Aggregator
 from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scale_dict
@@ -149,6 +150,40 @@ class LossScales(Callback):
                     "train/batch/loss_unscaled": unscaled_loss,
                 }
             )
+
+
+class ProgressBar(Callback):
+    """A progress bar over each epoch's training batches, with the loss.
+
+    The bar shows each batch's training loss as it goes. When the epoch ends
+    it shows the epoch's mean training loss and, if a ``Validation`` callback
+    comes before this one in the list, the validation loss. ``tqdm`` draws a
+    widget in notebooks (including Colab) and text in a terminal. Only the
+    main process draws it.
+    """
+
+    def on_epoch_start(self, trainer: "Trainer", epoch: int) -> None:
+        total = len(trainer.train_loader)
+        if trainer.max_train_batches is not None:
+            total = min(total, trainer.max_train_batches)
+        self._bar = tqdm(
+            total=total,
+            desc=f"Epoch {epoch}/{trainer.epochs}",
+            unit="batch",
+            dynamic_ncols=True,
+            disable=not is_main_process(),
+        )
+
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        self._bar.set_postfix(loss=f"{float(end.logs['train/batch/loss']):.4f}")
+        self._bar.update()
+
+    def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
+        postfix = {"loss": f"{float(end.train_logs['train/mean/loss']):.4f}"}
+        if "val/mean/loss" in end.logs:
+            postfix["val_loss"] = f"{float(end.logs['val/mean/loss']):.4f}"
+        self._bar.set_postfix(postfix)
+        self._bar.close()
 
 
 class Validation(Callback):

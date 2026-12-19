@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
@@ -10,6 +12,9 @@ from samudra.constants import Boundary, GridSize, Prognostic
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import autocast
+
+if TYPE_CHECKING:
+    from samudra.data import OceanData
 
 
 class Samudra(nn.Module):
@@ -77,3 +82,52 @@ class Samudra(nn.Module):
         # have the convolution use float32 internally & in output dtype.
         fts = fts.to(torch.float32)
         return self.decoder(fts)
+
+
+# Samudra 2's architecture, as in the samudra_om4_v2 preset's model.yaml.
+SAMUDRA2: dict[str, Any] = {
+    "checkpointing": "all",
+    "last_kernel_size": 3,
+    "pad": "circular",
+    "unet": {
+        "ch_width": [280, 380, 480, 520],
+        "dilation": [1, 2, 4, 8],
+        "n_layers": [1, 1, 1, 1],
+        "core_block": {
+            "block_type": "conv_next_block",
+            "kernel_size": 3,
+            "activation": "capped_gelu",
+            "upscale_factor": 2,
+            "norm": "batch",
+        },
+        "down_sampling_block": "avg_pool",
+        "up_sampling_block": "zonally_periodic_upsample",
+    },
+}
+
+
+def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
+    """Samudra 2's network, sized for ``data``'s variables, steps and grid.
+
+    It is the ConvNeXt U-Net of the ``samudra_om4_v2`` preset. Keyword
+    arguments replace fields of its model config (``samudra.config.
+    SamudraConfig``), for example ``checkpointing=None`` to keep activations
+    in memory, or a whole ``unet={...}``. Wrap it with
+    ``Emulator.for_data(network, data)``.
+    """
+    from samudra.config import SamudraConfig
+
+    config = SamudraConfig.model_validate({**SAMUDRA2, **overrides})
+    if config.residual is not None:
+        raise ValueError(
+            "the residual head belongs to the emulator: pass residual=True to "
+            "Emulator.for_data"
+        )
+    layout = data.layout
+    return config.build_network(
+        prog_channels=data.input_steps * len(layout.prognostic_var_names),
+        boundary_channels=data.input_steps * len(layout.boundary_var_names),
+        out_channels=data.out_channels,
+        input_steps=data.input_steps,
+        grid_sizes=[source.grid_size for source in data.train_sources],
+    )

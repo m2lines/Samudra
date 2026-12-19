@@ -42,6 +42,7 @@ nav:
   - Getting Started:
       - Installation: getting-started/installation.md
       - Quick Start: getting-started/quick-start.md
+      - Python Quickstart: getting-started/python-quickstart.md
   - Concepts:
       - Architecture: concepts/architecture.md
       - Ocean Physics: concepts/ocean-physics.md

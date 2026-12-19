@@ -65,6 +65,31 @@ class Emulator(torch.nn.Module):
         # None predicts full states; a head predicts increments on the input.
         self.residual = residual
 
+    @classmethod
+    def for_data(
+        cls, network: torch.nn.Module, data: "OceanData", *, residual: bool = False
+    ) -> "Emulator":
+        """An emulator of ``network`` that fits ``data``'s variables and steps.
+
+        It reads the channel counts and input history from ``data``; the
+        network should take ``data.in_channels`` and return
+        ``data.out_channels``. With ``residual``, the network predicts each
+        next state as an unscaled increment on the one before it. The emulator
+        doesn't keep ``data``.
+        """
+        channels = len(data.layout.prognostic_var_names)
+        head = None
+        if residual:
+            head = ResidualHead(
+                scale=torch.ones(channels), output_steps=data.output_steps
+            )
+        return cls(
+            network,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            residual=head,
+        )
+
     def step(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:

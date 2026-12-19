@@ -6,7 +6,9 @@
 
 import dataclasses
 import functools
+import os
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import torch
@@ -27,7 +29,13 @@ from samudra.utils.samplers import (
 )
 
 if TYPE_CHECKING:
-    from samudra.config import DistributedConfig
+    from samudra.config import DataLoadingConfig, DistributedConfig
+    from samudra.utils.location import Location
+
+# The published OM4 datasets, one directory per resolution (see docs/data.md).
+PUBLIC_DATA_ENDPOINT = "https://nyu1.osn.mghpcc.org"
+PUBLIC_DATA_BUCKET = "m2lines-pubs"
+PUBLIC_DATA_PREFIX = "Samudra/v2026-09"
 
 
 class LoaderBackend(Protocol):
@@ -98,6 +106,23 @@ class OceanData:
     @property
     def layout(self) -> DataLayout:
         return self.bundle.data_layout
+
+    @property
+    def in_channels(self) -> int:
+        """Channels a network takes: the input history of state, then forcing.
+
+        The network's ``prognostic`` input has ``input_steps`` states of the
+        prognostic variables, and ``forcing`` the boundary variables at each
+        of those steps; this is their sum, as an input layer sees them stacked.
+        """
+        layout = self.layout
+        variables = len(layout.prognostic_var_names) + len(layout.boundary_var_names)
+        return self.input_steps * variables
+
+    @property
+    def out_channels(self) -> int:
+        """Channels a network returns: ``output_steps`` prognostic states."""
+        return self.output_steps * len(self.layout.prognostic_var_names)
 
     @property
     def train_sources(self) -> list[CanonicalSource]:
@@ -234,3 +259,82 @@ class OceanData:
             train_sampler=train_sampler,
             val_sampler=val_sampler,
         )
+
+
+def om4(
+    dataset: str = "om4_twodeg",
+    *,
+    train: tuple[str, str],
+    val: tuple[str, str],
+    prognostic: str = "thermo_dynamic_all",
+    forcing: str = "tau_hfds",
+    input_steps: int = 1,
+    output_steps: int = 1,
+    strides: Sequence[int] = (1,),
+    loading: "DataLoadingConfig | None" = None,
+    location: "str | os.PathLike | Location | None" = None,
+    means: "str | os.PathLike | Location | None" = None,
+    stds: "str | os.PathLike | Location | None" = None,
+) -> OceanData:
+    """OM4 training data, streamed from the public bucket or read from a copy.
+
+    ``dataset`` names a published dataset (``om4_twodeg``, ``om4_onedeg``,
+    ``om4_halfdeg``, ``om4_quarterdeg``, or a ``_filter`` variant; see
+    ``docs/data.md``), read anonymously over S3. ``location`` reads a copy
+    instead: a local Zarr store, or any location a YAML config accepts. The
+    normalization statistics default to the stores beside the data
+    (``OM4_means.zarr`` and ``OM4_stds.zarr`` for ``OM4.zarr``); ``means`` and
+    ``stds`` point elsewhere.
+
+    ``train`` and ``val`` are inclusive ``(start, end)`` dates. ``prognostic``
+    and ``forcing`` choose the variable sets by key (see
+    ``samudra.constants``), and ``input_steps`` and ``output_steps`` the states
+    per model call. ``loading`` is a ``data.loading`` config; it defaults to
+    worker processes on the CPU.
+    """
+    from samudra.config import (
+        CpuDataLoadingConfig,
+        DataConfig,
+        Om4DataSourceConfig,
+        Om4TimeConfig,
+    )
+    from samudra.utils.location import LocalLocation, S3Location
+
+    def resolve(where):
+        if where is None or not isinstance(where, (str, os.PathLike)):
+            return where
+        return LocalLocation(path=Path(where).expanduser().resolve())
+
+    if location is None:
+        location = S3Location(
+            endpoint_url=PUBLIC_DATA_ENDPOINT,
+            anon=True,
+            bucket=PUBLIC_DATA_BUCKET,
+            path=f"{PUBLIC_DATA_PREFIX}/{dataset}/OM4.zarr",
+        )
+    source = Om4DataSourceConfig(
+        prognostic_vars_key=prognostic,
+        boundary_vars_key=forcing,
+        train_time=Om4TimeConfig.model_validate({"start": train[0], "end": train[1]}),
+        val_time=Om4TimeConfig.model_validate({"start": val[0], "end": val[1]}),
+        data_location=resolve(location),
+        data_means_location=resolve(means),
+        data_stds_location=resolve(stds),
+    )
+    config = DataConfig(
+        sources=[source],
+        loading=loading if loading is not None else CpuDataLoadingConfig(),
+        input_steps=input_steps,
+        output_steps=output_steps,
+    )
+    # Every location above is absolute, so the root they resolve against is unused.
+    bundle = config.build(LocalLocation(path=Path.cwd()), include_inference=False)
+    return OceanData(
+        bundle,
+        config.loading,
+        input_steps=input_steps,
+        output_steps=output_steps,
+        strides=strides,
+        normalize_before_mask=config.normalize_before_mask,
+        masked_fill_value=config.masked_fill_value,
+    )

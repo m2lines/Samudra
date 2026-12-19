@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+from typing import Any, cast
+
 import numpy as np
 import pytest
 import torch
@@ -107,6 +110,31 @@ def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
         emulator.forecast(data, steps=1, start="1900-01-01")
     with pytest.raises(ValueError, match="fewer than"):
         emulator.forecast(data, steps=time.size, start=None)
+
+
+class ZerosNetwork(torch.nn.Module):
+    def forward(self, prognostic, boundary, ctx):
+        return torch.zeros_like(prognostic[:, -2:])
+
+
+def test_for_data_with_residual_predicts_increments_on_the_newest_state():
+    data = SimpleNamespace(
+        layout=SimpleNamespace(prognostic_var_names=("a", "b")),
+        input_steps=2,
+        output_steps=1,
+        out_channels=2,
+    )
+    emulator = Emulator.for_data(ZerosNetwork(), cast(Any, data), residual=True)
+    wet = torch.ones(2, 2, 2, dtype=torch.bool)
+    resolution = (torch.arange(2.0), torch.arange(2.0))
+    history = torch.arange(16.0).reshape(1, 4, 2, 2)
+
+    out = emulator.step(
+        history, torch.zeros(1, 2, 2, 2), BatchGrid(wet, resolution, resolution)
+    )
+
+    # A zero increment leaves the newest of the two input states.
+    torch.testing.assert_close(out, history[:, 2:])
 
 
 def test_migrate_checkpoint_moves_format_0_weights_under_network():

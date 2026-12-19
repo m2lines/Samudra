@@ -300,7 +300,7 @@ ds.close()
 TRAIN_MD = """\
 ### 4. Train and validate Samudra 2
 
-`build_trainer` builds the normal `Trainer` from the config: normalization,
+`Trainer.from_config` builds the normal `Trainer` from the config: normalization,
 masking, dynamic variance-weighted loss, validation, and checkpointing. Two
 small callbacks below add one `tqdm` bar for the training batches and another
 for the validation batches. Each completed bar shows its final loss and elapsed
@@ -315,7 +315,7 @@ import logging
 
 from IPython.display import Markdown, display
 from samudra.callbacks import Callback, Validation
-from samudra.train import build_trainer
+from samudra.train import Trainer
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.train import CheckpointPaths
 from tqdm.auto import tqdm
@@ -373,7 +373,7 @@ class ValidationProgress(Callback):
 
 
 with MultitonScope():
-    trainer = build_trainer(cfg)
+    trainer = Trainer.from_config(cfg)
     training_progress = TrainingProgress()
     # The training bar closes before validation starts, so it comes first.
     trainer.callbacks = [training_progress] + [

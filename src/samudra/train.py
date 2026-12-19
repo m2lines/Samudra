@@ -179,6 +179,8 @@ class Trainer:
         self._ema: EMATracker = ema.build(self.model)
 
         self.start_epoch = 1
+        # The last epoch to train, which `fit()` uses when given no count. A
+        # config's builder sets it to the config's `epochs`.
         self.epochs = 0
         self.num_batches_seen = 0
         self.train_progress = TrainProgress()
@@ -198,12 +200,46 @@ class Trainer:
         self.train_loader: TrainBatchLoader
         self.val_loader: TrainBatchLoader
 
-    def fit(self, epochs: int) -> None:
+    @staticmethod
+    def from_config(cfg: TrainConfig) -> "Trainer":
+        """The trainer a training config describes; see ``build_trainer``.
+
+        It is set up to run as ``samudra train`` does, including resuming or
+        fine-tuning from the config's checkpoint. ``trainer.fit()`` trains for
+        the config's ``epochs``.
+        """
+        return build_trainer(cfg)
+
+    @staticmethod
+    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+        """The trainer a YAML training config describes; see ``from_config``.
+
+        ``path`` is a YAML file or the name of a packaged preset, such as
+        ``samudra_om4/train.yaml``. ``overrides`` change fields in the CLI's
+        syntax, for example ``["--epochs", "3", "--batch_size", "4"]``.
+
+        Like ``samudra train``, building it writes the run's output directory
+        and ``config.yaml``, sets the seeds, starts a W&B run if the config
+        enables one, and resumes or fine-tunes from the config's checkpoint.
+        ``trainer.fit()`` trains for the config's ``epochs``.
+        """
+        return build_trainer(TrainConfig.from_yaml_and_cli([str(path), *overrides]))
+
+    def fit(self, epochs: int | None = None) -> None:
         """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
 
-        A resumed run continues from the epoch after its checkpoint's. The
-        loaders are closed afterwards, whether training succeeds or fails.
+        Without ``epochs``, it trains through the configured last epoch: the
+        config's ``epochs`` for a trainer built from a config. A resumed run
+        continues from the epoch after its checkpoint's. The loaders are
+        closed afterwards, whether training succeeds or fails.
         """
+        if epochs is None:
+            epochs = self.epochs
+        if epochs < 1:
+            raise ValueError(
+                f"Got epochs={epochs}: pass fit(epochs=...), since this trainer "
+                "has no configured number of epochs"
+            )
         self.epochs = epochs
         try:
             self._fit()
@@ -554,7 +590,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     a run needs outside the training loop. It writes the output directories and
     ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
     latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
-    from ``resume_ckpt_path``. Train it with ``trainer.fit(cfg.epochs)``.
+    from ``resume_ckpt_path``. ``trainer.fit()`` trains for ``cfg.epochs``.
     """
     cfg.prepare_output_dirs()
     cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
@@ -715,6 +751,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         seed=cfg.experiment.rand_seed,
         max_train_batches=DEBUG_TRAIN_BATCHES if cfg.debug else None,
     )
+    trainer.epochs = cfg.epochs
     if saved is not None:
         trainer.load_state_dict(saved, finetune=cfg.finetune)
         if not cfg.finetune:

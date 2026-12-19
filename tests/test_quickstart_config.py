@@ -88,7 +88,7 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "backend: cuda" in sources
     assert "Bias (prediction − truth)" in sources
     assert "trainer.model.step(prognostic, forcing, batch.ctx)" in sources
-    assert "trainer = build_trainer(cfg)" in sources
+    assert "trainer = Trainer.from_config(cfg)" in sources
     assert "class TrainingProgress(Callback)" in sources
     assert "from tqdm.auto import tqdm" in sources
     assert "Epoch progress" not in sources

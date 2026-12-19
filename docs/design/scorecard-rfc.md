@@ -194,13 +194,13 @@ The scorecard is pure functions over xarray, extending #991's `samudra.metrics.s
 `samudra.metrics.scorecard`:
 
 ```python
-import samudra as sm
+import samudra as sam
 
-forecasts = sm.scorecard.hindcast(emulator, data, starts=sm.scorecard.DEV_STARTS,
-                                  leads=[1, 2, 4, 8, 12])          # xr.Dataset (init_time, lead_time, ...)
-table = sm.scorecard.score(forecasts, truth=data.truth, climatology=clim,
-                           regions=sm.regions.load(grid), bands=sm.scorecard.BANDS)  # tidy DataFrame
-sm.scorecard.render(table, reference="samudra2-start")              # the colored scorecard
+forecasts = sam.scorecard.hindcast(emulator, data, starts=sam.scorecard.DEV_STARTS,
+                                   leads=[1, 2, 4, 8, 12])         # xr.Dataset (init_time, lead_time, ...)
+table = sam.scorecard.score(forecasts, truth=data.truth, climatology=clim,
+                            regions=sam.regions.load(grid), bands=sam.scorecard.BANDS)  # tidy DataFrame
+sam.scorecard.render(table, reference="samudra2-start")             # the colored scorecard
 ```
 
 Each step has one job:

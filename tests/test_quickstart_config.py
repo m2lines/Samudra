@@ -92,7 +92,7 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "Epoch progress" not in sources
     assert "self.epoch_progress" not in sources
     assert 'desc=f"Training epoch {epoch}/{self.epochs}"' in sources
-    assert "trainer.callbacks.append(RecordLosses())" in sources
+    assert 'desc=f"Validating epoch {end.epoch}/{trainer.epochs}"' in sources
     assert "progress.set_postfix" in sources
     assert "leave=True" in sources
     assert "with tqdm(" in sources

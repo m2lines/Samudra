@@ -2,11 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 import torch
+import xarray as xr
 
+from samudra.config import TrainConfig
+from samudra.data import OceanData
 from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
 from samudra.utils.ctx import BatchGrid
+from samudra.utils.writer import predictions_dataset
+from tests.conftest import DEFAULT_CONFIG
 
 
 class OnesNetwork(torch.nn.Module):
@@ -26,6 +32,81 @@ def test_step_zeroes_land_in_the_network_output():
     )
 
     torch.testing.assert_close(out, wet.float().unsqueeze(0))
+
+
+class Persistence(torch.nn.Module):
+    """Predicts the newest input state for every output step."""
+
+    def __init__(self, channels: int, output_steps: int) -> None:
+        super().__init__()
+        self.channels = channels
+        self.output_steps = output_steps
+
+    def forward(self, prognostic, boundary, ctx):
+        return prognostic[:, -self.channels :].repeat(1, self.output_steps, 1, 1)
+
+
+def _validation_data(cfg: TrainConfig) -> OceanData:
+    bundle = cfg.data.build(
+        data_root=cfg.experiment.resolved_data_root, include_inference=False
+    )
+    return OceanData(
+        bundle,
+        cfg.data.loading,
+        input_steps=cfg.data.input_steps,
+        output_steps=cfg.data.output_steps,
+        normalize_before_mask=cfg.data.normalize_before_mask,
+        masked_fill_value=cfg.data.masked_fill_value,
+    )
+
+
+def _persistence(data: OceanData) -> Emulator:
+    channels = len(data.layout.prognostic_var_names)
+    return Emulator(
+        Persistence(channels, data.output_steps),
+        out_channels=channels * data.output_steps,
+        input_steps=data.input_steps,
+    )
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_is_in_physical_units_from_the_start_time(train_config):
+    data = _validation_data(train_config)
+    emulator = _persistence(data).train()
+    time = data.validation_source.time
+    start_index = data.input_steps  # leaves room for the input history
+
+    forecast = emulator.forecast(data, steps=2, start=time.values[start_index])
+
+    # Persistence repeats the start state, in physical units, with dry cells
+    # missing and the times that follow the start.
+    names = data.layout.prognostic_var_names
+    state = data.validation_source.read(np.array([start_index]), names)
+    wet = data.validation_source.masks.prognostic.numpy()
+    state = np.where(wet, np.asarray(state).reshape(1, *wet.shape), np.nan)
+    expected_time = time.isel(time=[start_index + 1, start_index + 2])
+    expected = predictions_dataset(
+        np.concatenate([state, state]),
+        expected_time,
+        coords=data.validation_source.coordinates(),
+        data_layout=data.layout,
+    )
+    # The mock data's means are ~2e4, so normalizing and back in float32 is
+    # exact only to a few units in the last place there.
+    xr.testing.assert_allclose(forecast, expected, rtol=1e-5, atol=1e-2)
+    assert emulator.training
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
+    data = _validation_data(train_config)
+    emulator = _persistence(data)
+    time = data.validation_source.time
+
+    with pytest.raises(ValueError, match="not a time in the validation split"):
+        emulator.forecast(data, steps=1, start="1900-01-01")
+    with pytest.raises(ValueError, match="fewer than"):
+        emulator.forecast(data, steps=time.size, start=None)
 
 
 def test_migrate_checkpoint_moves_format_0_weights_under_network():

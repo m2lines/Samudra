@@ -5,9 +5,11 @@
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
+import xarray as xr
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
@@ -15,6 +17,10 @@ from samudra.models.residual import ResidualHead, residual_config_yaml
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
+from samudra.utils.writer import predictions_dataset, unnormalized_predictions
+
+if TYPE_CHECKING:
+    from samudra.data import OceanData
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +42,10 @@ class Emulator(torch.nn.Module):
     The emulator does those: it zeroes land in the network's output, adds an
     optional residual head (predicting increments on the newest input), and
     feeds predictions back in as input history (``advance_history``).
-    ``inference`` runs a free-running rollout; training rollouts are an
-    objective's job (``samudra.objective.Rollout``). Both call ``step``.
+    ``forecast`` runs a free-running rollout from data and returns it in
+    physical units; ``inference`` is the tensor-level loop beneath it.
+    Training rollouts are an objective's job (``samudra.objective.Rollout``).
+    All of them call ``step``.
     """
 
     def __init__(
@@ -184,6 +192,92 @@ class Emulator(torch.nn.Module):
             final_prognostic=prog_tensor,
         )
         return inference_output
+
+    @torch.no_grad()
+    def forecast(
+        self, data: "OceanData", steps: int, *, start: Any = None
+    ) -> xr.Dataset:
+        """A free-running forecast through ``data``'s validation split.
+
+        The forecast starts from the data's state at time ``start``, a time in
+        the split matched exactly (a string such as ``"2015-01-03"`` or a
+        datetime). By default it starts from the first state with enough input
+        history before it. It then runs ``steps`` time steps, each prediction
+        fed back in and the forcing read from the data, so the first forecast
+        time is the one after ``start``.
+
+        It returns the predicted prognostic variables in physical units,
+        depth-stacked as the source stores them (``thetao`` over ``time, lev,
+        y, x``), with land as NaN and the source's coordinates, so it lines up
+        with the truth. It is held in memory. The emulator runs in eval mode
+        with its current weights; for a trainer's EMA weights, call it inside
+        ``trainer.eval_weights()``.
+        """
+        dataset = data.validation_rollout()
+        if steps < 1 or steps % dataset.output_steps:
+            raise ValueError(
+                f"steps must be a positive multiple of output_steps "
+                f"({dataset.output_steps}), got {steps}"
+            )
+        window = _start_window(dataset, data.validation_source.time, start)
+        model_steps = steps // dataset.output_steps
+        available = len(dataset) - window
+        if model_steps > available:
+            raise ValueError(
+                f"the validation split has {available * dataset.output_steps} "
+                f"steps after the start, fewer than the {steps} asked for"
+            )
+
+        was_training = self.training
+        self.eval()
+        try:
+            dataset.to(get_device())
+            output = self.inference(
+                dataset,
+                initial_prognostic=dataset[window][0],
+                steps_completed=window,
+                num_steps=model_steps,
+            )
+        finally:
+            self.train(was_training)
+
+        states = unnormalized_predictions(
+            output.prediction, dataset.output_steps, dataset.preprocessor
+        )
+        return predictions_dataset(
+            states.cpu().numpy(),
+            output.time,
+            coords=dataset.get_coords_dict(),
+            data_layout=data.layout,
+        )
+
+
+def _start_window(dataset: InferenceDataset, time: xr.DataArray, start: Any) -> int:
+    """The rollout window whose newest input state is at ``start``."""
+    if start is None:
+        return 0
+    try:
+        selected = time.sel(time=start)
+    except KeyError:
+        raise ValueError(
+            f"start {start!r} is not a time in the validation split, which runs "
+            f"from {time.values[0]} to {time.values[-1]}"
+        ) from None
+    if selected.ndim:
+        raise ValueError(
+            f"start {start!r} matches {selected.size} times in the validation "
+            "split; give one time"
+        )
+    index = int(np.flatnonzero(time.values == selected.values)[0])
+    # Window k's inputs are times k * output_steps onward, input_steps of them.
+    offset = index - (dataset.input_steps - 1)
+    if offset < 0 or offset % dataset.output_steps:
+        raise ValueError(
+            f"cannot start at {start!r}: a forecast needs {dataset.input_steps} "
+            f"input states ending there, at a multiple of output_steps "
+            f"({dataset.output_steps}) into the split"
+        )
+    return offset // dataset.output_steps
 
 
 def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:

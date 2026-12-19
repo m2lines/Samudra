@@ -25,7 +25,8 @@ import pytest
 import torch
 
 from samudra.emulator import migrate_checkpoint
-from samudra.train import Trainer
+from samudra.callbacks import Checkpoint
+from samudra.train import Trainer, build_trainer
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
 
@@ -96,7 +97,9 @@ def test_resume_from_v0_checkpoint(train_config):
     train_config.data.loading.num_workers = 0
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
+        loss_fn = trainer.objective.loss_fn  # type: ignore[attr-defined]
+        (checkpoint,) = [c for c in trainer.callbacks if isinstance(c, Checkpoint)]
         model_state = trainer.model.state_dict()
 
         # The model, including the residual head and its recorded scale.
@@ -132,15 +135,15 @@ def test_resume_from_v0_checkpoint(train_config):
         assert trainer.scheduler.state_dict() == saved["scheduler"]
 
         # The loss and the progress of training.
-        assert isinstance(trainer.loss_fn, DynamicLoss)
+        assert isinstance(loss_fn, DynamicLoss)
         torch.testing.assert_close(
-            trainer.loss_fn.loss_scale_per_channel(),
+            loss_fn.loss_scale_per_channel(),
             saved["loss_fn_state"]["per_channel_scale"],
         )
         assert trainer.start_epoch == saved["epoch"] + 1
         assert trainer.num_batches_seen == saved["num_batches_seen"]
         assert trainer.train_progress.state_dict() == saved["train_progress"]
-        assert trainer.checkpoint.best_score == saved["best_validation_score"]
+        assert checkpoint.best_score == saved["best_validation_score"]
 
         steps = trainer.train_progress.optimizer_steps
         trainer.init_data_loaders(train_config.stage_at(trainer.start_epoch))

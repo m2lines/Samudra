@@ -42,17 +42,12 @@ from samudra.constants import (
     PrognosticVarNames,
 )
 from samudra.curriculum import TrainStage
-from samudra.datasets import (
-    InferenceDataset,
-    TorchTrainDataset,
-    TrainBatchLoader,
-    TrainingWindows,
-)
+from samudra.data import Loaders, OceanData
+from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.data import BatchPreprocessor
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -72,10 +67,6 @@ from samudra.utils.output import ValBatchOutput
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
-)
-from samudra.utils.samplers import (
-    DistributedEquivalenceGroupBatchSampler,
-    EquivalenceGroupBatchSampler,
 )
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
@@ -150,13 +141,23 @@ class Trainer:
         self.rand_seed = cfg.experiment.rand_seed
         set_seed(self.rand_seed)
 
-        self.data_bundle = cfg.data.build(
+        bundle = cfg.data.build(
             data_root=cfg.experiment.resolved_data_root,
             include_inference=False,
         )
+        assert isinstance(cfg.data_stride, list)
+        self.data = OceanData(
+            bundle,
+            cfg.data.loading,
+            input_steps=cfg.data.input_steps,
+            output_steps=cfg.data.output_steps,
+            strides=cfg.data_stride,
+            normalize_before_mask=cfg.data.normalize_before_mask,
+            masked_fill_value=cfg.data.masked_fill_value,
+        )
 
         # Getting prognostic and boundary variables
-        self.data_layout = self.data_bundle.data_layout
+        self.data_layout = self.data.layout
         self.prognostic_var_names: PrognosticVarNames = (
             self.data_layout.prognostic_var_names
         )
@@ -173,8 +174,6 @@ class Trainer:
         self.N_bound = len(self.boundary_var_names)
         self.N_prog = len(self.prognostic_var_names)
 
-        self.data_loading = cfg.data.loading
-
         self.input_steps = cfg.data.input_steps
         self.output_steps = cfg.data.output_steps
         self.num_prog_in = self.input_steps * self.N_prog
@@ -187,23 +186,7 @@ class Trainer:
         logger.info(f"Number of inputs (prognostic + boundary): {self.num_in}")
         logger.info(f"Number of outputs (prognostic): {self.num_out}")
 
-        assert isinstance(cfg.data_stride, list)
-
-        # Dataloaders
-        logger.info(f"Loading data")
-
-        self.primary_source = self.data_bundle.train_sources[0]
-
-        self.loader_version = self.data_bundle.loader_version
-
-        # Aggregation still works on the primary source only.
-        self.preprocessor = BatchPreprocessor(
-            self.primary_source,
-            prognostic_var_names=self.prognostic_var_names,
-            boundary_var_names=self.boundary_var_names,
-        )
-
-        prognostic_statistics = self.primary_source.statistics(
+        prognostic_statistics = self.data.primary_source.statistics(
             self.prognostic_var_names
         )
         self.model = cfg.model.build(
@@ -211,7 +194,7 @@ class Trainer:
             boundary_channels=self.num_boundary_in,
             out_channels=self.num_out,
             input_steps=self.input_steps,
-            grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
+            grid_sizes=[source.grid_size for source in self.data.train_sources],
             statistics=prognostic_statistics,
         ).to(self.device)
 
@@ -257,7 +240,7 @@ class Trainer:
         self.wandb_id, self.wandb_name = self.wandb_logger.setup_run(
             cfg.resume_ckpt_path,
             cfg,
-            data_bundle=self.data_bundle,
+            data_bundle=self.data.bundle,
             finetune=cfg.finetune,
         )
 
@@ -350,15 +333,12 @@ class Trainer:
         self._rollout_validation_pg: torch.distributed.ProcessGroup | None = None
         self.output_dir = cfg.experiment.output_dir
         self.debug = cfg.debug
-        self.data_stride: list[int] = cfg.data_stride
         # Validation always runs one step, so it keeps one batch size for every
         # curriculum stage; its mean loss stays comparable across stages.
         self.val_batch_size: int = cfg.batch_size
         self.max_train_model_steps_forward = (
             MAX_TRAIN_MODEL_STEPS_FORWARD // self.output_steps
         )
-        self.normalize_before_mask: bool = cfg.data.normalize_before_mask
-        self.masked_fill_value: float = cfg.data.masked_fill_value
 
         self.validation_images_enabled = self._sync_flag_from_main(
             self.wandb_logger.enabled
@@ -366,15 +346,8 @@ class Trainer:
 
         assert self.data_layout is not None
 
-        # Add type annotations for samplers
-        self.train_sampler: (
-            EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
-        )
-        self.val_sampler: (
-            EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
-        )
-
-        # Add type annotations for loaders
+        # The loaders of the current curriculum stage; see init_data_loaders.
+        self.loaders: Loaders | None = None
         self.train_loader: TrainBatchLoader
         self.val_loader: TrainBatchLoader
 
@@ -383,9 +356,8 @@ class Trainer:
         try:
             self._run()
         finally:
-            if hasattr(self, "train_loader"):
-                self.train_loader.close()
-                self.val_loader.close()
+            if self.loaders is not None:
+                self.loaders.close()
 
     def _run(self) -> None:
         logger.info(f"Starting training")
@@ -400,10 +372,8 @@ class Trainer:
             if (stage := self.curriculum.stage_at(epoch)) != self.stage:
                 self.init_data_loaders(stage)
 
-            if hasattr(self.train_sampler, "set_epoch"):
-                self.train_sampler.set_epoch(epoch)
-            if hasattr(self.val_sampler, "set_epoch"):
-                self.val_sampler.set_epoch(epoch)
+            assert self.loaders is not None
+            self.loaders.set_epoch(epoch)
             for callback in self.callbacks:
                 callback.on_epoch_start(self, epoch)
 
@@ -434,8 +404,8 @@ class Trainer:
         """Exercise the real loader and training path through one optimizer update."""
         logger.info("Starting optimizer-step probe")
         self.init_data_loaders(self.curriculum.stage_at(self.start_epoch))
-        if hasattr(self.train_sampler, "set_epoch"):
-            self.train_sampler.set_epoch(self.start_epoch)
+        assert self.loaders is not None
+        self.loaders.set_epoch(self.start_epoch)
         starting_steps = self.train_progress.optimizer_steps
         self.train_one_epoch(
             self.start_epoch,
@@ -628,13 +598,13 @@ class Trainer:
         )
 
         val_aggregator = Aggregator.get_validation_aggregator(
-            self.primary_source.metadata,
+            self.data.primary_source.metadata,
             self.input_steps,
             self.output_steps,
-            self.primary_source.spherical_area_weights.to(self.device),
+            self.data.primary_source.spherical_area_weights.to(self.device),
             self.num_out,
             self.data_layout,
-            self.preprocessor,
+            self.data.preprocessor,
             include_image_aggregators=log_validation_images,
         )
         metric_logger = MetricLogger(delimiter="  ")
@@ -684,7 +654,7 @@ class Trainer:
 
     def validate_rollout_one_epoch(self, epoch):
         assert self.rollout_validation is not None
-        if len(self.data_bundle.train_sources) > 1:
+        if len(self.data.train_sources) > 1:
             logger.info(
                 "Skipping rollout validation because it currently supports only "
                 "single-source training."
@@ -696,17 +666,7 @@ class Trainer:
                 return {}
 
             self.model.eval()
-            rollout_src = self.data_bundle.val_sources[0]
-            rollout_dataset = InferenceDataset(
-                source=rollout_src,
-                prognostic_var_names=self.prognostic_var_names,
-                boundary_var_names=self.boundary_var_names,
-                input_steps=self.input_steps,
-                output_steps=self.output_steps,
-                normalize_before_mask=self.normalize_before_mask,
-                masked_fill_value=self.masked_fill_value,
-                long_rollout=True,
-            )
+            rollout_dataset = self.data.validation_rollout()
 
             available_steps = len(rollout_dataset)
             if available_steps == 0:
@@ -723,7 +683,7 @@ class Trainer:
                 specs = [
                     RolloutValidationSpec.from_day_horizon(
                         days=days,
-                        start_time=rollout_src.time.values[0],
+                        start_time=self.data.validation_source.time.values[0],
                         target_times=target_times,
                         output_steps=self.output_steps,
                     )
@@ -770,10 +730,10 @@ class Trainer:
                     )
                     rollout_aggregator = RolloutValidationAggregator(
                         output_steps=self.output_steps,
-                        area_weights=self.primary_source.spherical_area_weights.to(
+                        area_weights=self.data.primary_source.spherical_area_weights.to(
                             self.device
                         ),
-                        preprocessor=self.preprocessor,
+                        preprocessor=self.data.preprocessor,
                         data_layout=self.data_layout,
                         prognostic_var_names=self.prognostic_var_names,
                         distributed_reduce=False,
@@ -836,121 +796,18 @@ class Trainer:
                 },
                 step=self.num_batches_seen,
             )
-        if hasattr(self, "train_loader"):
-            self.train_loader.close()
-            self.val_loader.close()
-
-        train_windows = [
-            TrainingWindows(
-                input_source=source,
-                label_source=None,
-                prognostic_var_names=self.prognostic_var_names,
-                boundary_var_names=self.boundary_var_names,
-                input_steps=self.input_steps,
-                steps=window.steps,
-                output_steps=self.output_steps,
-                normalize_before_mask=self.normalize_before_mask,
-                masked_fill_value=self.masked_fill_value,
-                stride=stride,
-                windows_id=f"train-{shard_index}",
-            )
-            for shard_index, (stride, source) in enumerate(
-                (stride, source)
-                for stride in self.data_stride
-                for source in self.data_bundle.train_sources
-            )
-        ]
-
-        # Validation is always evaluated on the primary source. This keeps the
-        # validation loss and physical-space metrics comparable across epochs,
-        # regardless of the set of resolutions used for training.
-        val_windows = [
-            TrainingWindows(
-                input_source=self.data_bundle.val_sources[0],
-                label_source=None,
-                prognostic_var_names=self.prognostic_var_names,
-                boundary_var_names=self.boundary_var_names,
-                input_steps=self.input_steps,
-                steps=1,  # current_step set to 1 for validation
-                output_steps=self.output_steps,
-                normalize_before_mask=self.normalize_before_mask,
-                masked_fill_value=self.masked_fill_value,
-                stride=stride,
-                windows_id=f"val-{shard_index}",
-            )
-            for shard_index, stride in enumerate(self.data_stride)
-        ]
-
-        if self.loader_version != TorchTrainDataset.FLAG:
-            raise NotImplementedError(
-                f"Loader version {self.loader_version} not supported."
-            )
-
-        # Create batch samplers - branch on distributed vs non-distributed.
-        # Dataset compatibility keys keep every batch tied to one preparation
-        # policy, which both Torch collation and the native loader require.
-        if self.distributed is not None:
-            # Distributed training
-            assert self.distributed.world_size is not None
-            assert self.distributed.rank is not None
-            train_batch_sampler = DistributedEquivalenceGroupBatchSampler(
-                datasets=train_windows,
-                batch_size=stage.batch_size,
-                num_replicas=self.distributed.world_size,
-                rank=self.distributed.rank,
-                shuffle=True,
-                drop_last=True,
-                seed=self.rand_seed,
-            )
-
-            val_batch_sampler = DistributedEquivalenceGroupBatchSampler(
-                datasets=val_windows,
-                batch_size=self.val_batch_size,
-                num_replicas=self.distributed.world_size,
-                rank=self.distributed.rank,
-                shuffle=False,
-                drop_last=False,
-                seed=self.rand_seed,
-            )
-        else:
-            # Non-distributed training
-            train_batch_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
-                datasets=train_windows,
-                batch_size=stage.batch_size,
-                shuffle=True,
-                drop_last=True,
-                seed=self.rand_seed,
-            )
-
-            val_batch_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
-                datasets=val_windows,
-                batch_size=self.val_batch_size,
-                shuffle=True,
-                drop_last=False,
-                seed=self.rand_seed,
-            )
-
-        # Store samplers for set_epoch calls
-        self.train_sampler = train_batch_sampler
-        self.val_sampler = val_batch_sampler
-
-        worker_seed = self.rand_seed
-        if self.distributed is not None:
-            assert self.distributed.rank is not None
-            worker_seed += 2 * self.distributed.rank
-
-        self.train_loader = self.data_loading.build_batch_loader(
-            train_windows,
-            train_batch_sampler,
-            self.device,
-            seed=worker_seed,
+        if self.loaders is not None:
+            self.loaders.close()
+        self.loaders = self.data.loaders(
+            window,
+            batch_size=stage.batch_size,
+            val_batch_size=self.val_batch_size,
+            device=self.device,
+            seed=self.rand_seed,
+            distributed=self.distributed,
         )
-        self.val_loader = self.data_loading.build_batch_loader(
-            val_windows,
-            val_batch_sampler,
-            self.device,
-            seed=worker_seed + 1,
-        )
+        self.train_loader = self.loaders.train
+        self.val_loader = self.loaders.val
 
     def state_dict(self, *, include_ema_params: bool = True) -> dict[str, Any]:
         """The state a resumed run needs: weights, optimizer, EMA, progress.

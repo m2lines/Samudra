@@ -97,6 +97,7 @@ the stage changes.
 
 - `TrainData` — training dataset with time-based splits. Supports single or multiscale training.
 - `InferenceDataset` — evaluation dataset for long rollouts. Only supports a single scale of data.
+- `OceanData` (`samudra.data`) — what the trainer sees: the sources, their layout, and the training and validation loaders for an objective's window.
 - Supports 1°, 1/2°, and 1/4° resolutions
 
 ### Configuration

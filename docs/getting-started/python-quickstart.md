@@ -9,14 +9,14 @@ SPDX-License-Identifier: CC-BY-4.0
 Samudra can be used as a Python library as well as through YAML and the
 `samudra` command. The library is made of a few objects, each with one job:
 
-- **data** (`sm.data.om4(...)`): the variables, time splits and normalization
+- **data** (`sam.data.om4(...)`): the variables, time splits and normalization
   of a dataset, and loaders for training samples;
 - a **network**: any `torch.nn.Module` that maps the current ocean state and
   forcing to the next state;
-- an **emulator** (`sm.Emulator`): the network, plus land masking, an optional
+- an **emulator** (`sam.Emulator`): the network, plus land masking, an optional
   residual, feeding predictions back in, and forecasts in physical units;
-- an **objective** (`sm.objective.Rollout`): how a batch becomes a loss;
-- a **trainer** (`sm.Trainer`) that runs the loop, with **callbacks** for
+- an **objective** (`sam.objective.Rollout`): how a batch becomes a loss;
+- a **trainer** (`sam.Trainer`) that runs the loop, with **callbacks** for
   validation, progress, checkpoints and logging.
 
 The example below trains Samudra 2 for one epoch on public 2° OM4 data, which
@@ -25,12 +25,12 @@ makes a six-step (30-day) forecast. On a CPU it is slow but finishes. A GPU is
 much faster.
 
 ```python
-import samudra as sm
+import samudra as sam
 import torch
 
 # Five upper-ocean levels of temperature, salinity, velocity and sea-surface
 # height, forced by wind stress and surface heat flux. The dates are inclusive.
-data = sm.data.om4(
+data = sam.data.om4(
     "om4_twodeg",
     prognostic="thermo_dynamic_5",
     forcing="tau_hfds",
@@ -40,18 +40,18 @@ data = sm.data.om4(
 
 # Samudra 2's U-Net, sized for these variables and this grid. Any network that
 # takes data.in_channels and returns data.out_channels works here.
-network = sm.models.samudra2(data)
-emulator = sm.Emulator.for_data(network, data)
+network = sam.models.samudra2(data)
+emulator = sam.Emulator.for_data(network, data)
 
-trainer = sm.Trainer(
+trainer = sam.Trainer(
     emulator,
-    sm.objective.Rollout(sm.losses.mse),
+    sam.objective.Rollout(sam.losses.mse),
     data,
     # One-step rollouts in batches of 8 for the whole run.
-    curriculum=sm.Curriculum.constant(length=1, batch_size=8),
+    curriculum=sam.Curriculum.constant(length=1, batch_size=8),
     callbacks=[
-        sm.callbacks.Validation(data, sm.losses.mse),
-        sm.callbacks.ProgressBar(),
+        sam.callbacks.Validation(data, sam.losses.mse),
+        sam.callbacks.ProgressBar(),
     ],
     device="cuda" if torch.cuda.is_available() else "cpu",
 )
@@ -76,13 +76,13 @@ forecast.thetao.isel(time=-1, lev=0).plot()
 - **A different network.** Write a `torch.nn.Module` whose
   `forward(prognostic, forcing, grid)` takes inputs with `data.in_channels`
   channels in total (the state's history, then the forcing) and returns
-  `data.out_channels`, and pass it to `sm.Emulator.for_data`.
-- **Longer rollouts.** `sm.Curriculum.from_stages(...)` changes the rollout
+  `data.out_channels`, and pass it to `sam.Emulator.for_data`.
+- **Longer rollouts.** `sam.Curriculum.from_stages(...)` changes the rollout
   length, batch size and gradient accumulation by epoch.
-- **Samudra 2's loss.** `sm.losses.DynamicLoss` weights each channel so it
+- **Samudra 2's loss.** `sam.losses.DynamicLoss` weights each channel so it
   contributes about equally.
-- **Your own callbacks.** Subclass `sm.Callback` and override any of
+- **Your own callbacks.** Subclass `sam.Callback` and override any of
   `on_fit_start`, `on_epoch_start`, `on_batch_end`, `on_epoch_end` and
   `on_fit_end`.
 - **YAML runs.** The [Quick Start](quick-start.md) trains the same model from a
-  YAML config, which `sm.Trainer.from_config(cfg)` also builds.
+  YAML config, which `sam.Trainer.from_config(cfg)` also builds.

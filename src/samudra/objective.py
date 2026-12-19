@@ -12,7 +12,19 @@ import torch
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
-from samudra.utils.output import TrainBatchOutput
+
+
+@dataclasses.dataclass(frozen=True)
+class TrainBatchOutput:
+    """What an objective's ``loss`` returns for one batch.
+
+    ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
+    breaks it down for logging and for the dynamic loss's weights: one value
+    per channel, ``output_steps × prognostic channels``, time-major.
+    """
+
+    loss: torch.Tensor
+    loss_per_channel: torch.Tensor
 
 
 @dataclasses.dataclass(frozen=True)

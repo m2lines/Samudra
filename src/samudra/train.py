@@ -49,7 +49,7 @@ from samudra.datasets import (
     TrainingWindows,
 )
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, Rollout
+from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.data import BatchPreprocessor
@@ -68,7 +68,7 @@ from samudra.utils.logging import (
     handle_warnings,
 )
 from samudra.utils.loss import LossFnWithContext
-from samudra.utils.output import TrainBatchOutput, ValBatchOutput
+from samudra.utils.output import ValBatchOutput
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,

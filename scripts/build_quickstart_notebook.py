@@ -399,10 +399,10 @@ import numpy as np
 import torch
 
 batch = next(iter(trainer.val_loader))
+prognostic, forcing, target = batch[0]
 trainer.model.eval()
 with torch.no_grad():
-    prediction = trainer.model(batch)[0]
-target = batch.get_label(0)
+    prediction = trainer.model.step(prognostic, forcing, batch.ctx)
 
 prognostic_names = trainer.data_layout.prognostic_var_names
 zos_index = prognostic_names.index("zos")

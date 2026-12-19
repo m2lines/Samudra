@@ -300,11 +300,11 @@ ds.close()
 TRAIN_MD = """\
 ### 4. Train and validate Samudra 2
 
-The normal `Trainer` handles normalization, masking, dynamic
-variance-weighted loss, validation, and checkpointing. The small wrapper below
-adds one `tqdm` bar for the training batches and another for the validation
-batches. Each completed bar shows its final loss and elapsed time while keeping
-the output focused on progress, warnings, and errors.
+`build_trainer` builds the normal `Trainer` from the config: normalization,
+masking, dynamic variance-weighted loss, validation, and checkpointing. Two
+small callbacks below add one `tqdm` bar for the training batches and another
+for the validation batches. Each completed bar shows its final loss and elapsed
+time while keeping the output focused on progress, warnings, and errors.
 
 Warnings and errors remain visible. The final table presents the run settings,
 losses, and saved checkpoint separately.
@@ -315,8 +315,9 @@ import logging
 
 from IPython.display import Markdown, display
 from samudra.callbacks import Callback, Validation
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.train import CheckpointPaths
 from tqdm.auto import tqdm
 
 samudra_logger = logging.getLogger("samudra")
@@ -327,25 +328,24 @@ for handler in tuple(samudra_logger.handlers):
 samudra_logger.setLevel(logging.WARNING)
 
 
-class ColabTrainer(Trainer):
-    def train_one_epoch(self, epoch):
-        original_loader = self.train_loader
-        try:
-            with tqdm(
-                original_loader,
-                total=len(original_loader),
-                desc=f"Training epoch {epoch}/{self.epochs}",
-                unit="batch",
-                dynamic_ncols=True,
-                leave=True,
-            ) as progress:
-                self.train_loader = progress
-                stats = super().train_one_epoch(epoch)
-                self.quickstart_train_loss = float(stats["train/mean/loss"])
-                progress.set_postfix(loss=f"{self.quickstart_train_loss:.4f}")
-                return stats
-        finally:
-            self.train_loader = original_loader
+# Draws a progress bar over each epoch's training batches.
+class TrainingProgress(Callback):
+    def on_epoch_start(self, trainer, epoch):
+        self.progress = tqdm(
+            total=len(trainer.train_loader),
+            desc=f"Training epoch {epoch}/{trainer.epochs}",
+            unit="batch",
+            dynamic_ncols=True,
+            leave=True,
+        )
+
+    def on_batch_end(self, trainer, end):
+        self.progress.update()
+
+    def on_epoch_end(self, trainer, end):
+        self.loss = float(end.train_logs["train/mean/loss"])
+        self.progress.set_postfix(loss=f"{self.loss:.4f}")
+        self.progress.close()
 
 
 # Runs the trainer's validation callback with a progress bar over its batches.
@@ -366,29 +366,36 @@ class ValidationProgress(Callback):
             ) as progress:
                 trainer.val_loader = progress
                 self.validation.on_epoch_end(trainer, end)
-                trainer.quickstart_val_loss = float(end.logs["val/mean/loss"])
-                progress.set_postfix(loss=f"{trainer.quickstart_val_loss:.4f}")
+                self.loss = float(end.logs["val/mean/loss"])
+                progress.set_postfix(loss=f"{self.loss:.4f}")
         finally:
             trainer.val_loader = original_loader
 
 
 with MultitonScope():
-    trainer = ColabTrainer(cfg)
-    trainer.callbacks = [
+    trainer = build_trainer(cfg)
+    training_progress = TrainingProgress()
+    # The training bar closes before validation starts, so it comes first.
+    trainer.callbacks = [training_progress] + [
         ValidationProgress(callback) if isinstance(callback, Validation) else callback
         for callback in trainer.callbacks
     ]
-    trainer.run()
+    validation_progress = next(
+        callback
+        for callback in trainer.callbacks
+        if isinstance(callback, ValidationProgress)
+    )
+    trainer.fit(cfg.epochs)
 
 display(Markdown(
     "### Training complete\\n\\n"
     "| Epochs | Batch size | Train loss | Validation loss |\\n"
     "|---:|---:|---:|---:|\\n"
     f"| {cfg.epochs} | {cfg.batch_size} | "
-    f"{trainer.quickstart_train_loss:.4f} | "
-    f"{trainer.quickstart_val_loss:.4f} |\\n\\n"
+    f"{training_progress.loss:.4f} | "
+    f"{validation_progress.loss:.4f} |\\n\\n"
     "#### Latest checkpoint\\n\\n"
-    f"`{trainer.ckpt_paths.latest_checkpoint_path}`"
+    f"`{CheckpointPaths(cfg.experiment.nets_dir).latest_checkpoint_path}`"
 ))
 """
 

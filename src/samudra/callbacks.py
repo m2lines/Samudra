@@ -29,7 +29,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from samudra.aggregator import Aggregator
+from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scale_dict
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
+from samudra.curriculum import TrainStage
 from samudra.data import OceanData
 from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
@@ -38,7 +40,7 @@ from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.device import using_gpu
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import MetricLogger
-from samudra.utils.loss import LossFnWithContext
+from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -107,6 +109,46 @@ class Callback:
 
     def on_fit_end(self, trainer: "Trainer") -> None:
         pass
+
+
+class LossScales(Callback):
+    """Adds a ``DynamicLoss``'s channel weights to each batch's logs.
+
+    It logs each weight, each channel's loss before weighting, and their mean,
+    ``train/batch/loss_unscaled``. Place it before the loggers.
+    """
+
+    def __init__(self, loss_fn: DynamicLoss) -> None:
+        self.loss_fn = loss_fn
+
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        with torch.no_grad():
+            loss_scale_per_channel = self.loss_fn.loss_scale_per_channel()
+            # Reshape from time-major channels to [input_step, variable] and
+            # average along the history dimension.
+            loss_per_channel = end.output.loss_per_channel.reshape(
+                -1, loss_scale_per_channel.shape[0]
+            ).mean(dim=0)
+
+            unscaled_loss_per_channel = loss_per_channel / loss_scale_per_channel
+            unscaled_loss = torch.mean(unscaled_loss_per_channel)
+
+            end.logs.update(
+                {
+                    **get_channel_loss_scale_dict(
+                        label="train",
+                        loss_scale_per_channel=loss_scale_per_channel,
+                        data_layout=trainer.data_layout,
+                    ),
+                    **get_channel_loss_dict(
+                        label="train",
+                        loss_per_channel=unscaled_loss_per_channel,
+                        data_layout=trainer.data_layout,
+                        loss_name="loss_unscaled",
+                    ),
+                    "train/batch/loss_unscaled": unscaled_loss,
+                }
+            )
 
 
 class Validation(Callback):
@@ -358,10 +400,11 @@ class Checkpoint(Callback):
     finite and no worse than the best so far, that epoch is also saved as the
     best, with the EMA weights if training validates with them.
 
-    A checkpoint holds the trainer's ``state_dict()``, the epoch, and the best
-    score so far with its ``identity``, which names what the score measures. A
-    resumed run keeps its best score only if the identity matches; otherwise
-    the first scored epoch becomes the best.
+    A checkpoint holds the trainer's ``state_dict()``, the epoch, ``extra``
+    (such as the W&B run a resumed run continues), and the best score so far
+    with its ``identity``, which names what the score measures. A resumed run
+    keeps its best score only if the identity matches; otherwise the first
+    scored epoch becomes the best.
     """
 
     def __init__(
@@ -372,12 +415,14 @@ class Checkpoint(Callback):
         identity: dict[str, Any],
         monitor_every: int = 1,
         save_every: int,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         self.paths = paths
         self.monitor = monitor
         self.identity = identity
         self.monitor_every = monitor_every
         self.save_every = save_every
+        self.extra = dict(extra or {})
         self.best_score = float("inf")
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
@@ -436,6 +481,7 @@ class Checkpoint(Callback):
                 "format_version": CHECKPOINT_FORMAT,
                 "epoch": epoch,
                 **trainer.state_dict(include_ema_params=not for_inference),
+                **self.extra,
                 "best_validation_score": self.best_score,
                 "validation_checkpoint_identity": self.identity,
             }
@@ -464,14 +510,40 @@ class Checkpoint(Callback):
 class WandBLogging(Callback):
     """Logs each batch's and each epoch's metrics to Weights & Biases.
 
-    Validation and the curriculum still log through the same logger directly.
+    It also logs each curriculum stage's batch settings when training enters
+    the stage. Validation's image aggregators make their images through the
+    same logger.
     """
 
     def __init__(self, logger: WandBLogger) -> None:
         self.logger = logger
+        self._stage: TrainStage | None = None
 
     def on_fit_start(self, trainer: "Trainer") -> None:
         self.logger.watch(trainer.model, log="all")
+
+    def on_epoch_start(self, trainer: "Trainer", epoch: int) -> None:
+        if (stage := trainer.stage) is None or stage == self._stage:
+            return
+        self._stage = stage
+        if not (self.logger.enabled and is_main_process()):
+            return
+        local_effective = stage.batch_size * stage.gradient_accumulation_steps
+        global_effective = local_effective * trainer.world_size
+        # Same keys as before stages could change the batch, so runs compare.
+        self.logger.log(
+            {
+                "config/curriculum_stage": stage.index,
+                "config/rollout_length": stage.length,
+                "config/effective_batch_size": global_effective,
+                "config/local_batch_size": stage.batch_size,
+                "config/local_effective_batch_size": local_effective,
+                "config/world_size": trainer.world_size,
+                "config/global_microbatch_size": stage.batch_size * trainer.world_size,
+                "config/global_effective_batch_size": global_effective,
+            },
+            step=trainer.num_batches_seen,
+        )
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
         self.logger.log(end.logs, step=trainer.num_batches_seen)
@@ -496,11 +568,16 @@ class SearchStatus(Callback):
         output_dir: Path,
         search_run: "SearchRunConfig",
         checkpoint: Checkpoint,
+        *,
+        wandb_id: str | None = None,
+        wandb_name: str | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.search_run = search_run
         # The search ranks runs by the checkpoint's best score.
         self.checkpoint = checkpoint
+        self.wandb_id = wandb_id
+        self.wandb_name = wandb_name
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
         if not is_main_process():
@@ -577,8 +654,8 @@ class SearchStatus(Callback):
             "epoch_validation_seconds": end.logs["epoch_validation_seconds"],
             "epoch_total_seconds": end.logs["epoch_total_seconds"],
             "optimizer_steps": trainer.train_progress.optimizer_steps,
-            "wandb_id": trainer.wandb_id,
-            "wandb_name": trainer.wandb_name,
+            "wandb_id": self.wandb_id,
+            "wandb_name": self.wandb_name,
             "hostname": socket.gethostname(),
             "torch_version": torch.__version__,
             "device": str(trainer.device),

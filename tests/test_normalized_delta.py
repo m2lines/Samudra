@@ -331,7 +331,7 @@ def scaled_head_config(
     with MultitonScope():
         probe = Trainer(train_config)
         channels = probe.prognostic_var_names
-        stds = probe.primary_source.statistics(channels).std
+        stds = probe.data.primary_source.statistics(channels).std
     tau = np.linspace(0.01, 0.1, len(channels))
     # Written outside the shared test-data cache that serves as data_root.
     kept = len(channels) - drop

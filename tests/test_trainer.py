@@ -691,12 +691,10 @@ def test_run_closes_training_loaders():
             self.closed = True
 
     trainer = cast(Any, Trainer.__new__(Trainer))
-    trainer.train_loader = CloseSpy()
-    trainer.val_loader = CloseSpy()
+    trainer.loaders = CloseSpy()
     trainer._run = lambda: None
     trainer.run()
-    assert trainer.train_loader.closed
-    assert trainer.val_loader.closed
+    assert trainer.loaders.closed
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

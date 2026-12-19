@@ -23,7 +23,6 @@ from samudra.aggregator.loss import (
     get_depth_loss_dict,
     get_variable_loss_dict,
 )
-from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.backend import init_train_backend
 from samudra.callbacks import (
     BatchEnd,
@@ -47,7 +46,6 @@ from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.post_train_eval import CheckpointSweep
-from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -63,11 +61,6 @@ from samudra.utils.logging import (
     handle_warnings,
 )
 from samudra.utils.loss import LossFnWithContext
-from samudra.utils.output import ValBatchOutput
-from samudra.utils.rollout_validation import (
-    RolloutValidationSpec,
-    should_log_validation_images,
-)
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
 from samudra.utils.wandb import WandBLogger
@@ -256,7 +249,6 @@ class Trainer:
             )
 
         self.num_batches_seen = 0
-        self.rollout_validation = cfg.rollout_validation
         self.train_progress = TrainProgress()
 
         # Run in list order, on every rank. Validation adds the metrics the
@@ -271,9 +263,26 @@ class Trainer:
             monitor_every=monitor_every,
             save_every=cfg.save_freq,
         )
-        self.callbacks: list[Callback] = [Validation()]
-        if cfg.rollout_validation is not None:
-            self.callbacks.append(RolloutValidation(cfg.rollout_validation.frequency))
+        self.callbacks: list[Callback] = [
+            Validation(
+                self.data,
+                self.loss_fn,
+                # Image logging is decided on rank 0; every rank must agree.
+                log_images=self._sync_flag_from_main(self.wandb_logger.enabled),
+                image_every=cfg.validation_image_log_freq,
+                max_batches=4 if cfg.debug else None,
+            )
+        ]
+        if (rollout := cfg.rollout_validation) is not None:
+            self.callbacks.append(
+                RolloutValidation(
+                    self.data,
+                    every=rollout.frequency,
+                    model_steps=rollout.model_steps,
+                    days=rollout.days,
+                    steps_forward=rollout.steps_forward,
+                )
+            )
         self.callbacks.append(self.checkpoint)
         if cfg.experiment.search is not None:
             self.callbacks.append(
@@ -329,8 +338,6 @@ class Trainer:
         self.curriculum = cfg.curriculum()
         # The curriculum stage the data loaders were built for; see init_data_loaders.
         self.stage: TrainStage | None = None
-        self.validation_image_log_freq = cfg.validation_image_log_freq
-        self._rollout_validation_pg: torch.distributed.ProcessGroup | None = None
         self.output_dir = cfg.experiment.output_dir
         self.debug = cfg.debug
         # Validation always runs one step, so it keeps one batch size for every
@@ -338,10 +345,6 @@ class Trainer:
         self.val_batch_size: int = cfg.batch_size
         self.max_train_model_steps_forward = (
             MAX_TRAIN_MODEL_STEPS_FORWARD // self.output_steps
-        )
-
-        self.validation_images_enabled = self._sync_flag_from_main(
-            self.wandb_logger.enabled
         )
 
         assert self.data_layout is not None
@@ -589,181 +592,6 @@ class Trainer:
 
         logger.info(f"Aggregating train logs")
         return train_aggregator.get_logs()
-
-    def validate_one_epoch(self, epoch):
-        self.model.eval()
-        log_validation_images = (
-            should_log_validation_images(epoch, self.validation_image_log_freq)
-            and self.validation_images_enabled
-        )
-
-        val_aggregator = Aggregator.get_validation_aggregator(
-            self.data.primary_source.metadata,
-            self.input_steps,
-            self.output_steps,
-            self.data.primary_source.spherical_area_weights.to(self.device),
-            self.num_out,
-            self.data_layout,
-            self.data.preprocessor,
-            include_image_aggregators=log_validation_images,
-        )
-        metric_logger = MetricLogger(delimiter="  ")
-        header = f"One-Step Validation Epoch: [{epoch}]"
-
-        with torch.no_grad(), self.eval_weights():
-            for batch_index, batch in enumerate(
-                metric_logger.log_every(self.val_loader, 1, header)
-            ):
-                if self.debug and (batch_index + 1) % 5 == 0:
-                    break
-
-                validation_output: ValBatchOutput = validate_batch(
-                    self.model, batch, self.loss_fn
-                )
-                val_aggregator.record_validation_batch(validation_output)
-                metric_logger.update(loss=validation_output.loss)
-
-        logger.info(f"Aggregating validation logs")
-        return val_aggregator.get_logs(label="val")
-
-    def _get_rollout_validation_process_group(self):
-        # The rollout on rank 0 can take much longer than the default NCCL
-        # collective timeout, which would abort training while the other ranks
-        # wait. Waiting in a CPU (gloo) barrier with an explicit long timeout
-        # keeps the NCCL watchdog out of the picture.
-        if self._rollout_validation_pg is None:
-            self._rollout_validation_pg = torch.distributed.new_group(
-                backend="gloo", timeout=datetime.timedelta(hours=12)
-            )
-        return self._rollout_validation_pg
-
-    @contextlib.contextmanager
-    def _rank0_rollout_validation_context(self):
-        if self.distributed is None:
-            yield is_main_process()
-            return
-        group = self._get_rollout_validation_process_group()
-        if is_main_process():
-            try:
-                yield True
-            finally:
-                torch.distributed.barrier(group=group)
-        else:
-            torch.distributed.barrier(group=group)
-            yield False
-
-    def validate_rollout_one_epoch(self, epoch):
-        assert self.rollout_validation is not None
-        if len(self.data.train_sources) > 1:
-            logger.info(
-                "Skipping rollout validation because it currently supports only "
-                "single-source training."
-            )
-            return {}
-
-        with self._rank0_rollout_validation_context() as should_validate:
-            if not should_validate:
-                return {}
-
-            self.model.eval()
-            rollout_dataset = self.data.validation_rollout()
-
-            available_steps = len(rollout_dataset)
-            if available_steps == 0:
-                logger.warning(
-                    "Skipping rollout validation because val_time does not contain "
-                    "enough timesteps for one autoregressive rollout step."
-                )
-                return {}
-
-            if self.rollout_validation.days:
-                target_times = rollout_dataset.get_target_time(
-                    0, available_steps
-                ).values
-                specs = [
-                    RolloutValidationSpec.from_day_horizon(
-                        days=days,
-                        start_time=self.data.validation_source.time.values[0],
-                        target_times=target_times,
-                        output_steps=self.output_steps,
-                    )
-                    for days in self.rollout_validation.days
-                ]
-            else:
-                if self.rollout_validation.model_steps > available_steps:
-                    logger.warning(
-                        f"Requested rollout_validation.model_steps="
-                        f"{self.rollout_validation.model_steps}, "
-                        f"but val_time only supports {available_steps} model steps. "
-                        f"Using {available_steps} steps."
-                    )
-                specs = [
-                    RolloutValidationSpec.from_model_steps(
-                        requested_steps=self.rollout_validation.model_steps,
-                        available_steps=available_steps,
-                        output_steps=self.output_steps,
-                    )
-                ]
-                if specs[0].model_steps == 0:
-                    logger.warning(
-                        "Skipping rollout validation because val_time does not contain "
-                        "enough timesteps for one autoregressive rollout step."
-                    )
-                    return {}
-            model = self.model
-            logs: dict[str, Any] = {}
-            with torch.no_grad(), self.eval_weights():
-                aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
-                labels_by_step: dict[int, str] = {}
-                for spec in specs:
-                    if spec.model_steps in aggregators_by_step:
-                        raise ValueError(
-                            f"rollout_validation.days resolved two horizons to the "
-                            f"same {spec.model_steps} model steps "
-                            f"({labels_by_step[spec.model_steps]} and {spec.label}); "
-                            "use more widely spaced day horizons."
-                        )
-                    logger.info(
-                        f"Rollout Validation Epoch: [{epoch}] using {spec.model_steps} "
-                        f"model steps ({spec.target_timesteps} target timesteps) "
-                        f"for {spec.label}."
-                    )
-                    rollout_aggregator = RolloutValidationAggregator(
-                        output_steps=self.output_steps,
-                        area_weights=self.data.primary_source.spherical_area_weights.to(
-                            self.device
-                        ),
-                        preprocessor=self.data.preprocessor,
-                        data_layout=self.data_layout,
-                        prognostic_var_names=self.prognostic_var_names,
-                        distributed_reduce=False,
-                    )
-                    aggregators_by_step[spec.model_steps] = rollout_aggregator
-                    labels_by_step[spec.model_steps] = (
-                        f"rollout_val/{spec.label}"
-                        if self.rollout_validation.days
-                        else "rollout_val"
-                    )
-
-                max_model_steps = max(aggregators_by_step)
-                validate_rollout(
-                    model=model,
-                    dataset=rollout_dataset,
-                    aggregators_by_step=aggregators_by_step,
-                    epoch=epoch,
-                    num_model_steps=max_model_steps,
-                    # Keep validation target materialization small. A 360-day
-                    # rollout with two input steps is 35 model steps; loading that full
-                    # target block at once can stall on large Zarr data.
-                    num_model_steps_forward=self.rollout_validation.steps_forward,
-                )
-
-                for horizon_steps, rollout_aggregator in aggregators_by_step.items():
-                    label = labels_by_step[horizon_steps]
-                    logs.update(rollout_aggregator.get_logs(label=label))
-
-            logger.info("Aggregating rollout validation logs")
-            return logs
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's

@@ -314,6 +314,7 @@ TRAIN_PY = """\
 import logging
 
 from IPython.display import Markdown, display
+from samudra.callbacks import Callback, Validation
 from samudra.train import Trainer
 from samudra.utils.multiton import MultitonScope
 from tqdm.auto import tqdm
@@ -346,28 +347,37 @@ class ColabTrainer(Trainer):
         finally:
             self.train_loader = original_loader
 
-    def validate_one_epoch(self, epoch):
-        original_loader = self.val_loader
+
+# Runs the trainer's validation callback with a progress bar over its batches.
+class ValidationProgress(Callback):
+    def __init__(self, validation):
+        self.validation = validation
+
+    def on_epoch_end(self, trainer, end):
+        original_loader = trainer.val_loader
         try:
             with tqdm(
                 original_loader,
                 total=len(original_loader),
-                desc=f"Validating epoch {epoch}/{self.epochs}",
+                desc=f"Validating epoch {end.epoch}/{trainer.epochs}",
                 unit="batch",
                 dynamic_ncols=True,
                 leave=True,
             ) as progress:
-                self.val_loader = progress
-                stats = super().validate_one_epoch(epoch)
-                self.quickstart_val_loss = float(stats["val/mean/loss"])
-                progress.set_postfix(loss=f"{self.quickstart_val_loss:.4f}")
-                return stats
+                trainer.val_loader = progress
+                self.validation.on_epoch_end(trainer, end)
+                trainer.quickstart_val_loss = float(end.logs["val/mean/loss"])
+                progress.set_postfix(loss=f"{trainer.quickstart_val_loss:.4f}")
         finally:
-            self.val_loader = original_loader
+            trainer.val_loader = original_loader
 
 
 with MultitonScope():
     trainer = ColabTrainer(cfg)
+    trainer.callbacks = [
+        ValidationProgress(callback) if isinstance(callback, Validation) else callback
+        for callback in trainer.callbacks
+    ]
     trainer.run()
 
 display(Markdown(

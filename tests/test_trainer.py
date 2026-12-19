@@ -15,7 +15,14 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from samudra.callbacks import Callback, Checkpoint, EpochEnd, SearchStatus
+from samudra.callbacks import (
+    Callback,
+    Checkpoint,
+    EpochEnd,
+    RolloutValidation,
+    SearchStatus,
+    Validation,
+)
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
@@ -27,18 +34,16 @@ from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, TorchTrainDataset
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, Window
-from samudra.train import (
-    Trainer,
-    checkpoint_monitor,
-    run_training,
-    should_log_validation_images,
-)
+from samudra.train import Trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
-from samudra.utils.rollout_validation import should_run_on_epoch_freq
+from samudra.utils.rollout_validation import (
+    should_log_validation_images,
+    should_run_on_epoch_freq,
+)
 from samudra.utils.train_progress import TrainProgress
 from tests.conftest import (
     DEFAULT_CONFIG,
@@ -724,7 +729,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
 
         trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
-        val_logs = trainer.validate_one_epoch(epoch=1)
+        val_logs = Validation(trainer.data, trainer.loss_fn).validate(trainer, 1)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in val_logs)
 
@@ -758,7 +763,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
 
         trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
-        validation_logs = trainer.validate_one_epoch(epoch=2)
+        validation_logs = Validation(trainer.data, trainer.loss_fn).validate(trainer, 2)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in validation_logs)
 
@@ -969,14 +974,15 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
     with MultitonScope():
         trainer = Trainer(train_config)
         recorded = {}
-        validate = trainer.validate_rollout_one_epoch
+        (rollout,) = [c for c in trainer.callbacks if isinstance(c, RolloutValidation)]
+        validate = rollout.validate
 
-        def capture_rollout(epoch):
-            stats = validate(epoch)
+        def capture_rollout(trainer, epoch):
+            stats = validate(trainer, epoch)
             recorded.update(stats)
             return stats
 
-        monkeypatch.setattr(trainer, "validate_rollout_one_epoch", capture_rollout)
+        monkeypatch.setattr(rollout, "validate", capture_rollout)
         trainer.run()
         score = recorded["rollout_val/normalized_rmse/channel_mean"]
         assert trainer.checkpoint.best_score == pytest.approx(score)

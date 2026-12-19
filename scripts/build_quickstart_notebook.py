@@ -2,9 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generate ``notebooks/samudra-quickstart.ipynb`` from reviewable cell sources.
+"""Generate the quickstart notebooks from reviewable cell sources.
 
-Run this script whenever a quickstart cell changes:
+``notebooks/samudra-quickstart.ipynb`` trains from a YAML config, and
+``notebooks/samudra-python-quickstart.ipynb`` from the Python API. Run this
+script whenever a quickstart cell changes:
 
     uv run python scripts/build_quickstart_notebook.py
 """
@@ -16,6 +18,7 @@ import nbformat as nbf
 
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "notebooks" / "samudra-quickstart.ipynb"
+API_OUT = REPO / "notebooks" / "samudra-python-quickstart.ipynb"
 
 
 INTRO_MD = """\
@@ -478,6 +481,166 @@ failing cell's output.
 """
 
 
+API_INTRO_MD = """\
+# Samudra 2 in Python — Colab Quickstart
+
+## Goal
+
+Train a Samudra 2 ocean emulator on public 2° OM4 data with Samudra's Python
+API, then make a 30-day forecast in physical units, on a free-tier Google
+Colab GPU. Each step is a Python object you can swap: the data, the network,
+the emulator that rolls it forward, the objective that turns a batch into a
+loss, and the trainer with its callbacks.
+
+By the end of this notebook, you will be able to:
+
+1. Select OM4 variables and dates with `sm.data.om4(...)`.
+2. Build Samudra 2's network and wrap it in an emulator.
+3. Train it with `sm.Trainer` and watch the loss in a progress bar.
+4. Make a forecast as an `xarray.Dataset` and plot it.
+
+The [YAML quickstart](https://colab.research.google.com/github/m2lines/Samudra/blob/main/notebooks/samudra-quickstart.ipynb)
+runs the same training from a config file.
+"""
+
+API_INSTALL_PY = (
+    INSTALL_PY
+    + """\
+
+import samudra
+if not hasattr(samudra, "Emulator"):
+    raise RuntimeError(
+        f"samudra {samudra.__version__} predates the Python API this notebook "
+        "uses; install a newer release"
+    )
+"""
+)
+
+API_DATA_MD = """\
+## Steps
+
+### 2. Choose the data
+
+`sm.data.om4` selects a published OM4 dataset, its variables and its training
+and validation dates, and streams them anonymously from the m2lines bucket on
+the Open Storage Network (OSN). Only the chunks a batch needs are read.
+
+- `prognostic="thermo_dynamic_5"` is the ocean state the model predicts:
+  temperature (`thetao`), salinity (`so`) and velocity (`uo`, `vo`) on the top
+  five levels, and sea-surface height (`zos`).
+- `forcing="tau_hfds"` is what the atmosphere supplies at each step: wind
+  stress (`tauuo`, `tauvo`) and net surface heat flux (`hfds`).
+- Each time step is a five-day mean, so the 17 training dates make 16
+  one-step training samples.
+"""
+
+API_DATA_PY = """\
+import samudra as sm
+
+data = sm.data.om4(
+    "om4_twodeg",
+    prognostic="thermo_dynamic_5",
+    forcing="tau_hfds",
+    train=("1975-01-03", "1975-03-24"),
+    val=("1975-03-29", "1975-04-28"),
+)
+print(f"{len(data.layout.prognostic_var_names)} prognostic channels: "
+      f"{', '.join(data.layout.prognostic_var_names)}")
+print(f"{len(data.layout.boundary_var_names)} forcing channels: "
+      f"{', '.join(data.layout.boundary_var_names)}")
+print(f"The network takes {data.in_channels} channels and returns {data.out_channels}.")
+"""
+
+API_MODEL_MD = """\
+### 3. Build the emulator
+
+A *network* is any `torch.nn.Module` that maps the current state and forcing
+to the next state, `data.in_channels` channels in and `data.out_channels` out.
+`sm.models.samudra2` builds Samudra 2's ConvNeXt U-Net. An *emulator* wraps
+the network with what turns one forward pass into a forecast: it zeroes land,
+feeds each prediction back in as the next input, and converts forecasts to
+physical units. To try your own architecture, replace `network`.
+"""
+
+API_MODEL_PY = """\
+network = sm.models.samudra2(data)
+emulator = sm.Emulator.for_data(network, data)
+
+parameters = sum(p.numel() for p in network.parameters())
+print(f"Samudra 2 network: {parameters / 1e6:.1f} M parameters")
+"""
+
+API_TRAIN_MD = """\
+### 4. Train and validate
+
+The trainer runs the training loop. The *objective*, `Rollout`, rolls the
+emulator out over each batch and scores it with a loss, here the mean squared
+error over ocean cells. The *curriculum* sets the rollout length and batch size
+by epoch. *Callbacks* run alongside the loop: `Validation` scores the
+validation split after each epoch, and `ProgressBar` shows the batches and the
+losses.
+"""
+
+API_TRAIN_PY = """\
+import torch
+
+trainer = sm.Trainer(
+    emulator,
+    sm.objective.Rollout(sm.losses.mse),
+    data,
+    curriculum=sm.Curriculum.constant(length=1, batch_size=8),
+    callbacks=[
+        sm.callbacks.Validation(data, sm.losses.mse),
+        sm.callbacks.ProgressBar(),
+    ],
+    device="cuda" if torch.cuda.is_available() else "cpu",
+)
+trainer.fit(epochs=1)
+"""
+
+API_FORECAST_MD = """\
+## Checks
+
+### 5. Forecast
+
+`emulator.forecast` rolls the trained emulator forward from the start of the
+validation split, reading the forcing from the data at each step. It returns
+an `xarray.Dataset` in physical units, laid out like the source data, with land
+as NaN. After one short epoch the forecast is rough, so expect large errors.
+"""
+
+API_FORECAST_PY = """\
+import matplotlib.pyplot as plt
+
+forecast = emulator.forecast(data, steps=6)
+display(forecast)
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.5), constrained_layout=True)
+forecast.thetao.isel(time=-1, lev=0).plot(ax=axes[0], cmap="RdYlBu_r")
+axes[0].set_title("Surface temperature on day 30 (°C)")
+forecast.zos.isel(time=-1).plot(ax=axes[1], cmap="RdBu_r")
+axes[1].set_title("Sea-surface height on day 30 (m)")
+plt.show()
+"""
+
+API_NEXT_MD = """\
+## Next steps
+
+- Train for more epochs and over more years, and raise the rollout length with
+  `sm.Curriculum.from_stages(...)`.
+- Swap in your own network: any module whose `forward(prognostic, forcing,
+  grid)` takes `data.in_channels` channels and returns `data.out_channels`.
+- Use Samudra 2's loss, `sm.losses.DynamicLoss`, which weights each channel so
+  it contributes about equally.
+- Write a callback: subclass `sm.Callback` and override `on_epoch_end`.
+- Read the [Python quickstart](https://m2lines.github.io/Samudra/docs/getting-started/python-quickstart/)
+  and the rest of the [Samudra documentation](https://m2lines.github.io/Samudra/docs/).
+
+If a step fails, please open a GitHub issue and include the failing cell's
+output.
+"""
+
+
 def _markdown_cell(source: str, cell_id: str) -> nbf.NotebookNode:
     cell = nbf.v4.new_markdown_cell(source)
     cell["id"] = cell_id
@@ -494,24 +657,9 @@ def _code_cell(
     return cell
 
 
-def build_notebook() -> nbf.NotebookNode:
-    """Build and validate the quickstart notebook in memory."""
+def _colab_notebook(cells: list[nbf.NotebookNode]) -> nbf.NotebookNode:
     notebook = nbf.v4.new_notebook()
-    notebook.cells = [
-        _markdown_cell(INTRO_MD, "intro"),
-        _markdown_cell(SETUP_MD, "setup"),
-        _code_cell(INSTALL_PY, "install-code"),
-        _markdown_cell(CONFIG_MD, "config"),
-        _code_cell(CONFIG_YAML_CELL, "config-yaml"),
-        _code_cell(CONFIG_LOAD_PY, "config-load-code"),
-        _markdown_cell(DATA_MD, "data"),
-        _code_cell(DATA_CHECK_PY, "data-check-code"),
-        _markdown_cell(TRAIN_MD, "train"),
-        _code_cell(TRAIN_PY, "train-code"),
-        _markdown_cell(PREDICTION_MD, "prediction"),
-        _code_cell(PREDICTION_PY, "prediction-code"),
-        _markdown_cell(NEXT_MD, "next"),
-    ]
+    notebook.cells = cells
     notebook.metadata = {
         "kernelspec": {
             "display_name": "Python 3",
@@ -526,22 +674,63 @@ def build_notebook() -> nbf.NotebookNode:
     return notebook
 
 
-def main(*, check: bool = False) -> None:
-    """Write the generated notebook, or check that the committed copy is current."""
-    notebook = build_notebook()
-    if check:
-        if not OUT.exists() or nbf.read(OUT, as_version=4) != notebook:
-            raise SystemExit(
-                "notebooks/samudra-quickstart.ipynb is stale; run "
-                "`uv run python scripts/build_quickstart_notebook.py`"
-            )
-        print(f"{OUT.relative_to(REPO)} is current")
-        return
+def build_api_notebook() -> nbf.NotebookNode:
+    """Build and validate the Python-API quickstart notebook in memory."""
+    return _colab_notebook(
+        [
+            _markdown_cell(API_INTRO_MD, "intro"),
+            _markdown_cell(SETUP_MD, "setup"),
+            _code_cell(API_INSTALL_PY, "install-code"),
+            _markdown_cell(API_DATA_MD, "data"),
+            _code_cell(API_DATA_PY, "data-code"),
+            _markdown_cell(API_MODEL_MD, "model"),
+            _code_cell(API_MODEL_PY, "model-code"),
+            _markdown_cell(API_TRAIN_MD, "train"),
+            _code_cell(API_TRAIN_PY, "train-code"),
+            _markdown_cell(API_FORECAST_MD, "forecast"),
+            _code_cell(API_FORECAST_PY, "forecast-code"),
+            _markdown_cell(API_NEXT_MD, "next"),
+        ]
+    )
 
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    with OUT.open("w", encoding="utf-8") as output:
-        nbf.write(notebook, output)
-    print(f"Wrote {OUT.relative_to(REPO)}")
+
+def build_notebook() -> nbf.NotebookNode:
+    """Build and validate the quickstart notebook in memory."""
+    return _colab_notebook(
+        [
+            _markdown_cell(INTRO_MD, "intro"),
+            _markdown_cell(SETUP_MD, "setup"),
+            _code_cell(INSTALL_PY, "install-code"),
+            _markdown_cell(CONFIG_MD, "config"),
+            _code_cell(CONFIG_YAML_CELL, "config-yaml"),
+            _code_cell(CONFIG_LOAD_PY, "config-load-code"),
+            _markdown_cell(DATA_MD, "data"),
+            _code_cell(DATA_CHECK_PY, "data-check-code"),
+            _markdown_cell(TRAIN_MD, "train"),
+            _code_cell(TRAIN_PY, "train-code"),
+            _markdown_cell(PREDICTION_MD, "prediction"),
+            _code_cell(PREDICTION_PY, "prediction-code"),
+            _markdown_cell(NEXT_MD, "next"),
+        ]
+    )
+
+
+def main(*, check: bool = False) -> None:
+    """Write the generated notebooks, or check that the committed copies are current."""
+    for out, notebook in ((OUT, build_notebook()), (API_OUT, build_api_notebook())):
+        name = out.relative_to(REPO)
+        if check:
+            if not out.exists() or nbf.read(out, as_version=4) != notebook:
+                raise SystemExit(
+                    f"{name} is stale; run "
+                    "`uv run python scripts/build_quickstart_notebook.py`"
+                )
+            print(f"{name} is current")
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", encoding="utf-8") as output:
+            nbf.write(notebook, output)
+        print(f"Wrote {name}")
 
 
 if __name__ == "__main__":

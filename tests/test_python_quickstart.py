@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Python quickstart's code, run as written on local fixture data."""
+"""The Python quickstarts' code, run as written on local fixture data."""
 
 import functools
 import re
@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import matplotlib
+import nbformat
 import pytest
 
 import samudra as sm
@@ -18,6 +20,7 @@ from tests.conftest import cache_dir
 
 REPO = Path(__file__).parents[1]
 DOCS_PAGE = REPO / "docs/getting-started/python-quickstart.md"
+NOTEBOOK = REPO / "notebooks/samudra-python-quickstart.ipynb"
 
 
 def _docs_page_code() -> str:
@@ -26,8 +29,21 @@ def _docs_page_code() -> str:
     return match.group(1)
 
 
+def _notebook_code() -> str:
+    # Everything but the pip install, which needs Colab's shell magic.
+    cells = nbformat.read(NOTEBOOK, as_version=4).cells
+    return "\n".join(
+        cell.source
+        for cell in cells
+        if cell.cell_type == "code" and cell.get("id") != "install-code"
+    )
+
+
 @pytest.mark.parametrize("data_source", ["mock-om4"], indirect=True)
-def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch):
+@pytest.mark.parametrize(
+    "code", [_docs_page_code, _notebook_code], ids=["docs-page", "notebook"]
+)
+def test_quickstart_trains_and_forecasts(data_source, code, pytestconfig, monkeypatch):
     # Only where the data comes from and how wide the network is change: the
     # fixture store stands in for the public 2° data, over its own dates.
     root = cache_dir(pytestconfig) / data_source.name
@@ -54,10 +70,11 @@ def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch)
             unet={"ch_width": [8, 16], "dilation": [1, 2], "n_layers": [1, 1]},
         ),
     )
-    namespace: dict = {}
+    matplotlib.use("Agg")
+    namespace: dict = {"display": print}
 
     with MultitonScope():
-        exec(compile(_docs_page_code(), str(DOCS_PAGE), "exec"), namespace)
+        exec(compile(code(), "quickstart", "exec"), namespace)
 
     forecast = namespace["forecast"]
     assert forecast.sizes["time"] == 6

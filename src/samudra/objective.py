@@ -27,14 +27,33 @@ class TrainBatchOutput:
     loss_per_channel: torch.Tensor
 
 
+@dataclasses.dataclass(frozen=True)
+class Window:
+    """What each training sample holds: ``steps`` model calls' forcing and labels.
+
+    The input history and the steps each call predicts are the emulator's, so
+    they aren't part of the window.
+    """
+
+    steps: int
+
+    def __post_init__(self) -> None:
+        if self.steps < 1:
+            raise ValueError(f"a window needs at least one step, got {self.steps}")
+
+
 class Objective(Protocol):
     """Turns an emulator and a batch into a loss to minimize.
 
-    The trainer calls ``loss`` inside DDP's forward, so gradients synchronize
-    across ranks however the objective calls the emulator. ``after_batch`` runs
-    after every micro-batch's backward pass, to update the objective's own
-    state.
+    ``window`` tells the data side what each sample must hold when the
+    curriculum asks for rollouts of ``length``; the trainer rebuilds its data
+    loaders when the stage changes. The trainer calls ``loss`` inside DDP's
+    forward, so gradients synchronize across ranks however the objective calls
+    the emulator. ``after_batch`` runs after every micro-batch's backward pass,
+    to update the objective's own state.
     """
+
+    def window(self, length: int) -> Window: ...
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
 
@@ -68,6 +87,10 @@ class Rollout:
         self.loss_fn = loss_fn
         self.detach_every = detach_every
         self.delayed_loss_estimate = delayed_loss_estimate
+
+    def window(self, length: int) -> Window:
+        """A rollout of ``length`` needs that many steps of forcing and labels."""
+        return Window(steps=length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
         loss_per_channel = torch.tensor(torch.nan)

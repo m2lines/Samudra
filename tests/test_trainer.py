@@ -23,7 +23,8 @@ from samudra.config import (
     SearchRunConfig,
     TrainConfig,
 )
-from samudra.datasets import InferenceDataset, TorchBatchLoader
+from samudra.data import OceanData
+from samudra.datasets import InferenceDataset, TorchBatchLoader, TorchTrainDataset
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, Window
 from samudra.train import (
@@ -39,39 +40,34 @@ from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.train_progress import TrainProgress
-from tests.conftest import DEFAULT_CONFIG, SAMUDRA_MULTI_CONFIG, TrainPair
+from tests.conftest import (
+    DEFAULT_CONFIG,
+    SAMUDRA_MULTI_CONFIG,
+    TEST_DATA_LAYOUT,
+    TrainPair,
+)
 
 
-def test_rollout_validation_passes_source_to_inference_dataset(monkeypatch):
+def test_validation_rollout_reads_the_validation_source(monkeypatch):
     validation_source = object()
     captured_source = None
 
-    class EmptyInferenceDataset:
+    class InferenceDataset:
         def __init__(self, *, source, **kwargs):
             nonlocal captured_source
             captured_source = source
 
-        def __len__(self):
-            return 0
-
-    trainer = cast(Any, object.__new__(Trainer))
-    trainer.rollout_validation = object()
-    trainer.data_bundle = SimpleNamespace(
-        train_sources=[object()], val_sources=[validation_source]
+    bundle = SimpleNamespace(
+        train_sources=[object()],
+        val_sources=[validation_source],
+        loader_version=TorchTrainDataset.FLAG,
+        data_layout=TEST_DATA_LAYOUT,
     )
-    trainer.distributed = None
-    trainer.model = SimpleNamespace(eval=lambda: None)
-    trainer.prognostic_var_names = []
-    trainer.boundary_var_names = []
-    trainer.input_steps = 1
-    trainer.output_steps = 1
-    trainer.normalize_before_mask = True
-    trainer.masked_fill_value = 0.0
+    data = OceanData(cast(Any, bundle), cast(Any, None), input_steps=1, output_steps=1)
+    monkeypatch.setattr("samudra.data.InferenceDataset", InferenceDataset)
 
-    monkeypatch.setattr("samudra.train.InferenceDataset", EmptyInferenceDataset)
-    monkeypatch.setattr("samudra.train.is_main_process", lambda: True)
+    data.validation_rollout()
 
-    assert trainer.validate_rollout_one_epoch(epoch=1) == {}
     assert captured_source is validation_source
 
 
@@ -504,7 +500,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     caplog.set_level(logging.INFO)
     _, trainer = trainer_pair
 
-    source = trainer.primary_source
+    source = trainer.data.primary_source
     resolution = source.resolution
     wet = source.masks.prognostic_for_steps(trainer.output_steps)
     ctx = BatchGrid(wet, resolution, resolution).to(trainer.device)
@@ -514,8 +510,8 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
         boundary_var_names=trainer.boundary_var_names,
         input_steps=trainer.input_steps,
         output_steps=trainer.output_steps,
-        normalize_before_mask=trainer.normalize_before_mask,
-        masked_fill_value=trainer.masked_fill_value,
+        normalize_before_mask=trainer.data.normalize_before_mask,
+        masked_fill_value=trainer.data.masked_fill_value,
         long_rollout=True,
     )
     prog, boundary, _label = dataset[0]
@@ -695,12 +691,10 @@ def test_run_closes_training_loaders():
             self.closed = True
 
     trainer = cast(Any, Trainer.__new__(Trainer))
-    trainer.train_loader = CloseSpy()
-    trainer.val_loader = CloseSpy()
+    trainer.loaders = CloseSpy()
     trainer._run = lambda: None
     trainer.run()
-    assert trainer.train_loader.closed
-    assert trainer.val_loader.closed
+    assert trainer.loaders.closed
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -726,7 +720,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         assert len(trainer.train_loader._datasets) == 2
         assert len(trainer.val_loader._datasets) == 1
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
-        assert val_dataset.sources[0].grid_size == trainer.primary_source.grid_size
+        assert val_dataset.sources[0].grid_size == trainer.data.primary_source.grid_size
 
         trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
@@ -788,7 +782,7 @@ def test_data_loaders_enable_persistent_workers_on_positive_num_workers(
         assert context.get_start_method() == "spawn"
     assert trainer.train_loader._host_loader.persistent_workers is True
     assert trainer.val_loader._host_loader.persistent_workers is True
-    assert trainer.data_bundle.inference_source is None
+    assert trainer.data.bundle.inference_source is None
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)

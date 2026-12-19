@@ -406,7 +406,7 @@ with torch.no_grad():
 
 prognostic_names = trainer.data_layout.prognostic_var_names
 zos_index = prognostic_names.index("zos")
-zos_mask = trainer.primary_source.masks.prognostic[zos_index].cpu().numpy()
+zos_mask = trainer.data.primary_source.masks.prognostic[zos_index].cpu().numpy()
 predicted_zos = np.where(
     zos_mask, prediction[0, zos_index].detach().cpu().numpy(), np.nan
 )

@@ -10,7 +10,9 @@ import os
 import time
 import warnings
 from collections import OrderedDict
-from typing import Any
+from collections.abc import Callable, Iterable, Sequence
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import dask
 import torch
@@ -19,7 +21,6 @@ import torch.nn as nn
 from samudra.aggregator import Aggregator
 from samudra.aggregator.loss import (
     get_channel_loss_dict,
-    get_channel_loss_scale_dict,
     get_depth_loss_dict,
     get_variable_loss_dict,
 )
@@ -29,30 +30,25 @@ from samudra.callbacks import (
     Callback,
     Checkpoint,
     EpochEnd,
+    LossScales,
     RolloutValidation,
     SearchStatus,
     Validation,
     WandBLogging,
 )
 from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
-from samudra.constants import (
-    MAX_TRAIN_MODEL_STEPS_FORWARD,
-    BoundaryVarNames,
-    PrognosticVarNames,
-)
-from samudra.curriculum import TrainStage
+from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
-from samudra.post_train_eval import CheckpointSweep
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
     is_main_process,
     set_seed,
 )
-from samudra.utils.ema import EMATracker
+from samudra.utils.ema import EMA, EMATracker
 from samudra.utils.logging import (
     MetricLogger,
     SmoothedValue,
@@ -60,10 +56,13 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from samudra.utils.loss import LossFnWithContext
+from samudra.utils.loss import DynamicLoss
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
 from samudra.utils.wandb import WandBLogger
+
+if TYPE_CHECKING:
+    from samudra.config import DistributedConfig
 
 logger = logging.getLogger(__name__)
 
@@ -103,267 +102,116 @@ def checkpoint_monitor(
     )
 
 
-class Trainer:
-    """Orchestrates the full model training loop.
+OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
+ScheduleFactory = Callable[
+    [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
+]
 
-    Handles initialization, distributed setup, checkpointing, learning rate
-    scheduling, EMA, and Weights & Biases logging.
+
+class Trainer:
+    """Trains an emulator on an objective: the loop, and the state that is part
+    of the math.
+
+    That state is the optimizer, the learning-rate schedule, the exponential
+    moving average (EMA) of the weights, gradient clipping, and the curriculum,
+    which sets the rollout length, batch size and gradient accumulation by
+    epoch. Everything else (validation, checkpoints, logging) is a callback,
+    run in list order on every rank; see ``samudra.callbacks``.
+
+    ``optimizer`` and ``schedule`` are functions that build them, from the
+    emulator's parameters and from the optimizer. Validation and checkpoints
+    use the EMA weights when ``eval_with_ema`` is set (see ``eval_weights``).
+    ``val_batch_size`` defaults to the first stage's batch size, and
+    ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
+    training runs under distributed data parallel (DDP) on ``device``.
     """
 
     model: Emulator
 
-    def __init__(self, cfg: TrainConfig) -> None:
-        cfg.prepare_output_dirs()
-        cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
-        self.post_train_sweep: CheckpointSweep | None = (
-            cfg.post_train_eval.build(
-                nets_dir=cfg.experiment.nets_dir,
-                output_dir=cfg.experiment.output_dir,
-                data_root=cfg.experiment.resolved_data_root,
-            )
-            if cfg.post_train_eval is not None
-            else None
-        )
-        # Backend
-        self.device, self.distributed = init_train_backend(cfg.backend)
-
-        # Distributed mode
-        dask.config.set(scheduler="synchronous")
-
-        # Set seeds
-        self.rand_seed = cfg.experiment.rand_seed
-        set_seed(self.rand_seed)
-
-        bundle = cfg.data.build(
-            data_root=cfg.experiment.resolved_data_root,
-            include_inference=False,
-        )
-        assert isinstance(cfg.data_stride, list)
-        self.data = OceanData(
-            bundle,
-            cfg.data.loading,
-            input_steps=cfg.data.input_steps,
-            output_steps=cfg.data.output_steps,
-            strides=cfg.data_stride,
-            normalize_before_mask=cfg.data.normalize_before_mask,
-            masked_fill_value=cfg.data.masked_fill_value,
-        )
-
-        # Getting prognostic and boundary variables
-        self.data_layout = self.data.layout
-        self.prognostic_var_names: PrognosticVarNames = (
-            self.data_layout.prognostic_var_names
-        )
-        self.boundary_var_names: BoundaryVarNames = self.data_layout.boundary_var_names
-        self.levels = self.data_layout.num_prognostic_depth_levels
-
-        str_prognostics = ", ".join([i for i in self.prognostic_var_names])
-        str_boundaries = ", ".join([i for i in self.boundary_var_names])
-
-        logger.info(f"Prognostic variables: {str_prognostics}")
-        logger.info(f"Boundary variables: {str_boundaries}")
-        logger.info(f"Levels: {self.levels}")
-
-        self.N_bound = len(self.boundary_var_names)
-        self.N_prog = len(self.prognostic_var_names)
-
-        self.input_steps = cfg.data.input_steps
-        self.output_steps = cfg.data.output_steps
-        self.num_prog_in = self.input_steps * self.N_prog
-        self.num_boundary_in = self.input_steps * self.N_bound
-        self.num_in = self.num_prog_in + self.num_boundary_in
-        self.num_out = self.output_steps * self.N_prog
-
-        self.data_layout = self.data_layout.to(self.device)
-
-        logger.info(f"Number of inputs (prognostic + boundary): {self.num_in}")
-        logger.info(f"Number of outputs (prognostic): {self.num_out}")
-
-        prognostic_statistics = self.data.primary_source.statistics(
-            self.prognostic_var_names
-        )
-        self.model = cfg.model.build(
-            prog_channels=self.num_prog_in,
-            boundary_channels=self.num_boundary_in,
-            out_channels=self.num_out,
-            input_steps=self.input_steps,
-            grid_sizes=[source.grid_size for source in self.data.train_sources],
-            statistics=prognostic_statistics,
-        ).to(self.device)
-
-        self.nets_dir = cfg.experiment.nets_dir
-
-        # Loss function
-        self.loss_fn: LossFnWithContext = build_loss_fn(
-            cfg.loss,
-            device=self.device,
-            num_channels=self.N_prog,
-            pad_mode=cfg.model.pad,
-        )
-        self.objective: Objective = Rollout(
-            self.loss_fn,
-            detach_every=cfg.model.gradient_detach_interval,
-            delayed_loss_estimate=cfg.delayed_loss_estimate,
-        )
-
-        # Optimizer
-        self.optimizer = cfg.optimizer.build(cfg.learning_rate)(self.model.parameters())
-        self.grad_clip = cfg.grad_clip
-
-        # Scheduler
-        self.scheduler = None
-        if cfg.scheduler:
-            self.scheduler = cfg.scheduler.build(self.optimizer, cfg.epochs)
-
-        # Initialize WandB
-        self.wandb_logger = WandBLogger.init_instance()
-        self.wandb_logger.configure(
-            cfg.experiment.wandb.mode == "online", is_main_process()
-        )
-
-        self.ckpt_paths = CheckpointPaths(self.nets_dir)
-
-        # Check for preemption
-        if cfg.preemptible:
-            assert not cfg.finetune, "Finetune is not supported with preemptible"
-            preempted = os.path.isfile(self.ckpt_paths.latest_checkpoint_path)
-            if preempted:
-                cfg.resume_ckpt_path = str(self.ckpt_paths.latest_checkpoint_path)
-
-        # Set up wandb run
-        self.wandb_id, self.wandb_name = self.wandb_logger.setup_run(
-            cfg.resume_ckpt_path,
-            cfg,
-            data_bundle=self.data.bundle,
-            finetune=cfg.finetune,
-        )
-
-        # Batch sizes are logged per curriculum stage, in init_data_loaders.
+    def __init__(
+        self,
+        emulator: Emulator,
+        objective: Objective,
+        data: OceanData,
+        *,
+        curriculum: Curriculum,
+        optimizer: OptimizerFactory = torch.optim.Adam,
+        schedule: ScheduleFactory | None = None,
+        ema: EMA = EMA(),
+        eval_with_ema: bool = True,
+        grad_clip: float = 1.0,
+        callbacks: Sequence[Callback] = (),
+        val_batch_size: int | None = None,
+        device: torch.device | str = "cpu",
+        distributed: "DistributedConfig | None" = None,
+        seed: int = 0,
+        max_train_batches: int | None = None,
+    ) -> None:
+        if grad_clip <= 0:
+            raise ValueError(f"grad_clip must be positive, got {grad_clip}")
+        self.device = torch.device(device)
+        self.distributed = distributed
         self.world_size = get_world_size()
-        if self.is_wandb_enabled() and cfg.experiment.search is not None:
-            self.wandb_logger.log(
-                {
-                    "search/rung": cfg.experiment.search.rung,
-                    "search/target_epochs": cfg.experiment.search.target_epochs,
-                },
-                step=0,
-            )
+        self.seed = seed
 
-        self.num_batches_seen = 0
-        self.train_progress = TrainProgress()
+        self.data = data
+        self.data_layout = data.layout.to(self.device)
+        self.model = emulator.to(self.device)
+        self.objective = objective
+        self.curriculum = curriculum
+        self.callbacks: list[Callback] = list(callbacks)
 
-        # Run in list order, on every rank. Validation adds the metrics the
-        # checkpoint monitors, and the loggers report what the others added.
-        monitor, monitor_every, identity = checkpoint_monitor(
-            cfg.validation_score, cfg.rollout_validation
-        )
-        self.checkpoint = Checkpoint(
-            self.ckpt_paths,
-            monitor=monitor,
-            identity=identity,
-            monitor_every=monitor_every,
-            save_every=cfg.save_freq,
-        )
-        self.callbacks: list[Callback] = [
-            Validation(
-                self.data,
-                self.loss_fn,
-                # Image logging is decided on rank 0; every rank must agree.
-                log_images=self._sync_flag_from_main(self.wandb_logger.enabled),
-                image_every=cfg.validation_image_log_freq,
-                max_batches=4 if cfg.debug else None,
-            )
-        ]
-        if (rollout := cfg.rollout_validation) is not None:
-            self.callbacks.append(
-                RolloutValidation(
-                    self.data,
-                    every=rollout.frequency,
-                    model_steps=rollout.model_steps,
-                    days=rollout.days,
-                    steps_forward=rollout.steps_forward,
-                )
-            )
-        self.callbacks.append(self.checkpoint)
-        if cfg.experiment.search is not None:
-            self.callbacks.append(
-                SearchStatus(
-                    cfg.experiment.output_dir, cfg.experiment.search, self.checkpoint
-                )
-            )
-        self.callbacks += [
-            WandBLogging(self.wandb_logger),
-            cfg.profiler.build(cfg.experiment.output_dir, self.device),
-        ]
-
-        loaded_checkpoint = False
-        if cfg.resume_ckpt_path is not None:
-            saved = Checkpoint.read(cfg.resume_ckpt_path, self.device)
-            if cfg.finetune:
-                self.load_state_dict(saved, finetune=True)
-                self.start_epoch = 1
-            else:
-                self.load_state_dict(saved)
-                self.checkpoint.restore(saved)
-                if not self.wandb_logger.enabled and is_main_process():
-                    warnings.warn(
-                        "This checkpoint had wandb enabled, \
-                            but wandb is not enabled now!"
-                    )
-            loaded_checkpoint = True
-        else:
-            self.start_epoch = 1
+        self.optimizer = optimizer(self.model.parameters())
+        self.scheduler = schedule(self.optimizer) if schedule is not None else None
+        self.grad_clip = grad_clip
+        self.ema = ema
+        self.eval_with_ema = eval_with_ema
 
         # Training calls the objective's loss through this module, so that DDP,
         # which synchronizes gradients only for work inside its own forward,
         # sees the whole rollout. self.model stays the bare emulator.
         self._objective_loss: nn.Module = ObjectiveLoss(self.model, self.objective)
-        if self.distributed is not None:
+        if distributed is not None:
             self._objective_loss = nn.parallel.DistributedDataParallel(
                 nn.SyncBatchNorm.convert_sync_batchnorm(self._objective_loss),
-                device_ids=[self.distributed.gpu],
+                device_ids=[distributed.gpu],
             )
+        self._ema: EMATracker = ema.build(self.model)
 
-        # A fine-tune starts a fresh average of the loaded weights with this
-        # config's decay, rather than the base run's decay and update count.
-        if not loaded_checkpoint or cfg.finetune:
-            self._ema = EMATracker(
-                self.model,
-                decay=cfg.ema_decay,
-                faster_decay_at_start=cfg.faster_decay_at_start,
-            )
-
-        # Training
-        self.epochs = cfg.epochs
-        self.test_using_ema = cfg.test_using_ema
-        self.curriculum = cfg.curriculum()
-        # The curriculum stage the data loaders were built for; see init_data_loaders.
-        self.stage: TrainStage | None = None
-        self.output_dir = cfg.experiment.output_dir
-        self.debug = cfg.debug
+        self.start_epoch = 1
+        self.epochs = 0
+        self.num_batches_seen = 0
+        self.train_progress = TrainProgress()
+        self.max_train_batches = max_train_batches
         # Validation always runs one step, so it keeps one batch size for every
         # curriculum stage; its mean loss stays comparable across stages.
-        self.val_batch_size: int = cfg.batch_size
-        self.max_train_model_steps_forward = (
-            MAX_TRAIN_MODEL_STEPS_FORWARD // self.output_steps
+        self.val_batch_size = (
+            val_batch_size
+            if val_batch_size is not None
+            else curriculum.stage_at(1).batch_size
         )
 
-        assert self.data_layout is not None
-
-        # The loaders of the current curriculum stage; see init_data_loaders.
+        # The curriculum stage the data loaders were built for, and its loaders;
+        # see init_data_loaders.
+        self.stage: TrainStage | None = None
         self.loaders: Loaders | None = None
         self.train_loader: TrainBatchLoader
         self.val_loader: TrainBatchLoader
 
-    def run(self) -> None:
-        """Run training and deterministically release loader-owned resources."""
+    def fit(self, epochs: int) -> None:
+        """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
+
+        A resumed run continues from the epoch after its checkpoint's. The
+        loaders are closed afterwards, whether training succeeds or fails.
+        """
+        self.epochs = epochs
         try:
-            self._run()
+            self._fit()
         finally:
             if self.loaders is not None:
                 self.loaders.close()
 
-    def _run(self) -> None:
+    def _fit(self) -> None:
         logger.info(f"Starting training")
 
         for callback in self.callbacks:
@@ -407,18 +255,21 @@ class Trainer:
     def probe_optimizer_step(self) -> None:
         """Exercise the real loader and training path through one optimizer update."""
         logger.info("Starting optimizer-step probe")
-        self.init_data_loaders(self.curriculum.stage_at(self.start_epoch))
-        assert self.loaders is not None
-        self.loaders.set_epoch(self.start_epoch)
-        starting_steps = self.train_progress.optimizer_steps
-        self.train_one_epoch(
-            self.start_epoch,
-            max_optimizer_steps=starting_steps + 1,
-        )
+        try:
+            self.init_data_loaders(self.curriculum.stage_at(self.start_epoch))
+            assert self.loaders is not None
+            self.loaders.set_epoch(self.start_epoch)
+            starting_steps = self.train_progress.optimizer_steps
+            self.train_one_epoch(
+                self.start_epoch,
+                max_optimizer_steps=starting_steps + 1,
+            )
+        finally:
+            if self.loaders is not None:
+                self.loaders.close()
         if self.train_progress.optimizer_steps <= starting_steps:
             raise RuntimeError("Probe completed without an optimizer update")
         logger.info("Optimizer-step probe completed")
-        self.finish()
 
     def train_one_epoch(self, epoch, *, max_optimizer_steps: int | None = None):
         self.model.train(True)
@@ -428,10 +279,10 @@ class Trainer:
         header = f"Training Epoch: [{epoch}]"
 
         total_batches = len(self.train_loader)
-        if self.debug:
+        if self.max_train_batches is not None:
             # Cap the epoch, and let the final-cycle handling below scale the loss
             # and step the optimizer on the capped epoch's last batch.
-            total_batches = min(total_batches, DEBUG_TRAIN_BATCHES)
+            total_batches = min(total_batches, self.max_train_batches)
         assert self.stage is not None, "init_data_loaders enters a stage first"
         accumulation = self.stage.gradient_accumulation_steps
 
@@ -464,7 +315,9 @@ class Trainer:
                 r = accumulation
 
             if self.num_batches_seen == 0:
-                get_model_summary(self.model, batch, self.debug)
+                get_model_summary(
+                    self.model, batch, debug=logger.isEnabledFor(logging.DEBUG)
+                )
 
             with self.train_progress.batch(
                 batch, world_size=self.world_size, device=self.device
@@ -536,38 +389,6 @@ class Trainer:
                     ].value,
                 }
 
-                if loss_scale_per_channel_fn := getattr(
-                    self.loss_fn, "loss_scale_per_channel", None
-                ):
-                    loss_scale_per_channel = loss_scale_per_channel_fn()
-                    # Reshape from time-major channels to [input_step, variable] and
-                    # average along the history dimension.
-                    loss_per_channel = batch_output.loss_per_channel.reshape(
-                        -1, loss_scale_per_channel.shape[0]
-                    ).mean(dim=0)
-
-                    unscaled_loss_per_channel = (
-                        loss_per_channel / loss_scale_per_channel
-                    )
-                    unscaled_loss = torch.mean(unscaled_loss_per_channel)
-
-                    metrics.update(
-                        {
-                            **get_channel_loss_scale_dict(
-                                label="train",
-                                loss_scale_per_channel=loss_scale_per_channel,
-                                data_layout=self.data_layout,
-                            ),
-                            **get_channel_loss_dict(
-                                label="train",
-                                loss_per_channel=unscaled_loss_per_channel,
-                                data_layout=self.data_layout,
-                                loss_name="loss_unscaled",
-                            ),
-                            "train/batch/loss_unscaled": unscaled_loss,
-                        }
-                    )
-
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
 
@@ -609,22 +430,6 @@ class Trainer:
             f"gradient_accumulation_steps={stage.gradient_accumulation_steps} × "
             f"world_size={self.world_size})"
         )
-        if self.is_wandb_enabled():
-            # Same keys as before stages could change the batch, so runs compare;
-            # each stage logs its own values at its first batch.
-            self.wandb_logger.log(
-                {
-                    "config/curriculum_stage": stage.index,
-                    "config/rollout_length": stage.length,
-                    "config/effective_batch_size": global_effective,
-                    "config/local_batch_size": stage.batch_size,
-                    "config/local_effective_batch_size": local_effective,
-                    "config/world_size": self.world_size,
-                    "config/global_microbatch_size": stage.batch_size * self.world_size,
-                    "config/global_effective_batch_size": global_effective,
-                },
-                step=self.num_batches_seen,
-            )
         if self.loaders is not None:
             self.loaders.close()
         self.loaders = self.data.loaders(
@@ -632,7 +437,7 @@ class Trainer:
             batch_size=stage.batch_size,
             val_batch_size=self.val_batch_size,
             device=self.device,
-            seed=self.rand_seed,
+            seed=self.seed,
             distributed=self.distributed,
         )
         self.train_loader = self.loaders.train
@@ -651,17 +456,20 @@ class Trainer:
             "ema": self._ema.get_state(include_ema_params=include_ema_params),
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
-            "wandb_id": self.wandb_id,
-            "wandb_name": self.wandb_name,
         }
-        if state_dict_fn := getattr(self.loss_fn, "state_dict", None):
-            state["loss_fn_state"] = state_dict_fn()
+        if (objective_state := self.objective.state_dict()) is not None:
+            state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
         return state
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
-        """Restore a saved state. A fine-tune takes only the weights and EMA."""
+        """Restore a saved state.
+
+        A fine-tune takes only the weights, and starts a fresh EMA of them with
+        this trainer's settings, rather than the base run's decay and update
+        count.
+        """
 
         # Remove module prefix from state dict
         def remove_module_prefix(state_dict, prefix="module."):
@@ -676,6 +484,10 @@ class Trainer:
         new_state_dict = remove_module_prefix(model_state_dict)
         self.model.load_state_dict(new_state_dict)
 
+        if finetune:
+            self._ema = self.ema.build(self.model)
+            return
+
         # Load EMA state
         model_ema_state_dict = checkpoint["ema"]
         new_ema_state_dict = remove_module_prefix(model_ema_state_dict)
@@ -685,51 +497,28 @@ class Trainer:
             )
         self._ema = EMATracker.from_state(new_ema_state_dict, self.model)
 
-        if not finetune:
-            self.optimizer.load_state_dict(checkpoint["optimizer"])
-            if self.scheduler and "scheduler" in checkpoint:
-                self.scheduler.load_state_dict(checkpoint["scheduler"])
+        self.optimizer.load_state_dict(checkpoint["optimizer"])
+        if self.scheduler and "scheduler" in checkpoint:
+            self.scheduler.load_state_dict(checkpoint["scheduler"])
+        self.objective.load_state_dict(checkpoint.get("loss_fn_state"))
 
-            if load_state_dict_fn := getattr(self.loss_fn, "load_state_dict", None):
-                assert "loss_fn_state" in checkpoint, (
-                    f"Expected to load loss state for {self.loss_fn} but "
-                    "no state found in checkpoint"
-                )
-                load_state_dict_fn(checkpoint["loss_fn_state"])
+        self.start_epoch = checkpoint["epoch"] + 1
+        self.num_batches_seen = checkpoint.get("num_batches_seen", 0)
+        self.train_progress = TrainProgress.from_state_dict(
+            checkpoint.get("train_progress")
+        )
 
-            self.start_epoch = checkpoint["epoch"] + 1
-            self.wandb_id = checkpoint.get("wandb_id")
-            self.wandb_name = checkpoint.get("wandb_name")
-            self.num_batches_seen = checkpoint.get("num_batches_seen", 0)
-            self.train_progress = TrainProgress.from_state_dict(
-                checkpoint.get("train_progress")
-            )
-
-            logger.info(f"Start Epoch: {self.start_epoch}")
-            logger.info(f"Wandb id: {self.wandb_id}")
-            logger.info(f"Wandb name: {self.wandb_name}")
-            logger.info(f"Optimizer LR: {self.optimizer.param_groups[-1]['lr']}")
-
-    def is_wandb_enabled(self):
-        return self.wandb_logger.enabled and is_main_process()
-
-    def _sync_flag_from_main(self, flag: bool) -> bool:
-        """Broadcast a boolean decision from rank 0 to every process."""
-        if self.distributed is None:
-            return flag
-
-        synced = torch.tensor([int(flag)], device=self.device)
-        torch.distributed.broadcast(synced, src=0)
-        return bool(synced.item())
+        logger.info(f"Start Epoch: {self.start_epoch}")
+        logger.info(f"Optimizer LR: {self.optimizer.param_groups[-1]['lr']}")
 
     @contextlib.contextmanager
     def eval_weights(self):
         """The weights validation and inference use: the EMA's, if configured.
 
         Inside this context the model holds the EMA weights when
-        ``test_using_ema`` is set, and its own weights otherwise.
+        ``eval_with_ema`` is set, and its own weights otherwise.
         """
-        if self.test_using_ema:
+        if self.eval_with_ema:
             with self.ema_weights():
                 yield
         else:
@@ -745,19 +534,213 @@ class Trainer:
         finally:
             self._ema.restore(parameters=self.model.parameters())
 
-    def finish(self):
-        self.wandb_logger.finish()
+
+def _sync_flag_from_main(
+    flag: bool, device: torch.device, distributed: "DistributedConfig | None"
+) -> bool:
+    """Broadcast a boolean decision from rank 0 to every process."""
+    if distributed is None:
+        return flag
+
+    synced = torch.tensor([int(flag)], device=device)
+    torch.distributed.broadcast(synced, src=0)
+    return bool(synced.item())
+
+
+def build_trainer(cfg: TrainConfig) -> Trainer:
+    """The trainer a config describes, set up to run as ``samudra train`` does.
+
+    Besides building the emulator, objective, data and callbacks, this does what
+    a run needs outside the training loop. It writes the output directories and
+    ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
+    latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
+    from ``resume_ckpt_path``. Train it with ``trainer.fit(cfg.epochs)``.
+    """
+    cfg.prepare_output_dirs()
+    cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
+    device, distributed = init_train_backend(cfg.backend)
+    dask.config.set(scheduler="synchronous")
+    set_seed(cfg.experiment.rand_seed)
+
+    bundle = cfg.data.build(
+        data_root=cfg.experiment.resolved_data_root,
+        include_inference=False,
+    )
+    assert isinstance(cfg.data_stride, list)
+    data = OceanData(
+        bundle,
+        cfg.data.loading,
+        input_steps=cfg.data.input_steps,
+        output_steps=cfg.data.output_steps,
+        strides=cfg.data_stride,
+        normalize_before_mask=cfg.data.normalize_before_mask,
+        masked_fill_value=cfg.data.masked_fill_value,
+    )
+    layout = data.layout
+    input_steps, output_steps = cfg.data.input_steps, cfg.data.output_steps
+    num_prog_in = input_steps * len(layout.prognostic_var_names)
+    num_boundary_in = input_steps * len(layout.boundary_var_names)
+    num_out = output_steps * len(layout.prognostic_var_names)
+    logger.info(f"Prognostic variables: {', '.join(layout.prognostic_var_names)}")
+    logger.info(f"Boundary variables: {', '.join(layout.boundary_var_names)}")
+    logger.info(f"Levels: {layout.num_prognostic_depth_levels}")
+    logger.info(
+        f"Number of inputs (prognostic + boundary): {num_prog_in + num_boundary_in}"
+    )
+    logger.info(f"Number of outputs (prognostic): {num_out}")
+
+    emulator = cfg.model.build(
+        prog_channels=num_prog_in,
+        boundary_channels=num_boundary_in,
+        out_channels=num_out,
+        input_steps=input_steps,
+        grid_sizes=[source.grid_size for source in data.train_sources],
+        statistics=data.primary_source.statistics(layout.prognostic_var_names),
+    )
+    loss_fn = build_loss_fn(
+        cfg.loss,
+        device=device,
+        num_channels=len(layout.prognostic_var_names),
+        pad_mode=cfg.model.pad,
+    )
+    objective = Rollout(
+        loss_fn,
+        detach_every=cfg.model.gradient_detach_interval,
+        delayed_loss_estimate=cfg.delayed_loss_estimate,
+    )
+
+    wandb_logger = WandBLogger.init_instance()
+    wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
+    ckpt_paths = CheckpointPaths(cfg.experiment.nets_dir)
+    if cfg.preemptible:
+        assert not cfg.finetune, "Finetune is not supported with preemptible"
+        if os.path.isfile(ckpt_paths.latest_checkpoint_path):
+            cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
+    wandb_id, wandb_name = wandb_logger.setup_run(
+        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=cfg.finetune
+    )
+    saved = (
+        Checkpoint.read(cfg.resume_ckpt_path, device)
+        if cfg.resume_ckpt_path is not None
+        else None
+    )
+    if saved is not None and not cfg.finetune:
+        # A resumed run keeps writing its checkpoint's W&B run, even with W&B off.
+        wandb_id, wandb_name = saved.get("wandb_id"), saved.get("wandb_name")
+        logger.info(f"Wandb id: {wandb_id}")
+        logger.info(f"Wandb name: {wandb_name}")
+        if not wandb_logger.enabled and is_main_process():
+            warnings.warn(
+                "This checkpoint had wandb enabled, but wandb is not enabled now!"
+            )
+    if wandb_logger.enabled and is_main_process() and cfg.experiment.search is not None:
+        wandb_logger.log(
+            {
+                "search/rung": cfg.experiment.search.rung,
+                "search/target_epochs": cfg.experiment.search.target_epochs,
+            },
+            step=0,
+        )
+
+    # Run in list order, on every rank. Validation adds the metrics the
+    # checkpoint monitors, and the loggers report what the others added.
+    monitor, monitor_every, identity = checkpoint_monitor(
+        cfg.validation_score, cfg.rollout_validation
+    )
+    checkpoint = Checkpoint(
+        ckpt_paths,
+        monitor=monitor,
+        identity=identity,
+        monitor_every=monitor_every,
+        save_every=cfg.save_freq,
+        extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
+    )
+    callbacks: list[Callback] = []
+    if isinstance(loss_fn, DynamicLoss):
+        callbacks.append(LossScales(loss_fn))
+    callbacks.append(
+        Validation(
+            data,
+            loss_fn,
+            # Image logging is decided on rank 0; every rank must agree.
+            log_images=_sync_flag_from_main(wandb_logger.enabled, device, distributed),
+            image_every=cfg.validation_image_log_freq,
+            max_batches=4 if cfg.debug else None,
+        )
+    )
+    if (rollout := cfg.rollout_validation) is not None:
+        callbacks.append(
+            RolloutValidation(
+                data,
+                every=rollout.frequency,
+                model_steps=rollout.model_steps,
+                days=rollout.days,
+                steps_forward=rollout.steps_forward,
+            )
+        )
+    callbacks.append(checkpoint)
+    if cfg.experiment.search is not None:
+        callbacks.append(
+            SearchStatus(
+                cfg.experiment.output_dir,
+                cfg.experiment.search,
+                checkpoint,
+                wandb_id=wandb_id,
+                wandb_name=wandb_name,
+            )
+        )
+    callbacks += [
+        WandBLogging(wandb_logger),
+        cfg.profiler.build(cfg.experiment.output_dir, device),
+    ]
+
+    trainer = Trainer(
+        emulator,
+        objective,
+        data,
+        curriculum=cfg.curriculum(),
+        optimizer=cfg.optimizer.build(cfg.learning_rate),
+        schedule=(
+            partial(cfg.scheduler.build, epochs=cfg.epochs)
+            if cfg.scheduler is not None
+            else None
+        ),
+        ema=EMA(decay=cfg.ema_decay, faster_decay_at_start=cfg.faster_decay_at_start),
+        eval_with_ema=cfg.test_using_ema,
+        grad_clip=cfg.grad_clip,
+        callbacks=callbacks,
+        val_batch_size=cfg.batch_size,
+        device=device,
+        distributed=distributed,
+        seed=cfg.experiment.rand_seed,
+        max_train_batches=DEBUG_TRAIN_BATCHES if cfg.debug else None,
+    )
+    if saved is not None:
+        trainer.load_state_dict(saved, finetune=cfg.finetune)
+        if not cfg.finetune:
+            checkpoint.restore(saved)
+    return trainer
 
 
 def run_training(cfg: TrainConfig) -> None:
-    trainer = Trainer(cfg)
-    trainer.run()
+    post_train_sweep = (
+        cfg.post_train_eval.build(
+            nets_dir=cfg.experiment.nets_dir,
+            output_dir=cfg.experiment.output_dir,
+            data_root=cfg.experiment.resolved_data_root,
+        )
+        if cfg.post_train_eval is not None
+        else None
+    )
+    trainer = build_trainer(cfg)
+    trainer.fit(cfg.epochs)
 
     # Keep only the lightweight orchestration state, then drop the whole trainer
     # so future GPU-owning fields do not need to be added to a cleanup list.
     main_process = is_main_process()
     distributed = trainer.distributed is not None
-    post_train_sweep = trainer.post_train_sweep if main_process else None
+    if not main_process:
+        post_train_sweep = None
     del trainer
     gc.collect()
     if torch.cuda.is_available():

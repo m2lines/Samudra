@@ -88,16 +88,16 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "backend: cuda" in sources
     assert "Bias (prediction − truth)" in sources
     assert "trainer.model.step(prognostic, forcing, batch.ctx)" in sources
-    assert "class ColabTrainer(Trainer)" in sources
+    assert "trainer = build_trainer(cfg)" in sources
+    assert "class TrainingProgress(Callback)" in sources
     assert "from tqdm.auto import tqdm" in sources
     assert "Epoch progress" not in sources
     assert "self.epoch_progress" not in sources
-    assert 'desc=f"Training epoch {epoch}/{self.epochs}"' in sources
+    assert 'desc=f"Training epoch {epoch}/{trainer.epochs}"' in sources
     assert 'desc=f"Validating epoch {end.epoch}/{trainer.epochs}"' in sources
     assert "progress.set_postfix" in sources
     assert "leave=True" in sources
     assert "with tqdm(" in sources
-    assert "progress.close()" not in sources
     assert "### Training complete" in sources
     assert "Latest checkpoint" in sources
     assert "good first issues" in sources

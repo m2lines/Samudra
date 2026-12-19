@@ -23,7 +23,7 @@ from samudra_verification.profiles import (
 
 import samudra.constants as c
 from samudra.config import Om4DataSourceConfig, TrainBackendConfig, TrainConfig
-from samudra.train import Trainer
+from samudra.train import Trainer, build_trainer
 from samudra.utils.data import CanonicalSource, Masks, SourceTree, compact_dataset
 from samudra.utils.multiton import MultitonScope
 
@@ -607,7 +607,7 @@ def trainer_pair(
 ) -> Generator[tuple[TrainConfig, Trainer], None, None]:
     """Provides a state-scoped config and trainer for tests."""
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
 
         # cur_step will set the number of pairs in the input/output sample
         trainer.init_data_loaders(train_config.stage_at(1))

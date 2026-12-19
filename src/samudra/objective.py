@@ -5,7 +5,7 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -50,7 +50,8 @@ class Objective(Protocol):
     loaders when the stage changes. The trainer calls ``loss`` inside DDP's
     forward, so gradients synchronize across ranks however the objective calls
     the emulator. ``after_batch`` runs after every micro-batch's backward pass,
-    to update the objective's own state.
+    to update the objective's own state, which checkpoints save through
+    ``state_dict`` and restore through ``load_state_dict``.
     """
 
     def window(self, length: int) -> Window: ...
@@ -60,6 +61,14 @@ class Objective(Protocol):
     def after_batch(
         self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
     ) -> None: ...
+
+    def state_dict(self) -> dict[str, Any] | None:
+        """The state a resumed run needs, or None if the objective has none."""
+        ...
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        """Restore what ``state_dict`` returned; None if a checkpoint had none."""
+        ...
 
 
 class Rollout:
@@ -151,6 +160,22 @@ class Rollout:
                     ctx=batch.ctx,
                 )
             update(raw_loss)
+
+    def state_dict(self) -> dict[str, Any] | None:
+        """The loss's state, such as a ``DynamicLoss``'s channel weights."""
+        if (state_dict := getattr(self.loss_fn, "state_dict", None)) is None:
+            return None
+        return state_dict()
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if (load_state_dict := getattr(self.loss_fn, "load_state_dict", None)) is None:
+            return
+        if state is None:
+            raise ValueError(
+                f"Expected to load loss state for {self.loss_fn} but no state "
+                "found in checkpoint"
+            )
+        load_state_dict(state)
 
 
 class ObjectiveLoss(torch.nn.Module):

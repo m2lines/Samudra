@@ -32,7 +32,7 @@ from samudra.datasets import TorchTrainDataset
 from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 from samudra.native_reader import NativeOm4Reader, PhysicalVariable, build_om4_reader
 from samudra.rust_reader import RustIoRuntime
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.data import (
     CanonicalReadRequest,
     CanonicalSource,
@@ -842,7 +842,7 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
+        trainer = build_trainer(config)
 
         def no_torch_dataset(*args, **kwargs):
             pytest.fail("Native batch construction created a TorchTrainDataset")
@@ -901,7 +901,7 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
+        trainer = build_trainer(config)
         trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 

@@ -198,6 +198,16 @@ class Trainer:
         self.train_loader: TrainBatchLoader
         self.val_loader: TrainBatchLoader
 
+    @staticmethod
+    def from_config(cfg: TrainConfig) -> "Trainer":
+        """The trainer a training config describes; see ``build_trainer``.
+
+        It is set up to run as ``samudra train`` does, including resuming or
+        fine-tuning from the config's checkpoint. Train it with
+        ``trainer.fit(cfg.epochs)``.
+        """
+        return build_trainer(cfg)
+
     def fit(self, epochs: int) -> None:
         """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
 

@@ -106,7 +106,7 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 
 ### Training Loop
 
-`samudra.train` orchestrates the full training process. `Trainer(emulator, objective, data, *, curriculum, optimizer, schedule, ema, grad_clip, callbacks, ...)` holds the loop and the state that is part of the math, and `trainer.fit(epochs)` trains. `build_trainer(cfg)` builds one from a training config and does the setup a run needs outside the loop: output directories, seeds, the backend, the W&B run, and resuming or fine-tuning from a checkpoint.
+`samudra.train` orchestrates the full training process. `Trainer(emulator, objective, data, *, curriculum, optimizer, schedule, ema, grad_clip, callbacks, ...)` holds the loop and the state that is part of the math, and `trainer.fit(epochs)` trains. `Trainer.from_config(cfg)` builds one from a training config and does the setup a run needs outside the loop: output directories, seeds, the backend, the W&B run, and resuming or fine-tuning from a checkpoint.
 
 - Builds the optimizer and learning rate scheduler from the functions it is given
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed

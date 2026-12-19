@@ -91,9 +91,11 @@ on a laptop CPU in 3.5 s.
     Hugging Face to ship it.
   - WeatherNext 2 conditions on a noise vector for ensembles, which leads to the next demo.
 
-### 3. Ensembles: CRPS training and a small diffusion model
+### 3. Probabilistic emulators: CRPS ensembles, flow matching and diffusion
 
-This demo tests the core design hardest, so it comes first.
+This demo tests the core design hardest, so it comes first. It covers both ways to train a model
+that forecasts a distribution: score an ensemble directly (CRPS), or learn a generative model
+that turns noise into the next state (flow matching or diffusion).
 
 **A CRPS ensemble objective.** Roll out several members per sample and score them with the fair
 continuous ranked probability score (CRPS; Ferro 2014), or the almost-fair variant of Lang et al.
@@ -122,21 +124,79 @@ class EnsembleCRPS:                                       # an sam.objective.Obj
 The network draws its spread from a noise input, for example by letting noise scale and shift
 its normalization layers, as WeatherNext 2's functional generative networks (Alet et al. 2025) do.
 
-**A small diffusion emulator.** A subclass of `sam.Emulator` whose `step` runs a sampler that
-calls a denoising network a few times, trained with a denoising objective (v-prediction with a
-cosine noise schedule and a deterministic DDIM sampler). `rollout`, `forecast` and the trainer
-are unchanged:
+**A flow-matching emulator.** Flow matching (Lipman et al. 2023; Liu et al. 2023) learns a
+velocity field that carries noise to the next state along straight paths, conditioned on the
+current state and forcing. It splits cleanly across the library's two extension points:
+
+- **Training is an `Objective`.** Draw a flow time `t` and noise, mix them with the target, and
+  regress the network's velocity on `target - noise`. It is a one-step window. The objective calls
+  an emulator method other than `step`, which still works under DDP, because the trainer wraps
+  the whole objective call (`ObjectiveLoss`).
+- **Sampling is `Emulator.step`.** It integrates the learned velocity from noise in a few Euler
+  steps. `inference`, `forecast` and rollout validation all call `step`, so they work unchanged.
+  Each call with a fresh draw is one ensemble member.
 
 ```python
-class DiffusionEmulator(sam.Emulator):
-    def step(self, prognostic, forcing, grid, *, generator=None):   # proposed argument
+class FlowMatching:                                       # an sam.objective.Objective
+    def window(self, length):
+        return Window(steps=1)
+
+    def loss(self, emulator, batch):
+        prognostic, forcing = batch.get_input(0)
+        target = emulator.to_target(prognostic, batch.get_label(0))     # e.g. the increment
+        noise = torch.randn_like(target)
+        t = torch.rand(len(target), device=target.device)
+        x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
+        v = emulator.velocity(x_t, t, prognostic, forcing, batch.ctx)
+        per_channel = masked_mse(v, target - noise, batch.ctx.label_mask)
+        return TrainBatchOutput(per_channel.mean(), per_channel)
+
+
+class FlowEmulator(sam.Emulator):
+    def velocity(self, x_t, t, prognostic, forcing, grid):
+        return self.network(torch.cat([x_t, prognostic], 1), forcing, grid,
+                            cond=t[:, None])              # proposed argument
+
+    def step(self, prognostic, forcing, grid, *, generator=None):       # proposed argument
         x = torch.randn(..., generator=generator)
-        for level, next_level in schedule(self.sample_steps):
-            x = ddim_update(x, self.denoise(x, level, prognostic, forcing, grid), level, next_level)
-        return torch.where(grid.label_mask, x, 0.0)
+        for t, dt in euler_schedule(self.sample_steps):
+            x = x + dt * self.velocity(x, t, prognostic, forcing, grid)
+        return torch.where(grid.label_mask, self.from_target(prognostic, x), 0.0)
 ```
 
-**Expected gaps, most important first.** The first three change signatures we are about to freeze.
+Two variants change only a few lines, which is the point of the demo:
+
+- **Diffusion** changes the path (a noise schedule), what the network predicts (noise, data or
+  velocity; Salimans and Ho 2022) and the sampler (DDIM, Song et al. 2021; or EDM, Karras et al.
+  2022). GenCast (Price et al. 2025) is the weather precedent.
+- **A stochastic interpolant** starts the path at the current state instead of pure noise
+  (Albergo et al. 2023; for forecasting, Chen et al. 2024).
+
+**Gaps specific to generative emulators** (the shared ones follow):
+
+- **The network has no conditioning input.** The forward signature is
+  `(prognostic, boundary, grid)`, with no slot for the flow time or noise level, and Samudra's
+  U-Net has no conditioning layers. Proposal: `forward(..., cond=None)`, a per-sample vector,
+  with conditioned normalization (scale and shift computed from `cond`) in `samudra2`'s blocks,
+  initialized to zero so a pretrained model is unchanged. The same argument carries the flow time,
+  a diffusion noise level, an ensemble's noise vector (the CRPS demo and WeatherNext 2) and
+  calendar features (the diffusion and baseline demos). Today's workaround is a constant input
+  channel holding `t`, which is fine for a demo but not for a pretrained network.
+- **Residual prediction lives in the wrong place.** `Emulator.for_data(residual=True)` wraps the
+  network so its output is added to the current state. That is meaningless for a velocity. A
+  generative emulator predicts the increment by choosing its target (`to_target`/`from_target`),
+  so residual prediction should be the emulator's choice of target rather than a network head, or
+  at least raise when combined with a generative emulator.
+- **Validation runs the sampler and scores one sample with MSE.** That is expensive, and it
+  penalizes a calibrated model: one sample's expected MSE is the ensemble mean's plus the spread.
+  The denoising loss on validation data, plus CRPS and spread-skill from a few members, are the
+  right signals (shared gap 4 below).
+- **Rollouts cost `sample_steps` network calls per step.** A nine-year evaluation at ten Euler
+  steps is ten times a deterministic one, so `forecast` and rollout validation should let users
+  choose members and sampling steps.
+
+**Gaps shared by ensembles and generative emulators, most important first.** The first three
+change signatures we are about to freeze.
 
 1. **No noise or random generator in `Emulator.step` or the network's `forward`.** Without it an
    ensemble can only get its spread from perturbed initial states. The RFC already proposed
@@ -148,8 +208,9 @@ class DiffusionEmulator(sam.Emulator):
    `samudra2` (loadable from batch-norm weights), and to convert only networks that use batch
    normalization.
 3. **No random-number plumbing or sample identity.** Every rank gets the same seed, and a batch
-   carries no sample index or date. So noise can't be keyed by sample, member and step, and a
-   diffusion model can't condition on the day of the year. Proposal: batches carry sample ids and
+   carries no sample index or date. So every rank draws the same flow times and noise for the same
+   batch position, noise can't be keyed by sample, member and step, and a generative model can't
+   condition on the day of the year. Proposal: batches carry sample ids and
    times, and the trainer offers a generator keyed by seed, rank and epoch.
 4. **Validation ignores the objective.** The `Validation` callback scores a deterministic one-step
    MSE. An ensemble wants CRPS and the spread-skill ratio. Proposal: an optional
@@ -293,7 +354,9 @@ request to FME can follow if Ai2 wants one.
 
 | Gap | Demos | Before the freeze? |
 | --- | --- | --- |
-| Noise and a random generator in `Emulator.step` and the network | Ensembles, WeatherNext 2 | Yes: changes signatures |
+| Noise and a random generator in `Emulator.step` | Ensembles, generative, WeatherNext 2 | Yes: changes signatures |
+| A conditioning input on the network (`cond=`), with conditioned normalization in `samudra2` | Generative, ensembles, WeatherNext 2, baselines | Yes: changes the network protocol |
+| Residual prediction as the emulator's target, not a network head | Generative | Yes: changes `for_data` |
 | A self-describing checkpoint (`save`/`load`) | Pretrained forecast, tracer, SamudrACE, WeatherNext 2 weights | Yes: new public surface |
 | Per-sample normalization; synchronized batch norm only when used | Ensembles | Yes: changes `samudra2` |
 | Sample ids and dates in batches; a seeded generator per rank | Ensembles, baselines, diffusion | Yes: changes batches |
@@ -313,7 +376,8 @@ The rows marked "Yes" change signatures or public behavior, so they should be se
 
 ## Proposed order
 
-1. **Ensembles** (CRPS, then diffusion): settles noise, normalization and random-number plumbing.
+1. **Probabilistic emulators** (CRPS, then flow matching): settles noise, conditioning,
+   normalization and random-number plumbing.
 2. **Pretrained forecast:** settles the self-describing checkpoint.
 3. **Baselines and your own network**, including WeatherNext 2: small, and test the emulator
    contract from opposite ends.
@@ -348,6 +412,19 @@ Each page cites the work it builds on and asks readers to cite it too.
 - **Almost-fair CRPS.** Lang, S., et al. (2024). AIFS-CRPS: Ensemble forecasting using a model
   trained with a loss function based on the Continuous Ranked Probability Score.
   arXiv:2412.15832.
+- **Flow matching.** Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., and Le, M. (2023).
+  Flow Matching for Generative Modeling. *ICLR*. arXiv:2210.02747. **Rectified flow:** Liu, X.,
+  Gong, C., and Liu, Q. (2023). Flow Straight and Fast. *ICLR*. arXiv:2209.03003.
+- **Stochastic interpolants.** Albergo, M. S., Boffi, N. M., and Vanden-Eijnden, E. (2023).
+  Stochastic Interpolants: A Unifying Framework for Flows and Diffusions. arXiv:2303.08797. For
+  forecasting: Chen, Y., Goldstein, M., Hua, M., Albergo, M. S., Boffi, N. M., and
+  Vanden-Eijnden, E. (2024). Probabilistic Forecasting with Stochastic Interpolants and Föllmer
+  Processes. *ICML*. arXiv:2403.13724.
+- **Diffusion.** Song, J., Meng, C., and Ermon, S. (2021). Denoising Diffusion Implicit Models.
+  *ICLR*. arXiv:2010.02502. Salimans, T., and Ho, J. (2022). Progressive Distillation for Fast
+  Sampling of Diffusion Models (v-prediction). *ICLR*. arXiv:2202.00512. Karras, T., Aittala, M.,
+  Aila, T., and Laine, S. (2022). Elucidating the Design Space of Diffusion-Based Generative
+  Models. *NeurIPS*. arXiv:2206.00364.
 - **OceanBench.** El Aouni, A., et al. (2025). OceanBench: A Benchmark for Data-Driven Global Ocean
   Forecasting Systems. *NeurIPS Datasets and Benchmarks*. doi:10.52202/085713-0303.
 - **GLORYS12.** Lellouche, J.-M., et al. (2021). The Copernicus Global 1/12° Oceanic and Sea Ice

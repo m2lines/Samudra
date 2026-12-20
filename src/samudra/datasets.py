@@ -12,9 +12,9 @@ from typing import ClassVar, Literal, Protocol, final
 import numpy as np
 import torch
 import xarray as xr
-from xarray.coding.times import encode_cf_datetime
 from jaxtyping import Int
 from torch.utils.data import Dataset
+from xarray.coding.times import encode_cf_datetime
 
 from samudra.constants import (
     Boundary,
@@ -262,7 +262,8 @@ SUPPORTED_INPUTS = ("time",)
 
 def encode_times(times: np.ndarray) -> torch.Tensor:
     """``times`` (datetime64 or cftime) as int64 seconds since 1970-01-01, in
-    their own calendar."""
+    their own calendar.
+    """
     calendar = getattr(np.asarray(times).flat[0], "calendar", None)
     seconds, _, _ = encode_cf_datetime(
         np.asarray(times), units="seconds since 1970-01-01", calendar=calendar

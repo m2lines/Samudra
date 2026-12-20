@@ -467,13 +467,13 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
 
     model = trainer.model
     assert isinstance(model, Emulator)
-    out = model.step(prog, boundary, ctx)
+    out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         trainer.save_checkpoint(1, Path(tmpdir) / "test.pt")
         trainer.load_checkpoint(Path(tmpdir) / "test.pt")
 
-    out2 = model.step(prog, boundary, ctx)
+    out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
     assert trainer.train_progress.sample_windows_seen == 2

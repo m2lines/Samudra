@@ -13,7 +13,13 @@ import xarray as xr
 import samudra.utils.device as device_module
 from samudra.config import TrainConfig
 from samudra.data import OceanData
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
+from samudra.datasets import encode_times
+from samudra.emulator import (
+    CHECKPOINT_FORMAT,
+    Emulator,
+    RolloutState,
+    migrate_checkpoint,
+)
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.writer import predictions_dataset
@@ -30,10 +36,9 @@ def test_step_zeroes_land_in_the_network_output():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
 
-    out = emulator.step(
-        torch.zeros(1, 2, 2, 2),
-        torch.zeros(1, 1, 2, 2),
-        BatchGrid(wet, resolution, resolution),
+    ctx = BatchGrid(wet, resolution, resolution)
+    out, _ = emulator.step(
+        emulator.start(torch.zeros(1, 2, 2, 2), ctx), torch.zeros(1, 1, 2, 2), ctx
     )
 
     torch.testing.assert_close(out, wet.float().unsqueeze(0))
@@ -116,6 +121,29 @@ def test_forecast_runs_where_the_emulator_is_not_on_the_default_device(
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_gives_each_step_the_times_it_predicts(train_config):
+    data = _validation_data(train_config)
+    seen = []
+
+    class RecordsTime(Emulator):
+        inputs = ("time",)
+
+        def predict(self, state, forcing, ctx, **inputs):
+            seen.append(inputs["time"])
+            return super().predict(state, forcing, ctx)
+
+    emulator = RecordsTime.for_data(
+        Persistence(len(data.layout.prognostic_var_names), data.output_steps), data
+    )
+
+    forecast = emulator.forecast(data, steps=2 * data.output_steps)
+
+    torch.testing.assert_close(
+        torch.cat(seen).flatten(), encode_times(forecast.time.values)
+    )
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
 def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
     data = _validation_data(train_config)
     emulator = _persistence(data)
@@ -144,9 +172,8 @@ def test_for_data_with_increments_predicts_increments_on_the_newest_state():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     history = torch.arange(16.0).reshape(1, 4, 2, 2)
 
-    out = emulator.step(
-        history, torch.zeros(1, 2, 2, 2), BatchGrid(wet, resolution, resolution)
-    )
+    ctx = BatchGrid(wet, resolution, resolution)
+    out, _ = emulator.step(emulator.start(history, ctx), torch.zeros(1, 2, 2, 2), ctx)
 
     # A zero increment leaves the newest of the two input states.
     torch.testing.assert_close(out, history[:, 2:])
@@ -234,13 +261,54 @@ def test_step_passes_keyword_inputs_to_the_network():
         input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
         output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
     )
-    prognostic, boundary = torch.zeros(1, 1, 2, 2), torch.zeros(1, 0, 2, 2)
+    state = emulator.start(torch.zeros(1, 1, 2, 2), ctx)
+    boundary = torch.zeros(1, 0, 2, 2)
 
-    out = emulator.step(prognostic, boundary, ctx, noise=torch.tensor(3.0))
+    out, _ = emulator.step(state, boundary, ctx, noise=torch.tensor(3.0))
 
     assert bool((out == 3).all())
     with pytest.raises(TypeError, match="unexpected keyword argument 'seed'"):
-        emulator.step(prognostic, boundary, ctx, noise=torch.tensor(3.0), seed=1)
+        emulator.step(state, boundary, ctx, noise=torch.tensor(3.0), seed=1)
+
+
+def _ctx(channels: int = 1) -> BatchGrid:
+    return BatchGrid(
+        label_mask=torch.ones(channels, 2, 2, dtype=torch.bool),
+        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+    )
+
+
+def test_detaching_a_rollout_state_detaches_its_memory():
+    grad = torch.ones(1, requires_grad=True)
+    state = RolloutState(grad * 2, memory=(grad * 3, {"c": grad * 4}))
+
+    detached = state.detach()
+
+    leaves = [detached.history, detached.memory[0], detached.memory[1]["c"]]
+    assert not any(leaf.requires_grad for leaf in leaves)
+
+
+def test_an_emulator_cannot_override_step():
+    with pytest.raises(TypeError, match="override predict instead"):
+
+        class Sneaky(Emulator):
+            def step(self, state, forcing, ctx, **inputs):  # type: ignore[misc]
+                raise AssertionError
+
+
+def test_predict_must_return_the_output_and_the_memory():
+    class Bare(Emulator):
+        def predict(self, state, forcing, ctx, **inputs):  # type: ignore[override]
+            return state.history
+
+    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1)
+    ctx = _ctx()
+
+    with pytest.raises(TypeError, match="returns `output, state.memory`"):
+        emulator.step(
+            emulator.start(torch.zeros(1, 1, 2, 2), ctx), torch.zeros(1, 0, 2, 2), ctx
+        )
 
 
 def test_a_subclass_of_a_target_records_its_own_kind():

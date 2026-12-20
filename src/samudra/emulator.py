@@ -4,13 +4,15 @@
 
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
+import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, final
 
 import numpy as np
 import torch
 import xarray as xr
+from torch.utils import _pytree as pytree
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
@@ -30,25 +32,65 @@ logger = logging.getLogger(__name__)
 CHECKPOINT_FORMAT = 1
 
 
+@dataclasses.dataclass(frozen=True)
+class RolloutState:
+    """What a rollout carries from one step to the next.
+
+    ``history`` holds the newest ``input_steps`` states, normalized and stacked
+    by time into channels, ``(batch, input_steps * channels, lat, lon)``.
+    ``memory`` is anything else the emulator carries forward: an LSTM's hidden
+    and cell states, say. It is ``None`` for an emulator whose next state
+    depends only on the history. Memory is a tensor, or a tuple, list or dict
+    of them (what PyTorch calls a pytree), so a rollout can detach it from the
+    graph and move it between devices without knowing what it holds.
+    """
+
+    history: Prognostic
+    memory: Any = None
+
+    def detach(self) -> "RolloutState":
+        """The same state, cut from the autograd graph."""
+        return RolloutState(
+            self.history.detach(),
+            pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
+        )
+
+
 class Emulator(torch.nn.Module):
     """A network, with what turns one forward pass into a forecast.
 
-    The network is any module whose ``forward(prognostic, boundary, grid)``
-    maps the current state and forcing to the next state. Its inputs are
-    normalized and stacked by time into channels, ``(batch, steps * channels,
-    lat, lon)``, and it returns ``(batch, output_steps * prognostic_channels,
-    lat, lon)``. Keyword inputs to ``step`` (a noise vector, say) pass through
-    to the network unchanged. A network doesn't mask land, add a residual or
-    roll out.
+    The network is any module whose ``forward(prognostic, forcing, ctx)`` maps
+    the input history and forcing to the next state. Its inputs are normalized
+    and stacked by time into channels, ``(batch, steps * channels, lat,
+    lon)``, and it returns ``(batch, output_steps * prognostic_channels, lat,
+    lon)``. Keyword inputs to ``step`` (a noise vector, say) pass through to
+    the network unchanged. A network doesn't mask land, add a residual or roll
+    out.
 
-    The emulator does those: it zeroes land in the network's output, turns the
-    output into states through its target (``States`` by default, or
-    ``Increments`` on the newest input; see ``samudra.targets``), and feeds
-    predictions back in as input history (``advance_history``). ``forecast``
-    runs a free-running rollout from data and returns it in physical units;
-    ``inference`` is the tensor-level loop beneath it. Training rollouts are an
-    objective's job (``samudra.objective.Rollout``). All of them call ``step``.
+    The emulator does those. A rollout begins from ``start``, and each
+    ``step`` calls ``predict``, zeroes land in its output, turns the output
+    into states through the target (``States`` by default, or ``Increments``
+    on the newest input; see ``samudra.targets``) and advances the rollout
+    state. To change how an emulator predicts (a sampler, an ensemble, a
+    baseline, a recurrent network), override ``predict``, and ``start`` if it
+    carries memory; ``step`` is the same for every emulator. ``forecast`` runs
+    a free-running rollout from data and returns it in physical units.
+    Training rollouts are an objective's job (``samudra.objective.Rollout``).
     """
+
+    #: The data, beyond history and forcing, each step needs (``"time"``, say),
+    #: by name. Training, validation and forecasts supply them to ``step`` as
+    #: keyword arguments, from each step's ``RolloutStep.inputs``.
+    inputs: ClassVar[tuple[str, ...]] = ()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "step" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} overrides Emulator.step, which masks land and "
+                "applies the target the same way for every emulator: override "
+                "predict instead"
+            )
 
     def __init__(
         self,
@@ -100,21 +142,56 @@ class Emulator(torch.nn.Module):
             return tensor.device
         return torch.device("cpu")
 
-    def step(
+    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
+        """The state a rollout begins from, given its input history.
+
+        An emulator with memory overrides this to build its first memory, from
+        the history and the grid.
+        """
+        return RolloutState(history)
+
+    def predict(
         self,
-        prognostic: Prognostic,
-        boundary: Boundary,
+        state: RolloutState,
+        forcing: Boundary,
         ctx: BatchGrid,
         **inputs: Any,
-    ) -> Prognostic:
-        """One model call: the next ``output_steps`` states, normalized.
+    ) -> tuple[torch.Tensor, Any]:
+        """The next output, in the target's coordinates, and the new memory.
 
-        ``inputs`` pass through to the network, which raises a ``TypeError``
-        for any it doesn't take.
+        The default calls the network on the history and keeps the memory as
+        it is. ``inputs`` pass through to the network, which raises a
+        ``TypeError`` for any it doesn't take. ``step`` masks land in the
+        output and decodes it, so an override returns raw output: an emulator
+        with no memory returns ``output, state.memory``.
         """
-        network_output = self.network(prognostic, boundary, ctx, **inputs)
-        decodings = torch.where(ctx.label_mask, network_output, 0.0)
-        return self.target.decode(prognostic, decodings)
+        return self.network(state.history, forcing, ctx, **inputs), state.memory
+
+    @final
+    def step(
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: BatchGrid,
+        **inputs: Any,
+    ) -> tuple[Prognostic, RolloutState]:
+        """One model call: the next ``output_steps`` states, and the next state.
+
+        The prediction is normalized, with land zeroed. Every rollout calls
+        this; subclasses override ``predict`` instead.
+        """
+        predicted = self.predict(state, forcing, ctx, **inputs)
+        if not (isinstance(predicted, tuple) and len(predicted) == 2):
+            raise TypeError(
+                f"{type(self).__name__}.predict returned "
+                f"{type(predicted).__name__}, not (output, memory); an emulator "
+                "with no memory returns `output, state.memory`"
+            )
+        output, memory = predicted
+        output = torch.where(ctx.label_mask, output, 0.0)
+        prediction = self.target.decode(state.history, output)
+        history = self._advance_history(state.history, prediction)
+        return prediction, RolloutState(history, memory)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
         """Reject a checkpoint trained with a different target.
@@ -173,13 +250,13 @@ class Emulator(torch.nn.Module):
         """
         return self.target.loss_coordinates(prognostic, prediction, label)
 
-    def advance_history(
+    def _advance_history(
         self, prognostic: Prognostic, prediction: Prognostic
     ) -> Prognostic:
         """Drop the oldest predicted span and append the new prediction block."""
         return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
 
-    def inference(
+    def _inference(
         self,
         dataset: InferenceDataset,
         initial_prognostic: torch.Tensor,
@@ -187,6 +264,11 @@ class Emulator(torch.nn.Module):
         num_steps=None,
         epoch=None,
     ) -> ModelInferenceOutput:
+        """A free-running rollout of the first sample through ``dataset``.
+
+        ``forecast`` and rollout validation call this; it supplies each step
+        the inputs the emulator declares.
+        """
         # `dataset[idx]` returns `(prog, boundary, label)`.
         out_shape = (num_steps, *dataset[0][-1].shape[1:])
 
@@ -194,7 +276,7 @@ class Emulator(torch.nn.Module):
         initial_prognostic = initial_prognostic.to(self.device)
         target_time = dataset.get_target_time(steps_completed, num_steps)
 
-        prog_tensor = initial_prognostic
+        state = self.start(initial_prognostic, dataset.ctx)
         for step in range(num_steps):
             logger.info(
                 f"Inference [epoch {epoch}]: Rollout step {steps_completed + step} "
@@ -202,12 +284,17 @@ class Emulator(torch.nn.Module):
             )
             boundary_tensor = dataset.get_boundary(
                 steps_completed + step,
-            ).to(device=prog_tensor.device)
+            ).to(device=initial_prognostic.device)
 
-            pred = self.step(prog_tensor, boundary_tensor, dataset.ctx)
+            inputs = {
+                name: value.to(self.device)
+                for name, value in dataset.step_inputs(
+                    steps_completed + step, self.inputs
+                ).items()
+            }
+            pred, state = self.step(state, boundary_tensor, dataset.ctx, **inputs)
 
             pred_tensor[step] = pred[0]
-            prog_tensor = self.advance_history(prog_tensor, pred)
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)
@@ -217,7 +304,7 @@ class Emulator(torch.nn.Module):
             pred_tensor,
             target_tensor,
             target_time,
-            final_prognostic=prog_tensor,
+            final_prognostic=state.history,
         )
         return inference_output
 
@@ -260,7 +347,7 @@ class Emulator(torch.nn.Module):
         self.eval()
         try:
             dataset.to(self.device)
-            output = self.inference(
+            output = self._inference(
                 dataset,
                 initial_prognostic=dataset[window][0],
                 steps_completed=window,
@@ -315,8 +402,8 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
     at the top level of the model's state (``unet.*``, ``decoder.*``); format 1
     stores them under ``network.``. Format 0 recorded a residual head as
     ``residual._extra_state`` and whether there was one as the model's
-    ``_extra_state``; format 1 records the target as ``target._extra_state``. The EMA names its weights after the
-    parameters with the dots removed, so ``unetlayers0...`` (or, from older
+    ``_extra_state``; format 1 records the target as ``target._extra_state``.
+    The EMA names its weights after the parameters with the dots removed, so ``unetlayers0...`` (or, from older
     trackers under DDP, ``moduleunetlayers0...``) becomes
     ``networkunetlayers0...``. The optimizer keys its state by parameter
     position, which is unchanged, and the loss state has no parameter names.

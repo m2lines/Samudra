@@ -198,7 +198,7 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
-    output = model.inference(
+    output = model._inference(
         dataset,
         dataset.initial_prognostic,
         num_steps=3,
@@ -290,7 +290,7 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
 
     model.eval()
     initial_prognostic = inference_dataset.initial_prognostic
-    inference_output = model.inference(
+    inference_output = model._inference(
         inference_dataset, initial_prognostic, num_steps=num_steps, epoch=0
     )
     prediction = inference_output.prediction

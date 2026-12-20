@@ -34,6 +34,8 @@ _OBJECTS = {
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
     "OceanData": "samudra.data",
+    "RolloutState": "samudra.emulator",
+    "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
     "Trainer": "samudra.train",
 }
@@ -57,9 +59,10 @@ def __dir__() -> list[str]:
 if TYPE_CHECKING:
     from samudra import callbacks, data, losses, models, objective, targets
     from samudra.callbacks import Callback
+    from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
-    from samudra.emulator import Emulator
+    from samudra.emulator import Emulator, RolloutState
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA

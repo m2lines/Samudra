@@ -219,19 +219,27 @@ class Emulator(torch.nn.Module):
     def inference(
         self,
         dataset: InferenceDataset,
-        initial_prognostic: torch.Tensor,
+        initial: Prognostic | RolloutState,
         steps_completed=0,
         num_steps=None,
         epoch=None,
     ) -> ModelInferenceOutput:
+        """A free-running rollout of ``num_steps`` model steps through ``dataset``.
+
+        ``initial`` is an input history to start from, or the ``final_state``
+        of an earlier call, to continue a rollout run in chunks with the
+        emulator's memory intact.
+        """
         # `dataset[idx]` returns `(prog, boundary, label)`.
         out_shape = (num_steps, *dataset[0][-1].shape[1:])
 
         pred_tensor = torch.zeros(out_shape, device=get_device())
-        initial_prognostic = initial_prognostic.to(get_device())
         target_time = dataset.get_target_time(steps_completed, num_steps)
 
-        state = self.start(initial_prognostic, dataset.ctx)
+        if isinstance(initial, RolloutState):
+            state = initial
+        else:
+            state = self.start(initial.to(get_device()), dataset.ctx)
         for step in range(num_steps):
             logger.info(
                 f"Inference [epoch {epoch}]: Rollout step {steps_completed + step} "
@@ -239,7 +247,7 @@ class Emulator(torch.nn.Module):
             )
             boundary_tensor = dataset.get_boundary(
                 steps_completed + step,
-            ).to(device=initial_prognostic.device)
+            ).to(device=state.history.device)
 
             pred, state = self.step(state, boundary_tensor, dataset.ctx)
 
@@ -253,7 +261,7 @@ class Emulator(torch.nn.Module):
             pred_tensor,
             target_tensor,
             target_time,
-            final_prognostic=state.history,
+            final_state=state,
         )
         return inference_output
 

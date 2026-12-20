@@ -359,6 +359,47 @@ float32 Zarr v2 conversion of about 190 GB), a daily step, ERA5 forcing, forecas
 dates with external initial states, and an exporter that interpolates to GLORYS depths, because
 OceanBench silently matches depths to the nearest level.
 
+## Friction log: the first spike
+
+The three "now" demos are written as tests in `tests/test_extending_demos.py`, against the public
+API as it stands. Where a demo needs a seam that doesn't exist yet, its test is a strict expected
+failure that starts passing when the seam lands. On the first spike, four demos pass and three
+seams fail for the intended reasons:
+
+| Demo | Result today | Seam it waits on |
+| --- | --- | --- |
+| A custom network (two convolutions) trains and forecasts | Passes | |
+| Persistence forecasts its initial state | Passes, with a dummy `nn.Identity()` network | |
+| Climatology reads the date from the step context | Expected failure: no `ctx.time` | Step context |
+| A CRPS ensemble trains, and its members differ | Passes, with noise drawn inside the network | |
+| `step` passes `noise=` through to the network | Expected failure: `TypeError` | Keyword inputs |
+| Flow matching trains and samples forecasts | Passes, with flow time as a constant input channel | |
+| Flow matching generates in the emulator's target space | Expected failure: no `emulator.target` | Target component |
+
+What fit without friction:
+
+- **`Emulator.step` as the single override point.** A flow-matching sampler and a persistence
+  baseline are subclasses that override `step`, and `forecast` works for both unchanged.
+- **Objectives that call other emulator methods.** `FlowMatching` calls `emulator.velocity`, and the
+  trainer runs it like any objective.
+- **Ensembles folded into the batch.** CRPS needed no trainer changes.
+
+New frictions, not predicted by the design:
+
+- **Every objective defines three no-op methods.** `after_batch`, `state_dict` and
+  `load_state_dict` are part of the `Objective` protocol, so the CRPS and flow-matching objectives
+  each carry about ten lines of boilerplate. Proposal: make them optional; the trainer calls them
+  only when an objective defines them. This is additive, but it changes what the protocol says,
+  so it belongs with the breaking seams.
+- **A baseline needs a dummy network.** `Emulator` requires a network, so persistence passes
+  `nn.Identity()`. Proposal: settle this with the target component, which already reworks the
+  constructor. Either `network` becomes optional for emulators that override `step`, or the
+  baseline pages say why the dummy is there.
+
+Workarounds that confirm predicted gaps: noise drawn inside the network (unreproducible, and
+redrawn differently when activation checkpointing recomputes), ensemble members made by calling
+`forecast` repeatedly on the global random state, and the flow time as a constant input channel.
+
 ## Seams by demo
 
 | Seam (signature before the freeze) | Motivating demos |

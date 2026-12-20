@@ -814,7 +814,7 @@ class Trainer:
         gradient accumulation.
         """
         self.stage = stage
-        window = self.objective.window(stage.length)
+        window = self.objective.window(stage)
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(

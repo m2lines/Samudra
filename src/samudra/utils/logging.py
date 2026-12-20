@@ -247,7 +247,9 @@ class _StepWrapper(torch.nn.Module):
         self._ctx = ctx
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        return self._underlying.step(prognostic, boundary, self._ctx)
+        state = self._underlying.start(prognostic, self._ctx)
+        prediction, _ = self._underlying.step(state, boundary, self._ctx)
+        return prediction
 
 
 def get_model_summary(

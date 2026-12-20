@@ -359,6 +359,7 @@ class ConservativeColumn(nn.Module):
         self.flux = data.layout.boundary_var_names.index("hfds")
         self.levels = len(self.heat)
         self.register_buffer("weights", torch.as_tensor(weights).view(1, -1, 1, 1))
+        self.register_buffer("heat_index", torch.tensor(self.heat), persistent=False)
         in_channels = data.in_channels
         self.hidden = hidden
         self.lstm = nn.Conv2d(in_channels + hidden, 4 * hidden, 1)
@@ -396,7 +397,7 @@ class ConservativeColumn(nn.Module):
 
         output = self.others(torch.cat([history, forcing], 1))
         thetao = torch.where(wet, heat / self.weights, 0.0)
-        output = output.index_copy(1, torch.tensor(self.heat), thetao)
+        output = output.index_copy(1, self.heat_index, thetao)
         return output, (h, c)
 
 

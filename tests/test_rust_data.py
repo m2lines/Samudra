@@ -303,7 +303,9 @@ def test_compact_rust_loader_consumes_existing_prefetch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -522,7 +524,9 @@ def test_rust_loader_consumes_existing_batch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -561,7 +565,9 @@ def test_rust_loader_matches_cpu_with_separate_destination(
     expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -621,7 +627,9 @@ def test_rust_loader_deduplicates_full_rollout_before_preprocessing(
     # other. Neither transform is repeated for each rollout step.
     assert calls == 2
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -744,7 +752,9 @@ def test_rust_batch_reads_correct_times_after_time_slice(flat_om4_source):
     actual = next(iter(loader))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -795,7 +805,7 @@ def test_native_reader_maps_an_already_sliced_canonical_dataset(
 
     for actual_step, expected_step in zip(actual.steps, expected.steps, strict=True):
         for actual_tensor, expected_tensor in zip(
-            actual_step, expected_step, strict=True
+            actual_step.tensors(), expected_step.tensors(), strict=True
         ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
@@ -1208,7 +1218,9 @@ def test_rust_loader_prefetches_pinned_batch_on_dedicated_cuda_stream(
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         assert actual.ctx.label_mask.device.type == "cuda"
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor.cpu(),
                     expected_tensor,

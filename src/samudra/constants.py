@@ -5,7 +5,8 @@
 import dataclasses
 import enum
 import logging
-from typing import Literal, NamedTuple, Self
+from collections.abc import Mapping
+from typing import Literal, Self
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +39,27 @@ TimeIndices = Int[np.ndarray, "*sample"]
 CanonicalPlanes = Float[np.ndarray, "*sample channel lat lon"]
 
 
-class RolloutStep(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class RolloutStep:
+    """One model call's worth of a training sample.
+
+    ``prognostic`` is the input history the data supplies for this step (a
+    rollout uses only the first step's and feeds its own predictions back
+    after that), ``forcing`` the forcing it predicts under, and ``label`` the
+    states it should predict. ``inputs`` holds any other data the emulator
+    declared it needs at each step (``Emulator.inputs``), by name; rollouts
+    pass them to ``Emulator.step`` as keyword arguments. Fields are named, not
+    positional, so a new kind of input doesn't break code that reads a step.
+    """
+
     prognostic: Prognostic
-    boundary: Boundary
+    forcing: Boundary
     label: Prognostic
+    inputs: Mapping[str, Tensor] = dataclasses.field(default_factory=dict)
+
+    def tensors(self) -> list[Tensor]:
+        """Every tensor the step holds, in field order."""
+        return [self.prognostic, self.forcing, self.label, *self.inputs.values()]
 
 
 GridMask = Bool[Tensor, "lat lon"]

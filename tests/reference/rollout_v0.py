@@ -35,6 +35,7 @@ import torch
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
@@ -90,12 +91,12 @@ class ReferenceRollout:
     @classmethod
     def of(cls, model) -> "ReferenceRollout":
         """The reference rollout of an `Emulator`, around its network."""
-        head = model.residual
+        head = model.target
         return cls(
             step=model.network,
-            residual=None
-            if head is None
-            else ReferenceResidualHead(head.scale, head.output_steps),
+            residual=ReferenceResidualHead(head.scale, head.output_steps)
+            if isinstance(head, Increments)
+            else None,
             out_channels=model.out_channels,
             gradient_detach_interval=model.gradient_detach_interval,
         )

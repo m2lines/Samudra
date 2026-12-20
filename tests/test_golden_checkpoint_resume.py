@@ -105,11 +105,11 @@ def test_resume_from_v0_checkpoint(train_config):
             {k: v for k, v in model_state.items() if "extra" not in k},
             {k: v for k, v in saved["model"].items() if "extra" not in k},
         )
-        assert model_state["_extra_state"] == saved["model"]["_extra_state"]
         head, saved_head = (
-            model_state["residual._extra_state"],
-            saved["model"]["residual._extra_state"],
+            model_state["target._extra_state"],
+            saved["model"]["target._extra_state"],
         )
+        assert head["target"] == saved_head["target"] == "increments"
         assert head["scale_kind"] == saved_head["scale_kind"]
         torch.testing.assert_close(head["scale"], saved_head["scale"])
 

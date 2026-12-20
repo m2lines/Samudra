@@ -37,8 +37,8 @@ import numpy as np
 import pytest
 import torch
 
-from samudra.emulator import migrate_checkpoint
 from samudra.config import TrainConfig
+from samudra.emulator import migrate_checkpoint
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.ema import EMATracker
 
@@ -134,17 +134,27 @@ def upgrade(layout: dict[str, Any]) -> dict[str, Any]:
     """
     checkpoint = migrate_checkpoint(
         {
-            "model": layout["state_dict"],
+            "model": {k: _undescribe(v) for k, v in layout["state_dict"].items()},
             "ema": {"ema_params": dict.fromkeys(layout["ema"])},
         }
     )
     order = migrate_checkpoint({"model": dict.fromkeys(layout["parameter_order"])})
     return {
         **layout,
-        "state_dict": checkpoint["model"],
+        "state_dict": {
+            k: v if isinstance(v, str) else describe(v)
+            for k, v in checkpoint["model"].items()
+        },
         "parameter_order": list(order["model"]),
         "ema": sorted(checkpoint["ema"]["ema_params"]),
     }
+
+
+def _undescribe(value: str) -> str | dict[str, None]:
+    """An extra state's recorded fields as a dict, so the migration can read it."""
+    if not value.startswith("extra: "):
+        return value
+    return dict.fromkeys(value.removeprefix("extra: ").split(", "))
 
 
 @pytest.fixture(scope="module")

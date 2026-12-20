@@ -568,6 +568,11 @@ class RustDataLoadingConfig(BaseConfig):
     ) -> "TrainBatchLoader":
         from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 
+        if requested := sorted({name for w in windows for name in w.inputs}):
+            raise ValueError(
+                f"the Rust loader can't supply step inputs ({requested}) yet; "
+                "load with the Torch backend"
+            )
         prefetch = (
             CudaPrefetch()
             if device.type == "cuda" and self.prefetch_to_device

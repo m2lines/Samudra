@@ -8,7 +8,7 @@ import torch
 import xarray as xr
 
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, RolloutState
 from samudra.stepper import _get_rollout_step_chunks, validate_batch
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
@@ -413,3 +413,27 @@ def test_inference_rollout_time(inf_data_init, hist, num_steps, start_time):
     )
     assert target_time.size == expected_target_time.size
     assert target_time.equals(expected_target_time)
+
+
+@pytest.mark.parametrize("hist", [1])
+def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
+    two_input_one_output_dataset, hist
+):
+    class Counter(Emulator):
+        """Predicts how many steps it has taken, a count it keeps in memory."""
+
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
+
+        def predict(self, state, forcing, ctx, **inputs):
+            count = state.memory + 1
+            return torch.full_like(state.history[:, -1:], float(count)), count
+
+    dataset = two_input_one_output_dataset
+    model = Counter(torch.nn.Identity(), out_channels=1, input_steps=2)
+
+    first = model.inference(dataset, dataset.initial_prognostic, num_steps=2)
+    assert first.final_state is not None
+    second = model.inference(dataset, first.final_state, steps_completed=2, num_steps=1)
+
+    assert second.prediction.flatten().tolist() == [3.0]

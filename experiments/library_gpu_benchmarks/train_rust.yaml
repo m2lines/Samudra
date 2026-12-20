@@ -1,0 +1,59 @@
+# Throughput benchmark: Samudra 2 at 1° (samudra_om4_v2's model, batch size, rollout length
+# and loss), on Beta's v2026-09 copy, which has no hfds_anomalies, so the forcing is tau_hfds.
+# This copy reads with the Rust loader, from the rechunked om4_onedeg_rust store.
+# The rollout validation is the preset's, so the config is valid; bench.py times training
+# batches only and never validates.
+debug: false
+disk_mode: true
+save_freq: 1000
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 1
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+loss:
+  type: dynamic
+  metric: mse
+  limit: 20
+finetune: false
+resume_ckpt_path: null
+data_stride: [1]
+steps: 4
+preemptible: false
+backend: auto
+
+experiment:
+  name: library-gpu-bench
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+
+data:
+  sources:
+    - type: om4
+      prognostic_vars_key: thermo_dynamic_all
+      boundary_vars_key: tau_hfds
+      train_time:
+        start: "1975-01-03"
+        end: "2013-09-30"
+      val_time:
+        start: "2013-10-05"
+        end: "2014-10-05"
+      inference_time:
+        start: "2014-10-10"
+        end: "2022-12-24"
+      data_location: OM4.zarr
+      data_means_location: OM4_means.zarr
+      data_stds_location: OM4_stds.zarr
+  loading:
+    type: rust
+    max_concurrent_reads: 8
+
+model: !include ../../src/samudra/configs/samudra_om4_v2/model.yaml

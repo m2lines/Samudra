@@ -67,7 +67,7 @@ class Rollout:
 
     Each step's prediction becomes the next step's input. ``detach_every``
     cuts the gradient through the input every that many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with a residual head they
+    Losses compare ``emulator.loss_coordinates``, so with an ``Increments`` target they
     compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from

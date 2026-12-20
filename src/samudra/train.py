@@ -606,7 +606,10 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            self.objective.after_batch(self.model, batch, batch_output)
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None

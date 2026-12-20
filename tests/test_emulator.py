@@ -128,6 +128,8 @@ def test_a_subclass_of_a_target_records_its_own_kind():
     class Scaled(Increments):
         pass
 
-    unscaled = dict(scale=torch.ones(1), output_steps=1)
-    assert Increments(**unscaled).get_extra_state()["target"] == "increments"
-    assert Scaled(**unscaled).get_extra_state()["target"] == "Scaled"
+    one = torch.ones(1)
+    assert Increments(scale=one, output_steps=1).get_extra_state()["target"] == (
+        "increments"
+    )
+    assert Scaled(scale=one, output_steps=1).get_extra_state()["target"] == "Scaled"

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-import samudra as sm
+import samudra as sam
 from samudra.utils.multiton import MultitonScope
 from tests.conftest import cache_dir
 
@@ -32,7 +32,7 @@ def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch)
     # fixture store stands in for the public 2° data, over its own dates.
     root = cache_dir(pytestconfig) / data_source.name
     om4 = functools.partial(
-        sm.data.om4,
+        sam.data.om4,
         location=root / "data.zarr",
         means=root / "means.nc",
         stds=root / "stds.nc",
@@ -42,11 +42,13 @@ def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch)
         "val": ("1975-10-25", "1975-12-25"),
     }
     monkeypatch.setattr(
-        sm.data, "om4", lambda dataset, **kwargs: om4(dataset, **kwargs | fixture_dates)
+        sam.data,
+        "om4",
+        lambda dataset, **kwargs: om4(dataset, **kwargs | fixture_dates),
     )
-    samudra2 = sm.models.samudra2
+    samudra2 = sam.models.samudra2
     monkeypatch.setattr(
-        sm.models,
+        sam.models,
         "samudra2",
         lambda data: samudra2(
             data,

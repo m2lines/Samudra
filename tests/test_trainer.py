@@ -48,8 +48,10 @@ from samudra.utils.train_progress import TrainProgress
 from tests.conftest import (
     DEFAULT_CONFIG,
     SAMUDRA_MULTI_CONFIG,
+    TEST_CONFIGS_DIR,
     TEST_DATA_LAYOUT,
     TrainPair,
+    cache_dir,
 )
 
 
@@ -712,6 +714,44 @@ def test_fit_closes_training_loaders():
     assert trainer.loaders.closed
 
 
+def test_fit_trains_through_the_configured_epoch_unless_given_one():
+    trainer = cast(Any, Trainer.__new__(Trainer))
+    trainer.loaders = None
+    trainer._fit = lambda: None
+
+    trainer.epochs = 0
+    with pytest.raises(ValueError, match="no configured number of epochs"):
+        trainer.fit()
+    trainer.epochs = 3
+    trainer.fit()
+    assert trainer.epochs == 3
+    trainer.fit(5)
+    assert trainer.epochs == 5
+
+
+@pytest.mark.parametrize("data_source", ["mock-om4"], indirect=True)
+def test_from_yaml_applies_overrides(data_source, pytestconfig, tmp_path):
+    with MultitonScope():
+        trainer = Trainer.from_yaml(
+            TEST_CONFIGS_DIR / DEFAULT_CONFIG,
+            [
+                "--experiment.data_root",
+                str(cache_dir(pytestconfig) / data_source.name),
+                "--experiment.base_output_dir",
+                str(tmp_path),
+                "--backend",
+                "cpu",
+                "--epochs",
+                "3",
+                "--learning_rate",
+                "0.5",
+            ],
+        )
+
+    assert trainer.epochs == 3
+    assert trainer.optimizer.param_groups[0]["lr"] == 0.5
+
+
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
 @pytest.mark.parametrize(
     "data_source,config_name",
@@ -837,7 +877,7 @@ class Persistence(Emulator):
     def __init__(self, channels):
         super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
 
-    def step(self, prognostic, boundary, ctx):
+    def step(self, prognostic, boundary, ctx, **inputs):
         return prognostic[:, -self.out_channels :]
 
 
@@ -1128,3 +1168,25 @@ def test_training_batches_hold_the_objectives_window(train_config):
         trainer.init_data_loaders(stage)
 
         assert len(next(iter(trainer.train_loader))) == 1
+
+
+class StatelessObjective:
+    """An objective with only the two required methods."""
+
+    def window(self, length):
+        return Window(steps=length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
+
+
+def test_a_stateless_objective_checkpoints_without_objective_state(
+    checkpoint_trainer,
+):
+    trainer = checkpoint_trainer
+    saved = trainer.state_dict()
+    trainer.objective = StatelessObjective()
+
+    assert "loss_fn_state" not in trainer.state_dict()
+    with pytest.raises(ValueError, match="keeps no state"):
+        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}, "epoch": 0})

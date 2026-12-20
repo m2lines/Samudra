@@ -6,12 +6,12 @@
 
 A typical run builds data, a network wrapped in an emulator, and a trainer::
 
-    import samudra as sm
+    import samudra as sam
 
-    data = sm.data.om4("om4_twodeg", train=(...), val=(...))
-    emulator = sm.Emulator.for_data(sm.models.samudra2(data), data)
-    trainer = sm.Trainer(emulator, sm.objective.Rollout(sm.losses.mse), data,
-                         curriculum=sm.Curriculum.constant(length=1, batch_size=8))
+    data = sam.data.om4("om4_twodeg", train=(...), val=(...))
+    emulator = sam.Emulator.for_data(sam.models.samudra2(data), data)
+    trainer = sam.Trainer(emulator, sam.objective.Rollout(sam.losses.mse), data,
+                          curriculum=sam.Curriculum.constant(length=1, batch_size=8))
     trainer.fit(epochs=1)
     forecast = emulator.forecast(data, steps=6)
 
@@ -34,9 +34,10 @@ _OBJECTS = {
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
     "OceanData": "samudra.data",
+    "StepContext": "samudra.utils.ctx",
     "Trainer": "samudra.train",
 }
-_MODULES = ("callbacks", "data", "losses", "models", "objective")
+_MODULES = ("callbacks", "data", "losses", "models", "objective", "targets")
 
 __all__ = ["__version__", *_OBJECTS, *_MODULES]
 
@@ -54,10 +55,11 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from samudra import callbacks, data, losses, models, objective
+    from samudra import callbacks, data, losses, models, objective, targets
     from samudra.callbacks import Callback
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
     from samudra.emulator import Emulator
     from samudra.train import Trainer
+    from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA

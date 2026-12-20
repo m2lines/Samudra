@@ -120,8 +120,8 @@ def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
     config = SamudraConfig.model_validate({**SAMUDRA2, **overrides})
     if config.residual is not None:
         raise ValueError(
-            "the residual head belongs to the emulator: pass residual=True to "
-            "Emulator.for_data"
+            "residual prediction belongs to the emulator: pass "
+            "target=sam.targets.Increments.for_data(data) to Emulator.for_data"
         )
     layout = data.layout
     return config.build_network(

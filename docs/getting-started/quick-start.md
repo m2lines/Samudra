@@ -23,7 +23,7 @@ higher-resolution experiments.
 ## Training from Python
 
 The [Python Quickstart](python-quickstart.md) builds the same kind of run from
-Python objects (`import samudra as sm`) instead of YAML, and ends with a
+Python objects (`import samudra as sam`) instead of YAML, and ends with a
 forecast in physical units.
 
 ## Training a Model

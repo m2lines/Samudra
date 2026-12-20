@@ -122,3 +122,12 @@ def test_step_passes_keyword_inputs_to_the_network():
     assert bool((out == 3).all())
     with pytest.raises(TypeError, match="unexpected keyword argument 'seed'"):
         emulator.step(prognostic, boundary, ctx, noise=torch.tensor(3.0), seed=1)
+
+
+def test_a_subclass_of_a_target_records_its_own_kind():
+    class Scaled(Increments):
+        pass
+
+    unscaled = dict(scale=torch.ones(1), output_steps=1)
+    assert Increments(**unscaled).get_extra_state()["target"] == "increments"
+    assert Scaled(**unscaled).get_extra_state()["target"] == "Scaled"

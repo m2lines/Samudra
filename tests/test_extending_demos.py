@@ -18,10 +18,7 @@ import samudra as sam
 from samudra.utils.multiton import MultitonScope
 from tests.conftest import cache_dir
 
-FIXTURE_DATES = {
-    "train": ("1975-08-15", "1975-10-20"),
-    "val": ("1975-10-25", "1975-12-25"),
-}
+TRAIN, VAL = ("1975-08-15", "1975-10-20"), ("1975-10-25", "1975-12-25")
 
 
 @pytest.fixture
@@ -35,7 +32,8 @@ def data(data_source, pytestconfig):
             location=root / "data.zarr",
             means=root / "means.nc",
             stds=root / "stds.nc",
-            **FIXTURE_DATES,
+            train=TRAIN,
+            val=VAL,
         )
 
 
@@ -167,13 +165,14 @@ class EnsembleCRPS:
     def loss(self, emulator, batch):
         x, _ = batch.get_initial_input()
         x = x.repeat_interleave(self.members, 0)
-        total = 0
+        per_step = []
         for k in range(len(batch)):
             _, forcing = batch.get_input(k)
             y = emulator.step(x, forcing.repeat_interleave(self.members, 0), batch.ctx)
             ensemble = y.unflatten(0, (-1, self.members))
-            total = total + almost_fair_crps(ensemble, batch.get_label(k), batch.ctx)
+            per_step.append(almost_fair_crps(ensemble, batch.get_label(k), batch.ctx))
             x = emulator.advance_history(x, y)
+        total = torch.stack(per_step).sum(dim=0)
         return sam.objective.TrainBatchOutput(total.mean(), total)
 
     def after_batch(self, emulator, batch, output):
@@ -199,16 +198,20 @@ def test_crps_ensemble_trains_and_its_members_differ(data):
     strict=True, reason="seam: step passes no keyword inputs to the network"
 )
 def test_step_passes_noise_through_to_the_network(data):
-    class TakesNoise(TinyConv):
+    class TakesNoise(nn.Module):
+        def __init__(self, in_channels, out_channels):
+            super().__init__()
+            self.conv = TinyConv(in_channels, out_channels)
+
         def forward(self, prognostic, boundary, ctx, *, noise):
-            return super().forward(prognostic, boundary, ctx) + noise.mean()
+            return self.conv(prognostic, boundary, ctx) + noise.mean()
 
     emulator = sam.Emulator.for_data(
         TakesNoise(data.in_channels, data.out_channels), data
     )
     rollout = data.validation_rollout()
     prognostic, boundary = rollout.get_initial_input()
-    emulator.step(prognostic, boundary, rollout.ctx, noise=torch.zeros(1))
+    emulator.step(prognostic, boundary, rollout.ctx, noise=torch.zeros(1))  # type: ignore[call-arg]
 
 
 # --- Flow matching -----------------------------------------------------------
@@ -278,4 +281,4 @@ def test_flow_matching_generates_in_the_emulators_target_space(data):
     emulator = sam.Emulator.for_data(
         TinyConv(data.in_channels, data.out_channels), data
     )
-    emulator.target.encode  # a sampler generates increments through this
+    emulator.target.encode  # type: ignore[union-attr]  # a sampler generates increments through this

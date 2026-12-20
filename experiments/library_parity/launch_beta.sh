@@ -7,9 +7,11 @@
 # code and with the library stack's, then evaluate each over 2014-2022.
 #
 #   launch_beta.sh LIB_SHA MAIN_SHA preflight|full [PREFIX]
+#   launch_beta.sh LIB_SHA MAIN_SHA preflight-eval main|library AFTER_JOB [PREFIX]
 #
 # preflight: one debug epoch on one GPU with each codebase (beta_test), then a debug eval of
-#   each preflight checkpoint.
+#   each preflight checkpoint. beta_test takes three jobs per user, so preflight-eval submits
+#   one preflight's eval on its own, after job AFTER_JOB.
 # full, on one 4-B200 node each:
 #   main-s15            main, seed 15
 #   library-s15         the library, seed 15
@@ -21,7 +23,12 @@
 set -euo pipefail
 export PATH=/cm/local/apps/slurm/current/bin:$PATH
 SCR=/ddn/scratch/nyu/$USER
-LIB_SHA=$1 MAIN_SHA=$2 PHASE=$3 P=${4:-2026-12-21-library-parity}
+LIB_SHA=$1 MAIN_SHA=$2 PHASE=$3
+if [[ $PHASE == preflight-eval ]]; then
+  WHICH=$4 AFTER=$5 P=${6:-2026-12-21-library-parity}
+else
+  P=${4:-2026-12-21-library-parity}
+fi
 LIB_CODE=$SCR/code/samudra-${LIB_SHA:0:9} MAIN_CODE=$SCR/code/samudra-${MAIN_SHA:0:9}
 for d in "$LIB_CODE:$LIB_SHA" "$MAIN_CODE:$MAIN_SHA"; do
   [[ $(git -C "${d%%:*}" rev-parse HEAD) == "${d#*:}" ]]
@@ -45,6 +52,7 @@ W="--experiment.wandb.entity=ocean_emulators --experiment.wandb.project=default 
 STD=(--parsable --account=ny_lz1955_multiscale --partition=beta --qos=standard --kill-on-invalid-dep=yes)
 TEST=(--parsable --account=ny_lz1955_multiscale --partition=beta_test --qos=test --gres=gpu:1
   --cpus-per-task=41 --mem=300G --kill-on-invalid-dep=yes)
+ONE_GPU=("${STD[@]}" --gres=gpu:1 --cpus-per-task=32 --mem=200G)
 export DATA_ROOT OUTPUT_BASE=$RUNS
 
 # submit KIND NAME CODE_DIR [sbatch args...]: the job's settings come from the environment.
@@ -59,12 +67,13 @@ submit() {
 }
 fresh() { test ! -e "$RUNS/$1"; }
 
-eval_of() { # eval_of TRAIN_JOB NAME CODE_DIR [ARGS]
-  local after=$1 name=$2 code=$3 args=${4:-}
+eval_of() { # eval_of TRAIN_JOB NAME CODE_DIR ARGS QOS_ARRAY_NAME
+  local after=$1 name=$2 code=$3 args=$4
+  local -n qos=$5
   fresh "$name-eval"
   DATA_ROOT=$EVAL_ROOT MODE=eval CONFIG=$CFG/eval.yaml CKPT_PATH=$RUNS/$name/saved_nets/ema_ckpt.pt \
     BACKEND=cuda WANDB_MODE=disabled ARGS="$args" \
-    submit eval "$name-eval" "$code" "${TEST[@]}" --time=01:00:00 --dependency=afterok:"$after"
+    submit eval "$name-eval" "$code" "${qos[@]}" --time=01:00:00 --dependency=afterok:"$after"
 }
 
 case $PHASE in
@@ -76,8 +85,13 @@ case $PHASE in
       fresh "$name"
       t=$(DATA_ROOT=$TRAIN_ROOT MODE=train GPUS=1 CONFIG=$CFG/train.yaml WANDB_MODE=disabled \
         ARGS="--debug=true --epochs=1" submit pf "$name" "$code" "${TEST[@]}" --time=01:00:00)
-      eval_of "$t" "$name" "$code" "--debug=true" > /dev/null
+      eval_of "$t" "$name" "$code" "--debug=true" TEST > /dev/null
     done
+    ;;
+  preflight-eval)
+    code=$MAIN_CODE
+    [[ $WHICH == library ]] && code=$LIB_CODE
+    eval_of "$AFTER" "$P-preflight-$WHICH" "$code" "--debug=true" TEST > /dev/null
     ;;
   full)
     train() { # train NAME CODE_DIR SEED [sbatch args...]
@@ -90,14 +104,14 @@ case $PHASE in
       IFS=: read -r tag code seed <<< "$run"
       fresh "$P-$tag"
       t=$(train "$P-$tag" "$code" "$seed" --time=08:00:00)
-      eval_of "$t" "$P-$tag" "$code" > /dev/null
+      eval_of "$t" "$P-$tag" "$code" "" ONE_GPU > /dev/null
     done
     name=$P-library-s15-resumed
     fresh "$name"
     first=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=01:15:00)
     second=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=08:00:00 \
       --dependency=afterany:"$first")
-    eval_of "$second" "$name" "$LIB_CODE" > /dev/null
+    eval_of "$second" "$name" "$LIB_CODE" "" ONE_GPU > /dev/null
     ;;
   *)
     echo "unknown phase $PHASE" >&2

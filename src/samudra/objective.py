@@ -106,7 +106,7 @@ class Rollout:
 
             step_loss = self.loss_fn(
                 *emulator.loss_coordinates(prog_tensor, pred, batch.get_label(step)),
-                ctx=batch.ctx,
+                batch.ctx,
             )
             loss_per_channel = step_loss if step == 0 else loss_per_channel + step_loss
 
@@ -149,7 +149,7 @@ class Rollout:
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
                     *emulator.loss_coordinates(prog_input, pred, label),
-                    ctx=batch.ctx,
+                    batch.ctx,
                 )
             update(raw_loss)
 

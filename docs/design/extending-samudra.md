@@ -65,52 +65,87 @@ change to make before the freeze. Implementations can follow with the demos that
 
 *Cases:* noise for ensembles, flow time or noise level for generative models, the date for
 climatology and calendar features, grid geometry for WeatherNext 2, coupled fields from an
-atmosphere. Later, observations.
+atmosphere, observations to nudge toward, an LSTM's memory.
 
-*Today:* `Emulator.step(prognostic, boundary, ctx)` calls `network(prognostic, boundary, ctx)`,
-and losses take `(pred, target, ctx)`. `ctx` is a `BatchGrid`: masks and coordinates only.
+*Seam:* a step consumes three kinds of things, and each has its own place:
 
-*Seam:* two parts.
+| Kind | Examples | Where it lives |
+| --- | --- | --- |
+| Fixed for the whole rollout | grid, land masks, later cell areas and layer thicknesses | `ctx`, the step context |
+| Known in advance, different at each step | forcing, the date, later observations or coupled fields | each step's `forcing` and `inputs` |
+| Produced by the model and fed back | the input history, an LSTM's or state-space model's memory | the `RolloutState` |
 
-- **An extensible step context.** `ctx` grows from the grid into a context carrying what every
-  step has: the grid, each sample's time and id, and a random generator. The same object reaches
-  the network and the loss, so a physics loss reads cell areas from it, and a climatology baseline
-  reads the date.
-- **Keyword inputs passed through.** `emulator.step(prognostic, boundary, ctx, **inputs)` calls
-  `network(prognostic, boundary, ctx, **inputs)`. This is for what one model needs: a flow time,
-  a noise vector, a coupled field. Python raises a `TypeError` when a network doesn't accept an
-  input, so a misspelled or unsupported input fails loudly. Activation checkpointing (non-reentrant)
-  and DDP both handle keyword arguments.
+- **Step inputs from the data.** An emulator declares the data each step needs, by name, in
+  `Emulator.inputs` (`("time",)` for a climatology). Each batch step is a `RolloutStep` with named
+  fields (`prognostic`, `forcing`, `label`, `inputs`), not a tuple, so a new kind of input doesn't
+  break code that reads a step. Training, validation and `forecast` pass a step's inputs to
+  `emulator.step(state, forcing, ctx, **inputs)`. `OceanData` supplies `time` (the times of the
+  states the step predicts, as seconds since 1970 in the data's own calendar), and refuses any name
+  it can't supply. The Rust loader refuses step inputs until it can supply them. Observations and
+  coupled fields are further names, added when their demos need them.
+- **Keyword inputs an objective makes up.** Values that never come from data, such as CRPS noise
+  or a flow time, are keyword arguments the objective passes to `step` along with the data's. They
+  reach the network: `predict` calls `network(history, forcing, ctx, **inputs)`, and Python raises
+  a `TypeError` when a network doesn't accept one, so a misspelled input fails loudly.
+- **`ctx` stays static.** It is reused at every step of a rollout, so it holds only what doesn't
+  change. An earlier draft put the date in `ctx`; that had no defined meaning inside a rollout.
+
+### What a rollout carries
+
+*Cases:* LSTMs and mass-conserving LSTMs (the NeuralHydrology family), state-space models (S4,
+Mamba), Kalman-style data assimilation, an atmosphere's state when coupling, temporally correlated
+ensemble noise.
+
+*Seam:* **an explicit rollout state.** `emulator.start(history, ctx)` returns a `RolloutState`:
+the input history (as before) plus any `memory` the emulator carries. `step` returns the
+prediction and the next state, and every loop threads it:
+
+```python
+state = emulator.start(batch[0].prognostic, batch.ctx)
+for step in batch.steps:
+    prediction, state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
+```
+
+Memory is a tensor or a tuple, list or dict of tensors (a PyTorch pytree), so a rollout detaches
+it for truncated backpropagation through time (`Rollout(detach_every=...)`) and moves it without
+knowing what it holds. Evaluation and rollout validation run long forecasts in chunks and pass
+each chunk the previous chunk's final state, so memory survives. A Markov emulator such as Samudra
+2 never touches memory, and its numerics are unchanged.
 
 ### How network output becomes the next state
 
 *Cases:* residual prediction, samplers (flow matching, diffusion), ensembles, baselines with no
-network.
+network, recurrent networks.
 
-*Today:* the emulator takes `residual: ResidualHead | None`, `for_data` has a `residual=True` flag,
-and `loss_coordinates` special-cases the head. A residual head added after a velocity network is
-meaningless, and nothing stops the combination.
+*Seam:* two parts.
 
-*Seam:* **the target as a component.** The emulator takes `target=`, an object with two methods:
-`encode(prognostic, state)` turns a state into what the network predicts, and
-`decode(prognostic, prediction)` turns a prediction back into a state. Full states, increments
-(today's residual head, scaled or not) and, later, per-variable transforms such as log tracers are
-targets. Losses compare encoded predictions and labels, replacing `loss_coordinates`'
-special case. A flow-matching emulator generates in the target's space, so "predict the increment"
-composes with any sampler. `Emulator.step` stays the single override point for how a step is
-computed, so samplers, ensembles and baselines are subclasses.
+- **The target as a component.** The emulator takes `target=`, an object with
+  `encode(history, states)` (a state into what the network predicts), `decode(history, output)`
+  (the inverse) and `loss_coordinates`. `States` and `Increments` (the former residual head,
+  scaled or not) are targets; per-variable transforms such as log tracers can be more. Losses
+  compare `loss_coordinates`, and a flow-matching emulator generates in the target's coordinates,
+  so "predict the increment" composes with any sampler.
+- **`predict` is the override point; `step` is final.** `predict(state, forcing, ctx, **inputs)`
+  returns the output in the target's coordinates and the new memory. `step` calls it, zeroes land,
+  decodes through the target and advances the history, the same way for every emulator; a subclass
+  that defines `step` raises. Before this split, two of our own demos masked land at a different
+  point than the base class, and a subclass could silently skip the target. An emulator that
+  thinks in states, such as a baseline, returns `self.target.encode(state.history, states)`, which
+  works under any target.
 
 ### What is optimized
 
-*Cases:* CRPS, flow matching, physics penalties. Loss experiments will be the most common change.
+*Cases:* CRPS, flow matching, physics penalties, learned loss weights, a discriminator. Loss
+experiments will be the most common change.
 
-*Today:* losses are plain callables and objectives own the loop over a window, which fits. But the
-`Validation` callback always scores a deterministic one-step MSE, whatever the objective.
-
-*Seam:* keep losses plain functions with no registration, so trying a loss in Python takes one
-function; the YAML config can name a loss later if it proves useful. Objectives may call any
-emulator method (the trainer wraps the whole objective call for DDP). Add an optional
-`Objective.validate(emulator, batch)`, used by `Validation` when present.
+*Seam:* losses stay plain functions `(pred, target, ctx)` with no registration, called with `ctx`
+positionally in training and validation alike. An objective needs only `window(stage)` and
+`loss(emulator, batch)`; `after_batch`, `state_dict` and `load_state_dict` are optional. `window`
+receives the whole curriculum stage, so a stage's other settings (a noise level, a teacher-forcing
+ratio) can reach it. An objective that is an `nn.Module` is moved, optimized, clipped and
+checkpointed with the emulator, its parameters after the emulator's. Still to add, with the
+probabilistic demos: an optional `Objective.validate(emulator, batch)`, used by `Validation` when
+present.
 
 ### Where weights come from and go
 
@@ -147,15 +182,13 @@ layout an `OceanData` reports (names, levels, grid coordinates, wet mask) is rea
 
 *Cases:* our `Trainer`, a notebook, FME's coupled stepper, possibly Lightning.
 
-*Today:* inference uses a global device, every rank gets the same seed, normalization statistics
-live inside the loaders, and the trainer always converts batch normalization to its synchronized
-version under DDP. Members of an ensemble folded into one batch share batch-normalization
-statistics.
-
-*Seam:* the emulator works without the trainer: device and generator are passed in, and
-statistics are an object a user can hold. The trainer converts to synchronized batch normalization
-only if the network has it, and `samudra2` offers per-sample normalization. One input step and one
-output step stay a supported configuration (FME's coupler requires it).
+*Seam:* the emulator works without the trainer. It forecasts on its own device
+(`Emulator.device`, where its weights are), not a global one. `forecast` is the public
+free-running loop; the tensor-level loop beneath it is private, so its signature can change.
+Still to come: a generator passed in, and statistics as an object a user can hold. The trainer
+converts to synchronized batch normalization, which leaves a network without batch normalization
+untouched. One input step and one output step stay a supported configuration (FME's coupler
+requires it).
 
 ### What comes out
 
@@ -184,21 +217,22 @@ dimension, and each member's noise reaches the network as a keyword input:
 
 ```python
 class EnsembleCRPS:                                       # an sam.objective.Objective
-    def __init__(self, members=4, alpha=0.95, noise_dim=32): ...
+    def __init__(self, members=4, alpha=0.95, noise_channels=2): ...
+
+    def window(self, stage):
+        return sam.objective.Window(steps=stage.length)
 
     def loss(self, emulator, batch):
-        x, _ = batch.get_initial_input()
-        x = x.repeat_interleave(self.members, 0)
-        g = batch.ctx.generator                           # proposed context field
+        members = lambda x: x.repeat_interleave(self.members, 0)
+        state = emulator.start(members(batch[0].prognostic), batch.ctx)
         total = 0
-        for k in range(len(batch)):
-            _, forcing = batch.get_input(k)
-            noise = torch.randn(len(x), self.noise_dim, generator=g, device=x.device)
-            y = emulator.step(x, forcing.repeat_interleave(self.members, 0), batch.ctx,
-                              noise=noise)                # passed through to the network
+        for step in batch.steps:
+            noise = torch.randn(...)                      # one draw per member
+            inputs = {k: members(v) for k, v in step.inputs.items()}
+            y, state = emulator.step(state, members(step.forcing), batch.ctx,
+                                     noise=noise, **inputs)
             ens = y.unflatten(0, (-1, self.members))
-            total = total + almost_fair_crps(ens, batch.get_label(k), batch.ctx, self.alpha)
-            x = emulator.advance_history(x, y)
+            total = total + almost_fair_crps(ens, step.label, batch.ctx, self.alpha)
         return TrainBatchOutput(total.mean(), total)
 ```
 
@@ -212,28 +246,29 @@ validation work unchanged, and each fresh draw is one ensemble member:
 
 ```python
 class FlowMatching:                                       # an sam.objective.Objective
-    def window(self, length):
+    def window(self, stage):
         return Window(steps=1)
 
     def loss(self, emulator, batch):
-        prognostic, forcing = batch.get_input(0)
-        target = emulator.target.encode(prognostic, batch.get_label(0))  # proposed
-        noise = torch.randn(target.shape, generator=batch.ctx.generator, device=target.device)
-        t = torch.rand(len(target), generator=batch.ctx.generator, device=target.device)
+        first = batch[0]
+        target = emulator.target.encode(first.prognostic, first.label)
+        noise = torch.randn_like(target)
+        t = torch.rand(len(target), device=target.device)
         x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
-        v = emulator.velocity(x_t, t, prognostic, forcing, batch.ctx)
-        return masked_mse(v, target - noise, batch.ctx)
+        v = emulator.velocity(x_t, t, first.prognostic, first.forcing, batch.ctx)
+        per_channel = sam.losses.mse(v, target - noise, batch.ctx)
+        return TrainBatchOutput(per_channel.mean(), per_channel)
 
 
 class FlowEmulator(sam.Emulator):
-    def velocity(self, x_t, t, prognostic, forcing, ctx):
-        return self.network(torch.cat([x_t, prognostic], 1), forcing, ctx, flow_time=t)
+    def velocity(self, x_t, t, history, forcing, ctx):
+        return self.network(torch.cat([x_t, history], 1), forcing, ctx, flow_time=t)
 
-    def step(self, prognostic, forcing, ctx, **inputs):
-        x = torch.randn(..., generator=ctx.generator)
+    def predict(self, state, forcing, ctx, **inputs):
+        x = torch.randn_like(state.history[:, -self.out_channels:])
         for t, dt in euler_schedule(self.sample_steps):
-            x = x + dt * self.velocity(x, t, prognostic, forcing, ctx)
-        return torch.where(ctx.label_mask, self.target.decode(prognostic, x), 0.0)
+            x = x + dt * self.velocity(x, t, state.history, forcing, ctx)
+        return x, state.memory                            # step decodes and masks
 ```
 
 Two variants change only a few lines, which is the point of the demo:
@@ -244,8 +279,8 @@ Two variants change only a few lines, which is the point of the demo:
 - **A stochastic interpolant** starts the path at the current state instead of pure noise
   (Albergo et al. 2023; for forecasting, Chen et al. 2024).
 
-**What it needs:** the step context with a generator, keyword inputs, the target component,
-`Objective.validate` (the denoising loss on validation data, plus CRPS and spread-skill from a few
+**What it needs:** keyword inputs, the target component, `predict` as the override point (all in
+the stack), and still to come: a seeded generator, `Objective.validate` (the denoising loss on validation data, plus CRPS and spread-skill from a few
 members; scoring one sample with MSE penalizes a calibrated model, because one sample's expected
 MSE is the ensemble mean's plus the spread), per-sample normalization, and the choice of members
 and sampling steps in `forecast`. Each forecast step costs `sample_steps` network calls, so a
@@ -267,8 +302,41 @@ looks excellent even for a model that has learned nothing. Each baseline is an `
   (#980). They blow up when rolled out, which the page shows on purpose: a one-step reference is
   not a rollout reference.
 
-**What it needs:** the date in the step context, and an emulator with no trainable parameters
-working everywhere an emulator does.
+**What it needs:** the date as a step input (in the stack: `inputs = ("time",)`), and an emulator
+with no trainable parameters working everywhere an emulator does. A learned climatology
+(`SeasonalCycle`, one state per five-day slot of the year, trained with the ordinary `Rollout`
+objective) is in the demo tests.
+
+### Now: recurrent emulators (LSTMs and state-space models)
+
+NeuralHydrology (Kratzert et al. 2019) forecasts river basins with LSTMs that read years of
+forcing and carry a memory forward. Its mass-conserving LSTM (Hoedt et al. 2021) splits the cell
+state into conserved stores: input gates that sum to 1 distribute incoming mass, and a
+column-stochastic matrix moves mass between stores, so total mass is conserved by construction.
+The ocean analog maps well. Each ocean column is a sequence, so 1x1 convolutions run every
+column's LSTM at once on our fields and the loaders don't change; heat on each level is a store,
+the surface heat flux is the input, and the mixing matrix is vertical exchange within the column.
+
+```python
+class RecurrentEmulator(sam.Emulator):
+    def start(self, history, ctx):
+        return sam.RolloutState(history, self.network.initial_memory(history, ctx))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        return self.network(state.history, forcing, ctx, state.memory)  # (output, memory)
+```
+
+The demo tests train a ConvLSTM (Shi et al. 2015) through three-step rollouts that detach the
+memory every two steps, and a conservative column whose test checks that each wet column's heat
+changes by exactly the surface flux, to rounding. That is the heat-budget invariant guaranteed by
+the architecture rather than checked after the fact. State-space models fit the same seam: their
+state is the memory, and `start` and `predict` are their initialization and recurrence.
+
+Three caveats before anyone trains the conservative column on OM4. A column-only model can't move
+heat sideways; a learned flux between neighboring cells keeps conservation over the globe. Its
+weights must be `dz * std(thetao)` per level to conserve physical heat, which needs the statistics
+and layer thicknesses on `OceanData`. And the deep ocean remembers for decades, so the memory
+should start from the initial state rather than spin up from forcing alone.
 
 ### Now: your own network, and a weather model's network
 
@@ -409,27 +477,68 @@ What this pass taught us:
 - **A baseline still needs a dummy network.** Making `network` optional would be additive, so it
   can wait for the baseline pages.
 
+### Third pass, after the design review and the LSTM test
+
+An independent design review found four contracts not yet coherent, and a test against an idea
+outside the doc (a NeuralHydrology-style LSTM) found a fifth. All five are now in the stack:
+per-step inputs as named fields declared by the emulator, `predict` as the override point with a
+final `step`, `window(stage)`, objectives with parameters, a private tensor-level loop, and the
+rollout state. Every demo passes:
+
+| Demo | Result |
+| --- | --- |
+| A custom network trains and forecasts | Passes |
+| Persistence forecasts its initial state | Passes |
+| A learned climatology reads each step's date and trains with `Rollout` | Passes |
+| A CRPS ensemble trains on `noise=` passed through `step` | Passes |
+| Flow matching samples increments through the target | Passes |
+| A ConvLSTM trains through truncated rollouts and forecasts | Passes |
+| A conservative column changes heat by exactly the surface flux | Passes |
+
+What this pass taught us:
+
+- **Every caller of `step` must pass the step's inputs.** The model summary (torchinfo) didn't,
+  and broke on the climatology; it now passes the first step's inputs.
+- **Chunked rollouts must carry the state.** Evaluation passed only the history between chunks,
+  which restarts memory; a review bot caught it, and chunks now pass the final state.
+- **Baselines encode through the target.** `predict` returns output in the target's coordinates,
+  so a baseline that thinks in states returns `self.target.encode(state.history, states)`.
+- **Typed code reads named inputs from `**inputs`.** A typed `predict` with a required keyword
+  (`*, time`) is incompatible with the base's `**inputs`; untyped code is fine. Typed code reads
+  `inputs["time"]` or gives the keyword a default.
+- **`Emulator.network` is typed as any module.** An emulator that calls its own network's methods
+  (`initial_memory`) needs a cast. Making `Emulator` generic over its network type is additive.
+- **Masked softmax needs a finite fill.** An all-dry column with every logit at −∞ gives NaN
+  gradients even though `step` masks the output; the dtype's most negative finite value keeps dry
+  levels at exactly zero share.
+- **Model output often uses a non-standard calendar.** The mock data's times are cftime objects,
+  so `time` is encoded in the data's own calendar rather than requiring datetime64.
+
 ## Seams by demo
 
-| Seam (signature before the freeze) | Motivating demos |
-| --- | --- |
-| Extensible step context: grid, time, sample ids, generator | Ensembles, generative, baselines, physics loss |
-| Keyword inputs passed through `step` to the network | Ensembles, generative, WeatherNext 2, SamudrACE |
-| The target component, replacing `residual=` | Generative, tracer, residual models today |
-| `Objective.validate` | Ensembles, generative |
-| `from_pretrained` / `save_pretrained` | Pretrained forecast, tracer, SamudrACE |
-| Lists of variable names; layout and grid read from the data | Tracer, WeatherNext 2, OceanBench |
-| Per-sample normalization in `samudra2` (additive) | Ensembles, generative |
-| Explicit device; statistics a user can hold | SamudrACE, physics loss |
+| Seam | Status | Motivating demos |
+| --- | --- | --- |
+| Step inputs declared by the emulator, as named batch-step fields | In the stack | Baselines, SamudrACE, nudging |
+| Keyword inputs passed through `step` to the network | In the stack | Ensembles, generative, WeatherNext 2 |
+| The rollout state (history plus memory) | In the stack | LSTMs, state-space models, coupling |
+| `predict` as the override point; `step` final | In the stack | Every subclass |
+| The target component, replacing `residual=` | In the stack | Generative, tracer, residual models |
+| `window(stage)`; objectives with parameters | In the stack | Curricula, learned loss weights |
+| Emulator device; private tensor-level loop | In the stack | SamudrACE, notebooks |
+| `Objective.validate` | Additive, with its demo | Ensembles, generative |
+| A seeded generator; `forecast(members=)` | Additive, with its demo | Ensembles, generative |
+| `from_pretrained` / `save_pretrained` | Additive, with its demo | Pretrained forecast, tracer, SamudrACE |
+| Lists of variable names; layout, grid and statistics on `OceanData` | Additive, with its demo | Tracer, WeatherNext 2, conservative column |
+| Per-sample normalization in `samudra2` | Additive | Ensembles, generative |
 
 ## Order
 
-1. **Seams first**, each in its own pull request with checks, starting with the target component
-   (it replaces `residual=`, which is already public), then the step context and keyword inputs.
-2. **Demos now:** probabilistic emulators (CRPS, then flow matching), baselines, and networks
-   including WeatherNext 2. Each lands with its page, a CI test on fixture data and its friction
-   log.
-3. **Later:** the pretrained forecast, physics loss, tracer and SamudrACE; OceanBench after
+1. **Seams first**, in the pull requests that own them: done for every breaking seam above.
+2. **Demos now:** probabilistic emulators, baselines, recurrent emulators and networks including
+   WeatherNext 2. Each lands with its page, a CI test on fixture data and its friction log.
+3. **Performance on real hardware:** the demos and Samudra 2, trained through `sam.Trainer` on one
+   multi-GPU node, compared with `main`'s loop, to check that composability costs no speed.
+4. **Later:** the pretrained forecast, physics loss, tracer and SamudrACE; OceanBench after
    2027-01-17.
 
 ## Citations
@@ -476,3 +585,15 @@ Each page cites the work it builds on and asks readers to cite it too.
   E.U. Copernicus Marine Service Information, doi:10.48670/moi-00021.
 - **Samudra.** Dheeshjith, S., et al. (2025). *Geophysical Research Letters*.
   doi:10.1029/2024GL114318. **Samudra 2:** arXiv:2606.02610.
+- **NeuralHydrology.** Kratzert, F., Klotz, D., Shalev, G., Klambauer, G., Hochreiter, S., and
+  Nearing, G. (2019). Towards learning universal, regional, and local hydrological behaviors via
+  machine learning applied to large-sample datasets. *Hydrology and Earth System Sciences* 23,
+  5089–5110. Software: Kratzert, F., Gauch, M., Nearing, G., and Klotz, D. (2022). NeuralHydrology
+  — A Python library for Deep Learning research in hydrology. *Journal of Open Source Software*
+  7(71), 4050.
+- **MC-LSTM.** Hoedt, P.-J., Kratzert, F., Klotz, D., Halmich, C., Holzleitner, M., Nearing, G.,
+  Hochreiter, S., and Klambauer, G. (2021). MC-LSTM: Mass-Conserving LSTM. *Proceedings of the
+  38th International Conference on Machine Learning*, PMLR 139, 4275–4286.
+- **ConvLSTM.** Shi, X., Chen, Z., Wang, H., Yeung, D.-Y., Wong, W.-K., and Woo, W. (2015).
+  Convolutional LSTM Network: A Machine Learning Approach for Precipitation Nowcasting. *Advances
+  in Neural Information Processing Systems* 28.

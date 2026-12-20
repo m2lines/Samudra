@@ -190,7 +190,7 @@ These are the ones we know about. The project changes quickly, so assume there a
 add them here when you find them. Data-specific gotchas (mislabeled `areacello` units, calendars, means vs.
 snapshots) are in `data/AGENTS.md`.
 
-* **Python is pinned to 3.12** (`>=3.12,<3.13`) in both the root package and `data/`.
+* **Python versions differ by project.** The root package supports 3.12 and 3.13 (`>=3.12,<3.14`; CI tests both, and 3.13 is Colab's default runtime). `data/` is pinned to 3.12.
 * **Shape annotations are not runtime-checked in `samudra`.** The pytest jaxtyping hook in `pyproject.toml`
   (`--jaxtyping-packages=data,datasets,...`) names top-level packages `data` and `datasets`, and neither exists on the
   test path. Treat annotations like `Float[Tensor, "batch lat lon"]` as documentation. Tests won't catch a wrong one.

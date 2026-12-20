@@ -266,9 +266,7 @@ def test_training_rollout_matches_reference(case: Case):
     reference = copy.deepcopy(model)
     loss_per_channel = ReferenceRollout.of(
         reference, detach_every=case.gradient_detach_interval
-    ).forward(
-        batch, loss_fn=partial(loss_fn, ctx=batch.ctx)
-    )
+    ).forward(batch, loss_fn=partial(loss_fn, ctx=batch.ctx))
     assert isinstance(loss_per_channel, torch.Tensor)
     reference_loss = torch.mean(loss_per_channel)
     reference_loss.backward()
@@ -284,7 +282,7 @@ def test_validation_step_matches_reference(case: Case):
     model = build_model(case).eval()
     batch = training_batch(case, steps=1)
     loss_fn = loss_fn_from_metric("mse")
-    prognostic, _, label = batch[0]
+    prognostic, label = batch[0].prognostic, batch[0].label
 
     with torch.no_grad():
         loss_per_channel = production_validation_loss(model, batch, loss_fn)
@@ -314,24 +312,29 @@ def test_inference_rollout_matches_reference(case: Case, source: CanonicalSource
     # the first's final state.
     chunks = [(0, 3), (3, 2)]
 
-    def rollout(run):
+    def rollout(run, carry):
         state = dataset.initial_prognostic
         outputs = []
         with torch.no_grad():
             for start, steps in chunks:
                 output = run(
                     dataset,
-                    initial_prognostic=state,
+                    state,
                     steps_completed=start,
                     num_steps=steps,
                     epoch=0,
                 )
-                state = output.final_prognostic.clone()
+                state = carry(output)
                 outputs.append(output)
         return outputs
 
-    production = rollout(model.inference)
-    reference = rollout(ReferenceRollout.of(model).inference)
+    # Production continues a chunk from the previous chunk's rollout state; the
+    # reference, from its final input history.
+    production = rollout(model.inference, lambda output: output.final_state)
+    reference = rollout(
+        ReferenceRollout.of(model).inference,
+        lambda output: output.final_prognostic.clone(),
+    )
 
     for got, want in zip(production, reference, strict=True):
         torch.testing.assert_close(got.prediction, want.prediction)

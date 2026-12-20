@@ -84,3 +84,27 @@ def test_detach_every_step_leaves_only_the_first_step_on_the_initial_state():
     assert not torch.allclose(
         initial_state_gradient(steps=3, detach_every=0), first_step_only
     )
+
+
+def test_rollout_passes_the_context_positionally_as_validation_does():
+    # A loss may name its third argument anything, like `grid`.
+    seen = []
+
+    def loss(pred, target, grid):
+        seen.append(grid)
+        return (pred - target).square().mean(dim=(0, 2, 3))
+
+    ctx = BatchGrid(
+        torch.ones((1, 1, 1), dtype=torch.bool),
+        (torch.zeros(1), torch.zeros(1)),
+        (torch.zeros(1), torch.zeros(1)),
+    )
+    batch = ModelBatch(ctx)
+    batch.append(
+        torch.zeros(1, 1, 1, 1), torch.zeros(1, 0, 1, 1), torch.ones(1, 1, 1, 1)
+    )
+    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1)
+
+    Rollout(loss).loss(emulator, batch)
+
+    assert seen == [ctx]

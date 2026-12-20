@@ -309,24 +309,29 @@ def test_inference_rollout_matches_reference(case: Case, source: CanonicalSource
     # the first's final state.
     chunks = [(0, 3), (3, 2)]
 
-    def rollout(run):
+    def rollout(run, carry):
         state = dataset.initial_prognostic
         outputs = []
         with torch.no_grad():
             for start, steps in chunks:
                 output = run(
                     dataset,
-                    initial_prognostic=state,
+                    state,
                     steps_completed=start,
                     num_steps=steps,
                     epoch=0,
                 )
-                state = output.final_prognostic.clone()
+                state = carry(output)
                 outputs.append(output)
         return outputs
 
-    production = rollout(model.inference)
-    reference = rollout(ReferenceRollout.of(model).inference)
+    # Production continues a chunk from the previous chunk's rollout state; the
+    # reference, from its final input history.
+    production = rollout(model.inference, lambda output: output.final_state)
+    reference = rollout(
+        ReferenceRollout.of(model).inference,
+        lambda output: output.final_prognostic.clone(),
+    )
 
     for got, want in zip(production, reference, strict=True):
         torch.testing.assert_close(got.prediction, want.prediction)

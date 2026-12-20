@@ -434,6 +434,8 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
 
     first = model._inference(dataset, dataset.initial_prognostic, num_steps=2)
     assert first.final_state is not None
-    second = model._inference(dataset, first.final_state, steps_completed=2, num_steps=1)
+    second = model._inference(
+        dataset, first.final_state, steps_completed=2, num_steps=1
+    )
 
     assert second.prediction.flatten().tolist() == [3.0]

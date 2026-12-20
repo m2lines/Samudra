@@ -877,7 +877,7 @@ class Persistence(Emulator):
     def __init__(self, channels):
         super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
 
-    def step(self, prognostic, boundary, ctx):
+    def step(self, prognostic, boundary, ctx, **inputs):
         return prognostic[:, -self.out_channels :]
 
 
@@ -1168,3 +1168,25 @@ def test_training_batches_hold_the_objectives_window(train_config):
         trainer.init_data_loaders(stage)
 
         assert len(next(iter(trainer.train_loader))) == 1
+
+
+class StatelessObjective:
+    """An objective with only the two required methods."""
+
+    def window(self, length):
+        return Window(steps=length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
+
+
+def test_a_stateless_objective_checkpoints_without_objective_state(
+    checkpoint_trainer,
+):
+    trainer = checkpoint_trainer
+    saved = trainer.state_dict()
+    trainer.objective = StatelessObjective()
+
+    assert "loss_fn_state" not in trainer.state_dict()
+    with pytest.raises(ValueError, match="keeps no state"):
+        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}, "epoch": 0})

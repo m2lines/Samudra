@@ -6,8 +6,8 @@ import torch
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
-from samudra.models.residual import ResidualHead
 from samudra.objective import Rollout
+from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 
 
@@ -55,7 +55,7 @@ def test_two_input_one_output_rollout_feeds_predictions_into_the_history():
         PlusOne(),
         out_channels=1,
         input_steps=2,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = Rollout(squared_error).loss(emulator, batch)

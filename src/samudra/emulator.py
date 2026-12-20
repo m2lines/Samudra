@@ -13,7 +13,7 @@ import xarray as xr
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
-from samudra.models.residual import ResidualHead, residual_config_yaml
+from samudra.targets import Increments, States, Target, describe_saved
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
@@ -37,15 +37,17 @@ class Emulator(torch.nn.Module):
     maps the current state and forcing to the next state. Its inputs are
     normalized and stacked by time into channels, ``(batch, steps * channels,
     lat, lon)``, and it returns ``(batch, output_steps * prognostic_channels,
-    lat, lon)``. A network doesn't mask land, add a residual or roll out.
+    lat, lon)``. Keyword inputs to ``step`` (a noise vector, say) pass through
+    to the network unchanged. A network doesn't mask land, add a residual or
+    roll out.
 
-    The emulator does those: it zeroes land in the network's output, adds an
-    optional residual head (predicting increments on the newest input), and
-    feeds predictions back in as input history (``advance_history``).
-    ``forecast`` runs a free-running rollout from data and returns it in
-    physical units; ``inference`` is the tensor-level loop beneath it.
-    Training rollouts are an objective's job (``samudra.objective.Rollout``).
-    All of them call ``step``.
+    The emulator does those: it zeroes land in the network's output, turns the
+    output into states through its target (``States`` by default, or
+    ``Increments`` on the newest input; see ``samudra.targets``), and feeds
+    predictions back in as input history (``advance_history``). ``forecast``
+    runs a free-running rollout from data and returns it in physical units;
+    ``inference`` is the tensor-level loop beneath it. Training rollouts are an
+    objective's job (``samudra.objective.Rollout``). All of them call ``step``.
     """
 
     def __init__(
@@ -54,7 +56,7 @@ class Emulator(torch.nn.Module):
         *,
         out_channels: int,
         input_steps: int,
-        residual: ResidualHead | None = None,
+        target: Target | None = None,
     ) -> None:
         super().__init__()
         if input_steps < 1:
@@ -62,113 +64,103 @@ class Emulator(torch.nn.Module):
         self.network = network
         self.out_channels = out_channels
         self.input_steps = input_steps
-        # None predicts full states; a head predicts increments on the input.
-        self.residual = residual
+        self.target: Target = States() if target is None else target
 
     @classmethod
     def for_data(
-        cls, network: torch.nn.Module, data: "OceanData", *, residual: bool = False
+        cls,
+        network: torch.nn.Module,
+        data: "OceanData",
+        *,
+        target: Target | None = None,
     ) -> "Emulator":
         """An emulator of ``network`` that fits ``data``'s variables and steps.
 
         It reads the channel counts and input history from ``data``; the
         network should take ``data.in_channels`` and return
-        ``data.out_channels``. With ``residual``, the network predicts each
-        next state as an unscaled increment on the one before it. The emulator
-        doesn't keep ``data``.
+        ``data.out_channels``. ``target`` says what the network predicts:
+        states by default, or ``Increments.for_data(data)`` for increments on
+        the newest input. The emulator doesn't keep ``data``.
         """
-        channels = len(data.layout.prognostic_var_names)
-        head = None
-        if residual:
-            head = ResidualHead(
-                scale=torch.ones(channels), output_steps=data.output_steps
-            )
         return cls(
             network,
             out_channels=data.out_channels,
             input_steps=data.input_steps,
-            residual=head,
+            target=target,
         )
 
     def step(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self,
+        prognostic: Prognostic,
+        boundary: Boundary,
+        ctx: BatchGrid,
+        **inputs: Any,
     ) -> Prognostic:
-        """One model call: the next ``output_steps`` states, normalized."""
-        network_output = self.network(prognostic, boundary, ctx)
+        """One model call: the next ``output_steps`` states, normalized.
+
+        ``inputs`` pass through to the network, which raises a ``TypeError``
+        for any it doesn't take.
+        """
+        network_output = self.network(prognostic, boundary, ctx, **inputs)
         decodings = torch.where(ctx.label_mask, network_output, 0.0)
-        if self.residual is None:
-            return decodings
-        return self.residual(prognostic, decodings)
-
-    def get_extra_state(self) -> dict[str, bool]:
-        # Whether the model predicts increments; the head records which head.
-        return {"residual_head": self.residual is not None}
-
-    def set_extra_state(self, state: dict[str, bool]) -> None:
-        # Checked in _load_from_state_dict, which also sees the head's record.
-        pass
+        return self.target.decode(prognostic, decodings)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
-        """Reject a checkpoint trained with a different residual setting.
+        """Reject a checkpoint trained with a different target.
 
-        Checkpoints from before models recorded their head (main's, trained
-        with or without ``pred_residuals: true``) have the same keys, so they
-        load without a head, or into an unscaled head with one output step,
-        where it matches the head ``pred_residuals: true`` built. That head
-        added each of several output steps to the input in the same slot.
+        Each target records its kind. Checkpoints from before models recorded
+        their head (main's, trained with or without ``pred_residuals: true``)
+        have no record, so they load into ``States``, or into unscaled
+        ``Increments`` with one output step, which matches the head
+        ``pred_residuals: true`` built. That head added each of several output
+        steps to the input in the same slot.
         """
-        marker_key = f"{prefix}_extra_state"
-        head_key = f"{prefix}residual._extra_state"
+        key = f"{prefix}target._extra_state"
         if f"{prefix}residual_scale" in state_dict:
             raise ValueError(
                 "This checkpoint saved its residual scale as residual_scale, as "
                 "the Δ-norm experiment branches did; this version can't load it. "
                 "Evaluate it with the code it was trained with"
             )
-        if marker_key not in state_dict:
-            if head_key not in state_dict and self.residual is not None:
-                head = self.residual
-                if head.scale_kind != "none" or head.output_steps != 1:
-                    raise ValueError(
-                        "This checkpoint records no residual head: it was trained "
-                        "without model.residual, or with pred_residuals: true "
-                        "before heads were recorded. Load it without "
-                        "model.residual, or with `model.residual: true` and one "
-                        "output step for pred_residuals: true, not with "
-                        f"{head.describe()} and {head.output_steps} output steps"
-                    )
-                state_dict[head_key] = head.get_extra_state()
+        if key not in state_dict:
+            target = self.target
+            if isinstance(target, Increments) and (
+                target.scale_kind != "none" or target.output_steps != 1
+            ):
+                raise ValueError(
+                    "This checkpoint records no residual head: it was trained "
+                    "without model.residual, or with pred_residuals: true "
+                    "before heads were recorded. Load it without "
+                    "model.residual, or with `model.residual: true` and one "
+                    "output step for pred_residuals: true, not with "
+                    f"{target.describe()} and {target.output_steps} output steps"
+                )
             # load_state_dict passes a copy, so the caller's dict is unchanged.
-            state_dict[marker_key] = {"residual_head": head_key in state_dict}
-        trained_with_head = state_dict[marker_key]["residual_head"]
-        if trained_with_head and self.residual is None:
-            trained_with = residual_config_yaml(state_dict[head_key]["scale_kind"])
+            state_dict[key] = self.target.get_extra_state()
+        saved = state_dict[key]
+        if saved["target"] != self.target.get_extra_state()["target"]:
+            trained_with = describe_saved(saved)
+            if saved["target"] == States.kind:
+                raise ValueError(
+                    f"This checkpoint was trained with {trained_with}, but this "
+                    f"model was configured with {self.target.describe()}: remove "
+                    "model.residual"
+                )
             raise ValueError(
                 f"This checkpoint was trained with {trained_with}, but this model "
-                f"has no residual head: set {trained_with}"
-            )
-        if not trained_with_head and self.residual is not None:
-            raise ValueError(
-                "This checkpoint was trained without model.residual, but this "
-                f"model was configured with {self.residual.describe()}: remove "
-                "model.residual"
+                f"was configured with {self.target.describe()}: set {trained_with}"
             )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def loss_coordinates(
         self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic
     ) -> tuple[Prognostic, Prognostic]:
-        """The prediction and label in the units the network predicts.
+        """The prediction and label in the coordinates the target compares.
 
-        These are the residual head's increments, or the states themselves
-        without a head. Training and validation losses compare these.
+        These are the target's increments, or the states themselves for
+        ``States``. Training and validation losses compare these.
         """
-        if self.residual is None:
-            return prediction, label
-        return (
-            self.residual.increments(prognostic, prediction, prediction),
-            self.residual.increments(prognostic, prediction, label),
-        )
+        return self.target.loss_coordinates(prognostic, prediction, label)
 
     def advance_history(
         self, prognostic: Prognostic, prediction: Prognostic
@@ -310,8 +302,9 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
 
     Format 0, saved before the emulator existed, stored the network's weights
     at the top level of the model's state (``unet.*``, ``decoder.*``); format 1
-    stores them under ``network.``. The residual head (``residual.*``) and the
-    model's extra state keep their keys. The EMA names its weights after the
+    stores them under ``network.``. Format 0 recorded a residual head as
+    ``residual._extra_state`` and whether there was one as the model's
+    ``_extra_state``; format 1 records the target as ``target._extra_state``. The EMA names its weights after the
     parameters with the dots removed, so ``unetlayers0...`` (or, from older
     trackers under DDP, ``moduleunetlayers0...``) becomes
     ``networkunetlayers0...``. The optimizer keys its state by parameter
@@ -326,10 +319,14 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
             f"formats 0 to {CHECKPOINT_FORMAT}. Load it with a newer samudra"
         )
     migrated = dict(checkpoint)
-    migrated["model"] = {
-        _format_1_key(key.removeprefix("module.")): value
-        for key, value in checkpoint["model"].items()
-    }
+    model = {key.removeprefix("module."): v for key, v in checkpoint["model"].items()}
+    marker = model.pop("_extra_state", None)
+    head = model.pop("residual._extra_state", None)
+    migrated["model"] = {f"network.{key}": value for key, value in model.items()}
+    if head is not None:
+        migrated["model"]["target._extra_state"] = {"target": "increments", **head}
+    elif marker is not None:
+        migrated["model"]["target._extra_state"] = {"target": "states"}
     ema = checkpoint.get("ema")
     if ema is not None and (ema_params := ema.get("ema_params")) is not None:
         migrated["ema"] = {
@@ -342,9 +339,3 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
         }
     migrated["format_version"] = CHECKPOINT_FORMAT
     return migrated
-
-
-def _format_1_key(key: str) -> str:
-    if key == "_extra_state" or key.startswith("residual."):
-        return key
-    return f"network.{key}"

@@ -530,7 +530,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
 
     model = trainer.model
     assert isinstance(model, Emulator)
-    out = model.step(prog, boundary, ctx)
+    out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         trainer.checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
@@ -538,7 +538,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
         trainer.load_state_dict(saved)
         trainer.checkpoint.restore(saved)
 
-    out2 = model.step(prog, boundary, ctx)
+    out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
     assert trainer.checkpoint.best_score == 10

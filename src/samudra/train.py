@@ -437,7 +437,10 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            self.objective.after_batch(self.model, batch, batch_output)
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None
@@ -493,7 +496,10 @@ class Trainer:
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
         }
-        if (objective_state := self.objective.state_dict()) is not None:
+        objective_state_dict = getattr(self.objective, "state_dict", None)
+        if objective_state_dict is not None and (
+            (objective_state := objective_state_dict()) is not None
+        ):
             state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
@@ -536,7 +542,15 @@ class Trainer:
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         if self.scheduler and "scheduler" in checkpoint:
             self.scheduler.load_state_dict(checkpoint["scheduler"])
-        self.objective.load_state_dict(checkpoint.get("loss_fn_state"))
+        objective_state = checkpoint.get("loss_fn_state")
+        if (load := getattr(self.objective, "load_state_dict", None)) is not None:
+            load(objective_state)
+        elif objective_state is not None:
+            raise ValueError(
+                "This checkpoint saved its objective's state, but this trainer's "
+                f"objective ({type(self.objective).__name__}) keeps no state: "
+                "resume it with the objective it was trained with"
+            )
 
         self.start_epoch = checkpoint["epoch"] + 1
         self.num_batches_seen = checkpoint.get("num_batches_seen", 0)

@@ -37,3 +37,9 @@ class BatchGrid:
         return dataclasses.replace(
             self, label_mask=self.label_mask.to(device, non_blocking=True)
         )
+
+
+# The public name (``samudra.StepContext``): what every step receives besides
+# its tensors, passed on to the network and the loss. It holds the grid today;
+# fields such as each sample's time join it as models need them.
+StepContext = BatchGrid

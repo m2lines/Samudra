@@ -35,17 +35,13 @@ from samudra.callbacks import (
     Validation,
     WandBLogging,
 )
-from samudra.config import (
-    RolloutValidationConfig,
-    TrainConfig,
-    TrainStage,
-    build_loss_fn,
-)
+from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
     BoundaryVarNames,
     PrognosticVarNames,
 )
+from samudra.curriculum import TrainStage
 from samudra.datasets import (
     InferenceDataset,
     TorchTrainDataset,
@@ -53,7 +49,7 @@ from samudra.datasets import (
     TrainingWindows,
 )
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, Rollout
+from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.post_train_eval import CheckpointSweep
 from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.data import BatchPreprocessor
@@ -72,7 +68,7 @@ from samudra.utils.logging import (
     handle_warnings,
 )
 from samudra.utils.loss import LossFnWithContext
-from samudra.utils.output import TrainBatchOutput, ValBatchOutput
+from samudra.utils.output import ValBatchOutput
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -347,7 +343,7 @@ class Trainer:
         # Training
         self.epochs = cfg.epochs
         self.test_using_ema = cfg.test_using_ema
-        self.stage_at = cfg.stage_at
+        self.curriculum = cfg.curriculum()
         # The curriculum stage the data loaders were built for; see init_data_loaders.
         self.stage: TrainStage | None = None
         self.validation_image_log_freq = cfg.validation_image_log_freq
@@ -401,7 +397,7 @@ class Trainer:
         for epoch in range(self.start_epoch, self.epochs + 1):
             # The stage depends only on the epoch, so a resumed run enters the same
             # stage as an unbroken one.
-            if (stage := self.stage_at(epoch)) != self.stage:
+            if (stage := self.curriculum.stage_at(epoch)) != self.stage:
                 self.init_data_loaders(stage)
 
             if hasattr(self.train_sampler, "set_epoch"):
@@ -437,7 +433,7 @@ class Trainer:
     def probe_optimizer_step(self) -> None:
         """Exercise the real loader and training path through one optimizer update."""
         logger.info("Starting optimizer-step probe")
-        self.init_data_loaders(self.stage_at(self.start_epoch))
+        self.init_data_loaders(self.curriculum.stage_at(self.start_epoch))
         if hasattr(self.train_sampler, "set_epoch"):
             self.train_sampler.set_epoch(self.start_epoch)
         starting_steps = self.train_progress.optimizer_steps
@@ -610,7 +606,10 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            self.objective.after_batch(self.model, batch, batch_output)
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None
@@ -810,10 +809,12 @@ class Trainer:
             return logs
 
     def init_data_loaders(self, stage: TrainStage) -> None:
-        """Enter a curriculum stage: build the data loaders for its rollout length
-        and batch size. Training then uses its gradient accumulation.
+        """Enter a curriculum stage: build the data loaders for the objective's
+        window at its rollout length, and its batch size. Training then uses its
+        gradient accumulation.
         """
         self.stage = stage
+        window = self.objective.window(stage.length)
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(
@@ -849,7 +850,7 @@ class Trainer:
                 prognostic_var_names=self.prognostic_var_names,
                 boundary_var_names=self.boundary_var_names,
                 input_steps=self.input_steps,
-                steps=stage.length,
+                steps=window.steps,
                 output_steps=self.output_steps,
                 normalize_before_mask=self.normalize_before_mask,
                 masked_fill_value=self.masked_fill_value,

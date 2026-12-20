@@ -4,6 +4,7 @@
 
 """Objectives: what training minimizes, given an emulator and a batch."""
 
+import dataclasses
 from typing import Protocol
 
 import torch
@@ -11,23 +12,53 @@ import torch
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
-from samudra.utils.output import TrainBatchOutput
+
+
+@dataclasses.dataclass(frozen=True)
+class TrainBatchOutput:
+    """What an objective's ``loss`` returns for one batch.
+
+    ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
+    breaks it down for logging and for the dynamic loss's weights: one value
+    per channel, ``output_steps × prognostic channels``, time-major.
+    """
+
+    loss: torch.Tensor
+    loss_per_channel: torch.Tensor
+
+
+@dataclasses.dataclass(frozen=True)
+class Window:
+    """What each training sample holds: ``steps`` model calls' forcing and labels.
+
+    The input history and the steps each call predicts are the emulator's, so
+    they aren't part of the window.
+    """
+
+    steps: int
+
+    def __post_init__(self) -> None:
+        if self.steps < 1:
+            raise ValueError(f"a window needs at least one step, got {self.steps}")
 
 
 class Objective(Protocol):
     """Turns an emulator and a batch into a loss to minimize.
 
-    The trainer calls ``loss`` inside DDP's forward, so gradients synchronize
-    across ranks however the objective calls the emulator. ``after_batch`` runs
-    after every micro-batch's backward pass, to update the objective's own
-    state.
+    ``window`` tells the data side what each sample must hold when the
+    curriculum asks for rollouts of ``length``; the trainer rebuilds its data
+    loaders when the stage changes. The trainer calls ``loss`` inside DDP's
+    forward, so gradients synchronize across ranks however the objective calls
+    the emulator.
+
+    An objective may also define ``after_batch(emulator, batch, output)``,
+    which the trainer calls after every micro-batch's backward pass, to update
+    the objective's own state. Objectives with no state leave it out.
     """
 
-    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
+    def window(self, length: int) -> Window: ...
 
-    def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
-    ) -> None: ...
+    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
 
 
 class Rollout:
@@ -35,8 +66,8 @@ class Rollout:
 
     Each step's prediction becomes the next step's input. ``detach_every``
     cuts the gradient through the input every that many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with a residual head they
-    compare increments.
+    Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
+    target they compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
@@ -55,6 +86,10 @@ class Rollout:
         self.loss_fn = loss_fn
         self.detach_every = detach_every
         self.delayed_loss_estimate = delayed_loss_estimate
+
+    def window(self, length: int) -> Window:
+        """A rollout of ``length`` needs that many steps of forcing and labels."""
+        return Window(steps=length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
         loss_per_channel = torch.tensor(torch.nan)

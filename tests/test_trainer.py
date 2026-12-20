@@ -25,6 +25,7 @@ from samudra.config import (
 )
 from samudra.datasets import InferenceDataset, TorchBatchLoader
 from samudra.emulator import Emulator
+from samudra.objective import Rollout, Window
 from samudra.train import (
     Trainer,
     checkpoint_monitor,
@@ -1090,3 +1091,25 @@ def test_debug_epoch_steps_the_optimizer_with_long_accumulation(train_config):
         trainer.train_one_epoch(1)
         assert trainer.num_batches_seen == 4
         assert trainer.train_progress.optimizer_steps == 1
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_training_batches_hold_the_objectives_window(train_config):
+    class OneStepWindows(Rollout):
+        def window(self, length):
+            return Window(steps=1)
+
+    train_config.data.loading.num_workers = 0
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        stage = train_config.stage_at(1)
+        assert stage.length == 2
+        trainer.objective = OneStepWindows(trainer.loss_fn)
+        trainer.init_data_loaders(stage)
+
+        assert len(next(iter(trainer.train_loader))) == 1

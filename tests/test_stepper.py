@@ -9,8 +9,8 @@ import xarray as xr
 
 from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.emulator import Emulator
-from samudra.models.residual import ResidualHead
 from samudra.stepper import _get_rollout_step_chunks, validate_batch
+from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import BatchPreprocessor, CanonicalSource
 from samudra.utils.multiton import MultitonScope
@@ -151,7 +151,7 @@ def test_validate_batch_uses_absolute_predictions_for_residual_models():
         ConstantResidualNetwork(),
         out_channels=1,
         input_steps=1,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = validate_batch(
@@ -195,7 +195,7 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
         ConstantOneStepResidualNetwork(1),
         out_channels=1,
         input_steps=2,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = model.inference(

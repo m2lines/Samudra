@@ -8,13 +8,7 @@ import xarray as xr
 from samudra.utils.ctx import BatchGrid
 
 
-class TrainBatchOutput:
-    def __init__(self, loss: torch.Tensor, loss_per_channel: torch.Tensor):
-        self.loss = loss
-        self.loss_per_channel = loss_per_channel
-
-
-class ValBatchOutput(TrainBatchOutput):
+class ValBatchOutput:
     def __init__(
         self,
         loss: torch.Tensor,
@@ -24,7 +18,8 @@ class ValBatchOutput(TrainBatchOutput):
         gen_data: torch.Tensor,
         ctx: BatchGrid,
     ):
-        super().__init__(loss, loss_per_channel)
+        self.loss = loss
+        self.loss_per_channel = loss_per_channel
         assert target_data.shape == gen_data.shape
         self.input_data = input_data
         self.target_data = target_data

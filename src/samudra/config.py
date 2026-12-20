@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
-import bisect
-import dataclasses
 import datetime
 import warnings
 from collections.abc import Sequence
@@ -36,6 +34,7 @@ from samudra.constants import (
     build_llc_layout,
     build_om4_layout,
 )
+from samudra.curriculum import Curriculum, TrainStage
 from samudra.emulator import Emulator
 from samudra.models import Samudra, SamudraMini, SamudraMulti
 from samudra.models.modules import (
@@ -62,8 +61,8 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
+from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
@@ -1148,7 +1147,7 @@ class ResidualConfig(BaseConfig):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead:
+    ) -> Increments:
         n_var, remainder = divmod(prog_channels, input_steps)
         if not n_var or remainder or out_channels % n_var:
             raise ValueError(
@@ -1166,7 +1165,7 @@ class ResidualConfig(BaseConfig):
             scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
             if scale.numel() != n_var:
                 raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
-        return ResidualHead(
+        return Increments(
             scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
         )
 
@@ -1220,9 +1219,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead | None:
+    ) -> Target:
         if self.residual is None:
-            return None
+            return States()
         return self.residual.build(
             prog_channels=prog_channels,
             out_channels=out_channels,
@@ -1274,7 +1273,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             network,
             out_channels=out_channels,
             input_steps=input_steps,
-            residual=self._build_residual(
+            target=self._build_residual(
                 prog_channels, out_channels, input_steps, statistics
             ),
         )
@@ -1741,22 +1740,6 @@ class RolloutCurriculum(BaseConfig):
             )
         return self
 
-    def index_at(self, epoch: int) -> int:
-        """Index of the stage that trains ``epoch`` (1-based)."""
-        if epoch < 1:
-            raise ValueError(f"epochs are 1-based, got {epoch}")
-        return bisect.bisect_right([s.from_epoch for s in self.stages], epoch) - 1
-
-
-@dataclasses.dataclass(frozen=True)
-class TrainStage:
-    """A curriculum stage with its batch settings resolved; see `TrainConfig.stage_at`."""
-
-    index: int
-    length: int
-    batch_size: int
-    gradient_accumulation_steps: int
-
 
 class TrainConfig(TopLevelConfig):
     # Training parameters
@@ -1878,22 +1861,25 @@ class TrainConfig(TopLevelConfig):
             )
         return self
 
+    def curriculum(self) -> Curriculum:
+        """The curriculum ``steps`` describes, with the batch defaults filled in."""
+        return Curriculum.from_stages(
+            [
+                (
+                    stage.from_epoch,
+                    stage.length,
+                    self.batch_size if stage.batch_size is None else stage.batch_size,
+                    self.gradient_accumulation_steps
+                    if stage.gradient_accumulation_steps is None
+                    else stage.gradient_accumulation_steps,
+                )
+                for stage in self.steps.stages
+            ]
+        )
+
     def stage_at(self, epoch: int) -> TrainStage:
         """The curriculum stage that trains ``epoch``, with its batch settings."""
-        index = self.steps.index_at(epoch)
-        stage = self.steps.stages[index]
-        return TrainStage(
-            index=index,
-            length=stage.length,
-            batch_size=(
-                self.batch_size if stage.batch_size is None else stage.batch_size
-            ),
-            gradient_accumulation_steps=(
-                self.gradient_accumulation_steps
-                if stage.gradient_accumulation_steps is None
-                else stage.gradient_accumulation_steps
-            ),
-        )
+        return self.curriculum().stage_at(epoch)
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:

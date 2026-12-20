@@ -78,6 +78,12 @@ loss training minimizes. `Rollout` rolls the emulator out over the batch's
 steps, sums the per-step losses, and cuts the gradient every `detach_every`
 steps. It also refreshes the dynamic loss's channel weights after each batch.
 
+The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
+batch size and gradient accumulation for each epoch. The objective's
+`window(length)` says how many steps of forcing and labels each training
+sample holds at that length, and the trainer rebuilds its data loaders when
+the stage changes.
+
 ### Stepper
 
 `samudra.stepper` holds the evaluation-side loops:

@@ -254,12 +254,14 @@ def test_flat_and_compact_cpu_training_and_inference_are_identical() -> None:
     flat_raw = flat_train[0]
     compact_raw = compact_train[0]
     for flat_step, compact_step in zip(flat_raw.steps, compact_raw.steps, strict=True):
-        for flat_tensor, compact_tensor in zip(flat_step, compact_step, strict=True):
+        for flat_tensor, compact_tensor in zip(
+            flat_step.tensors(), compact_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(flat_tensor, compact_tensor)
     flat_batch = flat_train.to_model_batch(flat_raw, torch.device("cpu"))
     compact_batch = compact_train.to_model_batch(compact_raw, torch.device("cpu"))
     for flat_tensor, compact_tensor in zip(
-        flat_batch[0], compact_batch[0], strict=True
+        flat_batch[0].tensors(), compact_batch[0].tensors(), strict=True
     ):
         torch.testing.assert_close(flat_tensor, compact_tensor)
 
@@ -267,7 +269,9 @@ def test_flat_and_compact_cpu_training_and_inference_are_identical() -> None:
     # per compact level. It must retain the same combined-read semantics.
     compact_concurrent = train_dataset(compact, concurrent=True)[0]
     for compact_tensor, concurrent_tensor in zip(
-        compact_raw.steps[0], compact_concurrent.steps[0], strict=True
+        compact_raw.steps[0].tensors(),
+        compact_concurrent.steps[0].tensors(),
+        strict=True,
     ):
         torch.testing.assert_close(compact_tensor, concurrent_tensor)
 

@@ -37,19 +37,20 @@ def validate_batch(
     loss_fn: Callable,
 ) -> ValBatchOutput:
     assert len(batch) == 1  # Assert we are using one step of input and output
-    prognostic, boundary = batch.get_input(0)
-    label = batch.get_label(0)
-
-    outs = model.step(prognostic, boundary, batch.ctx)
+    first = batch[0]
+    state = model.start(first.prognostic, batch.ctx)
+    outs, _ = model.step(state, first.forcing, batch.ctx, **first.inputs)
     loss_per_channel = loss_fn(
-        *model.loss_coordinates(prognostic, outs, label), batch.ctx
+        *model.loss_coordinates(first.prognostic, outs, first.label), batch.ctx
     )
     loss = torch.mean(loss_per_channel)
     # `input_data` in ValBatchOutput is used for val visualization; pass the
     # channel-concatenated tensor for continuity with existing consumers.
     # We don't mix scales across boundary and prognostic during training.
-    input_data = torch.cat((prognostic, boundary), dim=1)
-    return ValBatchOutput(loss, loss_per_channel, input_data, label, outs, batch.ctx)
+    input_data = torch.cat((first.prognostic, first.forcing), dim=1)
+    return ValBatchOutput(
+        loss, loss_per_channel, input_data, first.label, outs, batch.ctx
+    )
 
 
 def _get_rollout_step_chunks(
@@ -132,7 +133,7 @@ def validate_rollout(
             f"Rollout validation [epoch {epoch}]: loop {loop} of "
             f"{len(chunks) - 1}. Stepping {num_steps} steps forward."
         )
-        output = model.inference(
+        output = model._inference(
             dataset,
             initial_prognostic=initial_prognostic,
             steps_completed=step,
@@ -209,7 +210,7 @@ def run_rollout(
             f"Stepping {num_steps} steps forward."
         )
         dataset.to(model.device)
-        inference_output: ModelInferenceOutput = model.inference(
+        inference_output: ModelInferenceOutput = model._inference(
             dataset,
             initial_prognostic=initial_prognostic,
             steps_completed=step,

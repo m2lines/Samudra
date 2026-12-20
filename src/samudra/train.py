@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import dataclasses
 import datetime
 import gc
 import logging
@@ -119,8 +120,9 @@ class Trainer:
     run in list order on every rank; see ``samudra.callbacks``.
 
     ``optimizer`` and ``schedule`` are functions that build them, from the
-    emulator's parameters and from the optimizer. Validation and checkpoints
-    use the EMA weights when ``eval_with_ema`` is set (see ``eval_weights``).
+    parameters to train (the emulator's, then any of the objective's) and from
+    the optimizer. Validation and checkpoints use the EMA weights when
+    ``eval_with_ema`` is set (see ``eval_weights``).
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``.
@@ -161,16 +163,20 @@ class Trainer:
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
-        self.optimizer = optimizer(self.model.parameters())
+        # Training calls the objective's loss through this module, so that DDP,
+        # which synchronizes gradients only for work inside its own forward,
+        # sees the whole rollout. self.model stays the bare emulator. An
+        # objective that is a module (with learned loss weights, say) is trained
+        # along with the emulator: its parameters follow the emulator's, so the
+        # optimizer state of an emulator-only run keeps its positions.
+        self._trained = ObjectiveLoss(self.model, self.objective).to(self.device)
+        self.optimizer = optimizer(self._trained.parameters())
         self.scheduler = schedule(self.optimizer) if schedule is not None else None
         self.grad_clip = grad_clip
         self.ema = ema
         self.eval_with_ema = eval_with_ema
 
-        # Training calls the objective's loss through this module, so that DDP,
-        # which synchronizes gradients only for work inside its own forward,
-        # sees the whole rollout. self.model stays the bare emulator.
-        self._objective_loss: nn.Module = ObjectiveLoss(self.model, self.objective)
+        self._objective_loss: nn.Module = self._trained
         if distributed is not None:
             self._objective_loss = nn.parallel.DistributedDataParallel(
                 nn.SyncBatchNorm.convert_sync_batchnorm(self._objective_loss),
@@ -375,7 +381,7 @@ class Trainer:
                 # Step optimizer after accumulating enough batches or at the end
                 if optimizer_stepped:
                     torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
+                        self._trained.parameters(),
                         self.grad_clip,
                         error_if_nonfinite=True,
                     )
@@ -460,7 +466,10 @@ class Trainer:
         gradient accumulation.
         """
         self.stage = stage
-        window = self.objective.window(stage.length)
+        window = self.objective.window(stage)
+        window = dataclasses.replace(
+            window, inputs=tuple(dict.fromkeys(window.inputs + self.model.inputs))
+        )
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(

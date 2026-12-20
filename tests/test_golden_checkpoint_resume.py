@@ -140,7 +140,7 @@ def test_resume_from_v0_checkpoint(train_config):
         assert trainer.start_epoch == saved["epoch"] + 1
         assert trainer.num_batches_seen == saved["num_batches_seen"]
         assert trainer.train_progress.state_dict() == saved["train_progress"]
-        assert trainer.best_validation_score == saved["best_validation_score"]
+        assert trainer.checkpoint.best_score == saved["best_validation_score"]
 
         steps = trainer.train_progress.optimizer_steps
         trainer.init_data_loaders(train_config.stage_at(trainer.start_epoch))

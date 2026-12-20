@@ -35,6 +35,7 @@ import torch
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.emulator import RolloutState
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
@@ -202,6 +203,7 @@ class ReferenceRollout:
             pred_tensor,
             target_tensor,
             target_time,
-            final_prognostic=prog_tensor,
+            # Harness adaptation: the output now holds a rollout state.
+            final_state=RolloutState(prog_tensor),
         )
         return inference_output

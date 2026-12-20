@@ -78,7 +78,12 @@ def reference_epoch(
             loss_fn.update(raw.reshape(-1))
         else:
             with torch.no_grad():
-                prognostic, boundary, label = batch[0]
+                first = batch[0]
+                prognostic, boundary, label = (
+                    first.prognostic,
+                    first.forcing,
+                    first.label,
+                )
                 first_step = ModelBatch(batch.ctx)
                 first_step.append(prognostic, boundary, label)
                 prediction = rollout.forward(first_step)[0]

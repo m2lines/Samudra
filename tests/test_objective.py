@@ -5,7 +5,7 @@
 import torch
 
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, RolloutState
 from samudra.objective import Rollout
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
@@ -84,3 +84,86 @@ def test_detach_every_step_leaves_only_the_first_step_on_the_initial_state():
     assert not torch.allclose(
         initial_state_gradient(steps=3, detach_every=0), first_step_only
     )
+
+
+def test_rollout_passes_the_context_positionally_as_validation_does():
+    # A loss may name its third argument anything, like `grid`.
+    seen = []
+
+    def loss(pred, target, grid):
+        seen.append(grid)
+        return (pred - target).square().mean(dim=(0, 2, 3))
+
+    ctx = BatchGrid(
+        torch.ones((1, 1, 1), dtype=torch.bool),
+        (torch.zeros(1), torch.zeros(1)),
+        (torch.zeros(1), torch.zeros(1)),
+    )
+    batch = ModelBatch(ctx)
+    batch.append(
+        torch.zeros(1, 1, 1, 1), torch.zeros(1, 0, 1, 1), torch.ones(1, 1, 1, 1)
+    )
+    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1)
+
+    Rollout(loss).loss(emulator, batch)
+
+    assert seen == [ctx]
+
+
+def _batch(steps: int, inputs=None) -> ModelBatch:
+    ctx = BatchGrid(
+        torch.ones((1, 1, 1), dtype=torch.bool),
+        (torch.zeros(1), torch.zeros(1)),
+        (torch.zeros(1), torch.zeros(1)),
+    )
+    batch = ModelBatch(ctx)
+    for step in range(steps):
+        batch.append(
+            torch.zeros(1, 1, 1, 1),
+            torch.zeros(1, 0, 1, 1),
+            torch.zeros(1, 1, 1, 1),
+            None if inputs is None else inputs(step),
+        )
+    return batch
+
+
+class Counter(Emulator):
+    """Carries a count in memory and predicts it, so each step shows the last."""
+
+    def __init__(self):
+        super().__init__(torch.nn.Identity(), out_channels=1, input_steps=1)
+
+    def start(self, history, ctx):
+        return RolloutState(history, memory={"count": torch.zeros(())})
+
+    def predict(self, state, forcing, ctx, **inputs):
+        count = state.memory["count"] + 1
+        return torch.full_like(state.history, float(count)), {"count": count}
+
+
+def _predictions_seen(emulator, batch) -> list[float]:
+    seen = []
+
+    def loss(pred, target, ctx):
+        seen.append(float(pred.mean()))
+        return pred.mean(dim=(0, 2, 3))
+
+    Rollout(loss).loss(emulator, batch)
+    return seen
+
+
+def test_rollout_carries_the_emulator_memory_from_step_to_step():
+    assert _predictions_seen(Counter(), _batch(3)) == [1.0, 2.0, 3.0]
+
+
+def test_rollout_passes_each_step_its_own_inputs():
+    class ShowsTime(Emulator):
+        inputs = ("time",)
+
+        def predict(self, state, forcing, ctx, **inputs):
+            return torch.full_like(state.history, float(inputs["time"])), state.memory
+
+    emulator = ShowsTime(torch.nn.Identity(), out_channels=1, input_steps=1)
+    batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
+
+    assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]

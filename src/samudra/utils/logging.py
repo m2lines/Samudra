@@ -11,6 +11,7 @@ import time
 import traceback
 import warnings
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -241,13 +242,19 @@ class _StepWrapper(torch.nn.Module):
         self,
         model: "Emulator",
         ctx: "BatchGrid",
+        inputs: Mapping[str, torch.Tensor],
     ) -> None:
         super().__init__()
         self._underlying = model
         self._ctx = ctx
+        self._inputs = inputs
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        return self._underlying.step(prognostic, boundary, self._ctx)
+        state = self._underlying.start(prognostic, self._ctx)
+        prediction, _ = self._underlying.step(
+            state, boundary, self._ctx, **self._inputs
+        )
+        return prediction
 
 
 def get_model_summary(
@@ -265,7 +272,7 @@ def get_model_summary(
         # Extract the initial prognostic + boundary and wrap the model to
         # use the emulator's step.
         prog_tensor, boundary_tensor = batch.get_initial_input()
-        wrapper = _StepWrapper(model, batch.ctx)
+        wrapper = _StepWrapper(model, batch.ctx, batch[0].inputs)
         logger.info(
             summary(
                 wrapper,

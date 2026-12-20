@@ -531,7 +531,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
 
     model = trainer.model
     assert isinstance(model, Emulator)
-    out = model.step(prog, boundary, ctx)
+    out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         trainer.checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
@@ -539,7 +539,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
         trainer.load_state_dict(saved)
         trainer.checkpoint.restore(saved)
 
-    out2 = model.step(prog, boundary, ctx)
+    out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
     assert trainer.checkpoint.best_score == 10
@@ -752,7 +752,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer = Trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
-        prognostic, _, label = batch[0]
+        prognostic, label = batch[0].prognostic, batch[0].label
 
         assert prognostic.shape[1] == 2 * trainer.N_prog
         assert label.shape[1] == trainer.N_prog
@@ -822,8 +822,8 @@ class Persistence(Emulator):
     def __init__(self, channels):
         super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
 
-    def step(self, prognostic, boundary, ctx):
-        return prognostic[:, -self.out_channels :]
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history[:, -self.out_channels :], state.memory
 
 
 def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
@@ -1058,9 +1058,9 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
             trainer.init_data_loaders(train_config.stage_at(epoch))
             batch = next(iter(trainer.train_loader))
             assert len(batch) == steps
-            assert batch[0][0].shape[0] == batch_size
+            assert batch[0].prognostic.shape[0] == batch_size
             val_batch = next(iter(trainer.val_loader))
-            assert val_batch[0][0].shape[0] == 2
+            assert val_batch[0].prognostic.shape[0] == 2
 
             # One optimizer step takes `accumulation` micro-batches of `batch_size`.
             progress = trainer.train_progress

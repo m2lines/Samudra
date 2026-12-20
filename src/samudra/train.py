@@ -96,22 +96,23 @@ def checkpoint_monitor(
     the identity that a resumed run compares to keep its best score.
     """
     identity: dict[str, Any] = {"metric": validation_score}
-    if validation_score == "validation_loss":
-        return "val/mean/loss", 1, identity
-    if validation_score == "one_step_rmse":
-        return "val/reduced/normalized_rmse/channel_mean", 1, identity
-    if validation_score != "rollout_rmse":
-        raise ValueError(f"Unknown validation_score {validation_score!r}")
-    if rollout_validation is None:
-        raise ValueError(
-            "rollout_rmse checkpoint selection requires rollout_validation"
-        )
-    label = "rollout_val"
-    if rollout_validation.days:
-        label += f"/{max(rollout_validation.days)}d"
-        identity["horizon"] = {"days": max(rollout_validation.days)}
-    else:
-        identity["horizon"] = {"model_steps": rollout_validation.model_steps}
+    match validation_score, rollout_validation:
+        case "validation_loss", _:
+            return "val/mean/loss", 1, identity
+        case "one_step_rmse", _:
+            return "val/reduced/normalized_rmse/channel_mean", 1, identity
+        case "rollout_rmse", None:
+            raise ValueError(
+                "rollout_rmse checkpoint selection requires rollout_validation"
+            )
+        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
+            label = f"rollout_val/{max(days)}d"
+            identity["horizon"] = {"days": max(days)}
+        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
+            label = "rollout_val"
+            identity["horizon"] = {"model_steps": model_steps}
+        case _:
+            raise ValueError(f"Unknown validation_score {validation_score!r}")
     return (
         f"{label}/normalized_rmse/channel_mean",
         rollout_validation.frequency,
@@ -814,7 +815,7 @@ class Trainer:
         gradient accumulation.
         """
         self.stage = stage
-        window = self.objective.window(stage.length)
+        window = self.objective.window(stage)
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(

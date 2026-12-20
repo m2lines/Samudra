@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import dataclasses
 import datetime
 import gc
 import logging
@@ -79,22 +80,23 @@ def checkpoint_monitor(
     the identity that a resumed run compares to keep its best score.
     """
     identity: dict[str, Any] = {"metric": validation_score}
-    if validation_score == "validation_loss":
-        return "val/mean/loss", 1, identity
-    if validation_score == "one_step_rmse":
-        return "val/reduced/normalized_rmse/channel_mean", 1, identity
-    if validation_score != "rollout_rmse":
-        raise ValueError(f"Unknown validation_score {validation_score!r}")
-    if rollout_validation is None:
-        raise ValueError(
-            "rollout_rmse checkpoint selection requires rollout_validation"
-        )
-    label = "rollout_val"
-    if rollout_validation.days:
-        label += f"/{max(rollout_validation.days)}d"
-        identity["horizon"] = {"days": max(rollout_validation.days)}
-    else:
-        identity["horizon"] = {"model_steps": rollout_validation.model_steps}
+    match validation_score, rollout_validation:
+        case "validation_loss", _:
+            return "val/mean/loss", 1, identity
+        case "one_step_rmse", _:
+            return "val/reduced/normalized_rmse/channel_mean", 1, identity
+        case "rollout_rmse", None:
+            raise ValueError(
+                "rollout_rmse checkpoint selection requires rollout_validation"
+            )
+        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
+            label = f"rollout_val/{max(days)}d"
+            identity["horizon"] = {"days": max(days)}
+        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
+            label = "rollout_val"
+            identity["horizon"] = {"model_steps": model_steps}
+        case _:
+            raise ValueError(f"Unknown validation_score {validation_score!r}")
     return (
         f"{label}/normalized_rmse/channel_mean",
         rollout_validation.frequency,
@@ -119,8 +121,9 @@ class Trainer:
     run in list order on every rank; see ``samudra.callbacks``.
 
     ``optimizer`` and ``schedule`` are functions that build them, from the
-    emulator's parameters and from the optimizer. Validation and checkpoints
-    use the EMA weights when ``eval_with_ema`` is set (see ``eval_weights``).
+    parameters to train (the emulator's, then any of the objective's) and from
+    the optimizer. Validation and checkpoints use the EMA weights when
+    ``eval_with_ema`` is set (see ``eval_weights``).
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``.
@@ -161,16 +164,20 @@ class Trainer:
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
-        self.optimizer = optimizer(self.model.parameters())
+        # Training calls the objective's loss through this module, so that DDP,
+        # which synchronizes gradients only for work inside its own forward,
+        # sees the whole rollout. self.model stays the bare emulator. An
+        # objective that is a module (with learned loss weights, say) is trained
+        # along with the emulator: its parameters follow the emulator's, so the
+        # optimizer state of an emulator-only run keeps its positions.
+        self._trained = ObjectiveLoss(self.model, self.objective).to(self.device)
+        self.optimizer = optimizer(self._trained.parameters())
         self.scheduler = schedule(self.optimizer) if schedule is not None else None
         self.grad_clip = grad_clip
         self.ema = ema
         self.eval_with_ema = eval_with_ema
 
-        # Training calls the objective's loss through this module, so that DDP,
-        # which synchronizes gradients only for work inside its own forward,
-        # sees the whole rollout. self.model stays the bare emulator.
-        self._objective_loss: nn.Module = ObjectiveLoss(self.model, self.objective)
+        self._objective_loss: nn.Module = self._trained
         if distributed is not None:
             self._objective_loss = nn.parallel.DistributedDataParallel(
                 nn.SyncBatchNorm.convert_sync_batchnorm(self._objective_loss),
@@ -375,7 +382,7 @@ class Trainer:
                 # Step optimizer after accumulating enough batches or at the end
                 if optimizer_stepped:
                     torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
+                        self._trained.parameters(),
                         self.grad_clip,
                         error_if_nonfinite=True,
                     )
@@ -437,7 +444,10 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            self.objective.after_batch(self.model, batch, batch_output)
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None
@@ -457,7 +467,10 @@ class Trainer:
         gradient accumulation.
         """
         self.stage = stage
-        window = self.objective.window(stage.length)
+        window = self.objective.window(stage)
+        window = dataclasses.replace(
+            window, inputs=tuple(dict.fromkeys(window.inputs + self.model.inputs))
+        )
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(
@@ -493,7 +506,10 @@ class Trainer:
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
         }
-        if (objective_state := self.objective.state_dict()) is not None:
+        objective_state_dict = getattr(self.objective, "state_dict", None)
+        if objective_state_dict is not None and (
+            (objective_state := objective_state_dict()) is not None
+        ):
             state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
@@ -536,7 +552,15 @@ class Trainer:
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         if self.scheduler and "scheduler" in checkpoint:
             self.scheduler.load_state_dict(checkpoint["scheduler"])
-        self.objective.load_state_dict(checkpoint.get("loss_fn_state"))
+        objective_state = checkpoint.get("loss_fn_state")
+        if (load := getattr(self.objective, "load_state_dict", None)) is not None:
+            load(objective_state)
+        elif objective_state is not None:
+            raise ValueError(
+                "This checkpoint saved its objective's state, but this trainer's "
+                f"objective ({type(self.objective).__name__}) keeps no state: "
+                "resume it with the objective it was trained with"
+            )
 
         self.start_epoch = checkpoint["epoch"] + 1
         self.num_batches_seen = checkpoint.get("num_batches_seen", 0)

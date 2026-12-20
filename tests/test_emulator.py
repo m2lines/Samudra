@@ -3,16 +3,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 import xarray as xr
 
+import samudra.utils.device as device_module
 from samudra.config import TrainConfig
 from samudra.data import OceanData
-from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
+from samudra.datasets import encode_times
+from samudra.emulator import (
+    CHECKPOINT_FORMAT,
+    Emulator,
+    RolloutState,
+    migrate_checkpoint,
+)
+from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.writer import predictions_dataset
 from tests.conftest import DEFAULT_CONFIG
@@ -28,10 +36,9 @@ def test_step_zeroes_land_in_the_network_output():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
 
-    out = emulator.step(
-        torch.zeros(1, 2, 2, 2),
-        torch.zeros(1, 1, 2, 2),
-        BatchGrid(wet, resolution, resolution),
+    ctx = BatchGrid(wet, resolution, resolution)
+    out, _ = emulator.step(
+        emulator.start(torch.zeros(1, 2, 2, 2), ctx), torch.zeros(1, 1, 2, 2), ctx
     )
 
     torch.testing.assert_close(out, wet.float().unsqueeze(0))
@@ -101,6 +108,42 @@ def test_forecast_is_in_physical_units_from_the_start_time(train_config):
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_runs_where_the_emulator_is_not_on_the_default_device(
+    train_config, monkeypatch
+):
+    # A GPU machine's default device is cuda, whatever device the model is on.
+    monkeypatch.setattr(device_module, "_CHOSEN_DEVICE", torch.device("meta"))
+    data = _validation_data(train_config)
+
+    forecast = _persistence(data).forecast(data, steps=1)
+
+    assert forecast.sizes["time"] == 1
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_gives_each_step_the_times_it_predicts(train_config):
+    data = _validation_data(train_config)
+    seen = []
+
+    class RecordsTime(Emulator):
+        inputs = ("time",)
+
+        def predict(self, state, forcing, ctx, **inputs):
+            seen.append(inputs["time"])
+            return super().predict(state, forcing, ctx)
+
+    emulator = RecordsTime.for_data(
+        Persistence(len(data.layout.prognostic_var_names), data.output_steps), data
+    )
+
+    forecast = emulator.forecast(data, steps=2 * data.output_steps)
+
+    torch.testing.assert_close(
+        torch.cat(seen).flatten(), encode_times(forecast.time.values)
+    )
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
 def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
     data = _validation_data(train_config)
     emulator = _persistence(data)
@@ -117,21 +160,20 @@ class ZerosNetwork(torch.nn.Module):
         return torch.zeros_like(prognostic[:, -2:])
 
 
-def test_for_data_with_residual_predicts_increments_on_the_newest_state():
-    data = SimpleNamespace(
+def test_for_data_with_increments_predicts_increments_on_the_newest_state():
+    data: Any = SimpleNamespace(
         layout=SimpleNamespace(prognostic_var_names=("a", "b")),
         input_steps=2,
         output_steps=1,
         out_channels=2,
     )
-    emulator = Emulator.for_data(ZerosNetwork(), cast(Any, data), residual=True)
+    emulator = Emulator.for_data(ZerosNetwork(), data, target=Increments.for_data(data))
     wet = torch.ones(2, 2, 2, dtype=torch.bool)
     resolution = (torch.arange(2.0), torch.arange(2.0))
     history = torch.arange(16.0).reshape(1, 4, 2, 2)
 
-    out = emulator.step(
-        history, torch.zeros(1, 2, 2, 2), BatchGrid(wet, resolution, resolution)
-    )
+    ctx = BatchGrid(wet, resolution, resolution)
+    out, _ = emulator.step(emulator.start(history, ctx), torch.zeros(1, 2, 2, 2), ctx)
 
     # A zero increment leaves the newest of the two input states.
     torch.testing.assert_close(out, history[:, 2:])
@@ -158,9 +200,13 @@ def test_migrate_checkpoint_moves_format_0_weights_under_network():
     assert list(migrated["model"]) == [
         "network.unet.layers.0.weight",
         "network.decoder.weight",
-        "_extra_state",
-        "residual._extra_state",
+        "target._extra_state",
     ]
+    assert migrated["model"]["target._extra_state"] == {
+        "target": "increments",
+        "scale_kind": "none",
+        "scale": scale,
+    }
     assert list(migrated["ema"]["ema_params"]) == [
         "networkunetlayers0weight",
         "networkdecoderweight",
@@ -174,3 +220,103 @@ def test_migrate_checkpoint_moves_format_0_weights_under_network():
 def test_migrate_checkpoint_rejects_a_newer_format():
     with pytest.raises(ValueError, match="newer samudra"):
         migrate_checkpoint({"format_version": CHECKPOINT_FORMAT + 1, "model": {}})
+
+
+@pytest.mark.parametrize(
+    "marker, record",
+    [({"residual_head": False}, {"target": "states"}), (None, None)],
+    ids=["recorded_no_head", "unrecorded"],
+)
+def test_migrate_checkpoint_records_a_format_0_model_without_a_head(marker, record):
+    model = {"decoder.weight": torch.ones(1)}
+    if marker is not None:
+        model["_extra_state"] = marker
+
+    migrated = migrate_checkpoint({"model": model})["model"]
+
+    assert migrated.get("target._extra_state") == record
+    assert "_extra_state" not in migrated
+
+
+def test_increments_encode_inverts_decode():
+    target = Increments(
+        scale=torch.tensor([0.5, 2.0]), output_steps=2, scale_kind="increment_rms"
+    )
+    prognostic, output = torch.randn(3, 4, 5, 6), torch.randn(3, 4, 5, 6)
+
+    states = target.decode(prognostic, output)
+
+    torch.testing.assert_close(target.encode(prognostic, states), output)
+
+
+class TakesNoise(torch.nn.Module):
+    def forward(self, prognostic, boundary, ctx, *, noise):
+        return torch.zeros_like(prognostic) + noise
+
+
+def test_step_passes_keyword_inputs_to_the_network():
+    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1)
+    ctx = BatchGrid(
+        label_mask=torch.ones(1, 2, 2, dtype=torch.bool),
+        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+    )
+    state = emulator.start(torch.zeros(1, 1, 2, 2), ctx)
+    boundary = torch.zeros(1, 0, 2, 2)
+
+    out, _ = emulator.step(state, boundary, ctx, noise=torch.tensor(3.0))
+
+    assert bool((out == 3).all())
+    with pytest.raises(TypeError, match="unexpected keyword argument 'seed'"):
+        emulator.step(state, boundary, ctx, noise=torch.tensor(3.0), seed=1)
+
+
+def _ctx(channels: int = 1) -> BatchGrid:
+    return BatchGrid(
+        label_mask=torch.ones(channels, 2, 2, dtype=torch.bool),
+        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+    )
+
+
+def test_detaching_a_rollout_state_detaches_its_memory():
+    grad = torch.ones(1, requires_grad=True)
+    state = RolloutState(grad * 2, memory=(grad * 3, {"c": grad * 4}))
+
+    detached = state.detach()
+
+    leaves = [detached.history, detached.memory[0], detached.memory[1]["c"]]
+    assert not any(leaf.requires_grad for leaf in leaves)
+
+
+def test_an_emulator_cannot_override_step():
+    with pytest.raises(TypeError, match="override predict instead"):
+
+        class Sneaky(Emulator):
+            def step(self, state, forcing, ctx, **inputs):  # type: ignore[misc]
+                raise AssertionError
+
+
+def test_predict_must_return_the_output_and_the_memory():
+    class Bare(Emulator):
+        def predict(self, state, forcing, ctx, **inputs):  # type: ignore[override]
+            return state.history
+
+    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1)
+    ctx = _ctx()
+
+    with pytest.raises(TypeError, match="returns `output, state.memory`"):
+        emulator.step(
+            emulator.start(torch.zeros(1, 1, 2, 2), ctx), torch.zeros(1, 0, 2, 2), ctx
+        )
+
+
+def test_a_subclass_of_a_target_records_its_own_kind():
+    class Scaled(Increments):
+        pass
+
+    one = torch.ones(1)
+    assert Increments(scale=one, output_steps=1).get_extra_state()["target"] == (
+        "increments"
+    )
+    assert Scaled(scale=one, output_steps=1).get_extra_state()["target"] == "Scaled"

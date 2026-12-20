@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 import torch
 
+from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
@@ -29,13 +30,17 @@ class TrainBatchOutput:
 
 @dataclasses.dataclass(frozen=True)
 class Window:
-    """What each training sample holds: ``steps`` model calls' forcing and labels.
+    """What each training sample holds: ``steps`` model calls' forcing, labels
+    and other inputs.
 
     The input history and the steps each call predicts are the emulator's, so
     they aren't part of the window.
     """
 
     steps: int
+    #: The inputs, beyond history and forcing, each step needs, by name; the
+    #: trainer adds the emulator's (``Emulator.inputs``).
+    inputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -45,39 +50,33 @@ class Window:
 class Objective(Protocol):
     """Turns an emulator and a batch into a loss to minimize.
 
-    ``window`` tells the data side what each sample must hold when the
-    curriculum asks for rollouts of ``length``; the trainer rebuilds its data
-    loaders when the stage changes. The trainer calls ``loss`` inside DDP's
+    ``window`` tells the data side what each sample must hold during a stage
+    of the curriculum (a rollout ``length``, and whatever else a stage
+    carries); the trainer rebuilds its data loaders when the stage changes. The trainer calls ``loss`` inside DDP's
     forward, so gradients synchronize across ranks however the objective calls
-    the emulator. ``after_batch`` runs after every micro-batch's backward pass,
-    to update the objective's own state, which checkpoints save through
-    ``state_dict`` and restore through ``load_state_dict``.
+    the emulator.
+
+    An objective with state of its own may also define
+    ``after_batch(emulator, batch, output)``, which the trainer calls after
+    every micro-batch's backward pass to update that state, and
+    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
+    save and restore it. Objectives with no state leave all three out.
     """
 
-    def window(self, length: int) -> Window: ...
+    def window(self, stage: TrainStage) -> Window: ...
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
-
-    def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
-    ) -> None: ...
-
-    def state_dict(self) -> dict[str, Any] | None:
-        """The state a resumed run needs, or None if the objective has none."""
-        ...
-
-    def load_state_dict(self, state: dict[str, Any] | None) -> None:
-        """Restore what ``state_dict`` returned; None if a checkpoint had none."""
-        ...
 
 
 class Rollout:
     """Roll the emulator out over the batch, summing the per-step losses.
 
-    Each step's prediction becomes the next step's input. ``detach_every``
-    cuts the gradient through the input every that many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with a residual head they
-    compare increments.
+    Each step's prediction becomes the next step's input, and each step
+    passes the batch's inputs for it (``RolloutStep.inputs``) to the emulator.
+    ``detach_every`` cuts the gradient through the rollout state every that
+    many steps (0 never does).
+    Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
+    target they compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
@@ -97,28 +96,27 @@ class Rollout:
         self.detach_every = detach_every
         self.delayed_loss_estimate = delayed_loss_estimate
 
-    def window(self, length: int) -> Window:
-        """A rollout of ``length`` needs that many steps of forcing and labels."""
-        return Window(steps=length)
+    def window(self, stage: TrainStage) -> Window:
+        """A rollout of the stage's length needs that many steps of forcing and labels."""
+        return Window(steps=stage.length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
         loss_per_channel = torch.tensor(torch.nan)
-        prog_tensor, _ = batch.get_initial_input()
-        for step in range(len(batch)):
-            _, boundary_tensor = batch.get_input(step)
-            if step > 0:
-                if self.detach_every > 0 and step % self.detach_every == 0:
-                    prog_tensor = prog_tensor.detach()
+        state = emulator.start(batch[0].prognostic, batch.ctx)
+        for index, step in enumerate(batch.steps):
+            if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
+                state = state.detach()
 
-            pred = emulator.step(prog_tensor, boundary_tensor, batch.ctx)
+            pred, next_state = emulator.step(
+                state, step.forcing, batch.ctx, **step.inputs
+            )
 
             step_loss = self.loss_fn(
-                *emulator.loss_coordinates(prog_tensor, pred, batch.get_label(step)),
-                ctx=batch.ctx,
+                *emulator.loss_coordinates(state.history, pred, step.label),
+                batch.ctx,
             )
-            loss_per_channel = step_loss if step == 0 else loss_per_channel + step_loss
-
-            prog_tensor = emulator.advance_history(prog_tensor, pred)
+            loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
+            state = next_state
 
         return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
 
@@ -149,15 +147,20 @@ class Rollout:
             # Run a fresh single-step forward pass so DynamicLoss sees an
             # up-to-date, unscaled loss signal
             with torch.no_grad():
-                prog_input, boundary_input, label = batch[0]
-                pred = emulator.step(prog_input, boundary_input, batch.ctx)
+                first = batch[0]
+                pred, _ = emulator.step(
+                    emulator.start(first.prognostic, batch.ctx),
+                    first.forcing,
+                    batch.ctx,
+                    **first.inputs,
+                )
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.
                 if not isinstance(self.loss_fn, DynamicLoss):
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
-                    *emulator.loss_coordinates(prog_input, pred, label),
-                    ctx=batch.ctx,
+                    *emulator.loss_coordinates(first.prognostic, pred, first.label),
+                    batch.ctx,
                 )
             update(raw_loss)
 

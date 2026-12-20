@@ -61,8 +61,8 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
+from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
@@ -568,6 +568,11 @@ class RustDataLoadingConfig(BaseConfig):
     ) -> "TrainBatchLoader":
         from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 
+        if requested := sorted({name for w in windows for name in w.inputs}):
+            raise ValueError(
+                f"the Rust loader can't supply step inputs ({requested}) yet; "
+                "load with the Torch backend"
+            )
         prefetch = (
             CudaPrefetch()
             if device.type == "cuda" and self.prefetch_to_device
@@ -1147,7 +1152,7 @@ class ResidualConfig(BaseConfig):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead:
+    ) -> Increments:
         n_var, remainder = divmod(prog_channels, input_steps)
         if not n_var or remainder or out_channels % n_var:
             raise ValueError(
@@ -1165,7 +1170,7 @@ class ResidualConfig(BaseConfig):
             scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
             if scale.numel() != n_var:
                 raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
-        return ResidualHead(
+        return Increments(
             scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
         )
 
@@ -1219,9 +1224,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead | None:
+    ) -> Target:
         if self.residual is None:
-            return None
+            return States()
         return self.residual.build(
             prog_channels=prog_channels,
             out_channels=out_channels,
@@ -1273,7 +1278,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             network,
             out_channels=out_channels,
             input_steps=input_steps,
-            residual=self._build_residual(
+            target=self._build_residual(
                 prog_channels, out_channels, input_steps, statistics
             ),
         )

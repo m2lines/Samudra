@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -27,13 +28,20 @@ from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
     RolloutCurriculum,
+    RustDataLoadingConfig,
     SearchRunConfig,
     TrainConfig,
 )
+from samudra.curriculum import Curriculum
 from samudra.data import OceanData
-from samudra.datasets import InferenceDataset, TorchBatchLoader, TorchTrainDataset
+from samudra.datasets import (
+    InferenceDataset,
+    TorchBatchLoader,
+    TorchTrainDataset,
+    encode_times,
+)
 from samudra.emulator import Emulator
-from samudra.objective import Rollout, Window
+from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.ema import EMATracker
@@ -546,7 +554,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
 
     model = trainer.model
     assert isinstance(model, Emulator)
-    out = model.step(prog, boundary, ctx)
+    out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
@@ -554,7 +562,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
         trainer.load_state_dict(saved)
         checkpoint.restore(saved)
 
-    out2 = model.step(prog, boundary, ctx)
+    out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
     assert checkpoint.best_score == 10
@@ -802,7 +810,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer = build_trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
-        prognostic, _, label = batch[0]
+        prognostic, label = batch[0].prognostic, batch[0].label
         n_prog = len(trainer.data.layout.prognostic_var_names)
 
         assert prognostic.shape[1] == 2 * n_prog
@@ -877,8 +885,8 @@ class Persistence(Emulator):
     def __init__(self, channels):
         super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
 
-    def step(self, prognostic, boundary, ctx):
-        return prognostic[:, -self.out_channels :]
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history[:, -self.out_channels :], state.memory
 
 
 def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
@@ -1113,9 +1121,9 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
             trainer.init_data_loaders(train_config.stage_at(epoch))
             batch = next(iter(trainer.train_loader))
             assert len(batch) == steps
-            assert batch[0][0].shape[0] == batch_size
+            assert batch[0].prognostic.shape[0] == batch_size
             val_batch = next(iter(trainer.val_loader))
-            assert val_batch[0][0].shape[0] == 2
+            assert val_batch[0].prognostic.shape[0] == 2
 
             # One optimizer step takes `accumulation` micro-batches of `batch_size`.
             progress = trainer.train_progress
@@ -1168,3 +1176,115 @@ def test_training_batches_hold_the_objectives_window(train_config):
         trainer.init_data_loaders(stage)
 
         assert len(next(iter(trainer.train_loader))) == 1
+
+
+class StatelessObjective:
+    """An objective with only the two required methods."""
+
+    def window(self, stage):
+        return Window(steps=stage.length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
+
+
+def test_a_stateless_objective_checkpoints_without_objective_state(
+    checkpoint_trainer,
+):
+    trainer = checkpoint_trainer
+    saved = trainer.state_dict()
+    trainer.objective = StatelessObjective()
+
+    assert "loss_fn_state" not in trainer.state_dict()
+    with pytest.raises(ValueError, match="keeps no state"):
+        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}, "epoch": 0})
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPair):
+    _, trainer = trainer_pair
+    data = trainer.data
+    loaders = data.loaders(
+        Window(steps=2, inputs=("time",)),
+        batch_size=2,
+        val_batch_size=2,
+        device=torch.device("cpu"),
+        seed=0,
+    )
+    try:
+        train, val = next(iter(loaders.train)), next(iter(loaders.val))
+    finally:
+        loaders.close()
+
+    source_times = encode_times(data.train_sources[0].time.values).numpy()
+    first, second = (step.inputs["time"].numpy() for step in train.steps)
+    assert first.shape == (2, data.output_steps)
+    assert np.isin(first, source_times).all()
+    # The second step predicts the states after the first step's.
+    later = np.searchsorted(source_times, second)
+    earlier = np.searchsorted(source_times, first)
+    assert (later - earlier == data.output_steps).all()
+    assert val[0].inputs["time"].shape == (2, data.output_steps)
+    with pytest.raises(ValueError, match="can't supply inputs named \\['ice'\\]"):
+        data.training_windows(Window(steps=1, inputs=("ice",)))
+
+
+def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
+    windows = cast(Any, SimpleNamespace(inputs=("time",)))
+
+    with pytest.raises(ValueError, match="Rust loader can't supply step inputs"):
+        RustDataLoadingConfig().build_batch_loader(
+            [windows], cast(Any, None), torch.device("cpu"), seed=0
+        )
+
+
+class WeightedRollout(torch.nn.Module):
+    """A rollout whose loss carries a learned scale, as learned loss weights do."""
+
+    def __init__(self, loss_fn):
+        super().__init__()
+        self.rollout = Rollout(loss_fn)
+        self.log_scale = torch.nn.Parameter(torch.zeros(()))
+
+    def window(self, stage):
+        return self.rollout.window(stage)
+
+    def loss(self, emulator, batch):
+        output = self.rollout.loss(emulator, batch)
+        return TrainBatchOutput(
+            output.loss * self.log_scale.exp() - self.log_scale,
+            output.loss_per_channel,
+        )
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
+    trainer_pair: TrainPair,
+):
+    _, base = trainer_pair
+    objective = WeightedRollout(cast(Rollout, base.objective).loss_fn)
+    trainer = Trainer(
+        base.model,
+        objective,
+        base.data,
+        curriculum=Curriculum.constant(1, batch_size=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+        eval_with_ema=False,
+        max_train_batches=1,
+    )
+
+    trainer.fit(1)
+
+    assert float(objective.log_scale) != 0.0
+    saved = trainer.state_dict()["loss_fn_state"]
+    torch.testing.assert_close(saved["log_scale"], objective.log_scale.detach())

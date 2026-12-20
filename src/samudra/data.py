@@ -147,7 +147,12 @@ class OceanData:
         )
 
     def _windows(
-        self, source: CanonicalSource, steps: int, stride: int, windows_id: str
+        self,
+        source: CanonicalSource,
+        steps: int,
+        stride: int,
+        windows_id: str,
+        inputs: tuple[str, ...] = (),
     ) -> TrainingWindows:
         return TrainingWindows(
             input_source=source,
@@ -161,20 +166,23 @@ class OceanData:
             masked_fill_value=self.masked_fill_value,
             stride=stride,
             windows_id=windows_id,
+            inputs=inputs,
         )
 
     def training_windows(self, window: Window) -> list[TrainingWindows]:
         """Samples of ``window`` from every source at every stride."""
         pairs = [(s, src) for s in self.strides for src in self.train_sources]
         return [
-            self._windows(source, window.steps, stride, f"train-{index}")
+            self._windows(source, window.steps, stride, f"train-{index}", window.inputs)
             for index, (stride, source) in enumerate(pairs)
         ]
 
-    def validation_windows(self) -> list[TrainingWindows]:
-        """One-step samples of the validation source at every stride."""
+    def validation_windows(self, inputs: tuple[str, ...] = ()) -> list[TrainingWindows]:
+        """One-step samples of the validation source at every stride, with
+        ``inputs``.
+        """
         return [
-            self._windows(self.validation_source, 1, stride, f"val-{index}")
+            self._windows(self.validation_source, 1, stride, f"val-{index}", inputs)
             for index, stride in enumerate(self.strides)
         ]
 
@@ -208,7 +216,7 @@ class OceanData:
         rank gets its own share.
         """
         train_windows = self.training_windows(window)
-        val_windows = self.validation_windows()
+        val_windows = self.validation_windows(window.inputs)
         train_sampler: Sampler
         val_sampler: Sampler
         if distributed is not None:

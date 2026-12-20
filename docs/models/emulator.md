@@ -37,13 +37,16 @@ for forcing in forcings:
 `step` is the same for every emulator: it calls `predict`, zeroes land,
 decodes through the target and advances the history. To change how an
 emulator predicts, subclass `Emulator` and override `predict`, which returns
-the output in the target's coordinates and the new memory. A sampler, an
-ensemble or a baseline keeps the memory as it is:
+the output in the target's coordinates and the new memory. An emulator that
+thinks in states, such as a baseline, encodes them through the target, so it
+works with `States` and `Increments` alike. A sampler, an ensemble or a
+baseline keeps the memory as it is:
 
 ```python
 class Persistence(Emulator):
     def predict(self, state, forcing, ctx, **inputs):
-        return state.history[:, -self.out_channels :], state.memory
+        newest = state.history[:, -self.out_channels :]
+        return self.target.encode(state.history, newest), state.memory
 ```
 
 A recurrent network (an LSTM, a state-space model) also overrides `start` to

@@ -822,7 +822,7 @@ class Persistence(Emulator):
     def __init__(self, channels):
         super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
 
-    def step(self, prognostic, boundary, ctx):
+    def step(self, prognostic, boundary, ctx, **inputs):
         return prognostic[:, -self.out_channels :]
 
 

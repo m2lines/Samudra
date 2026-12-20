@@ -430,9 +430,7 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
             return torch.full_like(state.history[:, -1:], float(count)), count
 
     dataset = two_input_one_output_dataset
-    model = Counter(
-        torch.nn.Identity(), out_channels=1, input_steps=2, gradient_detach_interval=0
-    )
+    model = Counter(torch.nn.Identity(), out_channels=1, input_steps=2)
 
     first = model.inference(dataset, dataset.initial_prognostic, num_steps=2)
     assert first.final_state is not None

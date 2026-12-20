@@ -49,26 +49,18 @@ class Objective(Protocol):
     curriculum asks for rollouts of ``length``; the trainer rebuilds its data
     loaders when the stage changes. The trainer calls ``loss`` inside DDP's
     forward, so gradients synchronize across ranks however the objective calls
-    the emulator. ``after_batch`` runs after every micro-batch's backward pass,
-    to update the objective's own state, which checkpoints save through
-    ``state_dict`` and restore through ``load_state_dict``.
+    the emulator.
+
+    An objective with state of its own may also define
+    ``after_batch(emulator, batch, output)``, which the trainer calls after
+    every micro-batch's backward pass to update that state, and
+    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
+    save and restore it. Objectives with no state leave all three out.
     """
 
     def window(self, length: int) -> Window: ...
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
-
-    def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
-    ) -> None: ...
-
-    def state_dict(self) -> dict[str, Any] | None:
-        """The state a resumed run needs, or None if the objective has none."""
-        ...
-
-    def load_state_dict(self, state: dict[str, Any] | None) -> None:
-        """Restore what ``state_dict`` returned; None if a checkpoint had none."""
-        ...
 
 
 class Rollout:
@@ -76,8 +68,8 @@ class Rollout:
 
     Each step's prediction becomes the next step's input. ``detach_every``
     cuts the gradient through the input every that many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with a residual head they
-    compare increments.
+    Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
+    target they compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from

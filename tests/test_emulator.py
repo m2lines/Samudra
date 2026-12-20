@@ -10,6 +10,7 @@ import pytest
 import torch
 import xarray as xr
 
+import samudra.utils.device as device_module
 from samudra.config import TrainConfig
 from samudra.data import OceanData
 from samudra.emulator import CHECKPOINT_FORMAT, Emulator, migrate_checkpoint
@@ -99,6 +100,19 @@ def test_forecast_is_in_physical_units_from_the_start_time(train_config):
     # exact only to a few units in the last place there.
     xr.testing.assert_allclose(forecast, expected, rtol=1e-5, atol=1e-2)
     assert emulator.training
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_forecast_runs_where_the_emulator_is_not_on_the_default_device(
+    train_config, monkeypatch
+):
+    # A GPU machine's default device is cuda, whatever device the model is on.
+    monkeypatch.setattr(device_module, "_CHOSEN_DEVICE", torch.device("meta"))
+    data = _validation_data(train_config)
+
+    forecast = _persistence(data).forecast(data, steps=1)
+
+    assert forecast.sizes["time"] == 1
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
@@ -227,3 +241,14 @@ def test_step_passes_keyword_inputs_to_the_network():
     assert bool((out == 3).all())
     with pytest.raises(TypeError, match="unexpected keyword argument 'seed'"):
         emulator.step(prognostic, boundary, ctx, noise=torch.tensor(3.0), seed=1)
+
+
+def test_a_subclass_of_a_target_records_its_own_kind():
+    class Scaled(Increments):
+        pass
+
+    one = torch.ones(1)
+    assert Increments(scale=one, output_steps=1).get_extra_state()["target"] == (
+        "increments"
+    )
+    assert Scaled(scale=one, output_steps=1).get_extra_state()["target"] == "Scaled"

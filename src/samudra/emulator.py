@@ -4,6 +4,7 @@
 
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
+import itertools
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,6 @@ from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
 from samudra.targets import Increments, States, Target, describe_saved
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
@@ -88,6 +88,17 @@ class Emulator(torch.nn.Module):
             input_steps=data.input_steps,
             target=target,
         )
+
+    @property
+    def device(self) -> torch.device:
+        """Where the emulator's weights are, and so where it forecasts.
+
+        An emulator with no weights or buffers (a persistence baseline, say)
+        runs on the CPU.
+        """
+        for tensor in itertools.chain(self.parameters(), self.buffers()):
+            return tensor.device
+        return torch.device("cpu")
 
     def step(
         self,
@@ -179,8 +190,8 @@ class Emulator(torch.nn.Module):
         # `dataset[idx]` returns `(prog, boundary, label)`.
         out_shape = (num_steps, *dataset[0][-1].shape[1:])
 
-        pred_tensor = torch.zeros(out_shape, device=get_device())
-        initial_prognostic = initial_prognostic.to(get_device())
+        pred_tensor = torch.zeros(out_shape, device=self.device)
+        initial_prognostic = initial_prognostic.to(self.device)
         target_time = dataset.get_target_time(steps_completed, num_steps)
 
         prog_tensor = initial_prognostic
@@ -200,7 +211,7 @@ class Emulator(torch.nn.Module):
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)
-        ).to(device=get_device())
+        ).to(device=self.device)
 
         inference_output = ModelInferenceOutput(
             pred_tensor,
@@ -248,7 +259,7 @@ class Emulator(torch.nn.Module):
         was_training = self.training
         self.eval()
         try:
-            dataset.to(get_device())
+            dataset.to(self.device)
             output = self.inference(
                 dataset,
                 initial_prognostic=dataset[window][0],

@@ -39,10 +39,11 @@ class Target(torch.nn.Module, abc.ABC):
     gives what training losses compare, which needn't be ``encode`` of both:
     ``Increments`` anchors the label's increments on the prediction.
 
-    A subclass implements those three. It records its ``kind`` (its class name,
-    unless it sets one) in the model's state, so a checkpoint loads only into a
-    target of the same kind; a target built from data also records what it was
-    built from, and checks it in ``set_extra_state``.
+    A subclass implements those three. It records its ``kind`` (its class
+    name, unless the class itself sets one) in the model's state, so a
+    checkpoint loads only into a target of the same kind; a target built from
+    data also records what it was built from, and checks it in
+    ``set_extra_state``.
     """
 
     kind: ClassVar[str | None] = None
@@ -52,7 +53,9 @@ class Target(torch.nn.Module, abc.ABC):
         return f"a {self._kind()} target"
 
     def _kind(self) -> str:
-        return self.kind or type(self).__name__
+        # Only a kind the class itself sets counts, so a subclass of a target
+        # records its own name rather than inheriting its parent's kind.
+        return type(self).__dict__.get("kind") or type(self).__name__
 
     @abc.abstractmethod
     def decode(self, prognostic: Prognostic, output: Prognostic) -> Prognostic:

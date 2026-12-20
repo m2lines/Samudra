@@ -4,7 +4,7 @@
 
 """The Extending Samudra demos, written against the public API as a design test.
 
-Each demo is written as cleanly as today's API allows. Where it needs a seam
+Each demo is written as cleanly as the API allows. Where it needs a seam
 from ``docs/design/extending-samudra.md`` that doesn't exist yet, the test that
 uses the seam is a strict xfail: it starts passing, and so fails as an xfail,
 when the seam lands.
@@ -91,7 +91,7 @@ class Persistence(sam.Emulator):
             nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
         )
 
-    def step(self, prognostic, boundary, ctx):
+    def step(self, prognostic, boundary, ctx, **inputs):
         newest = prognostic[:, -self.out_channels :]
         return torch.where(ctx.label_mask, newest, 0.0)
 
@@ -105,7 +105,7 @@ def test_persistence_forecasts_its_initial_state(data):
 @pytest.mark.xfail(strict=True, reason="seam: the step context carries no time")
 def test_climatology_reads_the_date_from_the_step_context(data):
     class DateProbe(sam.Emulator):
-        def step(self, prognostic, boundary, ctx):
+        def step(self, prognostic, boundary, ctx, **inputs):
             ctx.time  # a climatology baseline looks up its seasonal mean here
             return prognostic[:, -self.out_channels :]
 
@@ -137,27 +137,29 @@ def almost_fair_crps(ensemble, label, ctx, alpha=0.95):
 
 
 class NoisyConv(TinyConv):
-    """A network that turns a noise field into spread, drawing the noise itself.
+    """A network that turns a noise field into spread.
 
-    Drawing noise inside the network is today's workaround: ``step`` can't pass
-    noise in, so members can't be keyed to a generator.
+    The noise arrives as a keyword input to ``step``. A forecast passes none,
+    so the network draws its own; ``forecast(members=)`` would key it instead.
     """
 
     def __init__(self, in_channels, out_channels, noise_channels=2):
         super().__init__(in_channels + noise_channels, out_channels)
         self.noise_channels = noise_channels
 
-    def forward(self, prognostic, boundary, ctx):
-        b, _, h, w = prognostic.shape
-        noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device)
+    def forward(self, prognostic, boundary, ctx, *, noise=None):
+        if noise is None:
+            b, _, h, w = prognostic.shape
+            noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device)
         return super().forward(torch.cat([prognostic, noise], 1), boundary, ctx)
 
 
 class EnsembleCRPS:
     """Roll out ``members`` members per sample and score them with CRPS."""
 
-    def __init__(self, members=4):
+    def __init__(self, members=4, noise_channels=2):
         self.members = members
+        self.noise_channels = noise_channels
 
     def window(self, length):
         return sam.objective.Window(steps=length)
@@ -168,21 +170,16 @@ class EnsembleCRPS:
         per_step = []
         for k in range(len(batch)):
             _, forcing = batch.get_input(k)
-            y = emulator.step(x, forcing.repeat_interleave(self.members, 0), batch.ctx)
+            b, _, h, w = x.shape
+            noise = torch.randn(b, self.noise_channels, h, w, device=x.device)
+            y = emulator.step(
+                x, forcing.repeat_interleave(self.members, 0), batch.ctx, noise=noise
+            )
             ensemble = y.unflatten(0, (-1, self.members))
             per_step.append(almost_fair_crps(ensemble, batch.get_label(k), batch.ctx))
             x = emulator.advance_history(x, y)
         total = torch.stack(per_step).sum(dim=0)
         return sam.objective.TrainBatchOutput(total.mean(), total)
-
-    def after_batch(self, emulator, batch, output):
-        pass
-
-    def state_dict(self):
-        return None
-
-    def load_state_dict(self, state):
-        pass
 
 
 def test_crps_ensemble_trains_and_its_members_differ(data):
@@ -194,50 +191,40 @@ def test_crps_ensemble_trains_and_its_members_differ(data):
     assert not members[0].thetao.equals(members[1].thetao)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="seam: step passes no keyword inputs to the network"
-)
-def test_step_passes_noise_through_to_the_network(data):
-    class TakesNoise(nn.Module):
-        def __init__(self, in_channels, out_channels):
-            super().__init__()
-            self.conv = TinyConv(in_channels, out_channels)
-
-        def forward(self, prognostic, boundary, ctx, *, noise):
-            return self.conv(prognostic, boundary, ctx) + noise.mean()
-
-    emulator = sam.Emulator.for_data(
-        TakesNoise(data.in_channels, data.out_channels), data
-    )
-    rollout = data.validation_rollout()
-    prognostic, boundary = rollout.get_initial_input()
-    emulator.step(prognostic, boundary, rollout.ctx, noise=torch.zeros(1))  # type: ignore[call-arg]
-
-
 # --- Flow matching -----------------------------------------------------------
+
+
+class TimeConditionedConv(nn.Module):
+    """A network that takes the flow time as a keyword input."""
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = TinyConv(in_channels + 1, out_channels)
+
+    def forward(self, prognostic, boundary, ctx, *, flow_time):
+        t = flow_time.view(-1, 1, 1, 1).expand(-1, 1, *prognostic.shape[-2:])
+        return self.conv(torch.cat([prognostic, t], 1), boundary, ctx)
 
 
 class FlowEmulator(sam.Emulator):
     """Samples the next state by integrating a learned velocity from noise.
 
-    The network sees ``[x_t, prognostic, flow time]`` as channels: a constant
-    channel for the flow time is today's workaround for a conditioning input.
+    It generates in its target's coordinates, so with ``Increments`` it samples
+    the increment on the newest state.
     """
 
     sample_steps = 4
 
     def velocity(self, x_t, t, prognostic, boundary, ctx):
-        time_channel = t.view(-1, 1, 1, 1).expand(-1, 1, *x_t.shape[-2:])
-        return self.network(
-            torch.cat([x_t, prognostic, time_channel], 1), boundary, ctx
-        )
+        inputs = torch.cat([x_t, prognostic], 1)
+        return self.network(inputs, boundary, ctx, flow_time=t)
 
-    def step(self, prognostic, boundary, ctx):
+    def step(self, prognostic, boundary, ctx, **inputs):
         x = torch.randn_like(prognostic[:, -self.out_channels :])
         for i in range(self.sample_steps):
             t = torch.full((len(x),), i / self.sample_steps, device=x.device)
             x = x + self.velocity(x, t, prognostic, boundary, ctx) / self.sample_steps
-        return torch.where(ctx.label_mask, x, 0.0)
+        return torch.where(ctx.label_mask, self.target.decode(prognostic, x), 0.0)
 
 
 class FlowMatching:
@@ -248,7 +235,7 @@ class FlowMatching:
 
     def loss(self, emulator, batch):
         prognostic, boundary = batch.get_input(0)
-        target = batch.get_label(0)
+        target = emulator.target.encode(prognostic, batch.get_label(0))
         noise = torch.randn_like(target)
         t = torch.rand(len(target), device=target.device)
         x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
@@ -256,29 +243,13 @@ class FlowMatching:
         per_channel = sam.losses.mse(v, target - noise, batch.ctx)
         return sam.objective.TrainBatchOutput(per_channel.mean(), per_channel)
 
-    def after_batch(self, emulator, batch, output):
-        pass
 
-    def state_dict(self):
-        return None
-
-    def load_state_dict(self, state):
-        pass
-
-
-def test_flow_matching_trains_and_samples_forecasts(data):
-    network = TinyConv(data.in_channels + data.out_channels + 1, data.out_channels)
-    emulator = FlowEmulator(
-        network, out_channels=data.out_channels, input_steps=data.input_steps
+def test_flow_matching_trains_and_samples_increments(data):
+    network = TimeConditionedConv(
+        data.in_channels + data.out_channels, data.out_channels
     )
+    target = sam.targets.Increments.for_data(data)
+    emulator = FlowEmulator.for_data(network, data, target=target)
     fit(emulator, FlowMatching(), data)
     forecast = emulator.forecast(data, steps=2)
     assert forecast.sizes["time"] == 2
-
-
-@pytest.mark.xfail(strict=True, reason="seam: the target component replaces residual=")
-def test_flow_matching_generates_in_the_emulators_target_space(data):
-    emulator = sam.Emulator.for_data(
-        TinyConv(data.in_channels, data.out_channels), data
-    )
-    emulator.target.encode  # type: ignore[union-attr]  # a sampler generates increments through this

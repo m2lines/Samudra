@@ -118,8 +118,8 @@ emulator method (the trainer wraps the whole objective call for DDP). Add an opt
 pretrained model, a Samudra step inside FME.
 
 *Today:* a training checkpoint holds weights, optimizer, EMA and progress, but not the
-architecture, variable names or statistics. The trainer gives the optimizer factory a flat
-parameter list.
+architecture, variable names or statistics. The trainer gives the optimizer factory the
+emulator's parameters.
 
 *Seam:*
 
@@ -128,8 +128,9 @@ parameter list.
   installs. The saved config carries the network's construction arguments, the target, the
   variable layout and the statistics. Signature now; implementation with the pretrained-forecast
   demo.
-- **Respect the module.** The optimizer factory receives the module, so users can build parameter
-  groups or skip frozen parameters. Freezing and adapters use PyTorch's tools (`requires_grad_`,
+- **Respect the module.** The optimizer factory keeps PyTorch's convention: it receives
+  parameters, and a factory that builds parameter groups from the emulator it closes over works
+  too (see the friction log). Freezing and adapters use PyTorch's tools (`requires_grad_`,
   `torchvision.ops.FrozenBatchNorm2d`, `load_state_dict(strict=False)`, PEFT), not ours.
 
 ### What the data looks like
@@ -332,7 +333,7 @@ network.load_state_dict(adapted_weights, strict=False)     # PyTorch; channel ma
 network.unet.requires_grad_(False)
 ```
 
-Needs lists of variable names, the optimizer factory receiving the module, and later a log
+Needs lists of variable names, an optimizer factory that skips the frozen parameters, and later a log
 target for positive tracers. SamudraBGC keeps NO₃ linear because a log transform made its rollouts
 unstable. Mapping old input channels into a wider first layer is page code, not library code.
 
@@ -359,46 +360,54 @@ float32 Zarr v2 conversion of about 190 GB), a daily step, ERA5 forcing, forecas
 dates with external initial states, and an exporter that interpolates to GLORYS depths, because
 OceanBench silently matches depths to the nearest level.
 
-## Friction log: the first spike
+## Friction log
 
 The three "now" demos are written as tests in `tests/test_extending_demos.py`, against the public
-API as it stands. Where a demo needs a seam that doesn't exist yet, its test is a strict expected
-failure that starts passing when the seam lands. On the first spike, four demos pass and three
-seams fail for the intended reasons:
+API. Where a demo needs a seam that doesn't exist yet, its test is a strict expected failure that
+starts passing when the seam lands.
 
-| Demo | Result today | Seam it waits on |
-| --- | --- | --- |
-| A custom network (two convolutions) trains and forecasts | Passes | |
-| Persistence forecasts its initial state | Passes, with a dummy `nn.Identity()` network | |
-| Climatology reads the date from the step context | Expected failure: no `ctx.time` | Step context |
-| A CRPS ensemble trains, and its members differ | Passes, with noise drawn inside the network | |
-| `step` passes `noise=` through to the network | Expected failure: `TypeError` | Keyword inputs |
-| Flow matching trains and samples forecasts | Passes, with flow time as a constant input channel | |
-| Flow matching generates in the emulator's target space | Expected failure: no `emulator.target` | Target component |
+### First spike, before the seams
 
-What fit without friction:
+Four demos passed with workarounds, and three seams failed for the intended reasons: no
+`ctx.time`, no keyword inputs to the network, and no `emulator.target`. The workarounds were noise
+drawn inside the network, the flow time as a constant input channel, and flow matching on full
+states.
 
-- **`Emulator.step` as the single override point.** A flow-matching sampler and a persistence
-  baseline are subclasses that override `step`, and `forecast` works for both unchanged.
-- **Objectives that call other emulator methods.** `FlowMatching` calls `emulator.velocity`, and the
-  trainer runs it like any objective.
-- **Ensembles folded into the batch.** CRPS needed no trainer changes.
+### Second pass, with the breaking seams in the stack
 
-New frictions, not predicted by the design:
+The target component, keyword inputs, optional objective methods and the `StepContext` name are
+now in the in-flight pull requests that own them. The demos use them directly:
 
-- **Every objective defines three no-op methods.** `after_batch`, `state_dict` and
-  `load_state_dict` are part of the `Objective` protocol, so the CRPS and flow-matching objectives
-  each carry about ten lines of boilerplate. Proposal: make them optional; the trainer calls them
-  only when an objective defines them. This is additive, but it changes what the protocol says,
-  so it belongs with the breaking seams.
-- **A baseline needs a dummy network.** `Emulator` requires a network, so persistence passes
-  `nn.Identity()`. Proposal: settle this with the target component, which already reworks the
-  constructor. Either `network` becomes optional for emulators that override `step`, or the
-  baseline pages say why the dummy is there.
+| Demo | Result |
+| --- | --- |
+| A custom network trains and forecasts | Passes |
+| Persistence forecasts its initial state | Passes, with a dummy `nn.Identity()` network |
+| A CRPS ensemble trains on `noise=` passed through `step`, and its members differ | Passes |
+| Flow matching passes `flow_time=` to its network and samples increments through `emulator.target` | Passes |
+| Climatology reads the date from the step context | Expected failure: no `ctx.time` (additive, with the baselines) |
 
-Workarounds that confirm predicted gaps: noise drawn inside the network (unreproducible, and
-redrawn differently when activation checkpointing recomputes), ensemble members made by calling
-`forecast` repeatedly on the global random state, and the flow time as a constant input channel.
+Objectives are now two methods (`window` and `loss`). `after_batch`, `state_dict` and
+`load_state_dict` are optional, and loading a checkpoint with objective state into an objective
+that keeps none raises.
+
+What this pass taught us:
+
+- **Overriding `step` means accepting `**inputs`.** Type checkers require a subclass's `step` to
+  take the keyword inputs its parent does. The demos write `def step(self, prognostic, boundary,
+  ctx, **inputs)`; the emulator page should say so.
+- **`forecast` passes no keyword inputs.** A network that requires one can only forecast if the
+  emulator's `step` supplies it, as the flow-matching sampler does with `flow_time`. The CRPS
+  network defaults `noise` to its own draw. `forecast(members=)` will key the noise instead; it is
+  additive.
+- **The optimizer factory needed no change.** It receives parameters, so `optimizer=torch.optim.Adam`
+  works as PyTorch users expect. Parameter groups already work through a factory that ignores its
+  argument and builds groups from the emulator it closes over. Passing the module instead would
+  have broken the convention for no gain, so that seam is dropped.
+- **Synchronized batch norm needed no change.** `convert_sync_batchnorm` leaves a network without
+  batch normalization untouched, so only per-sample normalization in `samudra2` remains, and it is
+  additive.
+- **A baseline still needs a dummy network.** Making `network` optional would be additive, so it
+  can wait for the baseline pages.
 
 ## Seams by demo
 
@@ -409,9 +418,8 @@ redrawn differently when activation checkpointing recomputes), ensemble members 
 | The target component, replacing `residual=` | Generative, tracer, residual models today |
 | `Objective.validate` | Ensembles, generative |
 | `from_pretrained` / `save_pretrained` | Pretrained forecast, tracer, SamudrACE |
-| Optimizer factory receives the module | Ensembles, tracer |
 | Lists of variable names; layout and grid read from the data | Tracer, WeatherNext 2, OceanBench |
-| Per-sample normalization; synchronized batch norm only when present | Ensembles, generative |
+| Per-sample normalization in `samudra2` (additive) | Ensembles, generative |
 | Explicit device; statistics a user can hold | SamudrACE, physics loss |
 
 ## Order

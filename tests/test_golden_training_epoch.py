@@ -163,7 +163,22 @@ def test_training_epoch_matches_reference(
         assert trainer.train_progress.optimizer_steps == -(
             -len(batches) // ACCUMULATION
         )
-        torch.testing.assert_close(trainer.model.state_dict(), model.state_dict())
+        # Extra states hold names (the target's kind), which assert_close can't
+        # compare; they must be equal.
+        live, ref = trainer.model.state_dict(), model.state_dict()
+        assert live.keys() == ref.keys()
+        extra = [k for k in live if k.endswith("_extra_state")]
+        for k in extra:
+            assert live[k].keys() == ref[k].keys()
+            for field, value in live[k].items():
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(value, ref[k][field])
+                else:
+                    assert value == ref[k][field], (k, field)
+        torch.testing.assert_close(
+            {k: v for k, v in live.items() if k not in extra},
+            {k: v for k, v in ref.items() if k not in extra},
+        )
         torch.testing.assert_close(trainer._ema._ema_params, ema._ema_params)
         assert int(trainer._ema.num_updates) == int(ema.num_updates)
         assert isinstance(trainer_loss_fn, DynamicLoss)

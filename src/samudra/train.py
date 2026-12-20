@@ -820,19 +820,29 @@ class Trainer:
                 )
                 return {}
 
+            # Leads count from the newest input state. Targets are all later times, even
+            # if the last few don't fill a model call: a day horizon has to fit the
+            # data, then rounds down.
+            start_time = rollout_src.time.values[self.input_steps - 1]
+            target_times = rollout_src.time.values[self.input_steps :]
             if self.rollout_validation.days:
-                # All times after the initial inputs, even if the last few don't fill
-                # a model call: the horizon has to fit the data, then rounds down.
-                target_times = rollout_src.time.values[self.input_steps :]
                 specs = [
                     RolloutValidationSpec.from_day_horizon(
                         days=days,
-                        start_time=rollout_src.time.values[self.input_steps - 1],
+                        start_time=start_time,
                         target_times=target_times,
                         output_steps=self.output_steps,
                     )
                     for days in self.rollout_validation.days
                 ]
+                for days, spec in zip(self.rollout_validation.days, specs, strict=True):
+                    if spec.last_lead_days < days:
+                        logger.warning(
+                            f"The {spec.label} rollout validation horizon ends at "
+                            f"+{spec.last_lead_days:g} days: another model call of "
+                            f"{self.output_steps} output step(s) would pass "
+                            f"{days} days."
+                        )
             else:
                 if self.rollout_validation.model_steps > available_steps:
                     logger.warning(
@@ -845,15 +855,11 @@ class Trainer:
                     RolloutValidationSpec.from_model_steps(
                         requested_steps=self.rollout_validation.model_steps,
                         available_steps=available_steps,
+                        start_time=start_time,
+                        target_times=target_times,
                         output_steps=self.output_steps,
                     )
                 ]
-                if specs[0].model_steps == 0:
-                    logger.warning(
-                        "Skipping rollout validation because val_time does not contain "
-                        "enough timesteps for one autoregressive rollout step."
-                    )
-                    return {}
             model = (
                 self.model.module
                 if isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
@@ -874,15 +880,16 @@ class Trainer:
                     logger.info(
                         f"Rollout Validation Epoch: [{epoch}] using {spec.model_steps} "
                         f"model steps ({spec.target_timesteps} target timesteps) "
-                        f"for {spec.label}."
+                        f"for {spec.label}, scoring forecast leads "
+                        f"+{spec.first_lead_days:g} to +{spec.last_lead_days:g} days."
                     )
-                    if spec.last_lead_days is not None:
-                        logs[f"rollout_val/{spec.label}/first_lead_days"] = (
-                            spec.first_lead_days
-                        )
-                        logs[f"rollout_val/{spec.label}/last_lead_days"] = (
-                            spec.last_lead_days
-                        )
+                    label = (
+                        f"rollout_val/{spec.label}"
+                        if self.rollout_validation.days
+                        else "rollout_val"
+                    )
+                    logs[f"{label}/first_lead_days"] = spec.first_lead_days
+                    logs[f"{label}/last_lead_days"] = spec.last_lead_days
                     rollout_aggregator = RolloutValidationAggregator(
                         output_steps=self.output_steps,
                         area_weights=self.primary_source.spherical_area_weights.to(
@@ -894,11 +901,7 @@ class Trainer:
                         distributed_reduce=False,
                     )
                     aggregators_by_step[spec.model_steps] = rollout_aggregator
-                    labels_by_step[spec.model_steps] = (
-                        f"rollout_val/{spec.label}"
-                        if self.rollout_validation.days
-                        else "rollout_val"
-                    )
+                    labels_by_step[spec.model_steps] = label
 
                 max_model_steps = max(aggregators_by_step)
                 validate_rollout(

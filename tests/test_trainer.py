@@ -928,6 +928,8 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
 
         monkeypatch.setattr(trainer, "validate_rollout_one_epoch", capture_rollout)
         trainer.run()
+        assert recorded["rollout_val/first_lead_days"] == 5
+        assert recorded["rollout_val/last_lead_days"] == 15  # Three five-day calls.
         score = recorded["rollout_val/normalized_rmse/channel_mean"]
         assert trainer.best_validation_score == pytest.approx(score)
         checkpoint = torch.load(

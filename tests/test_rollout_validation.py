@@ -34,6 +34,29 @@ def test_rollout_validation_spec_resolves_day_horizon_to_model_steps():
     )
 
 
+@pytest.mark.parametrize("requested,model_steps,last_lead", [(1, 1, 2.0), (-1, 2, 4.0)])
+def test_rollout_validation_spec_records_leads_for_model_steps(
+    requested, model_steps, last_lead
+):
+    start_time = np.datetime64("2026-01-01")
+    spec = RolloutValidationSpec.from_model_steps(
+        requested_steps=requested,
+        available_steps=2,
+        start_time=start_time,
+        # The fifth time doesn't fill a third model call, so it is never scored.
+        target_times=start_time + np.arange(1, 6) * np.timedelta64(1, "D"),
+        output_steps=2,
+    )
+
+    assert spec == RolloutValidationSpec(
+        label="steps",
+        model_steps=model_steps,
+        target_timesteps=model_steps * 2,
+        first_lead_days=1.0,
+        last_lead_days=last_lead,
+    )
+
+
 def test_rollout_validation_spec_rejects_uncovered_day_horizon():
     with pytest.raises(ValueError, match="val_time only covers"):
         RolloutValidationSpec.from_day_horizon(

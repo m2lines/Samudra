@@ -4,12 +4,9 @@
 
 import dataclasses
 import datetime
-import logging
 from typing import Any
 
 import numpy as np
-
-logger = logging.getLogger(__name__)
 
 
 def should_run_on_epoch_freq(epoch: int, frequency: int) -> bool:
@@ -56,15 +53,15 @@ class RolloutValidationSpec:
 
     The rollout advances ``model_steps`` autoregressive model calls and records
     metrics over the corresponding ``target_timesteps`` raw timesteps under
-    ``label``. Day horizons also record the forecast leads of the first and last
-    target they score, in days from the newest input state.
+    ``label``. ``first_lead_days`` and ``last_lead_days`` are the forecast leads of
+    the first and last target scored, in days from the newest input state.
     """
 
     label: str
     model_steps: int
     target_timesteps: int
-    first_lead_days: float | None = None
-    last_lead_days: float | None = None
+    first_lead_days: float
+    last_lead_days: float
 
     @classmethod
     def from_model_steps(
@@ -72,16 +69,33 @@ class RolloutValidationSpec:
         *,
         requested_steps: int,
         available_steps: int,
+        start_time: Any,
+        target_times: Any,
         output_steps: int,
     ) -> "RolloutValidationSpec":
+        """Resolve a horizon of ``requested_steps`` model calls.
+
+        ``start_time`` is the time of the newest input state, and ``target_times``
+        are the times after it.
+        """
         model_steps = resolve_rollout_validation_steps(
             requested_steps,
             available_steps,
         )
+        if model_steps < 1:
+            raise ValueError(
+                f"Rollout validation needs at least one model step, got "
+                f"requested_steps={requested_steps}, available_steps={available_steps}"
+            )
+        target_timesteps = model_steps * output_steps
         return cls(
             label="steps",
             model_steps=model_steps,
-            target_timesteps=model_steps * output_steps,
+            target_timesteps=target_timesteps,
+            first_lead_days=_elapsed_days(start_time, target_times[0]),
+            last_lead_days=_elapsed_days(
+                start_time, target_times[target_timesteps - 1]
+            ),
         )
 
     @classmethod
@@ -97,7 +111,8 @@ class RolloutValidationSpec:
 
         ``start_time`` is the time of the newest input state, so the first target
         is one step later. Only whole model calls are scored, so a horizon that
-        ends partway through a call's outputs rounds down, with a warning.
+        ends partway through a call's outputs rounds down: ``last_lead_days`` is then
+        less than ``days``.
         """
         if days <= 0:
             raise ValueError(f"rollout_validation.days must be positive, got {days}")
@@ -124,24 +139,10 @@ class RolloutValidationSpec:
                 f"for output_steps={output_steps}"
             )
 
-        first_lead_days = float(target_elapsed_days[0])
-        last_lead_days = float(target_elapsed_days[target_timesteps - 1])
-        message = (
-            f"The {days}d rollout validation horizon scores forecast leads "
-            f"+{first_lead_days:g} to +{last_lead_days:g} days"
-        )
-        if last_lead_days < days:
-            logger.warning(
-                f"{message}: another model call of {output_steps} output step(s) "
-                f"would pass {days} days."
-            )
-        else:
-            logger.info(f"{message}.")
-
         return cls(
             label=f"{days}d",
             model_steps=model_steps,
             target_timesteps=target_timesteps,
-            first_lead_days=first_lead_days,
-            last_lead_days=last_lead_days,
+            first_lead_days=float(target_elapsed_days[0]),
+            last_lead_days=float(target_elapsed_days[target_timesteps - 1]),
         )

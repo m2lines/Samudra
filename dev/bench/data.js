@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797875404939,
+  "lastUpdate": 1797875412054,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -29595,6 +29595,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 1.3955383184923746",
             "extra": "mean: 13.635918138400019 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "adf9769d783cf72da93ffe2cfba602c831f41501",
+          "message": "Logging, validation and checkpointing as trainer callbacks (#1095)\n\nAdds a `Callback` class with five hooks (`on_fit_start`,\n`on_epoch_start`, `on_batch_end`, `on_epoch_end`, `on_fit_end`). The\njobs that only observe training move out of the training loop into\ncallbacks: W&B logging, the architecture-search status files, the CUDA\nmemory profiler, validation and checkpointing. The trainer still builds\nthese callbacks from its config, so YAML and the CLI are unchanged.\n\nPart of the library refactor (RFC #1088), stacked on #1094. Folds in\n#1096. Written by Claude Opus 5.5 (Claude Code).\n\n<details>\n<summary>From #1095: Move W&B logging, search status and the profiler\ninto callbacks</summary>\n\n**Stacked on #1094**: review that first; this PR's diff is against its\nbranch. The second refactoring step from the library RFC (#1088). It\nadds a `Callback` class, and moves three jobs out of the training loop\ninto callbacks: W&B logging, the architecture-search status files, and\nthe CUDA memory profiler. The trainer still builds them from its config,\nso YAML and the CLI are unchanged. Written by Claude (Opus 5.5) in\nClaude Code.\n\n<details>\n<summary>Design, what moved, how it's checked, and status</summary>\n\n### Why this PR\n\nThe RFC's step 4 is \"`Trainer` with callbacks and a configurable\noptimizer\". `train.py` is about 1,300 lines, so I've split that step\ninto two stacked PRs:\n- **This one** adds the callback mechanism and moves the three jobs that\nonly *observe* training.\n- **The next one** makes the trainer take built objects\n(`Trainer(emulator, loss, data, optimizer=..., callbacks=[...])`, with a\n`build_trainer(cfg)`), makes the optimizer configurable, and turns\ncheckpointing and validation into callbacks.\n\n### The callback contract (`src/samudra/callbacks.py`)\n\n```python\nclass Callback:\n    def on_fit_start(self, trainer): ...\n    def on_epoch_start(self, trainer, epoch): ...\n    def on_batch_end(self, trainer, end: BatchEnd): ...\n    def on_epoch_end(self, trainer, end: EpochEnd): ...\n    def on_fit_end(self, trainer): ...\n```\n\n- **Order and ranks:** hooks run in list order, on every rank, as the\nRFC says. A callback that writes a file checks `is_main_process()`.\n- **Records, not positional arguments.** The RFC sketched\n`on_batch_end(trainer, batch, output)`. The search status needs more\nthan that: the batch's seconds and whether the optimizer stepped. So the\nbatch and epoch hooks receive small frozen records:\n  - `BatchEnd(batch, output, progress, logs)`;\n  - `EpochEnd(epoch, train_logs, validation_logs, logs)`.\n\nBecause callbacks are part of what the hackathon freezes, a record lets\nus add a field later without breaking anyone's callback. `logs` is\nexactly what W&B receives.\n- **`on_validation_end` is not here yet.** It arrives with\nvalidation-as-a-callback in the next PR, where it first has a user.\n\n### What moved\n\n| Job | Before | Now |\n| --- | --- | --- |\n| Per-batch and per-epoch W&B logs, `watch`, `finish` | inline in\n`Trainer._run` / `train_one_epoch` | `WandBLogging` |\n| Search worker status, training summary, search metrics history |\ninline, plus `Trainer._search_summary` | `SearchStatus` |\n| CUDA memory snapshots | `Profiler.start` / `after_batch` | `Profiler`\nis a `Callback` |\n\nValidation images, rollout validation and curriculum logging still call\nthe W&B logger directly. As the RFC says, W&B stays a multiton until the\naggregators retire.\n\n### Behavior, compared with `main`\n\n- The logged values, files and their contents are the same.\n- **One intended timing change.** The CUDA memory snapshot is now taken\nat the batch-end hook, right after the metrics are computed. Before, it\nran after the dynamic loss updated its scales. The hooks can't move\nlater than that, because the logged loss scales are views of the dynamic\nloss's live tensor, and its update changes them in place. This only\nmatters with `cuda_snapshot_frequency` set and a dynamic loss in \"fresh\"\nmode.\n- `ProfilerConfig.build` imports the profiler inside the method. The\nprofiler is now a callback, and `callbacks` imports modules that import\n`config`; `config.py` already imports this way in several places.\n\n### Tests\n\n- New `test_callbacks_see_every_event_in_order` runs two epochs with two\nrecording callbacks. It checks that every batch is reported exactly\nonce, between its epoch's markers, and that each event reaches the\ncallbacks in list order.\n- Two existing tests changed:\n  - one patches `write_training_summary` where it now lives;\n- the search-history test appends `SearchStatus` itself, because it\nturns search on after building the trainer.\n\n\n</details>\n\n</details>\n\n<details>\n<summary>From #1096: Validation and checkpointing as callbacks</summary>\n\n**Stacked on #1095**, and a sibling of #1097 (the configurable\noptimizer, split out of this PR): the two are independent. Validation\nand checkpointing become callbacks: validation adds its metrics to the\nepoch's logs, and a `Checkpoint` callback reads them to keep the best\ncheckpoint, saving and restoring its state on resume. Written by Claude\n(Opus 5.5) in Claude Code.\n\n<details>\n<summary>Design, behavior changes, and status</summary>\n\n### The epoch, after this PR\n\n`Trainer._run` trains the epoch, builds `EpochEnd.logs` (training\nmetrics, epoch, timings, progress), and hands it to the callbacks in\nlist order:\n\n1. **`Validation`** adds the one-step `val/...` metrics, and its\nseconds.\n2. **`RolloutValidation(frequency)`** adds `rollout_val/...` on its\nepochs, and its seconds.\n3. **`Checkpoint(paths, monitor=..., identity=..., monitor_every=...,\nsave_every=...)`** saves the latest, numbered and EMA checkpoints every\nepoch. On every `monitor_every`-th epoch, `logs[monitor]` must be\npresent: a missing score fails loudly, as before. When the score is\nfinite and no worse than the best so far, that epoch is also saved as\nthe best.\n4. **`SearchStatus`**, **W&B** and the **profiler**, as in #1095.\n`SearchStatus` now takes the `Checkpoint` explicitly, because the search\nranks runs by its best score.\n\nFor now, `Validation` and `RolloutValidation` call the trainer's\nexisting `validate_one_epoch` / `validate_rollout_one_epoch` methods.\nTheir bodies move out when the trainer takes built objects, which is the\nnext PR.\n\n### Callback state\n\n`Callback` gains `state_dict()` and `load_state_dict(checkpoint)`.\n`Trainer.save_checkpoint` merges each callback's state into the\ncheckpoint's top-level keys, and raises if two pieces of state claim the\nsame key. On resume (but not when fine-tuning), `load_checkpoint` passes\nthe checkpoint to every callback.\n\n`Checkpoint` keeps its state under the keys checkpoints already use,\n`best_validation_score` and `validation_checkpoint_identity`, so\ncheckpoints written before and after this PR resume the same way. As\nbefore, a resumed run keeps its best score only if the score's identity\nmatches.\n\n### Other changes\n\n- `checkpoint_monitor(validation_score, rollout_validation)` turns the\nconfig's `validation_score` into three things: the monitored log key,\nhow often it's computed, and its identity. It replaces\n`Trainer.validation_checkpoint_score` and\n`validation_checkpoint_identity`.\n- The search rule \"rollout validation must run at every rung endpoint\"\nis now a config check, so a bad search config fails before training\ninstead of at the rung's last epoch.\n- `Trainer._test_context()` is now `trainer.eval_weights()`, the RFC's\nname.\n- **`epoch_total_seconds`** is now training seconds plus the seconds\neach validation callback adds, rather than wall time across the same\nspan. The difference is logging overhead.\n\n### Tests\n\n- The tests that assembled a bare `Trainer` to check checkpoint\nselection, skipped rollout epochs, and resetting an incompatible score\nnow test `Checkpoint` directly.\n- A new test checks that resume passes the checkpoint to the callbacks.\n- The rung-endpoint test now checks the config.\n\n\n</details>\n\n</details>\n\n<details>\n<summary>How it was checked</summary>\n\n- **Goldens** (#1093) on `experiment/golden-tests-on-trainer-callbacks`:\n29 passed, 1 skipped, with harness changes only. They compare training\nloss, gradients, a full training epoch, validation, chunked inference,\ncheckpoint keys, and a resume from a checkpoint saved by `main`.\n- **Review:** `checkpoint_monitor` matches on `(validation_score,\nrollout_validation)` with a `match` statement; its keys and error\nmessages are unchanged.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T17:25:07Z",
+          "tree_id": "54e4ca01e13b36dadba25c9fcffb221a353e739e",
+          "url": "https://github.com/m2lines/Samudra/commit/adf9769d783cf72da93ffe2cfba602c831f41501"
+        },
+        "date": 1797875411656,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9707704903956089,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007267245478819988",
+            "extra": "mean: 1.0301095984000086 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3252987893354565,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07078700413363817",
+            "extra": "mean: 3.074096900400002 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.07160090643407506,
+            "unit": "iter/sec",
+            "range": "stddev: 1.37695562769996",
+            "extra": "mean: 13.966303637800001 sec\nrounds: 5"
           }
         ]
       }

@@ -87,3 +87,18 @@ forecast.thetao.isel(time=-1, lev=0).plot()
 - **YAML runs.** The [Quick Start](quick-start.md) trains from a YAML config.
   `sam.Trainer.from_yaml("samudra_om4/train.yaml").fit()` builds a trainer from
   a config or a packaged preset and trains it for the config's epochs.
+- **The rest of the xarray world.** A forecast is an `xarray.Dataset`, so tools
+  that read one work on it: save it with `forecast.to_zarr(...)`, and see
+  xarray's [user guide](https://docs.xarray.dev/en/stable/user-guide/index.html)
+  and [ecosystem](https://docs.xarray.dev/en/stable/user-guide/ecosystem.html)
+  for plotting, regridding and statistics.
+- **Other emulators.** Weather and climate emulators such as Microsoft's
+  [Aurora](https://github.com/microsoft/aurora),
+  [Otter](https://github.com/cambridge-mlg/otter),
+  [U-Cast](https://github.com/Rose-STL-Lab/u-cast), Google DeepMind's
+  [WeatherNext 2](https://huggingface.co/docs/transformers/model_doc/weathernext2)
+  (in Hugging Face Transformers) and the models in NVIDIA's
+  [Earth2Studio](https://github.com/NVIDIA/earth2studio) are built from similar
+  pieces: a network, a target, a rollout and a loss. Comparing their designs is
+  a good source of ideas. Earth2Studio already runs SamudrACE, a Samudra ocean
+  coupled to an atmosphere emulator.

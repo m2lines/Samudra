@@ -18,7 +18,8 @@
 #   main-s16            main, seed 16: how far two seeds of the same code differ
 #   library-s15-resumed the library, seed 15, stopped by its time limit partway and resumed
 #                       by a second job (preemptible), as a preempted run would be
-#   and an eval of each run's EMA checkpoint.
+#   and an eval of each run's EMA checkpoint, on a whole node (the standard QOS's minimum).
+# Rerunning full submits only the jobs missing from the job list.
 # Run from a clean checkout of LIB_SHA on Beta scratch, with main's checkout at MAIN_SHA beside it.
 set -euo pipefail
 export PATH=/cm/local/apps/slurm/current/bin:$PATH
@@ -52,7 +53,6 @@ W="--experiment.wandb.entity=ocean_emulators --experiment.wandb.project=default 
 STD=(--parsable --account=ny_lz1955_multiscale --partition=beta --qos=standard --kill-on-invalid-dep=yes)
 TEST=(--parsable --account=ny_lz1955_multiscale --partition=beta_test --qos=test --gres=gpu:1
   --cpus-per-task=41 --mem=300G --kill-on-invalid-dep=yes)
-ONE_GPU=("${STD[@]}" --gres=gpu:1 --cpus-per-task=32 --mem=200G)
 export DATA_ROOT OUTPUT_BASE=$RUNS
 
 # submit KIND NAME CODE_DIR [sbatch args...]: the job's settings come from the environment.
@@ -66,6 +66,8 @@ submit() {
   echo "$id"
 }
 fresh() { test ! -e "$RUNS/$1"; }
+# job_of KIND NAME: the last job of that kind and name in the job list, if any.
+job_of() { awk -F'\t' -v k="$1" -v n="$2" '$1 == k && $3 == n { id = $2 } END { print id }' "$JOBS" 2>/dev/null; }
 
 eval_of() { # eval_of TRAIN_JOB NAME CODE_DIR ARGS QOS_ARRAY_NAME
   local after=$1 name=$2 code=$3 args=$4
@@ -102,16 +104,22 @@ case $PHASE in
     }
     for run in main-s15:$MAIN_CODE:15 library-s15:$LIB_CODE:15 main-s16:$MAIN_CODE:16; do
       IFS=: read -r tag code seed <<< "$run"
-      fresh "$P-$tag"
-      t=$(train "$P-$tag" "$code" "$seed" --time=08:00:00)
-      eval_of "$t" "$P-$tag" "$code" "" ONE_GPU > /dev/null
+      t=$(job_of train "$P-$tag")
+      if [[ -z $t ]]; then
+        fresh "$P-$tag"
+        t=$(train "$P-$tag" "$code" "$seed" --time=08:00:00)
+      fi
+      [[ -n $(job_of eval "$P-$tag-eval") ]] || eval_of "$t" "$P-$tag" "$code" "" STD > /dev/null
     done
     name=$P-library-s15-resumed
-    fresh "$name"
-    first=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=01:15:00)
-    second=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=08:00:00 \
-      --dependency=afterany:"$first")
-    eval_of "$second" "$name" "$LIB_CODE" "" ONE_GPU > /dev/null
+    second=$(job_of train "$name")
+    if [[ -z $second ]]; then
+      fresh "$name"
+      first=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=01:15:00)
+      second=$(EXTRA="--preemptible=true" train "$name" "$LIB_CODE" 15 --time=08:00:00 \
+        --dependency=afterany:"$first")
+    fi
+    [[ -n $(job_of eval "$name-eval") ]] || eval_of "$second" "$name" "$LIB_CODE" "" STD > /dev/null
     ;;
   *)
     echo "unknown phase $PHASE" >&2

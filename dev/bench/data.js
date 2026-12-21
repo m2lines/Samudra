@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797891356063,
+  "lastUpdate": 1797891363193,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -30135,6 +30135,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.05624824463115818",
             "extra": "mean: 12.047059700200009 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "925427f9bcf6f50a8e3ccad290c8dd551855ae25",
+          "message": "RFC: Samudra as a library (Emulator, Objective, Trainer with callbacks) (#1088)\n\nThis adds a design RFC, `docs/design/library-rfc.md`, proposing how\nSamudra becomes a composable library. The core is a small set of\nobjects:\n\n- a plain `nn.Module` **network**;\n- an **Emulator** that rolls it forward;\n- an **Objective** that turns a rollout into a loss;\n- a **Trainer** with callbacks and a scikit-learn-style `fit`;\n- open **registries** for models, losses, objectives and data sources\n(after the hackathon).\n\nOur existing configs build these objects, so YAML presets, the CLI and\ntrained checkpoints keep working, and the new API is additive. The work\nis meant to land as a sequence of self-contained PRs before the API\nfreeze on Jan 8, a week ahead of the Jan 16 hackathon. An adversarial\nreview against the code led to a revision (4bea35935): DDP wraps the\nobjective's loss, the emulator gains the batch's grid and\n`loss_coordinates`, the checkpoint adapter is spelled out, and the mesh,\nregistries and 2-D grids move to after the hackathon so the freeze\ncovers only what hackathon users touch. This PR is documentation only.\nIt was written by Claude Code (Claude Opus 5.5) with Alex.\n\nIt opens with an executive summary of the modeling experiments the\nlibrary enables: each idea the lab has raised, where it plugs in, and\nhow far along it is.\n\nAfter the design reviews of December 18–20, sections that describe code\nin the pull-request stack (#1092–#1106) are marked **As built** and\nmatch it: rollout state and `predict`, targets, named batch steps, step\ninputs, the curriculum, trainable objectives, and the trainer and\ncallbacks. The plan lists the stack as it landed, and the decisions\nrecord the December 20 review. `Variables`, `Grid` and `Normalizer` are\ndeferred to after the hackathon.\n\n<details>\n<summary>What to review</summary>\n\n- **The object model**: Variables, Grid, Normalizer, OceanData, Network,\nEmulator, Objective, Loss, Trainer, Callback, registries. Do the names\nand boundaries fit the research we expect to do: diffusion, CRPS\nensembles, rollout labels, new data sources?\n- **The worked examples**: a new network, the error-persistence label\n(#1067), a CRPS ensemble, a diffusion emulator, and a callback. These\ndouble as acceptance tests for the design.\n- **Compatibility promises** and how each is tested: golden tests for\ntraining numerics and published checkpoints, plus benchmarks for the\ncore loop.\n- **Boundaries left alone this round**: aggregators, viz, the data\nloaders. Observation training is checked on paper now and ported after\nthe hackathon, behind an equivalence test.\n- **The PR plan** and its dates.\n- **The decisions** at the end of the RFC (settled in review on\n2026-12-18), and the new **Parallelism** section: distributed training\nbuilt on a torch `DeviceMesh` with `data`, `ensemble` and `space`\ndimensions.\n\nMotivation, briefly:\n\n- `BaseModel.forward` owns the rollout, residual, history, gradient\ndetaching and loss.\n- #1067 had to thread a label choice through four layers to reach it.\n- Observation training forked its own loop.\n- The Colab quickstart subclasses `Trainer` just to show a progress bar.\n- Downstream projects (StochasticSamudra, SamudraBGC, and a private\nLLC4320 project) copy or fork the code to get noise inputs, ensemble\nlosses, between-step blending, new losses and new variable sets.\n\nA separate document will cover the metrics and scorecard work (Track B),\nfor review by the metrics lead.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T21:42:05Z",
+          "tree_id": "c3a391ef3134d23bd18faa847a8790dd7e893fbc",
+          "url": "https://github.com/m2lines/Samudra/commit/925427f9bcf6f50a8e3ccad290c8dd551855ae25"
+        },
+        "date": 1797891362804,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0027334210231449,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0028134310624798463",
+            "extra": "mean: 997.2740302000147 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33704770203399687,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008957599992453347",
+            "extra": "mean: 2.966939082999988 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08302987315271597,
+            "unit": "iter/sec",
+            "range": "stddev: 0.023392002297028744",
+            "extra": "mean: 12.043857975799995 sec\nrounds: 5"
           }
         ]
       }

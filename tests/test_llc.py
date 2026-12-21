@@ -11,10 +11,11 @@ import xarray as xr
 
 from samudra.config import EvalConfig, TrainConfig
 from samudra.eval import Eval
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.data import CanonicalSource, XarrayCanonicalReader
 from samudra.utils.llc import canonicalize_llc_datasets
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.train import CheckpointPaths
 from tests.llc_fixtures import coarse_llc_dataset, write_coarse_llc_dataset
 
 
@@ -153,15 +154,18 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
         inference_time={"start": "2011-09-13T06:00:00Z", "end": "2011-09-13T11:00:00Z"},
     )
     with MultitonScope():
-        trainer = Trainer(TrainConfig.model_validate(values))
+        cfg = TrainConfig.model_validate(values)
+        trainer = build_trainer(cfg)
         initial_weights = {
             name: parameter.detach().cpu().clone()
             for name, parameter in trainer.model.named_parameters()
         }
-        assert len(trainer.prognostic_var_names) == 205
-        assert len(trainer.boundary_var_names) == 4
-        trainer.run()
-        checkpoint_path = trainer.ckpt_paths.latest_checkpoint_path
+        assert len(trainer.data.layout.prognostic_var_names) == 205
+        assert len(trainer.data.layout.boundary_var_names) == 4
+        trainer.fit(cfg.epochs)
+        checkpoint_path = CheckpointPaths(
+            cfg.experiment.nets_dir
+        ).latest_checkpoint_path
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         assert checkpoint["train_progress"]["optimizer_steps"] == 4
         assert np.isfinite(checkpoint["best_validation_score"])

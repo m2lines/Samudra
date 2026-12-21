@@ -20,6 +20,12 @@ browser-based workflow from configuration through visualization. The same
 editable YAML is a starting point for longer runs, more variables, and
 higher-resolution experiments.
 
+## Training from Python
+
+The [Python Quickstart](python-quickstart.md) builds the same kind of run from
+Python objects (`import samudra as sam`) instead of YAML, and ends with a
+forecast in physical units.
+
 ## Training a Model
 
 Training is configured via YAML files. To launch a training run with the default Samudra configuration:
@@ -81,18 +87,28 @@ normalized, area-weighted score independent of dynamic training loss weights.
 ### Data Paths
 
 Training configs reference OM4 ocean model data stored in Zarr format. The bundled
-`samudra_om4/train.yaml` includes `data/om4.yaml`; point it at your own data. In a
-checkout, edit the preset in place:
+`samudra_om4/train.yaml` includes `data/om4.yaml`, which lists one data source whose
+locations are relative paths:
 
 ```yaml
-# src/samudra/configs/data/om4.yaml
-data:
-  path: "s3://<your-bucket>/path/to/OM4.zarr"  # Update with your data path
+# src/samudra/configs/data/om4.yaml (excerpt)
+sources:
+  - type: om4
+    data_location: OM4.zarr
+    data_means_location: OM4_means.zarr
+    data_stds_location: OM4_stds.zarr
 ```
 
-Without a checkout, copy a preset out and edit it, or override paths on the command
-line (see below). See `src/samudra/configs/data/` for example data configurations at
-1°, 1/2°, and 1/4° resolutions.
+Relative locations are resolved against `experiment.data_root`, so the usual way to
+point a run at your copy of the data is on the command line:
+
+```bash
+uv run samudra train samudra_om4/train.yaml --experiment.data_root /path/to/om4_onedeg
+```
+
+`data/om4_demo.yaml` reads the public data on OSN directly, with no download (see the
+[README](https://github.com/m2lines/Samudra#how-to-run)). See [Configuration](../config.md)
+for absolute and S3 locations, and [Data](../data.md) for the published resolutions.
 
 ## Evaluation
 
@@ -102,7 +118,8 @@ Run a long autoregressive rollout against ground-truth data:
 uv run samudra eval samudra_om4/eval.yaml
 ```
 
-This produces metrics (RMSE, bias, anomaly correlation) and writes predicted fields to a Zarr output file.
+This produces metrics (area-weighted RMSE and bias, per variable and depth, over the rollout) and
+writes predicted fields to a Zarr output file.
 
 ## Visualization
 
@@ -125,7 +142,7 @@ uv run samudra viz --help
 You can override any config key from the command line:
 
 ```bash
-uv run samudra train samudra_om4/train.yaml --epochs 100 --lr 1e-4
+uv run samudra train samudra_om4/train.yaml --epochs 100 --learning_rate 1e-4
 ```
 
 See [Configuration](../config.md) for details on the configuration system.

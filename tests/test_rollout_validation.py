@@ -81,8 +81,9 @@ def test_rollout_score_averages_normalized_rmse_over_times_and_channels(chunk_si
     # Different raw scales must not change equal weighting in normalized space.
     preprocessor = SimpleNamespace(
         prognostic_mask=torch.tensor([[[True, False]], [[True, False]]]),
-        unnormalize_tensor_prognostic=lambda x, **kwargs: x
-        * torch.tensor([2.0, 100.0]).reshape(1, 1, 2, 1, 1),
+        unnormalize_tensor_prognostic=lambda x, **kwargs: (
+            x * torch.tensor([2.0, 100.0]).reshape(1, 1, 2, 1, 1)
+        ),
     )
     aggregator = RolloutValidationAggregator(
         output_steps=2,

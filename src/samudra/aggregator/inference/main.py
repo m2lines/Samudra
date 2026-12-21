@@ -61,7 +61,6 @@ class InferenceEvaluatorAggregator:
         self._aggregators: dict[
             str, MeanAggregator | OneStepMeanAggregator | TimeMeanEvaluatorAggregator
         ] = {}
-        self._time_dependent_aggregators: dict[str, TimeMeanEvaluatorAggregator] = {}
         self._log_time_series = (
             log_global_mean_time_series or log_global_mean_norm_time_series
         )
@@ -100,8 +99,7 @@ class InferenceEvaluatorAggregator:
 
         self._summary_aggregators = {
             name: agg
-            for name, agg in list(self._aggregators.items())
-            + list(self._time_dependent_aggregators.items())
+            for name, agg in self._aggregators.items()
             if name not in ["mean", "mean_norm"]
         }
         self._n_timesteps_seen = 0
@@ -153,13 +151,6 @@ class InferenceEvaluatorAggregator:
                 gen_data_norm=gen_norm_dict,
                 i_time_start=self._n_timesteps_seen,
             )
-        # TODO: Add time-dependent aggregators
-        # for time_dependent_aggregator in self._time_dependent_aggregators.values():
-        #     time_dependent_aggregator.record_batch(
-        #         time=data.time,
-        #         target_data=target_unnorm_dict,
-        #         gen_data=gen_unnorm_dict,
-        #     )
         key = list(target_unnorm_dict.keys())[0]
         n_times = target_unnorm_dict[key].shape[1]
         logs = self._get_inference_logs_slice(
@@ -224,8 +215,6 @@ class InferenceEvaluatorAggregator:
         logs: MetricsDict = {}
         for name, aggregator in self._aggregators.items():
             logs.update(aggregator.get_logs(label=name))
-        for name, time_dependent_aggregator in self._time_dependent_aggregators.items():
-            logs.update(time_dependent_aggregator.get_logs(label=name))
         return logs
 
     @torch.no_grad()

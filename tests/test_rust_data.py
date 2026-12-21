@@ -32,7 +32,7 @@ from samudra.datasets import TorchTrainDataset
 from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 from samudra.native_reader import NativeOm4Reader, PhysicalVariable, build_om4_reader
 from samudra.rust_reader import RustIoRuntime
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.data import (
     CanonicalReadRequest,
     CanonicalSource,
@@ -303,7 +303,9 @@ def test_compact_rust_loader_consumes_existing_prefetch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -522,7 +524,9 @@ def test_rust_loader_consumes_existing_batch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -561,7 +565,9 @@ def test_rust_loader_matches_cpu_with_separate_destination(
     expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -621,7 +627,9 @@ def test_rust_loader_deduplicates_full_rollout_before_preprocessing(
     # other. Neither transform is repeated for each rollout step.
     assert calls == 2
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -744,7 +752,9 @@ def test_rust_batch_reads_correct_times_after_time_slice(flat_om4_source):
     actual = next(iter(loader))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -795,7 +805,7 @@ def test_native_reader_maps_an_already_sliced_canonical_dataset(
 
     for actual_step, expected_step in zip(actual.steps, expected.steps, strict=True):
         for actual_tensor, expected_tensor in zip(
-            actual_step, expected_step, strict=True
+            actual_step.tensors(), expected_step.tensors(), strict=True
         ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
@@ -842,7 +852,7 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
+        trainer = build_trainer(config)
 
         def no_torch_dataset(*args, **kwargs):
             pytest.fail("Native batch construction created a TorchTrainDataset")
@@ -851,14 +861,15 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
         trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
-    assert trainer.data_bundle.inference_source is None
+    assert trainer.data.bundle.inference_source is None
     assert isinstance(trainer.train_loader, NativeBatchLoader)
     assert isinstance(trainer.val_loader, NativeBatchLoader)
     assert not hasattr(trainer.train_loader, "_dataloader")
     assert len(trainer.train_loader._batch_readers) == 2
-    for batch_indices in trainer.train_sampler:
+    assert trainer.loaders is not None
+    for batch_indices in trainer.loaders.train_sampler:
         trainer.train_loader._resolve_batch(batch_indices)
-    for batch_indices in trainer.val_sampler:
+    for batch_indices in trainer.loaders.val_sampler:
         trainer.val_loader._resolve_batch(batch_indices)
     assert len(batch) == 1
 
@@ -900,7 +911,7 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
+        trainer = build_trainer(config)
         trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
@@ -1207,7 +1218,9 @@ def test_rust_loader_prefetches_pinned_batch_on_dedicated_cuda_stream(
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         assert actual.ctx.label_mask.device.type == "cuda"
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor.cpu(),
                     expected_tensor,
@@ -1432,7 +1445,6 @@ def test_rust_source_serves_the_increment_rms(flat_om4_source, tmp_path):
     source_cfg.require_increment_rms()
     source = source_cfg.build(
         LocalLocation(path=tmp_path),
-        use_dask=False,
         is_primary=True,
         include_inference=False,
         source_backend=RustDataLoadingConfig().build_source_backend(),

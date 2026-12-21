@@ -3,11 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
-import bisect
-import dataclasses
 import datetime
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
@@ -32,12 +30,12 @@ from samudra.constants import (
     DataLayout,
     GridSize,
     GridType,
-    LoaderVersion,
     build_llc_layout,
     build_om4_layout,
 )
+from samudra.curriculum import Curriculum, TrainStage
+from samudra.emulator import Emulator
 from samudra.models import Samudra, SamudraMini, SamudraMulti
-from samudra.models.base import BaseModel
 from samudra.models.modules import (
     AvgPool,
     BilinearUpsample,
@@ -62,8 +60,8 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import ResidualHead, ResidualScale
 from samudra.post_train_eval import CheckpointSweep
+from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
@@ -95,13 +93,14 @@ from samudra.utils.loss import (
     LossMetric,
     loss_fn_from_metric,
 )
-from samudra.utils.profiler import Profiler
+from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.schedule import SchedulerConfig
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
     from samudra.data_backend import TrainingSourceBackend
     from samudra.datasets import TrainBatchLoader, TrainingWindows
+    from samudra.utils.profiler import Profiler
     from samudra.utils.samplers import BatchSchedule
 
 
@@ -363,27 +362,23 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
         self,
         data_root: ResolvedLocation,
         *,
-        use_dask: bool,
         is_primary: bool,
         include_inference: bool,
         source_backend: "TrainingSourceBackend",
     ) -> SourceSplits:
         source = self._build_source(
             data_root,
-            turn_on_dask=use_dask,
+            turn_on_dask=False,
             source_backend=source_backend,
         )
         inference_source = None
         if include_inference and is_primary and self.inference_time is not None:
-            if use_dask:
-                full_inference_source = source
-            else:
-                full_inference_source = self._build_source(
-                    data_root,
-                    turn_on_dask=True,
-                    source_backend=source_backend,
-                )
-            inference_source = full_inference_source.slice_time(self.inference_time)
+            # Inference reads lazily through dask and keeps the xarray reader.
+            inference_source = self._build_source(
+                data_root,
+                turn_on_dask=True,
+                source_backend=source_backend,
+            ).slice_time(self.inference_time)
 
         return SourceSplits(
             train=source.slice_time(self.train_time),
@@ -568,6 +563,11 @@ class RustDataLoadingConfig(BaseConfig):
     ) -> "TrainBatchLoader":
         from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 
+        if requested := sorted({name for w in windows for name in w.inputs}):
+            raise ValueError(
+                f"the Rust loader can't supply step inputs ({requested}) yet; "
+                "load with the Torch backend"
+            )
         prefetch = (
             CudaPrefetch()
             if device.type == "cuda" and self.prefetch_to_device
@@ -746,9 +746,25 @@ class DataConfig(BaseConfig):
         ge=1,
         description="Number of future raw timesteps emitted by each model call.",
     )
-    loader_version: str = str(LoaderVersion.OM4_TORCH.value)
     normalize_before_mask: bool = True
     masked_fill_value: float = 0.0
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def drop_loader_version(cls, data: Any) -> Any:
+        """Accept ``loader_version`` from saved run configs, at its only value.
+
+        ``om4-torch`` was the only loader version, so the setting chose nothing.
+        Any other value names a loader that doesn't exist.
+        """
+        if not isinstance(data, dict) or "loader_version" not in data:
+            return data
+        if data["loader_version"] != "om4-torch":
+            raise ValueError(
+                f"data.loader_version {data['loader_version']!r} is not supported; "
+                "remove the setting"
+            )
+        return {k: v for k, v in data.items() if k != "loader_version"}
 
     @pydantic.model_validator(mode="after")
     def validate_step_configuration(self) -> Self:
@@ -765,14 +781,10 @@ class DataConfig(BaseConfig):
         *,
         include_inference: bool,
     ) -> DataBundle:
-        loader_version = LoaderVersion(self.loader_version)
-        use_dask = loader_version != LoaderVersion.OM4_TORCH
-
         source_backend = self.loading.build_source_backend()
         source_splits = [
             source_cfg.build(
                 data_root,
-                use_dask=use_dask,
                 is_primary=index == 0,
                 include_inference=include_inference,
                 source_backend=source_backend,
@@ -790,7 +802,6 @@ class DataConfig(BaseConfig):
             train_sources=train_sources,
             val_sources=val_sources,
             inference_source=source_splits[0].inference,
-            loader_version=loader_version,
             data_layout=data_layout,
         )
 
@@ -1147,7 +1158,7 @@ class ResidualConfig(BaseConfig):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead:
+    ) -> Increments:
         n_var, remainder = divmod(prog_channels, input_steps)
         if not n_var or remainder or out_channels % n_var:
             raise ValueError(
@@ -1165,7 +1176,7 @@ class ResidualConfig(BaseConfig):
             scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
             if scale.numel() != n_var:
                 raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
-        return ResidualHead(
+        return Increments(
             scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
         )
 
@@ -1219,9 +1230,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         out_channels: int,
         input_steps: int,
         statistics: ChannelStatistics | None,
-    ) -> ResidualHead | None:
+    ) -> Target:
         if self.residual is None:
-            return None
+            return States()
         return self.residual.build(
             prog_channels=prog_channels,
             out_channels=out_channels,
@@ -1252,7 +1263,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
     )
 
-    @abc.abstractmethod
     def build(
         self,
         prog_channels: int,
@@ -1261,8 +1271,34 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         input_steps: int,
         grid_sizes: list[GridSize],
         statistics: ChannelStatistics | None = None,
-    ) -> BaseModel:
-        pass
+    ) -> Emulator:
+        """The network this config describes, wrapped in an emulator."""
+        network = self.build_network(
+            prog_channels=prog_channels,
+            boundary_channels=boundary_channels,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            grid_sizes=grid_sizes,
+        )
+        return Emulator(
+            network,
+            out_channels=out_channels,
+            input_steps=input_steps,
+            target=self._build_residual(
+                prog_channels, out_channels, input_steps, statistics
+            ),
+        )
+
+    @abc.abstractmethod
+    def build_network(
+        self,
+        prog_channels: int,
+        boundary_channels: int,
+        out_channels: int,
+        input_steps: int,
+        grid_sizes: list[GridSize],
+    ) -> torch.nn.Module:
+        """The network alone: stacked state and forcing to the next state."""
 
 
 class SamudraConfig(BaseModelConfig):
@@ -1276,14 +1312,13 @@ class SamudraConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> Samudra:
         if len(grid_sizes) != 1:
             raise ValueError(
@@ -1297,9 +1332,6 @@ class SamudraConfig(BaseModelConfig):
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
             last_kernel_size=self.last_kernel_size,
             pad=self.pad,
             unet=self.unet.build(
@@ -1309,9 +1341,7 @@ class SamudraConfig(BaseModelConfig):
             ),
             pos_channels=self.pos_channels,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
             grid_size=grid_sizes[0],
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 
@@ -1337,14 +1367,13 @@ class SamudraMultiConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> SamudraMulti:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
@@ -1386,20 +1415,11 @@ class SamudraMultiConfig(BaseModelConfig):
 
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
         return SamudraMulti(
-            in_channels=total_in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
             encoder=encoder,
             processor=processor,
             decoder=decoder,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 
@@ -1434,14 +1454,13 @@ class SamudraMiniConfig(BaseModelConfig):
         description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
     )
 
-    def build(
+    def build_network(
         self,
         prog_channels: int,
         boundary_channels: int,
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
     ) -> SamudraMini:
         if self.add_3d_coordinates:
             raise ValueError(
@@ -1465,20 +1484,12 @@ class SamudraMiniConfig(BaseModelConfig):
         )
         return SamudraMini(
             in_channels=in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
             input_embedding_dim=self.embedding_dim,
             coordinate_embedding_dim=self.coordinate_embedding_dim,
             queries_dim=self.queries_dim,
             query_chunk_size=self.query_chunk_size,
             perceiver_io=perceiver_io,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
             use_bfloat16=self.use_bfloat16,
         )
 
@@ -1547,12 +1558,15 @@ class ProfilerConfig(BaseConfig):
     # (None = no snapshots)
     cuda_snapshot_frequency: int | None = None
 
-    def build(self, output_dir: Path, device: torch.device) -> Profiler:
+    def build(self, output_dir: Path, device: torch.device) -> "Profiler":
         if self.cuda_snapshot_frequency is not None and device.type != "cuda":
             raise ValueError(
                 "cuda_snapshot_frequency is only supported on CUDA devices, got "
                 f"{device.type}"
             )
+        # Imported here: the profiler is a callback, and callbacks import config.
+        from samudra.utils.profiler import Profiler
+
         return Profiler(output_dir, self.cuda_snapshot_frequency)
 
 
@@ -1738,21 +1752,37 @@ class RolloutCurriculum(BaseConfig):
             )
         return self
 
-    def index_at(self, epoch: int) -> int:
-        """Index of the stage that trains ``epoch`` (1-based)."""
-        if epoch < 1:
-            raise ValueError(f"epochs are 1-based, got {epoch}")
-        return bisect.bisect_right([s.from_epoch for s in self.stages], epoch) - 1
 
+class OptimizerConfig(BaseConfig):
+    """The optimizer. The learning rate is the top-level ``learning_rate``."""
 
-@dataclasses.dataclass(frozen=True)
-class TrainStage:
-    """A curriculum stage with its batch settings resolved; see `TrainConfig.stage_at`."""
+    type: Literal["adam", "adamw"] = Field(
+        default="adam",
+        description="``adam``, or ``adamw`` for decoupled weight decay.",
+    )
+    betas: tuple[float, float] = Field(
+        default=(0.9, 0.999),
+        description=(
+            "Decay rates of the moving averages of the gradient and its square. "
+            "A lower second rate (such as 0.95) adapts faster to sudden large "
+            "gradients."
+        ),
+    )
+    eps: float = Field(default=1e-8, gt=0)
+    weight_decay: float = Field(default=0.0, ge=0)
 
-    index: int
-    length: int
-    batch_size: int
-    gradient_accumulation_steps: int
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        """A function from parameters to the optimizer this config describes."""
+        optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[self.type]
+        return partial(
+            optimizer,
+            lr=learning_rate,
+            betas=self.betas,
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+        )
 
 
 class TrainConfig(TopLevelConfig):
@@ -1785,6 +1815,15 @@ class TrainConfig(TopLevelConfig):
     preemptible: bool = True
     batch_size: int = 2
     learning_rate: float = 2e-4
+    optimizer: OptimizerConfig = OptimizerConfig()
+    grad_clip: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            "The largest gradient norm an optimizer step uses; larger gradients "
+            "are scaled down to it. A non-finite norm stops training."
+        ),
+    )
     gradient_accumulation_steps: int = 1
     scheduler: SchedulerConfig | None = None
     loss: Loss = "mse"
@@ -1875,22 +1914,25 @@ class TrainConfig(TopLevelConfig):
             )
         return self
 
+    def curriculum(self) -> Curriculum:
+        """The curriculum ``steps`` describes, with the batch defaults filled in."""
+        return Curriculum.from_stages(
+            [
+                (
+                    stage.from_epoch,
+                    stage.length,
+                    self.batch_size if stage.batch_size is None else stage.batch_size,
+                    self.gradient_accumulation_steps
+                    if stage.gradient_accumulation_steps is None
+                    else stage.gradient_accumulation_steps,
+                )
+                for stage in self.steps.stages
+            ]
+        )
+
     def stage_at(self, epoch: int) -> TrainStage:
         """The curriculum stage that trains ``epoch``, with its batch settings."""
-        index = self.steps.index_at(epoch)
-        stage = self.steps.stages[index]
-        return TrainStage(
-            index=index,
-            length=stage.length,
-            batch_size=(
-                self.batch_size if stage.batch_size is None else stage.batch_size
-            ),
-            gradient_accumulation_steps=(
-                self.gradient_accumulation_steps
-                if stage.gradient_accumulation_steps is None
-                else stage.gradient_accumulation_steps
-            ),
-        )
+        return self.curriculum().stage_at(epoch)
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:
@@ -1910,6 +1952,15 @@ class TrainConfig(TopLevelConfig):
             if len(self.data.sources) != 1:
                 raise ValueError(
                     "rollout_rmse checkpoint selection requires a single data source"
+                )
+            search = self.experiment.search
+            if search is not None and not should_run_on_epoch_freq(
+                search.target_epochs, self.rollout_validation.frequency
+            ):
+                raise ValueError(
+                    "Rollout validation must run at every rung endpoint: epoch "
+                    f"{search.target_epochs} is not a rollout_validation epoch "
+                    f"(every {self.rollout_validation.frequency}, from epoch 1)"
                 )
         return self
 

@@ -18,8 +18,8 @@ SPDX-License-Identifier: CC-BY-4.0
 The library exists so that the lab's modeling ideas can each be tried by writing one small piece,
 not by forking the training loop, and so that ideas can be combined and compared on the same
 scorecard. The table lists the ideas the lab has raised, where each one plugs in, and how far
-along it is. Working examples are in the
-[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106). The hackathon scores
+along it is. Working examples, and the design behind each idea, are in the
+[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106) (`docs/design/extending-samudra.md`). The hackathon scores
 models at leads up to three months on the
 [short-range scorecard](https://github.com/m2lines/Samudra/pull/1089). Before the hackathon,
 the organizers train several 2° models that test some of these choices one at a time and together.
@@ -35,6 +35,18 @@ the organizers train several 2° models that test some of these choices one at a
 | Multitask vs single task, such as infilling | An objective, with masks passed as step inputs | Design only |
 | Multi-resolution vs single resolution, in space, depth and time | The data and its grid, which can change from batch to batch | samudra-multi exists; not yet through the library |
 | The planned queue of additions to Samudra (#950) | Each one is a control-and-treatment comparison | The scorecard and long rollouts are the yardstick |
+| Your own network, in about 30 lines | A network | Demo; the hackathon's main task |
+| Strong baselines as emulators: persistence, a learned climatology, damped persistence (#997), a predictor from lossless compression (#980) | An emulator, reading each step's date | Demos for persistence and the learned climatology |
+| LSTMs and state-space models, as in NeuralHydrology ([Kratzert et al. 2019](https://doi.org/10.5194/hess-23-5089-2019)) | An emulator that carries memory from step to step | Demo: a ConvLSTM ([Shi et al. 2015](https://arxiv.org/abs/1506.04214)) trained through truncated rollouts |
+| A column that conserves heat by construction, after the mass-conserving LSTM ([Hoedt et al. 2021](https://arxiv.org/abs/2101.05186)) | A network, with the surface flux as its input | Demo: each column's heat changes by exactly the surface flux |
+| WeatherNext 2's network from Hugging Face `transformers` ([Alet et al. 2025](https://arxiv.org/abs/2506.10772)), on ocean points only, optionally starting from its atmospheric weights | A network, with noise as a keyword input | Ran forward and backward on a toy 2° ocean; demo page planned |
+| Stochastic interpolants, which start from the current state instead of noise ([Chen et al. 2024](https://arxiv.org/abs/2403.13724)) | An emulator subclass and its objective | A few lines' change from the flow-matching demo |
+| Learned loss weights | An objective with trainable parameters | Works |
+| A physics-aware loss: the heat budget | A loss | Design |
+| A pretrained forecast in five lines | `Emulator.from_pretrained`, on the Hugging Face Hub | Design |
+| Adding a tracer, such as chlorophyll, to a pretrained physical model, after SamudraBGC ([Keutgen et al. 2026](https://doi.org/10.22541/essoar.15006794/v2)) | Lists of variable names, and partly frozen weights | Design |
+| Coupling: a Samudra ocean inside Ai2's FME, as in SamudrACE ([Duncan et al. 2026](https://doi.org/10.1029/2025GL119340)) | The emulator's step, wrapped by FME | Design |
+| A new dataset, scored on OceanBench against the GLORYS reanalysis ([El Aouni et al. 2025](https://doi.org/10.52202/085713-0303)) | Data built from xarray | Design; after the hackathon |
 
 ## Summary
 

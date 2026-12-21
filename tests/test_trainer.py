@@ -34,12 +34,7 @@ from samudra.config import (
 )
 from samudra.curriculum import Curriculum
 from samudra.data import OceanData
-from samudra.datasets import (
-    InferenceDataset,
-    TorchBatchLoader,
-    TorchTrainDataset,
-    encode_times,
-)
+from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
@@ -75,7 +70,6 @@ def test_validation_rollout_reads_the_validation_source(monkeypatch):
     bundle = SimpleNamespace(
         train_sources=[object()],
         val_sources=[validation_source],
-        loader_version=TorchTrainDataset.FLAG,
         data_layout=TEST_DATA_LAYOUT,
     )
     data = OceanData(cast(Any, bundle), cast(Any, None), input_steps=1, output_steps=1)

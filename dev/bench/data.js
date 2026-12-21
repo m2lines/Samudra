@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797892360629,
+  "lastUpdate": 1797892367589,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -30225,6 +30225,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.023392002297028744",
             "extra": "mean: 12.043857975799995 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "69cdf42ee80d2d181161fcc3506ce346e159edbd",
+          "message": "README: a short example of Samudra as a Python library (#1109)\n\nAdds a \"Use it as a Python library\" section to the README, right after\nthe command-line examples. It holds a short example: it trains Samudra 2\nfor one epoch on public 2° OM4 data, then makes a 30-day forecast. It\nends with links to the Python quickstart and the emulator guide. The\nREADME is also the package's PyPI page, so the next release shows it\nthere. Written by Claude Opus 5.5 (Claude Code).\n\n<details>\n<summary>Details</summary>\n\n- The example is a shorter copy of the one in\n`docs/getting-started/python-quickstart.md`: the same calls, with fewer\ncomments.\n- `tests/test_python_quickstart.py` now runs the first Python example of\nboth pages on the fixture data, so neither can drift from the API. Both\npass locally.\n- The links point to the published docs site, as the README's other\nlinks do, so they work on GitHub and on PyPI.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T22:02:59Z",
+          "tree_id": "99a019e4cabb7864524fea87e5ba911d81464465",
+          "url": "https://github.com/m2lines/Samudra/commit/69cdf42ee80d2d181161fcc3506ce346e159edbd"
+        },
+        "date": 1797892367266,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0097792320149646,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002588212477402654",
+            "extra": "mean: 990.3154752000091 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3379964429427408,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00978776834843994",
+            "extra": "mean: 2.958611017599992 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08291846443386197,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03883514207869183",
+            "extra": "mean: 12.060040026399998 sec\nrounds: 5"
           }
         ]
       }

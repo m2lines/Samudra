@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ from samudra.emulator import (
     CHECKPOINT_FORMAT,
     Emulator,
     RolloutState,
+    _start_window,
     migrate_checkpoint,
 )
 from samudra.targets import Increments
@@ -320,3 +322,20 @@ def test_a_subclass_of_a_target_records_its_own_kind():
         "increments"
     )
     assert Scaled(scale=one, output_steps=1).get_extra_state()["target"] == "Scaled"
+
+
+def test_a_forecast_starts_from_a_day_or_a_datetime_in_a_julian_calendar():
+    # OM4's times are Julian, at noon.
+    times = xr.date_range(
+        "1975-01-03 12:00", periods=4, freq="5D", calendar="julian", use_cftime=True
+    )
+    time = xr.DataArray(times, dims="time", coords={"time": times})
+    dataset = cast(Any, SimpleNamespace(input_steps=1, output_steps=1))
+
+    assert _start_window(dataset, time, "1975-01-08") == 1
+    assert _start_window(dataset, time, datetime.datetime(1975, 1, 8, 12)) == 1
+    assert _start_window(dataset, time, np.datetime64("1975-01-13T12:00")) == 2
+    with pytest.raises(ValueError, match="matches 4 times"):
+        _start_window(dataset, time, "1975-01")
+    with pytest.raises(ValueError, match="not a time in the validation split"):
+        _start_window(dataset, time, datetime.datetime(1975, 1, 8))

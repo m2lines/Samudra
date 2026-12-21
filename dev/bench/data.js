@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797893774588,
+  "lastUpdate": 1797893782326,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -30405,6 +30405,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0392410629618436",
             "extra": "mean: 12.014201688800018 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7fffc777c5a766f95c60fa517d59047d8ee6bd2",
+          "message": "RFC: a short-range scorecard for Samudra models (#1089)\n\nThis adds a design RFC, `docs/design/scorecard-rfc.md`, for a\nshort-range scorecard: a standard, reproducible way to measure how well\na Samudra model forecasts the ocean from 5 to 90 days ahead. Today each\nexperiment picks its own metrics, start dates and baselines, so results\nrarely line up. The scorecard fixes those choices in a versioned\nprotocol, so any change to a model can be compared with every other. Its\nfirst use is the January 2027 hackathon. It builds on the design agreed\nin #986 and the phase-1 scorecard in #991 and #997. This PR is\ndocumentation only. Written by Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>What the RFC proposes</summary>\n\n- **Requirements:** a fixed, versioned protocol; scores that record the\nprotocol, data and checkpoint, so they stay comparable over time; cheap\nenough to run in minutes on one small GPU; regional rather than only\nglobal; open to new metrics.\n- **Versioning:** changing the start dates, leads, regions, climatology\nor headline rows starts a new protocol version. Adding a metric outside\nthe headline doesn't.\n- **Hindcasts from many start dates,** at leads of 1 to 18 steps (5 to\n90 days), with the data's true forcing. Development start dates are for\ntuning. Test start dates are reserved for reported results:\nleaderboards, papers and release notes.\n- **A short list of metrics:** RMSE, anomaly correlation (ACC) against\nthe training climatology, bias, and skill against persistence, damped\npersistence and climatology. Scores are reported by basin, region and\ndepth band (including 0–300 m), never only as a global mean.\n- **Climate indices:** Niño 3.4, the Indian Ocean Dipole and equatorial\nPacific sea level for the headline, with other candidates as scorecard\nrows or contributions.\n- **Heat-content drift by basin and depth band,** in place of a global\nheat total, which hides errors that cancel.\n- **Three views of one set of scores:** a WeatherBench-style colored\nscorecard (one model's card, and a leaderboard with the baselines as\nrows, with cells drawn pale where a paired block bootstrap over start\ndates can't tell the model from the reference), RMSE and ACC against\nlead time, and an atlas of RMSE, bias and skill maps modeled on the\nerror-map atlas in #920.\n- **One headline number:** the geometric mean of RMSE ratios against the\nreference model over a curated set of rows, with the #991\nphysical-bounds gate on top.\n- **A reference model,** fixed per protocol version and resolution: a\nplain, reproducible model such as the Samudra 2 preset, with a second\nseed to show how large seed noise is.\n- **Code layout:** pure functions `hindcast` → `score` → `render` in\n`samudra.metrics`, independent of the aggregators. `score` takes any\nforecast laid out as xarray, so it can also score saved forecasts and\nmodels from other groups. Adding a metric or an index is one function.\n- **First use, the January 2027 hackathon:** teams improve a 2° Samudra\n2 model on Colab. The organizers train about ten 2° models, which test\nthe Δ-norm loss, 2-in-1-out and the rollout curriculum in every\ncombination, plus the Perceiver and a second seed, as the first\nleaderboard rows. A timeline runs to the January 8 API freeze.\n- **Out of scope:** long rollouts and climate drift (which `samudra\neval` covers), alternative forcings, physical-balance diagnostics such\nas thermal wind, ensemble scores, and scoring against observations.\n\nRelated: the library RFC (#1088) supplies `Emulator.forecast()`. The\nhindcast runner needs a batched form of it and a public way to get the\ntruth as xarray. Six questions remain open at the end of the RFC.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T22:29:22Z",
+          "tree_id": "838fd9bd91eb5971249227b39bd472703a75ef2b",
+          "url": "https://github.com/m2lines/Samudra/commit/a7fffc777c5a766f95c60fa517d59047d8ee6bd2"
+        },
+        "date": 1797893781949,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9953216526102643,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0054547189611591695",
+            "extra": "mean: 1.0047003372000063 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.337971860807601,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002832991884568509",
+            "extra": "mean: 2.9588262099999953 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08274170296134105,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04756157560815479",
+            "extra": "mean: 12.085803944199995 sec\nrounds: 5"
           }
         ]
       }

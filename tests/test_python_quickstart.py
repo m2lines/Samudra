@@ -17,17 +17,19 @@ from samudra.utils.multiton import MultitonScope
 from tests.conftest import cache_dir
 
 REPO = Path(__file__).parents[1]
-DOCS_PAGE = REPO / "docs/getting-started/python-quickstart.md"
+# The README's library example is a shorter copy of the quickstart's.
+PAGES = [REPO / "docs/getting-started/python-quickstart.md", REPO / "README.md"]
 
 
-def _docs_page_code() -> str:
-    match = re.search(r"```python\n(.*?)```", DOCS_PAGE.read_text(), re.DOTALL)
-    assert match is not None, "the quickstart page has no Python example"
+def _first_python_example(page: Path) -> str:
+    match = re.search(r"```python\n(.*?)```", page.read_text(), re.DOTALL)
+    assert match is not None, f"{page.name} has no Python example"
     return match.group(1)
 
 
+@pytest.mark.parametrize("page", PAGES, ids=lambda page: page.name)
 @pytest.mark.parametrize("data_source", ["mock-om4"], indirect=True)
-def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch):
+def test_quickstart_trains_and_forecasts(page, data_source, pytestconfig, monkeypatch):
     # Only where the data comes from and how wide the network is change: the
     # fixture store stands in for the public 2° data, over its own dates.
     root = cache_dir(pytestconfig) / data_source.name
@@ -59,7 +61,7 @@ def test_quickstart_trains_and_forecasts(data_source, pytestconfig, monkeypatch)
     namespace: dict = {}
 
     with MultitonScope():
-        exec(compile(_docs_page_code(), str(DOCS_PAGE), "exec"), namespace)
+        exec(compile(_first_python_example(page), str(page), "exec"), namespace)
 
     forecast = namespace["forecast"]
     assert forecast.sizes["time"] == 6

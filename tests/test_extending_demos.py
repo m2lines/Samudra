@@ -92,9 +92,12 @@ class Persistence(sam.Emulator):
         super().__init__(
             nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
         )
+        self.output_steps = data.output_steps
 
     def predict(self, state, forcing, ctx, **inputs):
-        return state.history[:, -self.out_channels :], state.memory
+        # Each output step repeats the newest state.
+        newest = state.history[:, -(self.out_channels // self.output_steps) :]
+        return newest.repeat(1, self.output_steps, 1, 1), state.memory
 
 
 def test_persistence_forecasts_its_initial_state(data):

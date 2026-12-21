@@ -8,6 +8,7 @@ import pathlib
 import cftime
 import numpy as np
 import pytest
+import torch
 import yaml
 from pydantic import ValidationError
 
@@ -22,6 +23,7 @@ from samudra.config import (
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    OptimizerConfig,
     ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
@@ -552,6 +554,40 @@ def test_data_config_accepts_gpu_loading():
     assert cfg.loading.kvikio_num_threads == 4
 
 
+def test_data_config_accepts_loader_version_from_saved_run_configs():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            # Saved run configs carry the only loader version there was.
+            "loader_version": "om4-torch",
+        }
+    )
+
+    assert "loader_version" not in cfg.model_dump()
+
+
+def test_data_config_rejects_unknown_loader_version():
+    with pytest.raises(ValueError, match="loader_version"):
+        DataConfig.model_validate(
+            {"sources": [{"data_location": "data.zarr"}], "loader_version": "dask"}
+        )
+
+
 def test_train_config_allows_cli_override_for_cpu_loading_options(tmp_path):
     config_path = TEST_CONFIGS_DIR / "train_default.yaml"
 
@@ -789,3 +825,18 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
     assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+
+
+def test_optimizer_config_builds_the_optimizer_it_describes():
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    default = OptimizerConfig().build(1e-3)([parameter])
+    assert type(default) is torch.optim.Adam
+    assert default.defaults == torch.optim.Adam([parameter], lr=1e-3).defaults
+
+    adamw = OptimizerConfig(type="adamw", betas=(0.9, 0.95), weight_decay=0.1)
+    group = adamw.build(2e-4)([parameter]).param_groups[0]
+    assert (group["lr"], group["betas"], group["weight_decay"]) == (
+        2e-4,
+        (0.9, 0.95),
+        0.1,
+    )

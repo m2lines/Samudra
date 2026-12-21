@@ -3,11 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
+from samudra.callbacks import BatchEnd, Callback
 
-class Profiler:
+if TYPE_CHECKING:
+    from samudra.train import Trainer
+
+
+class Profiler(Callback):
+    """Records CUDA memory history and dumps a snapshot every few batches."""
+
     def __init__(
         self,
         output_dir: Path,
@@ -16,11 +24,12 @@ class Profiler:
         self.output_dir = output_dir
         self.cuda_snapshot_frequency = cuda_snapshot_frequency
 
-    def start(self) -> None:
+    def on_fit_start(self, trainer: "Trainer") -> None:
         if self.cuda_snapshot_frequency is not None:
             torch.cuda.memory._record_memory_history()
 
-    def after_batch(self, num_batches_seen: int) -> None:
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        num_batches_seen = trainer.num_batches_seen
         if self.cuda_snapshot_frequency is not None:
             if num_batches_seen % self.cuda_snapshot_frequency == 0:
                 torch.cuda.memory._dump_snapshot(

@@ -892,10 +892,10 @@ def test_task_builds_train_config_and_calls_trainer_directly(tmp_path, monkeypat
             self.num_batches_seen = 0
             self.train_progress = type("Progress", (), {"optimizer_steps": 0})()
 
-        def run(self):
-            received.append("run")
+        def fit(self, epochs):
+            received.append(("fit", epochs))
 
-    monkeypatch.setattr("samudra.search.successive_halving.Trainer", FakeTrainer)
+    monkeypatch.setattr("samudra.search.successive_halving.build_trainer", FakeTrainer)
     monkeypatch.setattr(
         "samudra.search.successive_halving.handle_logging", lambda *args: None
     )
@@ -915,7 +915,7 @@ def test_task_builds_train_config_and_calls_trainer_directly(tmp_path, monkeypat
     )
     assert train_config.experiment.wandb.group == "test-search--run"
     assert "search" in train_config.experiment.wandb.tags
-    assert received[1] == "run"
+    assert received[1] == ("fit", 1)
 
 
 def test_slurm_executor_submits_array_and_automatic_advance(tmp_path, monkeypatch):

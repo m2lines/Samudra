@@ -52,8 +52,8 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
   change.
 * Prefer functional composition over global state. We are moving toward components that are built and wired together
   explicitly from config, and away from global objects with long lifetimes. Concretely:
-  * Don't add new multitons. Pass state (e.g. normalization statistics) explicitly. The existing `Normalize` multiton
-    is legacy.
+  * Don't add new multitons. Pass state (e.g. normalization statistics) explicitly. The one remaining multiton,
+    `WandBLogger`, is legacy.
   * Don't add new aggregators. Whole-rollout metrics belong in `samudra.metrics`.
 * Keep the core train and eval loops performant. Profile (memray, py-spy, scalene) before and after changes there.
 * Import from `samudra`, never from the legacy `ocean_emulators` package (context: we renamed this project).
@@ -190,13 +190,14 @@ These are the ones we know about. The project changes quickly, so assume there a
 add them here when you find them. Data-specific gotchas (mislabeled `areacello` units, calendars, means vs.
 snapshots) are in `data/AGENTS.md`.
 
-* **Python is pinned to 3.12** (`>=3.12,<3.13`) in both the root package and `data/`.
+* **Python versions differ by project.** The root package supports 3.12 and 3.13 (`>=3.12,<3.14`; CI tests both, and 3.13 is Colab's default runtime). `data/` is pinned to 3.12.
 * **Shape annotations are not runtime-checked in `samudra`.** The pytest jaxtyping hook in `pyproject.toml`
   (`--jaxtyping-packages=data,datasets,...`) names top-level packages `data` and `datasets`, and neither exists on the
   test path. Treat annotations like `Float[Tensor, "batch lat lon"]` as documentation. Tests won't catch a wrong one.
 * **Two heat capacities.** `samudra.constants.CP_SW` is 3992 J kg⁻¹ K⁻¹, while `samudra.metrics.kernels.CP` is
   3850. OHC from the two code paths differs by 3.7%, so don't compare them directly (#975).
-* **`Normalize` is global state.** Tests that touch it need a `MultitonScope` to stay isolated.
+* **`WandBLogger` is global state.** Constructing a `Trainer` or `Eval` initializes it, so tests that do need a
+  `MultitonScope` to stay isolated.
 * **Channels are flattened by depth.** Prognostic variables appear as `thetao_0` … `thetao_18`; level 0 is the
   surface. Variable sets are chosen by key (e.g. `prognostic_vars_key: thermo_dynamic_all`) in
   `src/samudra/constants.py`.

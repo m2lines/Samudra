@@ -344,11 +344,6 @@ def config_name(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-@pytest.fixture(scope="session", params=[e for e in c.LoaderVersion])
-def loader_version(request: pytest.FixtureRequest) -> c.LoaderVersion:
-    return request.param
-
-
 @pytest.fixture(scope="session", params=[0, 1], ids=lambda x: f"hist{x}")
 def history(request: pytest.FixtureRequest) -> int:
     return request.param
@@ -536,8 +531,14 @@ def _write_cache(cache_root: pathlib.Path, data_source: CanonicalSource) -> None
 @pytest.fixture(scope="session", params=["mock", "mock-om4", "compact"])
 def data_source(request, pytestconfig) -> CanonicalSource:
     """Returns remote and in-memory `xarray.Dataset`s for tests."""
-    our_cache_dir = cache_dir(pytestconfig)
-    data_type = request.param
+    return cached_data_source(cache_dir(pytestconfig), request.param)
+
+
+def cached_data_source(our_cache_dir: pathlib.Path, data_type: str) -> CanonicalSource:
+    """The named test source, written to the on-disk cache first if it isn't there.
+
+    A file lock keeps parallel test workers from writing the same cache at once.
+    """
     with filelock.FileLock(our_cache_dir / f"{data_type}.lock"):
         # Use cached data if available.
         if cached_data := _maybe_read_cache(our_cache_dir, data_type):
@@ -607,7 +608,7 @@ def trainer_pair(
 ) -> Generator[tuple[TrainConfig, Trainer], None, None]:
     """Provides a state-scoped config and trainer for tests."""
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = Trainer.from_config(train_config)
 
         # cur_step will set the number of pairs in the input/output sample
         trainer.init_data_loaders(train_config.stage_at(1))

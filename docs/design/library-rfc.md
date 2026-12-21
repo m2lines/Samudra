@@ -33,8 +33,6 @@ the organizers train several 2° models that test some of these choices one at a
 | Latent vs physical autoregression, or a mix | An emulator that carries memory from step to step | Demo: a recurrent emulator |
 | Perceiver | A network | Exists (#842, #848); one of the organizers' 2° models |
 | Multitask vs single task, such as infilling | An objective, with masks passed as step inputs | Design only |
-| Multi-resolution vs single resolution, in space, depth and time | The data and its grid, which can change from batch to batch | samudra-multi exists; not yet through the library |
-| The planned queue of additions to Samudra (#950) | Each one is a control-and-treatment comparison | The scorecard and long rollouts are the yardstick |
 | Strong baselines as emulators: persistence, a learned climatology, damped persistence (#997), a predictor from lossless compression (#980) | An emulator, reading each step's date | Demos for persistence and the learned climatology |
 | LSTMs and state-space models, as in NeuralHydrology ([Kratzert et al. 2019](https://doi.org/10.5194/hess-23-5089-2019)) | An emulator that carries memory from step to step | Demo: a ConvLSTM ([Shi et al. 2015](https://arxiv.org/abs/1506.04214)) trained through truncated rollouts |
 | A column that conserves heat by construction, after the mass-conserving LSTM ([Hoedt et al. 2021](https://arxiv.org/abs/2101.05186)) | A network, with the surface flux as its input | Demo: each column's heat changes by exactly the surface flux |

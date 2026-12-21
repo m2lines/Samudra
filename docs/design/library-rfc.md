@@ -8,9 +8,9 @@ SPDX-License-Identifier: CC-BY-4.0
 
 | | |
 | --- | --- |
-| Status | Draft for review |
+| Status | Revised after design review. Sections marked **As built** describe the code in the pull-request stack (#1092–#1106) |
 | Authors | Alex Merose, with Claude (Opus 5.5) |
-| Date | 2026-12-18 |
+| Date | 2026-12-18; revised 2026-12-21 |
 | Target | Public API frozen by 2027-01-08, a week before the 2027-01-16 hackathon |
 
 ## Executive summary: the experiments this enables
@@ -55,20 +55,22 @@ Our existing YAML configs build these objects. YAML presets, the CLI, and traine
 working. The new API is additive. We get there by moving code out of the classes that do too much,
 not by rewriting it.
 
-The whole proposal in one example:
+The whole design in one example, as built:
 
 ```python
 import samudra as sam
 
 data = sam.data.om4("om4_twodeg", prognostic="thermo_dynamic_5", forcing="tau_hfds",
                     train=("1975-01-03", "1975-03-24"), val=("1975-03-29", "1975-04-28"))
-network = sam.models.Samudra2(data.variables)      # any nn.Module with the Network signature
-emulator = sam.Emulator(network, data, residual=True)
-trainer = sam.Trainer(emulator, sam.objectives.Rollout(steps=1), data,
+network = sam.models.samudra2(data)                # any nn.Module with the network signature
+emulator = sam.Emulator.for_data(network, data)
+trainer = sam.Trainer(emulator, sam.objective.Rollout(sam.losses.mse), data,
+                      curriculum=sam.Curriculum.constant(length=1, batch_size=8),
                       callbacks=[sam.callbacks.ProgressBar()])
 trainer.fit(epochs=1)
 
-forecast = emulator.forecast(data.val, steps=6)    # xr.Dataset in physical units
+with trainer.eval_weights():                       # the EMA weights
+    forecast = emulator.forecast(data, steps=6)    # xr.Dataset in physical units
 ```
 
 ## Why
@@ -100,11 +102,9 @@ history shows up as coupling. Four examples from the current code:
     - To show a progress bar, the Colab quickstart subclasses `Trainer` and temporarily replaces
       its data loaders.
 
-The projects building on Samudra hit the same walls.
-[StochasticSamudra](https://github.com/Weidong-Li-HydroMet/StochasticSamudra) is CRPS ensembles
-plus diffusion; [SamudraBGC](https://github.com/mkeutgen/SamudraBGC) is biogeochemistry; a third
-is a private LLC4320 project. Each one either copies Samudra's code wholesale or forks the
-repository. The workarounds they needed:
+The projects building on Samudra hit the same walls. One trains CRPS ensembles and diffusion
+models; [SamudraBGC](https://github.com/mkeutgen/SamudraBGC) adds biogeochemistry; another
+emulates LLC4320. Each one either copies Samudra's code wholesale or forks the repository. The workarounds they needed:
 
 | What they needed | How they got it |
 | --- | --- |
@@ -153,8 +153,8 @@ expected to vary.
     - Anything that watches (logging, checkpoints, progress bars) is a callback.
     - Callbacks must not change parameters or the loss.
 3. **Additive, by extraction.** New objects are carved out of existing code: the body of
-   `BaseModel.forward` becomes the rollout objective, `BaseModel.inference` becomes
-   `Emulator.rollout`, and the inline W&B code becomes a callback. Old entry points delegate to
+   `BaseModel.forward` becomes the rollout objective, `BaseModel.inference` becomes the
+   emulator's inference loop, and the inline W&B code becomes a callback. Old entry points delegate to
    the new objects until nothing calls them.
 4. **Golden tests first.** Before any code moves, tests pin today's numbers. Every refactoring PR
    must pass them, and benchmarks gate the core loop.
@@ -165,17 +165,14 @@ expected to vary.
 
 ```mermaid
 flowchart LR
-    subgraph Data
-        V[Variables]:::d --> D[OceanData]:::d
-        G[Grid]:::d --> D
-        N[Normalizer]:::d --> D
-    end
+    D[OceanData]:::d
     NW[Network<br/>nn.Module]:::m --> E[Emulator]:::m
     D --> E
     E --> O[Objective]:::t
     L[Loss]:::t --> O
     O --> T[Trainer]:::t
     D --> T
+    CU[Curriculum]:::t --> T
     C[Callbacks]:::c --> T
     E --> F["forecast() → xr.Dataset"]:::m
     F --> M[samudra.metrics]:::c
@@ -185,10 +182,14 @@ flowchart LR
     classDef c fill:#f2eaf8,stroke:#8a5bb5
 ```
 
-The names below are proposals; the review should settle them. Signatures are sketches, not final
-code.
+Sections marked **As built** match the code in the pull-request stack. The rest are still
+proposals.
 
 ### Variables
+
+**Deferred to after the hackathon.** As built, `OceanData` exposes today's `DataLayout` as
+`data.layout`, and the channel counts a network needs as `data.in_channels` and
+`data.out_channels`.
 
 `Variables` is the channel layout:
 
@@ -203,6 +204,9 @@ hackathon, a `Variables` can be read from a store's metadata, so that 50-level o
 biogeochemical data needs no code change.
 
 ### Grid
+
+**Deferred to after the hackathon.** As built, each step receives `ctx`, the step context: today's
+`BatchGrid`, with the land masks and the input and output resolutions.
 
 `Grid` describes where the cells are:
 
@@ -219,13 +223,16 @@ Carrying 2-D coordinates matters for two reasons. The project rule is not to ass
 rectilinear grid. And mesh-based networks, such as graph networks or WeatherNext 2's icosahedral
 mesh, need real coordinates to build their graphs.
 
-**Before the hackathon, `Grid` wraps today's `BatchGrid`.** It keeps the 1-D `lat`/`lon`
+**When `Grid` lands, it wraps today's `BatchGrid`.** It keeps the 1-D `lat`/`lon`
 accessors that `SamudraMini`, `SamudraMulti`, and the 3-D coordinate layer read today. Those
 accessors raise on a non-rectilinear grid instead of guessing. Moving those models to 2-D
 coordinates changes model code, so it is its own pull request after the hackathon. The existing
 type alias `samudra.constants.Grid` (a `lat lon` tensor) is renamed so the two don't collide.
 
 ### Normalizer
+
+**As built,** normalization stays in the loader and `forecast()` converts back to physical units.
+A `Normalizer` object is deferred to after the hackathon.
 
 `Normalizer` maps between physical and normalized units using per-channel statistics. Everything
 a user sees from `forecast()` is in physical units; everything a network sees is normalized.
@@ -237,140 +244,160 @@ do now, and the Emulator uses the `Normalizer` only to return physical units fro
 
 ### OceanData
 
-`OceanData` holds one or more source pairs, each an input source and a label source. They are
-the same source in every training run today; the pairing is there for cross-resolution training. Each source brings its `Variables`,
-`Grid`, `Normalizer`, and its train, validation, and test splits. `OceanData` builds loaders for
-a requested `Window` (see [Objective](#objective)). It is a thin adapter over today's
-`DataBundle`, `TrainingWindows`, samplers, and loading backends, which stay as they are.
-`sam.data.om4(...)` and `sam.data.llc(...)` are convenience constructors.
+**As built.** `OceanData` is a thin adapter over today's `DataBundle`, `TrainingWindows`,
+samplers, and loading backends, which stay as they are. It holds the data's sources and splits,
+the number of input and output steps, and the normalization settings, and builds loaders for a
+requested `Window` (see [Objective](#objective)). `sam.data.om4(...)` builds one from a published
+OM4 dataset or a local copy. Input and label sources can differ, for cross-resolution training,
+though no training run does that yet. An LLC constructor comes later.
 
 ### Network
 
-A network is any `torch.nn.Module` that maps the current state and forcing to the next state:
+**As built.** A network is any `torch.nn.Module` that maps the input history and forcing to the
+next state:
 
 ```python
 class Network(Protocol):
     def forward(
         self,
-        prognostic: Float[Tensor, "batch history_channels lat lon"],
+        history: Float[Tensor, "batch input_steps×channels lat lon"],
         forcing: Float[Tensor, "batch forcing_channels lat lon"],
-        grid: Grid,
-        noise: Tensor | None = None,
-    ) -> Float[Tensor, "batch output_channels lat lon"]: ...
+        ctx: StepContext,
+        **inputs: Tensor,
+    ) -> Float[Tensor, "batch output_steps×channels lat lon"]: ...
 ```
 
 That is all a model author writes. Several things it doesn't have to handle:
 
 - **No base class.** A network doesn't subclass anything.
 - **No rollout logic.** It never sees a batch, a loss, a rollout, or a residual.
-- **No masking.** The emulator zeroes land cells in the output. Today every model ends with the
-  same `torch.where(label_mask, out, 0)`, so moving it changes no numbers.
-- **Noise is an explicit argument.** A network that takes noise says so with a `noise_shape`
-  attribute, part of the protocol (`None` for deterministic networks), and the emulator draws
-  the noise. FGN-style models and FiLM conditioning then need no side channel.
-- **Existing models move with little change.** `Samudra`, `SamudraMulti`, and `SamudraMini`
-  already have this shape as `forward_once`.
-
-The emulator runs one forward pass on zeros when it is built. A network whose channel counts
-don't match the data and the number of input steps fails there, with the expected and actual
-shapes, not partway into training.
+- **No masking.** The emulator zeroes land cells in the output. Every model used to end with the
+  same `torch.where(label_mask, out, 0)`, so moving it changed no numbers.
+- **Extra inputs are keyword arguments.** Noise for an ensemble, the flow time for flow matching,
+  or the date reach the network as keyword arguments passed through the emulator, so FGN-style
+  models and FiLM conditioning need no side channel. A network that doesn't take an input it is
+  given raises a `TypeError`.
+- **Existing models moved with little change.** `Samudra`, `SamudraMulti`, and `SamudraMini` are
+  networks with this signature (#1094); `sam.models.samudra2(data)` builds the Samudra 2 preset
+  sized for the data.
 
 ### Emulator
 
-An `Emulator` wraps a network with what turns one forward pass into a forecast:
+**As built.** An `Emulator` wraps a network with what turns one forward pass into a forecast:
 
 - the output mask;
-- an optional residual head (predicting increments on the input);
+- the *target*: what the network predicts, states or increments on the newest input;
 - the input history: how many past states go in and how outputs shift into it;
-- the random generator for stochastic networks;
 - conversion to physical units for `forecast()`.
 
 ```python
 class Emulator(nn.Module):
-    def __init__(self, network, data, *, residual=None, input_steps=1, output_steps=1): ...
+    inputs: ClassVar[tuple[str, ...]] = ()     # data each step needs beyond history and forcing
 
-    def step(self, state, forcing, grid, *, generator=None) -> Tensor:
-        """One model call: the next `output_steps` states, normalized."""
+    def __init__(self, network, *, out_channels, input_steps, target=None): ...
 
-    def loss_coordinates(self, state, prediction, label) -> tuple[Tensor, Tensor]:
-        """The prediction and label in the units the network predicts."""
+    @classmethod
+    def for_data(cls, network, data, *, target=None) -> "Emulator": ...
 
-    def rollout(self, initial, forcings, steps, *, generator=None) -> Iterator[Tensor]:
-        """Feed each prediction back in. Streams, so long rollouts fit in memory."""
+    def start(self, history, ctx) -> RolloutState:
+        """The state a rollout begins from."""
 
-    def forecast(self, split, steps, *, start=None, members=1, store=None) -> xr.Dataset:
-        """Convenience: rollout from data, in physical units with coordinates."""
+    def predict(self, state, forcing, ctx, **inputs) -> tuple[Tensor, Any]:
+        """The network's raw output and the new memory. Override this."""
+
+    @final
+    def step(self, state, forcing, ctx, **inputs) -> tuple[Tensor, RolloutState]:
+        """One model call: mask land, apply the target, advance the history."""
+
+    def loss_coordinates(self, prognostic, prediction, label) -> tuple[Tensor, Tensor]:
+        """The prediction and label in the coordinates the target compares."""
+
+    def forecast(self, data, steps, *, start=None) -> xr.Dataset:
+        """A free-running forecast from data, in physical units with coordinates."""
 ```
 
-**`step` takes the grid from the batch,** because one model can see batches on different grids
-(samudra-multi).
+**A rollout carries a `RolloutState(history, memory)`.** `start` builds it from the input history.
+The memory is empty for most models; an LSTM or state-space model keeps its memory there, so a
+recurrent emulator needs no loop of its own.
 
-**`loss_coordinates` is today's `BaseModel.loss_coordinates`.** With a residual head, losses
-compare increments, not states: the network's output against the label expressed as an
-increment. That is what the Δ-norm `increment_rms` recipe trains on. Without a head it returns
-the prediction and label unchanged. Objectives call it, so a new objective gets residual
-training right without knowing about heads.
+**Subclasses override `predict`, not `step`.** `step` masks land, applies the target and advances
+the history the same way for every emulator, so it is final: a subclass that overrides it fails
+when the class is defined. `predict` returns the raw output and the new memory. Diffusion and
+flow-matching samplers, ensembles, baselines with no weights, and recurrent models are each a
+`predict` override. `rollout` and `forecast` don't change for any of them.
 
-**`rollout` reads forcing lazily,** one step at a time as today's `InferenceDataset` serves it,
-and hands the final state from one chunk to the next. A nine-year rollout at 1/4° is about
-180 GB, so `forecast()` either returns a short rollout in memory or streams a long one into the
-Zarr `store`.
+**The target replaces `residual=`.** `sam.targets.States()` (the default) has the network predict
+states. `sam.targets.Increments.for_data(data)` has it predict increments on the newest input.
+Built with a scale, `Increments` predicts increments divided by each variable's typical one-step
+change, the Δ-norm recipe.
+`loss_coordinates` gives the prediction and label in the target's coordinates, so a new objective
+trains residual models correctly without knowing about targets. A checkpoint records its target,
+and loading it into an emulator with a different one fails.
 
-Other kinds of models subclass `Emulator` and override `step`:
+**An emulator declares the data its steps need.** `inputs = ("time",)` makes training, validation
+and forecasts supply each step's date, which arrives in `predict` as a keyword argument. A learned
+climatology needs nothing else.
 
-- A **diffusion** emulator's `step` runs a sampler that calls a denoising network many times.
-- An emulator that **blends a coarse and a fine model** overrides `step` to do the blend.
+**Training rollouts belong to objectives; the inference loop is private.** The loop that reads
+forcing one step at a time and hands the final state from one chunk to the next is `_inference`.
+`forecast()` is the public way to run a model, and `emulator.device` says where it runs.
 
-`rollout` and `forecast` don't change in either case.
+**`forecast()` returns one forecast, in memory,** from a start date in the data's validation split.
+It uses the emulator's current weights; inside `trainer.eval_weights()` it uses the EMA's. Many
+start dates in one call, `members=` for ensembles, and streaming a long rollout to a Zarr `store`
+come later: a nine-year rollout at 1/4° is about 180 GB.
 
 ### Objective
 
-An `Objective` turns an emulator and a batch of data into a loss. It also tells the data side how
-long a window each training sample needs, because a 4-step rollout needs 4 steps of labels:
+**As built.** An `Objective` turns an emulator and a batch of data into a loss. It also tells the
+data side what each training sample must hold at each stage of the curriculum, because a 4-step
+rollout needs 4 steps of labels:
 
 ```python
 class Objective(Protocol):
-    def window(self, epoch: int) -> Window:
-        """Input, output, and rollout steps each sample needs at this epoch."""
+    def window(self, stage: TrainStage) -> Window:
+        """What each sample holds at this curriculum stage: Window(steps, inputs)."""
 
-    def loss(self, emulator: Emulator, batch: Batch, *, epoch: int) -> LossOutput:
+    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
         """A scalar to minimize, plus a per-channel breakdown for logging."""
 
-    def after_batch(self, emulator: Emulator, batch: Batch, output: LossOutput) -> None:
-        """Optional: update internal state, e.g. dynamic loss weights."""
+    # Optional, for objectives with state: after_batch(emulator, batch, output),
+    # state_dict(), load_state_dict(state).
 ```
 
+**A batch is a list of named steps.** `batch[0]` is the first step, `batch.steps` all of them, and
+`batch.ctx` the step context. Each `RolloutStep` has `prognostic` (the input history), `forcing`,
+`label`, and `inputs` (the data the emulator declared, by name). Fields are named, so a new kind of
+input doesn't break code that reads a step.
+
 **The trainer calls `loss` through DDP.** DDP synchronizes gradients only for work done inside
-its own `forward`, which is why today's model owns the rollout. The trainer wraps the emulator
+its own `forward`, which is why the old model owned the rollout. The trainer wraps the emulator
 and the objective in a private module whose `forward` is `objective.loss(emulator, batch)` and
 gives that module to DDP. An objective therefore calls `emulator.step` freely and never sees DDP.
-Validation and the dynamic loss's refresh pass go through the same module.
 
-**`after_batch` runs after every micro-batch,** where today's `_maybe_update_loss` runs, not
-after each optimizer step. With gradient accumulation the two differ, and the dynamic loss
-weights would change.
+**`after_batch` runs after every micro-batch,** where `_maybe_update_loss` used to run, not after
+each optimizer step. With gradient accumulation the two differ, and the dynamic loss weights
+would change.
 
-**`Rollout` is today's objective, extracted from `BaseModel.forward`.** Its loss is the sum of the
-per-step losses, as today. Its settings:
+**An objective can have trainable parameters.** An objective that is an `nn.Module`, with learned
+loss weights for example, trains along with the emulator. Its parameters come after the
+emulator's, so an emulator-only run's optimizer state keeps its layout.
 
-- `loss`: the per-channel loss;
-- `steps`: the rollout length, which the curriculum can change by epoch;
-- `detach_every`: how often to cut the gradient. This is today's `gradient_detach_interval`, a
-  training choice that has been living on the model.
-- `label`: the label policy. `Data()` is today's default. `ErrorPersistence()` and `Blend(λ)` are
-  the #1067 work. Each policy is about ten lines and never touches the network.
+**`Rollout` is today's objective, extracted from `BaseModel.forward`:**
+`Rollout(loss_fn, *, detach_every=0, delayed_loss_estimate=False)`. Its loss is the sum of the
+per-step losses, as before. `detach_every` is the old `gradient_detach_interval`, a training choice
+that had been living on the model. The rollout length comes from the curriculum stage. The label
+policies of #1067 (`ErrorPersistence()`, `Blend(λ)`) come after the hackathon, as `Rollout`
+options; each is about ten lines and never touches the network.
 
-**Later objectives slot into the same place:**
+**Other objectives slot into the same place.** The #1106 demos train a CRPS ensemble
+(`EnsembleCRPS`) and a flow-matching model (`FlowMatching`) this way. `Denoising`, for diffusion,
+follows the same pattern.
 
-- `EnsembleCRPS(members=k)`, which expands the batch into `k` members and scores them with fair
-  CRPS;
-- `Denoising` for diffusion;
-- `FlowMatching`.
-
-**One curriculum, owned by the trainer.** Today a `rollout_stages` entry sets the rollout
-length, batch size, and gradient accumulation together, so they stay together: the trainer's
-`Curriculum` gives all three for an epoch. The objective turns the length into a `Window`, and
-the trainer rebuilds the loaders when the window changes, as it does now.
+**One curriculum, owned by the trainer.** A curriculum stage sets the rollout length, batch size,
+and gradient accumulation together, as `rollout_stages` entries did. `sam.Curriculum.constant(...)`
+gives one stage for a whole run, and `sam.Curriculum.from_stages(...)` several. The objective turns
+the stage into a `Window`, and the trainer rebuilds the loaders when it changes.
 
 ### Loss
 
@@ -383,25 +410,26 @@ state (the dynamic weights) expose `state_dict()` so checkpoints carry them, as 
 
 ### Trainer
 
-The trainer is the loop and the state that is part of the math: the optimizer, the learning-rate
-schedule, the exponential moving average (EMA) of the weights, gradient clipping, and how the
-work is split across GPUs (see [Parallelism](#parallelism)).
+**As built.** The trainer is the loop and the state that is part of the math: the optimizer, the
+learning-rate schedule, the exponential moving average (EMA) of the weights, gradient clipping,
+the curriculum, and how the work is split across GPUs (see [Parallelism](#parallelism)).
 
 ```python
 trainer = sam.Trainer(
     emulator, objective, data,
-    optimizer=partial(torch.optim.Adam, lr=6e-4),   # configurable, Adam by default
-    schedule=sam.schedules.Cosine(),
-    ema=sam.EMA(decay=0.999),
+    curriculum=sam.Curriculum.constant(length=1, batch_size=8),
+    optimizer=partial(torch.optim.Adam, lr=6e-4),   # a factory; Adam by default
+    ema=sam.EMA(),                                  # the EMA of the weights
     grad_clip=1.0,
-    callbacks=[sam.callbacks.WandB(project="..."), sam.callbacks.Checkpoint(dir, monitor="val/score")],
+    callbacks=[sam.callbacks.ProgressBar()],
+    device="cuda",
 )
 trainer.fit(epochs=70)
 ```
 
-Under `torchrun` or Slurm the trainer uses DDP, as it does today. Validation, checkpointing and
-`forecast()` during training use the EMA weights through `trainer.eval_weights()`, a context that
-swaps them in and back out, as today's `_test_context` does.
+`sam.Trainer.from_config(cfg)` builds the same trainer from a YAML config. Under `torchrun` or
+Slurm the trainer uses DDP, as before. Validation and checkpoint selection use the EMA weights
+through `trainer.eval_weights()`, a context that swaps them in and back out.
 
 `fit` follows scikit-learn and Keras. We don't depend on PyTorch Lightning:
 
@@ -427,12 +455,12 @@ dimension of that mesh.
 
 **The mesh lands after the hackathon.** Before then, DDP works exactly as today, but behind the
 seam the mesh needs: DDP wraps the objective's loss (see [Objective](#objective)), and only the
-trainer and the loaders know about ranks. The `mesh=` argument is reserved, and anything but
-`None` raises `NotImplementedError`.
+trainer and the loaders know about ranks. As built, the trainer takes a `distributed=` setting;
+the `mesh=` argument comes with the mesh.
 
 ```python
 mesh = sam.parallel.mesh(data=-1, ensemble=4)        # a torch DeviceMesh; -1 = the remaining ranks
-trainer = sam.Trainer(emulator, sam.objectives.EnsembleCRPS(members=8, mesh=mesh), data, mesh=mesh)
+trainer = sam.Trainer(emulator, EnsembleCRPS(members=8, mesh=mesh), data, curriculum=..., mesh=mesh)
 ```
 
 | Dimension | What is split | Built on | When |
@@ -472,7 +500,7 @@ trainer.
 
 ### Callbacks
 
-A callback observes training through a small, fixed set of events. The batch and epoch events
+**As built.** A callback observes training through a small, fixed set of events. The batch and epoch events
 carry small records rather than positional arguments, so fields can be added after the freeze
 without breaking anyone's callback:
 
@@ -498,22 +526,21 @@ trainer exposes what a resumed run needs the PyTorch way, `trainer.state_dict()`
 and its own best score, reads files back (`Checkpoint.read`, which migrates old layouts), and
 restores its best score on resume. Resuming is wired explicitly in one place.
 
-**Validation callbacks call the trainer, for now.** One-step validation needs the validation
-loader (rebuilt at each curriculum stage), the loss and the EMA weights, so `Validation` and
-`RolloutValidation` run the trainer's validation methods until the trainer takes a data object.
-Then they are built with their data, and the bodies move into them.
+**Validation callbacks are built with their data and loss.** `Validation` and
+`RolloutValidation` score the emulator under the trainer's evaluation weights.
 
 **W&B stays a multiton for now.** The aggregators reach it through the global logger, so the
 W&B callback configures that logger rather than replacing it, until the aggregators retire.
 
-**What moves out of `Trainer` into callbacks:**
+**What moved out of `Trainer` into callbacks:**
 
-- W&B logging;
-- checkpoint writing and reading;
-- one-step and rollout validation;
-- architecture-search status files;
+- W&B logging (`WandBLogging`);
+- checkpoint writing and reading (`Checkpoint`);
+- one-step and rollout validation (`Validation`, `RolloutValidation`);
+- architecture-search status files (`SearchStatus`);
+- the dynamic loss's scale updates (`LossScales`);
 - the profiler;
-- a progress bar for notebooks.
+- a progress bar for notebooks (`ProgressBar`).
 
 ### Registries
 
@@ -555,16 +582,16 @@ re-exported from `samudra.config` so imports keep working.
 
 ## Worked examples
 
-These double as the acceptance tests for the design. Each one should be short; if one isn't, the
-design is wrong.
+These double as the acceptance tests for the design: each one should be short, and if one isn't,
+the design is wrong. **As built:** each runs as a test in the
+[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106), which also hold a CRPS
+ensemble, flow matching, a ConvLSTM, and a column that conserves heat.
 
 <details>
 <summary>A new network</summary>
 
 ```python
-class TinyCNN(nn.Module):
-    noise_shape = None                        # deterministic
-
+class TinyConv(nn.Module):
     def __init__(self, in_channels: int, out_channels: int, width: int = 64):
         super().__init__()
         self.net = nn.Sequential(
@@ -572,69 +599,74 @@ class TinyCNN(nn.Module):
             nn.Conv2d(width, out_channels, 3, padding=1),
         )
 
-    def forward(self, prognostic, forcing, grid, noise=None):
-        return self.net(torch.cat([prognostic, forcing], dim=1))
+    def forward(self, history, forcing, ctx):
+        return self.net(torch.cat([history, forcing], dim=1))
 
-channels = data.variables.channels(input_steps=2, output_steps=1)
-network = TinyCNN(channels.inputs, channels.outputs)
-emulator = sam.Emulator(network, data, input_steps=2, output_steps=1, residual=True)
+emulator = sam.Emulator.for_data(TinyConv(data.in_channels, data.out_channels), data)
 ```
-
-If the channel counts and steps disagree, building the emulator fails with both shapes.
 
 </details>
 
 <details>
-<summary>The error-persistence label (#1067)</summary>
+<summary>A baseline: persistence</summary>
 
 ```python
-class ErrorPersistence(LabelPolicy):
-    """Shift later labels by the newest input's error, so step k is graded on its increment."""
+class Persistence(sam.Emulator):
+    def __init__(self, data):
+        super().__init__(nn.Identity(), out_channels=data.out_channels,
+                         input_steps=data.input_steps)
 
-    def label(self, step, label, model_input, data_input):
-        if step == 0:
-            return label
-        return label + (model_input.newest - data_input.newest).repeat_to(label)
-
-objective = sam.objectives.Rollout(loss, steps=4, label=ErrorPersistence())
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history[:, -self.out_channels:], state.memory
 ```
 
-The network, the emulator, and the trainer don't change.
+It has no weights, and `forecast` and the scorecard treat it like any model.
 
 </details>
 
 <details>
-<summary>A CRPS ensemble</summary>
+<summary>A model that reads the date: a learned climatology</summary>
 
 ```python
-class NoisyUNet(nn.Module):
-    noise_shape = (32,)                       # the emulator draws (batch, 32) per member
-    def forward(self, prognostic, forcing, grid, noise=None): ...   # FiLM on `noise`
+class SeasonalCycle(sam.Emulator):
+    inputs = ("time",)                        # the data supplies each step's date
 
-objective = sam.objectives.EnsembleCRPS(members=4, steps=2)
-trainer = sam.Trainer(sam.Emulator(NoisyUNet(...), data), objective, data)
+    def predict(self, state, forcing, ctx, **inputs):
+        slot = day_of_year_slot(inputs["time"][:, 0])
+        return self.table[slot].expand_as(...), state.memory
 ```
 
-`EnsembleCRPS` folds members into the batch dimension, grouped by initial condition, and gathers
-them across ranks before scoring. It is the only class that needs to know about members.
+It trains with the ordinary `Rollout` objective.
 
 </details>
 
 <details>
-<summary>A diffusion emulator</summary>
+<summary>A recurrent emulator</summary>
 
 ```python
-class DiffusionEmulator(sam.Emulator):
-    def __init__(self, denoiser, data, sampler, **kw):
-        super().__init__(denoiser, data, **kw)
-        self.sampler = sampler
+class RecurrentEmulator(sam.Emulator):
+    def start(self, history, ctx):
+        return sam.RolloutState(history, self.network.initial_memory(history, ctx))
 
-    def step(self, state, forcing, grid, *, generator=None):
-        return self.sampler(self.network, condition=(state, forcing), grid=grid,
-                            generator=generator)
-
-trainer = sam.Trainer(DiffusionEmulator(denoiser, data, sampler), sam.objectives.Denoising(), data)
+    def predict(self, state, forcing, ctx, **inputs):
+        return self.network(state.history, forcing, ctx, state.memory)   # (output, memory)
 ```
+
+</details>
+
+<details>
+<summary>A generative emulator: flow matching</summary>
+
+```python
+class FlowEmulator(sam.Emulator):
+    def predict(self, state, forcing, ctx, **inputs):
+        x = torch.randn_like(state.history[:, -self.out_channels:])
+        for t, dt in euler_schedule(self.sample_steps):
+            x = x + dt * self.network(torch.cat([x, state.history], 1), forcing, ctx, flow_time=t)
+        return x, state.memory
+```
+
+Training is a `FlowMatching` objective; sampling is `predict`, so `forecast` works unchanged.
 
 </details>
 
@@ -643,32 +675,32 @@ trainer = sam.Trainer(DiffusionEmulator(denoiser, data, sampler), sam.objectives
 
 ```python
 class PrintLoss(sam.Callback):
-    def on_epoch_end(self, trainer, metrics):
-        print(f"epoch {trainer.epoch}: train {metrics['train/mean/loss']:.4f}")
+    def on_epoch_end(self, trainer, end):
+        print(f"epoch {end.epoch}: train {end.train_logs['train/mean/loss']:.4f}")
 ```
 
 </details>
 
 ## How YAML maps to objects
 
-Nothing changes for YAML users. `TrainConfig.build()` returns a `Trainer` wired from the same
-fields that exist today:
+**As built.** Nothing changes for YAML users. `sam.Trainer.from_config(cfg)` returns a `Trainer`
+wired from the same fields as before:
 
 | YAML | Object |
 | --- | --- |
 | `data:`, `data_stride` | `OceanData` |
-| `model:` | `Network`, wrapped in an `Emulator` with `model.residual` and `data.input_steps`/`output_steps` |
-| `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval` | `Rollout(loss, detach_every)` |
+| `model:` | A network, wrapped in an `Emulator` whose target comes from `model.residual`, with `data.input_steps`/`output_steps` |
+| `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval` | `Rollout(loss_fn, detach_every=..., delayed_loss_estimate=...)` |
 | `steps:`, `rollout_stages:`, `batch_size`, `gradient_accumulation_steps` | The trainer's `Curriculum` |
 | `learning_rate`, `scheduler:`, `ema_decay`, `faster_decay_at_start`, `test_using_ema`, `use_bfloat16`, `model.checkpointing` | `Trainer` arguments (activation checkpointing stays a network setting) |
 | `experiment.wandb:`, `save_freq`, `rollout_validation:`, `validation_score`, `profiler:`, `experiment.search` | Callbacks |
-| `finetune`, `resume_ckpt_path`, `preemptible`, `debug`, `post_train_eval` | Handled by `TrainConfig.build()` and the CLI before and after `fit()` |
+| `finetune`, `resume_ckpt_path`, `preemptible`, `debug`, `post_train_eval` | Handled by `Trainer.from_config()` and the CLI before and after `fit()` |
 
 Two couplings survive and stay in the config layer, which sees everything at once: the gradient
 loss reads `model.pad`, and `residual.scale: increment_rms` requires the data source to have an
 increment-RMS store. Both are checked when the config is validated, as today.
 
-`samudra train config.yaml` becomes, in effect, `TrainConfig.from_yaml_and_cli(...).build().fit()`.
+`samudra train config.yaml` is, in effect, `Trainer.from_config(cfg).fit()`.
 
 `gradient_detach_interval` stays readable under `model:` for compatibility, but it configures the
 objective. New YAML can put it under the objective.
@@ -688,14 +720,19 @@ to rebuild its emulator belongs with the Hugging Face Hub discussion (see
 | W&B metric names and the checkpoint-selection score | Callback tests |
 | Training throughput | Benchmarks before and after each PR that touches the loop |
 
-**Checkpoints.** Today they store a flat `BaseModel` state dict. The emulator stores the network
-and the residual head separately, so one key adapter, used by both training and evaluation,
-loads the old form. It has to map:
+**As built,** the golden tests pass on every pull request in the stack, and Samudra 2 trains as fast
+through the library as on `main`: 37.7 against 37.8 samples per second on four B200 GPUs. A
+full-length training run on each codebase checks that they reach the same skill.
+
+**Checkpoints.** The old code stored a flat `BaseModel` state dict. The emulator stores the network
+and the target separately, so one key adapter, used by both training and evaluation, loads the old
+form. It has to map:
 
 - the network's weights (`unet.*`, `decoder.*`, `encoder.*`, …), with any `module.` prefix that
   DDP added;
-- the model's `_extra_state` marker and `residual._extra_state`, keeping today's rules for
-  checkpoints saved before heads were recorded (the head has no weights, only this state);
+- the model's `_extra_state` marker and `residual._extra_state`, which now describe the target,
+  keeping today's rules for checkpoints saved before heads were recorded (the target has no
+  weights, only this state);
 - the EMA weights, which are keyed by parameter names with the dots removed, including
   `_checkpoint_wrapped_module` when activation checkpointing is on;
 - the optimizer state, which is keyed by parameter order, so the emulator must register
@@ -742,36 +779,38 @@ over N updates.
 
 ## Plan
 
-Each step is one pull request, self-contained, reviewed (including adversarial review) and merged
-before the next starts.
+**As built.** Each step is one pull request, stacked on the one before it, reviewed (including
+adversarial review), and green in CI.
 
-| # | Pull request | Target |
+| # | Pull request | State |
 | --- | --- | --- |
-| 0 | This RFC | Dec 22 |
-| 1 | Housekeeping: file verified bugs as issues, remove dead code, fix docs drift, triage old TODOs (#1092) | Dec 22 |
-| 2 | Golden tests (#1093): kept as an unmerged experiment record; each refactoring PR runs them and reports the result | Dec 23 |
-| 3 | `Network` / `Emulator` split; checkpoint key migration (#1094). `Grid` moves to step 6 | Dec 30 |
-| 4 | `Trainer` with callbacks: W&B, search status and profiler as callbacks (#1095); validation and checkpointing as callbacks (#1096); a configurable optimizer (#1097); then a `Trainer` built from objects. The rollout still runs in the model | Jan 4 |
-| 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss | Jan 6 |
-| 6 | Public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`), `Grid` wrapping today's `BatchGrid`, and a first draft of the quickstart, which is its acceptance test | Jan 8 (freeze) |
-| 7 | Quickstart polish; "Samudra as a library", "Write a network", "Write an objective" docs | Jan 12 |
+| 0 | This RFC (#1088) | In review |
+| 1 | Housekeeping: verified bugs filed as issues, dead code removed, docs drift fixed (#1092) | Approved |
+| 2 | Golden tests (#1093): an unmerged experiment record; each refactoring PR runs them | Run on every PR |
+| 3 | Network / `Emulator` split, and checkpoint key migration (#1094) | Approved |
+| 4 | `Trainer` with callbacks: W&B, search status, profiler, validation and checkpointing (#1095, with #1096) | Approved |
+| 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss (#1098) | In review |
+| 6 | `Trainer(emulator, objective, data)`, and a configurable optimizer and clipping norm (#1100, with #1097) | In review |
+| 7 | The public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`) and the Python quickstart (#1103) | In review |
+| 8 | Extending Samudra: the seams from the design review, and the demos (#1106) | In review |
+| 9 | Quickstart polish; docs; a Sharp Edges page (#1108); Python 3.13, Colab's default (#1107) | By Jan 12 |
 
-The trainer comes before the objective because DDP has to wrap the objective's loss: moving the
-rollout out of the model only works once the trainer owns that wrapping.
-
-**The freeze covers what hackathon users touch:** the `Network` protocol, `Emulator.step` and
-`forecast`, `Rollout`, and `Trainer.fit` with callbacks. Everything else in `samudra` stays
-provisional.
+**The freeze on Jan 8 covers what hackathon users touch:** the network signature;
+`Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; the
+`Objective` protocol and `Rollout`; the `Curriculum`; and `Trainer.fit` with callbacks. Everything
+else in `samudra` stays provisional.
 
 After the hackathon:
 
-- the error-persistence and blended labels (#1067) as label policies;
+- the error-persistence and blended labels (#1067) as `Rollout` options;
+- `Variables`, `Grid` with 2-D coordinates in every model, and `Normalizer`;
 - open registries, and `config.py` split into a package;
-- `Grid` with 2-D coordinates in every model;
 - the `DeviceMesh`: the `data` dimension, then `ensemble`, and FSDP2 on `data`;
 - variables read from data;
 - spatial sharding (`space`) and streaming data for the full LLC4320 simulation;
-- diffusion and flow-matching examples;
+- for ensembles and generative models: a seeded generator, `forecast(members=...)`, and validation
+  that scores members;
+- many start dates in one `forecast()` call, and streaming long forecasts to Zarr;
 - an optional WeatherNext 2 network adapter (`samudra[hf]`);
 - observation training on the core;
 - `samudra.viz` as plain plotting functions.
@@ -809,3 +848,24 @@ Settled on 2026-12-19, while building the public API:
    `statsmodels.api`, which ocean users often have open in the same notebook. `sam` is not
    claimed as an import alias, is easy to say, and reads as Samudra. Every example in the docs
    uses it so that it becomes the convention, and downstream libraries keep `sam` as the root.
+
+Settled on 2026-12-20, in the review of the seams the demos needed:
+
+9. **A rollout carries a `RolloutState(history, memory)`,** built by `Emulator.start`, so recurrent
+   and state-space models need no loop of their own.
+10. **Subclasses override `predict`, and `step` is final.** `step` masks land, applies the target
+    and advances the history the same way for every emulator.
+11. **A target replaces `residual=`:** `States` or `Increments`, optionally scaled (Δ-norm).
+    Checkpoints record it.
+12. **Batches are lists of named steps** (`RolloutStep`: `prognostic`, `forcing`, `label`,
+    `inputs`), so a new kind of input doesn't break code that reads steps.
+13. **Emulators declare the data each step needs** (`inputs = ("time",)`). The data supplies it,
+    and the network receives it as a keyword argument, as it does noise and a flow time.
+14. **`Objective.window` takes a curriculum stage,** and the curriculum is an object the trainer
+    owns.
+15. **Objectives may have trainable parameters,** such as learned loss weights, trained along with
+    the emulator.
+16. **The tensor-level inference loop is private.** `forecast()` is the public way to run a model,
+    and `Emulator.device` says where it runs.
+17. **`Variables`, `Grid` and `Normalizer` wait until after the hackathon.** `data.layout`, the
+    channel counts on `OceanData`, and the step context serve until then.

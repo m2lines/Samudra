@@ -164,12 +164,6 @@ class Emulator(torch.nn.Module):
         steps to the input in the same slot.
         """
         key = f"{prefix}target._extra_state"
-        if f"{prefix}residual_scale" in state_dict:
-            raise ValueError(
-                "This checkpoint saved its residual scale as residual_scale, as "
-                "the Δ-norm experiment branches did; this version can't load it. "
-                "Evaluate it with the code it was trained with"
-            )
         if key not in state_dict:
             target = self.target
             if isinstance(target, Increments) and (
@@ -289,6 +283,12 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
         )
     migrated = dict(checkpoint)
     model = {key.removeprefix("module."): v for key, v in checkpoint["model"].items()}
+    if "residual_scale" in model:
+        raise ValueError(
+            "This checkpoint saved its residual scale as residual_scale, as "
+            "the Δ-norm experiment branches did; this version can't load it. "
+            "Evaluate it with the code it was trained with"
+        )
     marker = model.pop("_extra_state", None)
     head = model.pop("residual._extra_state", None)
     migrated["model"] = {f"network.{key}": value for key, value in model.items()}

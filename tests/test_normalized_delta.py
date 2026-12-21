@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, migrate_checkpoint
 from samudra.objective import Rollout
 from samudra.stepper import validate_batch
 from samudra.targets import Increments, ResidualScale
@@ -248,13 +248,16 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
     residual_model(None, output_steps=2).load_state_dict(legacy)
     with pytest.raises(ValueError, match="records no residual head"):
         residual_model(torch.ones(N), output_steps=2).load_state_dict(legacy)
-    # The Δ-norm experiment branches saved q as a residual_scale buffer.
-    experiment = residual_model(None).state_dict()
-    del experiment["target._extra_state"]
+    # The Δ-norm experiment branches saved q as a residual_scale buffer, in the
+    # layout from before the emulator (no format_version, no network. prefix).
+    experiment = {
+        key.removeprefix("network."): value
+        for key, value in residual_model(None).state_dict().items()
+        if key != "target._extra_state"
+    }
     experiment["residual_scale"] = Q
-    for scale in (None, Q):
-        with pytest.raises(ValueError, match="Δ-norm experiment branches"):
-            residual_model(scale).load_state_dict(experiment)
+    with pytest.raises(ValueError, match="Δ-norm experiment branches"):
+        migrate_checkpoint({"model": experiment})
 
 
 def train_yaml(**changes) -> dict:

@@ -31,6 +31,10 @@ class ObservationDataConfig(BaseConfig):
     normalization: Location = UnresolvedLocation(path="obs")
     om4: Location | None = None
     cm4: Location | None = None
+    # The OM4 increment RMS store whose per-channel typical five-day change sets
+    # the residual head's q (e.g. om4_onedeg/OM4_increment_rms.zarr); required
+    # exactly when model.residual is set.
+    increment_rms: Location | None = None
     era5_cache: Location | None = None
     era5_proof_sha256: str | None = None
     native_observations: Location | None = None
@@ -181,6 +185,10 @@ class ObservationTrainConfig(TopLevelConfig):
                 self.data.era5_cache is None or self.data.era5_proof_sha256 is None
             ):
                 raise ValueError("Shared ERA5 OM4 requires a verified interval cache")
+        if (self.model.residual is None) != (self.data.increment_rms is None):
+            raise ValueError(
+                "model.residual: increment_rms and data.increment_rms go together"
+            )
         for source in MIXES[self.pretrain_mix]:
             if source != "obs" and getattr(self.data, source) is None:
                 raise ValueError(

@@ -296,30 +296,30 @@ PYTEST_ARGS="-k test_trainer" scripts/container/run_cuda_tests_in_image.sh
 
 ### Testing with Multitons
 
-We have a set of singletons in the code which use the "Multiton" helper to prevent tests from interfering with each other.
-When writing tests, you can either:
+One singleton remains in the code: `WandBLogger`, built on the `Multiton` helper. Anything that constructs a
+`Trainer` or `Eval` initializes it, so tests that do should run inside a `MultitonScope` to keep from
+interfering with each other. You can either open a scope in the test:
 
 ```python3
-   def test_foo():
+   def test_foo(train_config):
       with MultitonScope():
-         # set up whatever singletons you need
-         Normalize.init_instance(...)
+         trainer = Trainer(train_config)  # initializes the WandBLogger for this scope
          assert ...
 ```
 
-Or you can initialize them in a Generator-based fixture:
-
+Or open it in a generator-based fixture:
 
 ```python3
    @pytest.fixture()
-   def my_fixture():
+   def trainer(train_config):
        with MultitonScope():
-           Normalize.init_instance(...)
-           yield
+           yield Trainer(train_config)
 
-   def test_foo(my_fixture):
-       assert ... # in this code, the Normalize instance is the one from my_fixture
+   def test_foo(trainer):
+       assert ... # this code sees the WandBLogger the fixture's Trainer created
 ```
+
+Don't add new multitons: pass state explicitly instead.
 
 ### Preventing checking-in secrets
 

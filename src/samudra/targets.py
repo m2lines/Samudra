@@ -17,12 +17,15 @@ state, so a checkpoint loads only into the target it was trained with.
 """
 
 import abc
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from jaxtyping import Float
 
 from samudra.constants import Prognostic
+
+if TYPE_CHECKING:
+    from samudra.data import OceanData
 
 ResidualScale = Literal["none", "increment_rms"]
 
@@ -144,6 +147,12 @@ class Increments(Target):
         self.scale_kind = scale_kind
         self.scale: torch.Tensor
         self.register_buffer("scale", scale.float(), persistent=False)
+
+    @classmethod
+    def for_data(cls, data: "OceanData") -> "Increments":
+        """Unscaled increments for ``data``'s variables and output steps."""
+        channels = len(data.layout.prognostic_var_names)
+        return cls(scale=torch.ones(channels), output_steps=data.output_steps)
 
     def describe(self) -> str:
         return residual_config_yaml(self.scale_kind)

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+from tqdm.auto import tqdm
 
 from samudra.aggregator import Aggregator
 from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scale_dict
@@ -37,7 +38,6 @@ from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.device import using_gpu
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
@@ -149,6 +149,48 @@ class LossScales(Callback):
                     "train/batch/loss_unscaled": unscaled_loss,
                 }
             )
+
+
+class ProgressBar(Callback):
+    """A progress bar over each epoch's training batches, with the loss.
+
+    The bar shows each batch's training loss as it goes. When the epoch ends
+    it shows the epoch's mean training loss and, if a ``Validation`` callback
+    comes before this one in the list, the validation loss. ``tqdm`` draws a
+    widget in notebooks (including Colab) and text in a terminal. Only the
+    main process draws it.
+    """
+
+    # None outside an epoch, as in the optimizer-step probe a search runs.
+    _bar: tqdm | None = None
+
+    def on_epoch_start(self, trainer: "Trainer", epoch: int) -> None:
+        total = len(trainer.train_loader)
+        if trainer.max_train_batches is not None:
+            total = min(total, trainer.max_train_batches)
+        self._bar = tqdm(
+            total=total,
+            desc=f"Epoch {epoch}/{trainer.epochs}",
+            unit="batch",
+            dynamic_ncols=True,
+            disable=not is_main_process(),
+        )
+
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        if self._bar is None:
+            return
+        self._bar.set_postfix(loss=f"{float(end.logs['train/batch/loss']):.4f}")
+        self._bar.update()
+
+    def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
+        if self._bar is None:
+            return
+        postfix = {"loss": f"{float(end.train_logs['train/mean/loss']):.4f}"}
+        if "val/mean/loss" in end.logs:
+            postfix["val_loss"] = f"{float(end.logs['val/mean/loss']):.4f}"
+        self._bar.set_postfix(postfix)
+        self._bar.close()
+        self._bar = None
 
 
 class Validation(Callback):
@@ -479,8 +521,8 @@ class Checkpoint(Callback):
         ):
             checkpoint = {
                 "format_version": CHECKPOINT_FORMAT,
-                "epoch": epoch,
                 **trainer.state_dict(include_ema_params=not for_inference),
+                "epoch": epoch,
                 **self.extra,
                 "best_validation_score": self.best_score,
                 "validation_checkpoint_identity": self.identity,
@@ -660,7 +702,9 @@ class SearchStatus(Callback):
             "torch_version": torch.__version__,
             "device": str(trainer.device),
             "cuda_device_name": (
-                torch.cuda.get_device_name(trainer.device) if using_gpu() else None
+                torch.cuda.get_device_name(trainer.device)
+                if trainer.device.type == "cuda"
+                else None
             ),
             "world_size": trainer.world_size,
             "completed_at": datetime.datetime.now(datetime.UTC).isoformat(),

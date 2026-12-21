@@ -65,6 +65,11 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 - Ocean masking (land vs. ocean)
 - Input history: feeding each prediction back in as the next input
 
+`emulator.forecast(data, steps, start=...)` runs a free-running forecast through
+the data's validation split and returns an `xr.Dataset` in physical units, laid
+out like the source (depth-stacked variables, land as NaN, the source's
+coordinates), so it lines up with the truth.
+
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 
 **Samudra 2** uses the same `Samudra` class with a wider U-Net (`[280,380,480,520]` vs `[200,250,300,400]`), reduced ConvNeXt expansion factor (2 vs 4), zonally-periodic upsampling, and a dynamic variance-weighted loss. Scales to 1°, 1/2°, and 1/4° resolution.

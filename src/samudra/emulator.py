@@ -5,18 +5,26 @@
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
 import dataclasses
+import itertools
 import logging
-from typing import Any, ClassVar, final
+from typing import TYPE_CHECKING, Any, ClassVar, final
 
+import cftime
+import numpy as np
+import pandas as pd
 import torch
+import xarray as xr
 from torch.utils import _pytree as pytree
 
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
 from samudra.targets import Increments, States, Target, describe_saved
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput
+from samudra.utils.writer import predictions_dataset, unnormalized_predictions
+
+if TYPE_CHECKING:
+    from samudra.data import OceanData
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +75,9 @@ class Emulator(torch.nn.Module):
     on the newest input; see ``samudra.targets``) and advances the rollout
     state. To change how an emulator predicts (a sampler, an ensemble, a
     baseline, a recurrent network), override ``predict``, and ``start`` if it
-    carries memory; ``step`` is the same for every emulator. ``inference``
-    runs a free-running rollout; training rollouts are an objective's job
-    (``samudra.objective.Rollout``).
+    carries memory; ``step`` is the same for every emulator. ``forecast`` runs
+    a free-running rollout from data and returns it in physical units.
+    Training rollouts are an objective's job (``samudra.objective.Rollout``).
     """
 
     #: The data, beyond history and forcing, each step needs (``"time"``, say),
@@ -101,6 +109,40 @@ class Emulator(torch.nn.Module):
         self.out_channels = out_channels
         self.input_steps = input_steps
         self.target: Target = States() if target is None else target
+
+    @classmethod
+    def for_data(
+        cls,
+        network: torch.nn.Module,
+        data: "OceanData",
+        *,
+        target: Target | None = None,
+    ) -> "Emulator":
+        """An emulator of ``network`` that fits ``data``'s variables and steps.
+
+        It reads the channel counts and input history from ``data``; the
+        network should take ``data.in_channels`` and return
+        ``data.out_channels``. ``target`` says what the network predicts:
+        states by default, or ``Increments.for_data(data)`` for increments on
+        the newest input. The emulator doesn't keep ``data``.
+        """
+        return cls(
+            network,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            target=target,
+        )
+
+    @property
+    def device(self) -> torch.device:
+        """Where the emulator's weights are, and so where it forecasts.
+
+        An emulator with no weights or buffers (a persistence baseline, say)
+        runs on the CPU.
+        """
+        for tensor in itertools.chain(self.parameters(), self.buffers()):
+            return tensor.device
+        return torch.device("cpu")
 
     def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
         """The state a rollout begins from, given its input history.
@@ -137,8 +179,12 @@ class Emulator(torch.nn.Module):
     ) -> tuple[Prognostic, RolloutState]:
         """One model call: the next ``output_steps`` states, and the next state.
 
-        The prediction is normalized, with land zeroed. Every rollout calls
-        this; subclasses override ``predict`` instead.
+        The prediction is normalized. Land is zeroed in ``predict``'s output,
+        before the target decodes it, as every model did before the emulator
+        existed; so land in the prediction is what the target decodes from
+        zero: zero for ``States``, the newest input's land value for
+        ``Increments``. Losses and forecasts mask land themselves. Every
+        rollout calls this; subclasses override ``predict`` instead.
         """
         predicted = self.predict(state, forcing, ctx, **inputs)
         if not (isinstance(predicted, tuple) and len(predicted) == 2):
@@ -218,7 +264,7 @@ class Emulator(torch.nn.Module):
         """Drop the oldest predicted span and append the new prediction block."""
         return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
 
-    def inference(
+    def _inference(
         self,
         dataset: InferenceDataset,
         initial: Prognostic | RolloutState,
@@ -226,22 +272,24 @@ class Emulator(torch.nn.Module):
         num_steps=None,
         epoch=None,
     ) -> ModelInferenceOutput:
-        """A free-running rollout of ``num_steps`` model steps through ``dataset``.
+        """A free-running rollout of ``num_steps`` model steps through ``dataset``,
+        for its first sample.
 
         ``initial`` is an input history to start from, or the ``final_state``
         of an earlier call, to continue a rollout run in chunks with the
-        emulator's memory intact.
+        emulator's memory intact. ``forecast`` and rollout validation call
+        this; it supplies each step the inputs the emulator declares.
         """
         # `dataset[idx]` returns `(prog, boundary, label)`.
         out_shape = (num_steps, *dataset[0][-1].shape[1:])
 
-        pred_tensor = torch.zeros(out_shape, device=get_device())
+        pred_tensor = torch.zeros(out_shape, device=self.device)
         target_time = dataset.get_target_time(steps_completed, num_steps)
 
         if isinstance(initial, RolloutState):
             state = initial
         else:
-            state = self.start(initial.to(get_device()), dataset.ctx)
+            state = self.start(initial.to(self.device), dataset.ctx)
         for step in range(num_steps):
             logger.info(
                 f"Inference [epoch {epoch}]: Rollout step {steps_completed + step} "
@@ -251,13 +299,19 @@ class Emulator(torch.nn.Module):
                 steps_completed + step,
             ).to(device=state.history.device)
 
-            pred, state = self.step(state, boundary_tensor, dataset.ctx)
+            inputs = {
+                name: value.to(self.device)
+                for name, value in dataset.step_inputs(
+                    steps_completed + step, self.inputs
+                ).items()
+            }
+            pred, state = self.step(state, boundary_tensor, dataset.ctx, **inputs)
 
             pred_tensor[step] = pred[0]
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)
-        ).to(device=get_device())
+        ).to(device=self.device)
 
         inference_output = ModelInferenceOutput(
             pred_tensor,
@@ -266,6 +320,114 @@ class Emulator(torch.nn.Module):
             final_state=state,
         )
         return inference_output
+
+    @torch.no_grad()
+    def forecast(
+        self, data: "OceanData", steps: int, *, start: Any = None
+    ) -> xr.Dataset:
+        """A free-running forecast through ``data``'s validation split.
+
+        The forecast starts from the data's state at time ``start``, a time in
+        the split: a string naming a period that holds exactly one time (such
+        as the day ``"2015-01-03"``), or a datetime matched exactly, read in the
+        data's calendar. By default it starts from the first state with enough input
+        history before it. It then runs ``steps`` time steps, each prediction
+        fed back in and the forcing read from the data, so the first forecast
+        time is the one after ``start``.
+
+        It returns the predicted prognostic variables in physical units,
+        depth-stacked as the source stores them (``thetao`` over ``time, lev,
+        y, x``), with land as NaN and the source's coordinates, so it lines up
+        with the truth. It is held in memory. The emulator runs in eval mode
+        with its current weights; for a trainer's EMA weights, call it inside
+        ``trainer.eval_weights()``.
+        """
+        dataset = data.validation_rollout()
+        if steps < 1 or steps % dataset.output_steps:
+            raise ValueError(
+                f"steps must be a positive multiple of output_steps "
+                f"({dataset.output_steps}), got {steps}"
+            )
+        window = _start_window(dataset, data.validation_source.time, start)
+        model_steps = steps // dataset.output_steps
+        available = len(dataset) - window
+        if model_steps > available:
+            raise ValueError(
+                f"the validation split has {available * dataset.output_steps} "
+                f"steps after the start, fewer than the {steps} asked for"
+            )
+
+        # Each module's own mode, so a child kept in eval mode stays there.
+        modes = [(module, module.training) for module in self.modules()]
+        self.eval()
+        try:
+            dataset.to(self.device)
+            output = self._inference(
+                dataset,
+                dataset[window][0],
+                steps_completed=window,
+                num_steps=model_steps,
+            )
+        finally:
+            for module, training in modes:
+                module.training = training
+
+        states = unnormalized_predictions(
+            output.prediction, dataset.output_steps, dataset.preprocessor
+        )
+        return predictions_dataset(
+            states.cpu().numpy(),
+            output.time,
+            coords=dataset.get_coords_dict(),
+            data_layout=data.layout,
+        )
+
+
+def _start_window(dataset: InferenceDataset, time: xr.DataArray, start: Any) -> int:
+    """The rollout window whose newest input state is at ``start``."""
+    if start is None:
+        return 0
+    index = time.indexes["time"]
+    if isinstance(index, xr.CFTimeIndex) and not isinstance(
+        start, (str, cftime.datetime)
+    ):
+        # A datetime, numpy or pandas time names the same fields in the data's
+        # calendar (OM4's is Julian).
+        stamp = pd.Timestamp(start)
+        start = index.date_type(
+            stamp.year,
+            stamp.month,
+            stamp.day,
+            stamp.hour,
+            stamp.minute,
+            stamp.second,
+            stamp.microsecond,
+        )
+    try:
+        selected = time.sel(time=start)
+    except KeyError:
+        raise ValueError(
+            f"start {start!r} is not a time in the validation split, which runs "
+            f"from {time.values[0]} to {time.values[-1]}"
+        ) from None
+    # A string names a period, such as a day, and must hold exactly one time.
+    if selected.ndim:
+        if selected.size != 1:
+            raise ValueError(
+                f"start {start!r} matches {selected.size} times in the validation "
+                "split; give one time"
+            )
+        selected = selected.isel(time=0)
+    index = int(np.flatnonzero(time.values == selected.values)[0])
+    # Window k's inputs are times k * output_steps onward, input_steps of them.
+    offset = index - (dataset.input_steps - 1)
+    if offset < 0 or offset % dataset.output_steps:
+        raise ValueError(
+            f"cannot start at {start!r}: a forecast needs {dataset.input_steps} "
+            f"input states ending there, at a multiple of output_steps "
+            f"({dataset.output_steps}) into the split"
+        )
+    return offset // dataset.output_steps
 
 
 def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:

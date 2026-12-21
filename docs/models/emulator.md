@@ -45,8 +45,11 @@ baseline keeps the memory as it is:
 ```python
 class Persistence(Emulator):
     def predict(self, state, forcing, ctx, **inputs):
-        newest = state.history[:, -self.out_channels :]
-        return self.target.encode(state.history, newest), state.memory
+        # The history holds input_steps states; repeat the newest for each output step.
+        per_state = state.history.shape[1] // self.input_steps
+        newest = state.history[:, -per_state:]
+        states = newest.repeat(1, self.out_channels // per_state, 1, 1)
+        return self.target.encode(state.history, states), state.memory
 ```
 
 A recurrent network (an LSTM, a state-space model) also overrides `start` to

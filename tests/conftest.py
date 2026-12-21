@@ -531,8 +531,14 @@ def _write_cache(cache_root: pathlib.Path, data_source: CanonicalSource) -> None
 @pytest.fixture(scope="session", params=["mock", "mock-om4", "compact"])
 def data_source(request, pytestconfig) -> CanonicalSource:
     """Returns remote and in-memory `xarray.Dataset`s for tests."""
-    our_cache_dir = cache_dir(pytestconfig)
-    data_type = request.param
+    return cached_data_source(cache_dir(pytestconfig), request.param)
+
+
+def cached_data_source(our_cache_dir: pathlib.Path, data_type: str) -> CanonicalSource:
+    """The named test source, written to the on-disk cache first if it isn't there.
+
+    A file lock keeps parallel test workers from writing the same cache at once.
+    """
     with filelock.FileLock(our_cache_dir / f"{data_type}.lock"):
         # Use cached data if available.
         if cached_data := _maybe_read_cache(our_cache_dir, data_type):

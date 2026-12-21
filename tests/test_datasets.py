@@ -5,7 +5,6 @@
 """Test core Datasets and DataLoaders."""
 
 import contextlib
-import dataclasses
 import datetime
 import itertools
 import pathlib
@@ -47,6 +46,7 @@ from tests.conftest import (
     TEST_DATA_LAYOUT,
     DataSourceDims,
     cache_dir,
+    cached_data_source,
 )
 from tests.llc_fixtures import write_coarse_llc_dataset
 from tests.test_canonical_dataset import _equivalent_om4_sources
@@ -612,11 +612,9 @@ def test_compact_loader__equals_flat_loader(
 
     flat_config = make_config(data_source)
 
-    # Now, we get the compact data from its local data cache! We can do this just by
-    # passing in the correct name. The cache will already have been set up by the test
-    # fixture.
-    compact_source = dataclasses.replace(data_source, name="compact")
-    compact_config = make_config(compact_source)
+    # The compact data's cache may not exist yet: under xdist, no test that uses
+    # the compact fixture need have run first. So build it here, under its lock.
+    compact_config = make_config(cached_data_source(cache, "compact"))
 
     with make_loader(flat_config, shuffle=False) as flat_loader:
         original_samples = [extract_sample_arrays(sample) for sample in flat_loader]

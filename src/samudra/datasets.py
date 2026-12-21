@@ -164,6 +164,24 @@ class InferenceDataset(Dataset):
             )
         )
 
+    def step_inputs(self, step: int, names: tuple[str, ...]) -> dict[str, torch.Tensor]:
+        """The inputs ``names`` for model step ``step``, for a batch of one.
+
+        ``time`` is the times of the states the step predicts, ``(1,
+        output_steps)``; see ``SUPPORTED_INPUTS``.
+        """
+        unsupported = sorted(set(names) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        inputs = {}
+        if "time" in names:
+            times = self.get_target_time(step, 1).values
+            inputs["time"] = encode_times(times).unsqueeze(0)
+        return inputs
+
     def get_boundary(self, step: int) -> Boundary:
         """Return boundary at the requested step."""
         x_index = self._get_x_index(step)

@@ -20,6 +20,7 @@ from samudra.callbacks import (
     Callback,
     Checkpoint,
     EpochEnd,
+    ProgressBar,
     RolloutValidation,
     SearchStatus,
     Validation,
@@ -150,6 +151,8 @@ def test_trainer__mini_benchmark(trainer_pair: TrainPair, caplog, benchmark):
 
     @benchmark
     def run():
+        # Each round trains every epoch, not only the first round.
+        trainer.start_epoch = 1
         trainer.fit(cfg.epochs)
 
 
@@ -583,6 +586,7 @@ def checkpoint_trainer():
     trainer._ema(cast(Emulator, trainer.model))
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.num_batches_seen = 1
+    trainer.start_epoch = 1
     trainer.train_progress = TrainProgress()
     trainer.objective = Rollout(torch.nn.MSELoss())
     trainer.scheduler = None
@@ -943,9 +947,8 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     trainer = cast(Any, object.__new__(Trainer))
     trainer.epochs = 2
     trainer.train_progress = TrainProgress()
-    trainer.device = "cpu"
+    trainer.device = torch.device("cpu")
     trainer.world_size = 1
-    monkeypatch.setattr("samudra.callbacks.using_gpu", lambda: False)
     search_run = cast(Any, SimpleNamespace(model_dump=dict))
     status = SearchStatus(Path("unused"), search_run, checkpoint)
     timings = {
@@ -1033,16 +1036,13 @@ def test_load_state_dict_resumes_after_the_saved_epoch():
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
     trainer.objective = Rollout(cast(Any, object()))
-    ema = EMATracker(trainer.model, decay=0.5)
-    trainer.load_state_dict(
-        {
-            "model": trainer.model.state_dict(),
-            "optimizer": trainer.optimizer.state_dict(),
-            "epoch": 2,
-            "ema": ema.get_state(include_ema_params=True),
-            "num_batches_seen": 7,
-        }
-    )
+    trainer._ema = EMATracker(trainer.model, decay=0.5)
+    trainer.train_progress = TrainProgress()
+    trainer.start_epoch, trainer.num_batches_seen = 3, 7  # epoch 2 is trained
+    state = trainer.state_dict()
+
+    trainer.start_epoch, trainer.num_batches_seen = 1, 0
+    trainer.load_state_dict(state)
     assert trainer.start_epoch == 3
     assert trainer.num_batches_seen == 7
 
@@ -1223,7 +1223,7 @@ def test_a_stateless_objective_checkpoints_without_objective_state(
 
     assert "loss_fn_state" not in trainer.state_dict()
     with pytest.raises(ValueError, match="keeps no state"):
-        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}, "epoch": 0})
+        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}})
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -1314,3 +1314,9 @@ def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
     assert float(objective.log_scale) != 0.0
     saved = trainer.state_dict()["loss_fn_state"]
     torch.testing.assert_close(saved["log_scale"], objective.log_scale.detach())
+
+
+def test_progress_bar_ignores_a_batch_outside_an_epoch():
+    # The optimizer-step probe a search runs ends a batch without an epoch.
+    end = SimpleNamespace(logs={"train/batch/loss": 1.0})
+    ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))

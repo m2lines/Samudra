@@ -20,6 +20,12 @@ browser-based workflow from configuration through visualization. The same
 editable YAML is a starting point for longer runs, more variables, and
 higher-resolution experiments.
 
+## Training from Python
+
+The [Python Quickstart](python-quickstart.md) builds the same kind of run from
+Python objects (`import samudra as sam`) instead of YAML, and ends with a
+forecast in physical units.
+
 ## Training a Model
 
 Training is configured via YAML files. To launch a training run with the default Samudra configuration:

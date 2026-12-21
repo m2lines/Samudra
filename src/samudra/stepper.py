@@ -23,7 +23,6 @@ from samudra.constants import DataLayout, Prognostic
 from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.emulator import Emulator, RolloutState
 from samudra.utils.data import BatchPreprocessor
-from samudra.utils.device import get_device
 from samudra.utils.output import ModelInferenceOutput, ValBatchOutput
 from samudra.utils.wandb import get_record_to_wandb
 from samudra.utils.writer import ZarrWriter
@@ -115,7 +114,7 @@ def validate_rollout(
     if not aggregators_by_step:
         raise ValueError("At least one rollout validation aggregator is required")
 
-    dataset.to(get_device())
+    dataset.to(model.device)
     num_model_steps = min(num_model_steps, len(dataset))
     horizon_boundaries = _rollout_horizon_boundaries(
         aggregators_by_step,
@@ -134,7 +133,7 @@ def validate_rollout(
             f"Rollout validation [epoch {epoch}]: loop {loop} of "
             f"{len(chunks) - 1}. Stepping {num_steps} steps forward."
         )
-        output = model.inference(
+        output = model._inference(
             dataset,
             initial,
             steps_completed=step,
@@ -194,7 +193,7 @@ def run_rollout(
     record_logs = get_record_to_wandb(label="inference")
     logger.info(f"Inference [epoch {epoch}]: processing initial prognostic.")
     logs = inf_aggregator.record_initial_prognostic(
-        initial_prognostic=dataset.initial_prognostic.to(get_device()),
+        initial_prognostic=dataset.initial_prognostic.to(model.device),
     )
     record_logs(logs)
     num_model_steps = len(dataset)
@@ -211,8 +210,8 @@ def run_rollout(
             f"Inference [epoch {epoch}]: loop {loop} of {num_loops - 1}. "
             f"Stepping {num_steps} steps forward."
         )
-        dataset.to(get_device())
-        inference_output: ModelInferenceOutput = model.inference(
+        dataset.to(model.device)
+        inference_output: ModelInferenceOutput = model._inference(
             dataset,
             initial,
             steps_completed=step,

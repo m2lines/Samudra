@@ -40,12 +40,6 @@ the organizers train several 2° models that test some of these choices one at a
 | A column that conserves heat by construction, after the mass-conserving LSTM ([Hoedt et al. 2021](https://arxiv.org/abs/2101.05186)) | A network, with the surface flux as its input | Demo: each column's heat changes by exactly the surface flux |
 | WeatherNext 2's network from Hugging Face `transformers` ([Alet et al. 2025](https://arxiv.org/abs/2506.10772)), on ocean points only, optionally starting from its atmospheric weights | A network, with noise as a keyword input | Ran forward and backward on a toy 2° ocean; demo page planned |
 | Stochastic interpolants, which start from the current state instead of noise ([Chen et al. 2024](https://arxiv.org/abs/2403.13724)) | An emulator subclass and its objective | A few lines' change from the flow-matching demo |
-| Learned loss weights | An objective with trainable parameters | Works |
-| A physics-aware loss: the heat budget | A loss | Design |
-| A pretrained forecast in five lines | `Emulator.from_pretrained`, on the Hugging Face Hub | Design |
-| Adding a tracer, such as chlorophyll, to a pretrained physical model, after SamudraBGC ([Keutgen et al. 2026](https://doi.org/10.22541/essoar.15006794/v2)) | Lists of variable names, and partly frozen weights | Design |
-| Coupling: a Samudra ocean inside Ai2's FME, as in SamudrACE ([Duncan et al. 2026](https://doi.org/10.1029/2025GL119340)) | The emulator's step, wrapped by FME | Design |
-| A new dataset, scored on OceanBench against the GLORYS reanalysis ([El Aouni et al. 2025](https://doi.org/10.52202/085713-0303)) | Data built from xarray | Design; after the hackathon |
 
 ## Summary
 

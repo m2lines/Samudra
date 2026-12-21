@@ -710,10 +710,40 @@ def test_fit_closes_training_loaders():
             self.closed = True
 
     trainer = cast(Any, Trainer.__new__(Trainer))
-    trainer.loaders = CloseSpy()
+    trainer.loaders = spy = CloseSpy()
     trainer._fit = lambda: None
     trainer.fit(1)
-    assert trainer.loaders.closed
+    assert spy.closed
+
+
+def test_a_second_fit_continues_after_the_last_epoch_with_fresh_loaders():
+    class Loaders:
+        closed = False
+
+        def set_epoch(self, epoch):
+            assert not self.closed, "a closed loader was reused"
+
+        def close(self):
+            self.closed = True
+
+    trained = []
+    trainer = cast(Any, Trainer.__new__(Trainer))
+    trainer.start_epoch, trainer.stage, trainer.loaders = 1, None, None
+    trainer.callbacks = []
+    trainer.curriculum = Curriculum.constant(length=1, batch_size=1)
+    trainer.train_progress = TrainProgress()
+
+    def init_data_loaders(stage):
+        trainer.stage, trainer.loaders = stage, Loaders()
+
+    trainer.init_data_loaders = init_data_loaders
+    trainer.train_one_epoch = lambda epoch: (
+        trained.append(epoch) or {"train/mean/loss": 0.0}
+    )
+
+    trainer.fit(2)
+    trainer.fit(3)
+    assert trained == [1, 2, 3]
 
 
 def test_fit_trains_through_the_configured_epoch_unless_given_one():

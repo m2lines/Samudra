@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import json
 import logging
 import tempfile
@@ -40,6 +41,7 @@ from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
+from samudra.utils.data import CanonicalSource
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
@@ -967,7 +969,10 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     assert "best_validation_loss" not in summary
     assert summary["validation_checkpoint_identity"]["metric"] == metric
     if metric == "rollout_rmse":
-        assert summary["validation_checkpoint_identity"]["horizon"] == {"days": 360}
+        assert summary["validation_checkpoint_identity"]["horizon"] == {
+            "days": 360,
+            "origin": "newest_input",
+        }
 
 
 def test_rollout_checkpoint_selection_and_skipped_epochs(monkeypatch):
@@ -1010,8 +1015,22 @@ def test_rollout_checkpoint_selection_and_skipped_epochs(monkeypatch):
     "saved_identity,expected",
     [
         (None, float("inf")),
-        ({"metric": "rollout_rmse", "horizon": {"days": 90}}, float("inf")),
-        ({"metric": "rollout_rmse", "horizon": {"days": 360}}, 2.5),
+        (
+            {
+                "metric": "rollout_rmse",
+                "horizon": {"days": 90, "origin": "newest_input"},
+            },
+            float("inf"),
+        ),
+        # Saved when day horizons were measured from the oldest input state.
+        ({"metric": "rollout_rmse", "horizon": {"days": 360}}, float("inf")),
+        (
+            {
+                "metric": "rollout_rmse",
+                "horizon": {"days": 360, "origin": "newest_input"},
+            },
+            2.5,
+        ),
     ],
 )
 def test_resume_resets_incompatible_validation_score(saved_identity, expected):
@@ -1072,6 +1091,8 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
 
         monkeypatch.setattr(rollout, "validate", capture_rollout)
         trainer.fit(train_config.epochs)
+        assert recorded["rollout_val/first_lead_days"] == 5
+        assert recorded["rollout_val/last_lead_days"] == 15  # Three five-day calls.
         score = recorded["rollout_val/normalized_rmse/channel_mean"]
         best = checkpoint_of(trainer)
         assert best.best_score == pytest.approx(score)
@@ -1083,6 +1104,62 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
             "metric": "rollout_rmse",
             "horizon": {"model_steps": 3},
         }
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+@pytest.mark.parametrize("time_type", ["cf", "numpy"])
+def test_rollout_day_horizon_starts_at_newest_input(
+    train_config, monkeypatch, caplog, time_type
+):
+    """Day horizons count from the newest input state, whatever the step counts."""
+    with MultitonScope():
+        trainer = build_trainer(train_config)
+        data = trainer.data
+        times = data.validation_source.time
+        assert times.size == 6  # Five-day records.
+        if time_type == "numpy":
+            times = times.copy(
+                data=np.datetime64("1975-10-20")
+                + np.arange(times.size) * np.timedelta64(5, "D")
+            )
+            monkeypatch.setattr(CanonicalSource, "time", times)
+        model_steps = []
+        monkeypatch.setattr(
+            "samudra.callbacks.validate_rollout",
+            lambda **kwargs: model_steps.append(kwargs["num_model_steps"]),
+        )
+
+        def validate(input_steps, output_steps, days):
+            steps = dataclasses.replace(
+                data, input_steps=input_steps, output_steps=output_steps
+            )
+            caplog.clear()
+            return RolloutValidation(steps, days=[days]).validate(trainer, epoch=1)
+
+        for input_steps, output_steps, days, expected_steps, last_lead in [
+            (1, 1, 20, 4, 20),
+            (2, 1, 20, 4, 20),
+            (3, 1, 15, 3, 15),
+            (2, 2, 20, 2, 20),
+            (2, 2, 15, 1, 10),  # 15 days is one and a half model calls.
+            (3, 2, 15, 1, 10),  # The same, but the data ends mid-call.
+        ]:
+            logs = validate(input_steps, output_steps, days)
+            case = (input_steps, output_steps, days)
+            assert model_steps.pop() == expected_steps, case
+            assert logs[f"rollout_val/{days}d/first_lead_days"] == 5, case
+            assert logs[f"rollout_val/{days}d/last_lead_days"] == last_lead, case
+            rounded_down = "would pass" in caplog.text
+            assert rounded_down == (last_lead < days), case
+
+        # The six records span 25 days, but only 20 follow the newest of two inputs.
+        with pytest.raises(ValueError, match="only covers 20.00 forecast days"):
+            validate(2, 1, 25)
 
 
 def test_one_step_rmse_selection_ignores_weighted_loss():

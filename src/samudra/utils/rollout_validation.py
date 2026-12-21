@@ -53,12 +53,15 @@ class RolloutValidationSpec:
 
     The rollout advances ``model_steps`` autoregressive model calls and records
     metrics over the corresponding ``target_timesteps`` raw timesteps under
-    ``label``.
+    ``label``. ``first_lead_days`` and ``last_lead_days`` are the forecast leads of
+    the first and last target scored, in days from the newest input state.
     """
 
     label: str
     model_steps: int
     target_timesteps: int
+    first_lead_days: float
+    last_lead_days: float
 
     @classmethod
     def from_model_steps(
@@ -66,16 +69,33 @@ class RolloutValidationSpec:
         *,
         requested_steps: int,
         available_steps: int,
+        start_time: Any,
+        target_times: Any,
         output_steps: int,
     ) -> "RolloutValidationSpec":
+        """Resolve a horizon of ``requested_steps`` model calls.
+
+        ``start_time`` is the time of the newest input state, and ``target_times``
+        are the times after it.
+        """
         model_steps = resolve_rollout_validation_steps(
             requested_steps,
             available_steps,
         )
+        if model_steps < 1:
+            raise ValueError(
+                f"Rollout validation needs at least one model step, got "
+                f"requested_steps={requested_steps}, available_steps={available_steps}"
+            )
+        target_timesteps = model_steps * output_steps
         return cls(
             label="steps",
             model_steps=model_steps,
-            target_timesteps=model_steps * output_steps,
+            target_timesteps=target_timesteps,
+            first_lead_days=_elapsed_days(start_time, target_times[0]),
+            last_lead_days=_elapsed_days(
+                start_time, target_times[target_timesteps - 1]
+            ),
         )
 
     @classmethod
@@ -87,6 +107,13 @@ class RolloutValidationSpec:
         target_times: Any,
         output_steps: int,
     ) -> "RolloutValidationSpec":
+        """Resolve a horizon of ``days`` after ``start_time``.
+
+        ``start_time`` is the time of the newest input state, so the first target
+        is one step later. Only whole model calls are scored, so a horizon that
+        ends partway through a call's outputs rounds down: ``last_lead_days`` is then
+        less than ``days``.
+        """
         if days <= 0:
             raise ValueError(f"rollout_validation.days must be positive, got {days}")
 
@@ -100,7 +127,7 @@ class RolloutValidationSpec:
         if max_days < days:
             raise ValueError(
                 f"rollout_validation.days includes {days}, but val_time only covers "
-                f"{max_days:.2f} forecast days"
+                f"{max_days:.2f} forecast days after the newest input state"
             )
 
         target_timesteps = int(np.count_nonzero(target_elapsed_days <= days))
@@ -116,4 +143,6 @@ class RolloutValidationSpec:
             label=f"{days}d",
             model_steps=model_steps,
             target_timesteps=target_timesteps,
+            first_lead_days=float(target_elapsed_days[0]),
+            last_lead_days=float(target_elapsed_days[target_timesteps - 1]),
         )

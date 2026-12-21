@@ -267,7 +267,9 @@ class RolloutValidation(Callback):
     Rolls the emulator out over ``data``'s validation period from its first
     state, on rank 0 only, while the other ranks wait. The horizon is
     ``model_steps`` (-1 for as many as the period holds), or with ``days``,
-    one horizon per entry, each logged as ``rollout_val/<n>d/...``.
+    one horizon per entry, each logged as ``rollout_val/<n>d/...``. Day horizons
+    count from the newest input state, and only whole model calls are scored, so
+    a horizon that ends partway through a call rounds down, with a warning.
     ``steps_forward`` bounds how many steps' targets are read at once.
     """
 
@@ -348,19 +350,30 @@ class RolloutValidation(Callback):
                 )
                 return {}
 
+            # Leads count from the newest input state. Targets are all later times, even
+            # if the last few don't fill a model call: a day horizon has to fit the
+            # data, then rounds down.
+            times = data.validation_source.time.values
+            start_time = times[data.input_steps - 1]
+            target_times = times[data.input_steps :]
             if self.days:
-                target_times = rollout_dataset.get_target_time(
-                    0, available_steps
-                ).values
                 specs = [
                     RolloutValidationSpec.from_day_horizon(
                         days=days,
-                        start_time=data.validation_source.time.values[0],
+                        start_time=start_time,
                         target_times=target_times,
                         output_steps=data.output_steps,
                     )
                     for days in self.days
                 ]
+                for days, spec in zip(self.days, specs, strict=True):
+                    if spec.last_lead_days < days:
+                        logger.warning(
+                            f"The {spec.label} rollout validation horizon ends at "
+                            f"+{spec.last_lead_days:g} days: another model call of "
+                            f"{data.output_steps} output step(s) would pass "
+                            f"{days} days."
+                        )
             else:
                 if self.model_steps > available_steps:
                     logger.warning(
@@ -373,15 +386,11 @@ class RolloutValidation(Callback):
                     RolloutValidationSpec.from_model_steps(
                         requested_steps=self.model_steps,
                         available_steps=available_steps,
+                        start_time=start_time,
+                        target_times=target_times,
                         output_steps=data.output_steps,
                     )
                 ]
-                if specs[0].model_steps == 0:
-                    logger.warning(
-                        "Skipping rollout validation because val_time does not contain "
-                        "enough timesteps for one autoregressive rollout step."
-                    )
-                    return {}
             logs: dict[str, Any] = {}
             with torch.no_grad(), trainer.eval_weights():
                 aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
@@ -397,8 +406,12 @@ class RolloutValidation(Callback):
                     logger.info(
                         f"Rollout Validation Epoch: [{epoch}] using {spec.model_steps} "
                         f"model steps ({spec.target_timesteps} target timesteps) "
-                        f"for {spec.label}."
+                        f"for {spec.label}, scoring forecast leads "
+                        f"+{spec.first_lead_days:g} to +{spec.last_lead_days:g} days."
                     )
+                    label = f"rollout_val/{spec.label}" if self.days else "rollout_val"
+                    logs[f"{label}/first_lead_days"] = spec.first_lead_days
+                    logs[f"{label}/last_lead_days"] = spec.last_lead_days
                     aggregators_by_step[spec.model_steps] = RolloutValidationAggregator(
                         output_steps=data.output_steps,
                         area_weights=data.primary_source.spherical_area_weights.to(
@@ -409,9 +422,7 @@ class RolloutValidation(Callback):
                         prognostic_var_names=data.layout.prognostic_var_names,
                         distributed_reduce=False,
                     )
-                    labels_by_step[spec.model_steps] = (
-                        f"rollout_val/{spec.label}" if self.days else "rollout_val"
-                    )
+                    labels_by_step[spec.model_steps] = label
 
                 validate_rollout(
                     model=trainer.model,
@@ -420,7 +431,7 @@ class RolloutValidation(Callback):
                     epoch=epoch,
                     num_model_steps=max(aggregators_by_step),
                     # Keep validation target materialization small. A 360-day
-                    # rollout with two input steps is 35 model steps; loading that full
+                    # rollout with two output steps is 36 model steps; loading that full
                     # target block at once can stall on large Zarr data.
                     num_model_steps_forward=self.steps_forward,
                 )

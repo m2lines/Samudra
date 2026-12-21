@@ -91,7 +91,9 @@ def checkpoint_monitor(
             )
         case "rollout_rmse", RolloutValidationConfig(days=days) if days:
             label = f"rollout_val/{max(days)}d"
-            identity["horizon"] = {"days": max(days)}
+            # "origin" separates these scores from ones saved when day horizons were
+            # measured from the oldest input state and so covered fewer leads.
+            identity["horizon"] = {"days": max(days), "origin": "newest_input"}
         case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
             label = "rollout_val"
             identity["horizon"] = {"model_steps": model_steps}

@@ -241,6 +241,15 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
     residual_model(torch.ones(N)).load_state_dict(legacy)
     with pytest.raises(ValueError, match="records no residual head"):
         residual_model(Q).load_state_dict(legacy)
+    # No other target existed before targets were recorded, so none loads them.
+
+    class Scaled(Increments):
+        pass
+
+    custom = residual_model(None)
+    custom.target = Scaled(scale=torch.ones(N), output_steps=1)
+    with pytest.raises(ValueError, match="records no target"):
+        custom.load_state_dict(legacy)
     # pred_residuals: true added each of several outputs to the input in the
     # same slot, not to the step before, so those checkpoints can't load.
     legacy = residual_model(None, output_steps=2).state_dict()

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797876725633,
+  "lastUpdate": 1797878772894,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14838,6 +14838,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.021164555490905356",
             "extra": "mean: 17.539097091600002 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "c3ec8bba551b7bd5f4c03f28d401d19fec35d124",
+          "message": "Trainer(emulator, objective, data): training composed from objects (#1100)\n\nThe trainer now takes what it trains instead of a config:\n`Trainer(emulator, objective, data, *, curriculum, ...)`, trained with\n`trainer.fit(epochs)`. `Trainer.from_config(cfg)` and\n`Trainer.from_yaml(path)` do what the old constructor did outside the\nloop, so `samudra train` and existing YAML configs behave as before.\nAlong with it:\n- validation runs in callbacks built with their own data and loss;\n- the trainer's data is one `OceanData` object;\n- the optimizer and the gradient-clipping norm can be configured;\n- the data supplies the per-step inputs an emulator declares (so far\n`time`);\n- an objective with trainable parameters is optimized and checkpointed\nwith the emulator.\n\nPart of the library refactor (RFC #1088), stacked on #1098. Folds in\n#1097, #1101 and #1102. Written by Claude Code (Claude Opus 5.5) with\nAlex.\n\n<details>\n<summary>The trainer</summary>\n\n```python\ntrainer = Trainer(\n    emulator, objective, data,\n    curriculum=Curriculum.constant(length=1, batch_size=8),\n    optimizer=partial(torch.optim.AdamW, lr=2e-4),   # a function of the parameters; Adam by default\n    schedule=None,                                   # a function of the optimizer\n    ema=EMA(decay=0.999),\n    eval_with_ema=True,                              # YAML test_using_ema\n    grad_clip=1.0,\n    callbacks=[Validation(data, loss), Checkpoint(...)],\n    device=\"cuda\", distributed=None, seed=0,\n)\ntrainer.fit(epochs=70)\n```\n\n- **`curriculum` is required**, because it holds the batch size and the\nrollout length.\n- **Other constructor arguments:**\n  - `val_batch_size` defaults to the first stage's batch size;\n  - `max_train_batches` is the debug cap;\n  - `grad_clip` must be positive.\n- **`fit(epochs)`** trains through epoch `epochs` (1-based) from\n`start_epoch`, so a resumed run, or a second `fit` in a notebook,\ncontinues where it stopped. It closes the loaders when it ends, and the\nnext epoch builds fresh ones.\n- **Checkpoint state** goes through `state_dict()` and\n`load_state_dict()`.\n- **`eval_weights()`** swaps in the EMA weights for validation and\ninference, unless `eval_with_ema=False`.\n- **Trainable objectives.** The trainer wraps the emulator and objective\ntogether (`ObjectiveLoss`).\n  - The optimizer, gradient clipping and DDP cover both.\n- The emulator's parameters come first, so an emulator-only optimizer's\nsaved state keeps its positions.\n- An objective's state is checkpointed under the existing\n`loss_fn_state` key.\n- **`build_trainer(cfg)`** (in `samudra.train`, behind `from_config` and\n`from_yaml`) does what isn't the loop:\n  - output directories and `config.yaml`;\n  - the backend, seeds and preemption;\n  - the W&B run and the callback list;\n  - resuming or fine-tuning from `resume_ckpt_path`.\n\n`run_training` builds the post-train sweep. `build_trainer` is a\nfunction rather than a `TrainConfig` method because `samudra.backend`\nimports the config module.\n\n</details>\n\n<details>\n<summary>Data, callbacks and step inputs</summary>\n\n**`OceanData`** (`samudra.data`) is the data the trainer sees:\n- the sources, their layout and the preprocessor;\n- `training_windows(window)` and `validation_windows()`;\n- `loaders(window, *, batch_size, val_batch_size, device, seed,\ndistributed) -> Loaders`, which is the old sampler and loader code, with\nthe same seeds and the same distributed and single-process branches;\n- `validation_rollout()`.\n\nIts `backend` is any object with `build_batch_loader`, so `samudra.data`\ndoesn't import the config classes. It replaces eight trainer attributes\nthat were copied from the config.\n\n**Callbacks:**\n- **`Validation(data, loss_fn, ...)` and `RolloutValidation(data,\n...)`** run the bodies of the old `validate_one_epoch` and\n`validate_rollout_one_epoch`, moved rather than rewritten. From the\ntrainer they read only its public state: `model`, `device`,\n`distributed`, `eval_weights()` and the current stage's `val_loader`.\n- **`LossScales`** logs the dynamic loss's channel weights. The\nobjective still updates them.\n- **`WandBLogging`** logs each curriculum stage's batch settings when\nthe stage starts.\n- **`Checkpoint(extra=...)`** saves the W&B run IDs, and\n**`SearchStatus`** takes them as arguments.\n\n**Step inputs.** `time` is the first:\n- It holds the times of the states each step predicts, with shape\n`(batch, output_steps)`.\n- They are int64 seconds since 1970 in the source's own calendar,\nencoded with xarray's CF encoder, so noleap calendars work.\n- `Window` gains `inputs`, and the trainer adds the emulator's declared\n`inputs` to the objective's window.\n- The Rust loader refuses step inputs with an error that names them.\n\n**Config:**\n- `optimizer: {type: adam | adamw, betas, eps, weight_decay}`, whose\ndefaults are `torch.optim.Adam`'s.\n- `grad_clip`, default 1.0.\n- `learning_rate` stays at the top level. For example, `optimizer:\n{betas: [0.9, 0.95]}` sets the lower second beta that calmed the loss\nspikes in the LLC runs.\n\n**Notebook:** the quickstart drops its `Trainer` subclass. It builds\nwith `build_trainer(cfg)` and draws its progress bars with callbacks.\n\n</details>\n\n<details>\n<summary>Compatibility and known limits</summary>\n\n- **YAML configs and the CLI are unchanged.** The new fields are\noptional, and their defaults are the old hard-coded values.\n- **Checkpoints keep their keys,** so runs saved before this PR resume.\n- **The trainer still owns the validation loader** and rebuilds it at\neach curriculum stage. Callbacks get `on_fit_end` only when training\nsucceeds, so a loader owned by a callback would leak its workers when\ntraining fails.\n- **`WandBLogging` ends the W&B run when `fit` returns**, so a second\n`fit` with W&B on logs into a finished run. Deciding when a run ends is\na follow-up after the library stack lands.\n- **Assigning `trainer.model` or `trainer.objective` after construction\nisn't supported.** The training loss captures both in the constructor,\nas `main`'s DDP wrapper did. Making them read-only, so that such an\nassignment fails loudly, is a follow-up after the library stack lands.\n\n</details>\n\n<details>\n<summary>Testing</summary>\n\n- **Golden tests:** 29 passed and 1 skipped (the manual fixture writer)\non `experiment/golden-tests-on-trainer-constructor`, with changes to the\ntest harness only.\n- **New tests check that:**\n  - the data supplies each step the times it predicts;\n  - the Rust loader refuses step inputs;\n- an objective's parameter is trained and checkpointed with the\nemulator;\n  - the optimizer config builds the optimizer it describes.\n- **After merging #1092 and #1094:** 234 passed locally across\n`test_trainer`, `test_config`, `test_datasets`, `test_normalized_delta`\nand `test_emulator`.\n- **Speed:** Samudra 2 trains through the library as fast as on `main`\n(37.7 against 37.8 samples/s on 4 B200s). A full-length run on each\ncodebase, to check they reach the same skill, is in progress.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T18:23:05Z",
+          "tree_id": "59794bd27a344039fd4f83e0ebfd82fc3f9bc725",
+          "url": "https://github.com/m2lines/Samudra/commit/c3ec8bba551b7bd5f4c03f28d401d19fec35d124"
+        },
+        "date": 1797878770612,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0757666422145142,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007571832142274092",
+            "extra": "mean: 929.5696304000046 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3355285215950329,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010865942116804415",
+            "extra": "mean: 2.9803725633999987 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 11340.77439426398,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00006005583071747764",
+            "extra": "mean: 88.1773999935831 usec\nrounds: 5"
           }
         ]
       }

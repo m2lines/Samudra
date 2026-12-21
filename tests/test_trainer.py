@@ -736,10 +736,12 @@ def test_a_second_fit_continues_after_the_last_epoch_with_fresh_loaders():
     def init_data_loaders(stage):
         trainer.stage, trainer.loaders = stage, Loaders()
 
+    def train_one_epoch(epoch):
+        trained.append(epoch)
+        return {"train/mean/loss": 0.0}
+
     trainer.init_data_loaders = init_data_loaders
-    trainer.train_one_epoch = lambda epoch: (
-        trained.append(epoch) or {"train/mean/loss": 0.0}
-    )
+    trainer.train_one_epoch = train_one_epoch
 
     trainer.fit(2)
     trainer.fit(3)

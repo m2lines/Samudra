@@ -38,7 +38,6 @@ from samudra.constants import (
 from samudra.datasets import (
     InferenceDataset,
     ModelBatch,
-    TorchTrainDataset,
     TrainBatchLoader,
     TrainingWindows,
 )
@@ -167,8 +166,6 @@ class Trainer:
         logger.info(f"Loading data")
 
         self.primary_source = self.data_bundle.train_sources[0]
-
-        self.loader_version = self.data_bundle.loader_version
 
         # Aggregation still works on the primary source only.
         self.preprocessor = BatchPreprocessor(
@@ -985,11 +982,6 @@ class Trainer:
             )
             for shard_index, stride in enumerate(self.data_stride)
         ]
-
-        if self.loader_version != TorchTrainDataset.FLAG:
-            raise NotImplementedError(
-                f"Loader version {self.loader_version} not supported."
-            )
 
         # Create batch samplers - branch on distributed vs non-distributed.
         # Dataset compatibility keys keep every batch tied to one preparation

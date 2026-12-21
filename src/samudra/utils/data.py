@@ -31,7 +31,6 @@ from samudra.constants import (
     GridSize,
     Input,
     Lat,
-    LoaderVersion,
     Lon,
     Prognostic,
     PrognosticMask,
@@ -497,8 +496,10 @@ class CanonicalSource:
     ) -> Self:
         """Construct from datasets that are already in canonical channel form.
 
-        Raw OM4 callers should use :meth:`from_datasets`. This factory remains
-        useful for focused in-memory tests and named preprocessing stages.
+        A raw OM4 store is not canonical: canonicalize it with its data source
+        config first (``Om4DataSourceConfig.canonicalize_datasets``), which also
+        derives ``hfds_anomalies`` and expands compact statistics. This factory
+        remains useful for focused in-memory tests and named preprocessing stages.
         """
         channels = tuple(str(name) for name in means.data_vars)
         if any("lev" in dataset.dims for dataset in (data, means, stds)):
@@ -633,7 +634,6 @@ class DataBundle:
     train_sources: list[CanonicalSource]
     val_sources: list[CanonicalSource]
     inference_source: CanonicalSource | None
-    loader_version: LoaderVersion
     data_layout: DataLayout
 
 
@@ -1131,28 +1131,6 @@ class BatchPreprocessor:
         unnorm = data * tensor_std + tensor_mean
         unnorm = torch.where(
             self.prognostic_mask.to(data.device) == 0, fill_value, unnorm
-        )
-        unnorm = unnorm.to(data.dtype)
-        return unnorm
-
-    def unnormalize_tensor_boundary(
-        self, data: torch.Tensor, fill_value=float("nan")
-    ) -> torch.Tensor:
-        """Unnormalize boundary tensor."""
-        tensor_mean = torch.from_numpy(self._boundary_mean_np).to(
-            data.device, data.dtype
-        )
-        tensor_std = torch.from_numpy(self._boundary_std_np).to(data.device, data.dtype)
-
-        expand_var_dim = [1] * data.ndim
-        expand_var_dim[-3] = -1
-        assert data.shape[-3] == self._boundary_mean_np.shape[0]
-        tensor_mean = tensor_mean.reshape(expand_var_dim)
-        tensor_std = tensor_std.reshape(expand_var_dim)
-
-        unnorm = data * tensor_std + tensor_mean
-        unnorm = torch.where(
-            self.boundary_mask.to(data.device) == 0, fill_value, unnorm
         )
         unnorm = unnorm.to(data.dtype)
         return unnorm

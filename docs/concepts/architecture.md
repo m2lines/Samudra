@@ -41,7 +41,7 @@ The emulator autoregressively predicts future ocean states. During training, sho
             ▼              ▼              ▼
  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
  │   Datasets   │  │    Models    │  │   Training   │
- │  Training    │  │  Base Model  │  │   Trainer    │
+ │  Training    │  │   Emulator   │  │   Trainer    │
  │  Windows     │  │   Samudra    │  │   stepper    │
  │  Inference   │  │  [-multi]    │  │   Scheduler  │
  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
@@ -72,8 +72,6 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 **samudra-multi** (`samudra.models.samudra_multi`) uses an encoder → processor → decoder architecture, supporting multi-scale training on different resolutions simultaneously.
 
 **SamudraMini** (`samudra.models.samudra_mini`) is a single PerceiverIO model with one token per grid cell, for lightweight experiments.
-
-Each model implements `forward_once(prognostic, boundary, ctx)`, one model call. `BaseModel.forward` runs a multi-step training rollout over a batch and applies the loss at each step; `BaseModel.inference` runs a free-running rollout from an `InferenceDataset`.
 
 ### Stepper
 

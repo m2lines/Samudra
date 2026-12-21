@@ -1444,7 +1444,6 @@ def test_rust_source_serves_the_increment_rms(flat_om4_source, tmp_path):
     source_cfg.require_increment_rms()
     source = source_cfg.build(
         LocalLocation(path=tmp_path),
-        use_dask=False,
         is_primary=True,
         include_inference=False,
         source_backend=RustDataLoadingConfig().build_source_backend(),

@@ -552,6 +552,40 @@ def test_data_config_accepts_gpu_loading():
     assert cfg.loading.kvikio_num_threads == 4
 
 
+def test_data_config_accepts_loader_version_from_saved_run_configs():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            # Saved run configs carry the only loader version there was.
+            "loader_version": "om4-torch",
+        }
+    )
+
+    assert "loader_version" not in cfg.model_dump()
+
+
+def test_data_config_rejects_unknown_loader_version():
+    with pytest.raises(ValueError, match="loader_version"):
+        DataConfig.model_validate(
+            {"sources": [{"data_location": "data.zarr"}], "loader_version": "dask"}
+        )
+
+
 def test_train_config_allows_cli_override_for_cpu_loading_options(tmp_path):
     config_path = TEST_CONFIGS_DIR / "train_default.yaml"
 

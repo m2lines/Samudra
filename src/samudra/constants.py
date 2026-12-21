@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
-import enum
 import logging
 from collections.abc import Mapping
 from typing import Literal, Self
@@ -87,6 +86,8 @@ MAX_TRAIN_MODEL_STEPS_FORWARD = 200
 #     poles over land so the Arctic is not a hole in the model.
 #   "llc" is MITgcm's lat-lon-cap: 13 faces, regular within each face but not across
 #     them. See https://gmd.copernicus.org/articles/16/7143/2023/ section 2.2.
+#     LLC4320 data is read from stores already coarsened onto a Gaussian grid, so
+#     those sources report "gaussian"; "llc" names the native faces.
 #
 # Downstream code depends on the rectilinear/curvilinear split rather than on which
 # curvilinear grid it is, so branch with `is_rectilinear` and not on the name.
@@ -562,7 +563,3 @@ def construct_metadata(
                 }
 
     return metadata
-
-
-class LoaderVersion(enum.Enum):
-    OM4_TORCH = "om4-torch"

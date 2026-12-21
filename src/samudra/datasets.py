@@ -18,7 +18,6 @@ from torch.utils.data import Dataset
 from samudra.constants import (
     Boundary,
     BoundaryVarNames,
-    LoaderVersion,
     Prognostic,
     PrognosticVarNames,
     RolloutStep,
@@ -571,8 +570,6 @@ class TorchTrainDataset(Dataset[HostBatch]):
     """Adapt training windows to PyTorch's per-sample Dataset interface."""
 
     type Id = str
-
-    FLAG = LoaderVersion.OM4_TORCH
 
     # Shared across all instances within a process. Created lazily on first
     # __getitem__ call so that each DataLoader worker gets its own clean

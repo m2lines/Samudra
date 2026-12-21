@@ -271,8 +271,9 @@ That is all a model author writes. Several things it doesn't have to handle:
 
 - **No base class.** A network doesn't subclass anything.
 - **No rollout logic.** It never sees a batch, a loss, a rollout, or a residual.
-- **No masking.** The emulator zeroes land cells in the output. Every model used to end with the
-  same `torch.where(label_mask, out, 0)`, so moving it changed no numbers.
+- **No masking.** The emulator zeroes land cells in the network's output, before the target adds
+  the newest state. Every model used to end with the same `torch.where(label_mask, out, 0)` at
+  that point, so moving it changed no numbers.
 - **Extra inputs are keyword arguments.** Noise for an ensemble, the flow time for flow matching,
   or the date reach the network as keyword arguments passed through the emulator, so FGN-style
   models and FiLM conditioning need no side channel. A network that doesn't take an input it is
@@ -397,13 +398,16 @@ follows the same pattern.
 **One curriculum, owned by the trainer.** A curriculum stage sets the rollout length, batch size,
 and gradient accumulation together, as `rollout_stages` entries did. `sam.Curriculum.constant(...)`
 gives one stage for a whole run, and `sam.Curriculum.from_stages(...)` several. The objective turns
-the stage into a `Window`, and the trainer rebuilds the loaders when it changes.
+the stage into a `Window`, and the trainer rebuilds the loaders whenever the stage changes, even
+when only the batch size does.
 
 ### Loss
 
-A `Loss` compares a prediction and a label and returns one value per channel: a vector of
-length `output_steps × variables`, time-major, the layout that logging and the dynamic weights
-read. A scalar loss is rejected when the objective is built. Today's losses keep their behavior:
+A `Loss` is called as `loss(prediction, label, grid)` and returns one value per channel: a
+vector of length `output_steps × variables`, time-major, the layout that logging and the dynamic
+weights read. The grid carries the land masks. The emulator's mask covers only the prediction, so
+the wet-cell losses mask the prediction and the label alike before reducing, as before; land values
+in the label never reach the loss. A scalar loss is rejected when the objective is built. Today's losses keep their behavior:
 the MSE and other metric losses, the dynamic variance-weighted loss, and the gradient loss. None
 of them weights by cell area today; area weighting is a new option, off by default. Losses with
 state (the dynamic weights) expose `state_dict()` so checkpoints carry them, as they do today.
@@ -428,8 +432,11 @@ trainer.fit(epochs=70)
 ```
 
 `sam.Trainer.from_config(cfg)` builds the same trainer from a YAML config. Under `torchrun` or
-Slurm the trainer uses DDP, as before. Validation and checkpoint selection use the EMA weights
-through `trainer.eval_weights()`, a context that swaps them in and back out.
+Slurm the trainer uses DDP, as before. Validation and checkpoint selection run inside
+`trainer.eval_weights()`, a context that swaps in the EMA weights and back out, unless the trainer
+is built with `eval_with_ema=False` (YAML `test_using_ema: false`). The latest checkpoint keeps the
+raw weights with the optimizer state, for resuming; a separate checkpoint holds the EMA weights for
+inference.
 
 `fit` follows scikit-learn and Keras. We don't depend on PyTorch Lightning:
 
@@ -524,7 +531,8 @@ checks `is_main_process()`.
 trainer exposes what a resumed run needs the PyTorch way, `trainer.state_dict()` and
 `trainer.load_state_dict()`, without any file I/O. `Checkpoint` writes that state with the epoch
 and its own best score, reads files back (`Checkpoint.read`, which migrates old layouts), and
-restores its best score on resume. Resuming is wired explicitly in one place.
+restores its best score on resume if the score still measures the same thing (the same metric and
+rollout horizon); otherwise the first scored epoch becomes the best. Resuming is wired explicitly in one place.
 
 **Validation callbacks are built with their data and loss.** `Validation` and
 `RolloutValidation` score the emulator under the trainer's evaluation weights.
@@ -538,7 +546,8 @@ W&B callback configures that logger rather than replacing it, until the aggregat
 - checkpoint writing and reading (`Checkpoint`);
 - one-step and rollout validation (`Validation`, `RolloutValidation`);
 - architecture-search status files (`SearchStatus`);
-- the dynamic loss's scale updates (`LossScales`);
+- logging the dynamic loss's channel weights (`LossScales`; the objective's `after_batch` still
+  updates them);
 - the profiler;
 - a progress bar for notebooks (`ProgressBar`).
 
@@ -615,9 +624,11 @@ class Persistence(sam.Emulator):
     def __init__(self, data):
         super().__init__(nn.Identity(), out_channels=data.out_channels,
                          input_steps=data.input_steps)
+        self.output_steps = data.output_steps
 
     def predict(self, state, forcing, ctx, **inputs):
-        return state.history[:, -self.out_channels:], state.memory
+        newest = state.history[:, -(self.out_channels // self.output_steps):]
+        return newest.repeat(1, self.output_steps, 1, 1), state.memory
 ```
 
 It has no weights, and `forecast` and the scorecard treat it like any model.
@@ -631,9 +642,15 @@ It has no weights, and `forecast` and the scorecard treat it like any model.
 class SeasonalCycle(sam.Emulator):
     inputs = ("time",)                        # the data supplies each step's date
 
+    def __init__(self, data, slots=73):
+        super().__init__(nn.Identity(), out_channels=data.out_channels,
+                         input_steps=data.input_steps)
+        self.table = nn.Parameter(torch.zeros(slots, data.out_channels, 1, 1))
+
     def predict(self, state, forcing, ctx, **inputs):
-        slot = day_of_year_slot(inputs["time"][:, 0])
-        return self.table[slot].expand_as(...), state.memory
+        day = inputs["time"][:, 0] / 86_400 % 365.25      # seconds since 1970
+        slot = (day // (365.25 / len(self.table))).long()
+        return self.table[slot].expand(-1, -1, *state.history.shape[-2:]), state.memory
 ```
 
 It trains with the ordinary `Rollout` objective.
@@ -692,7 +709,7 @@ wired from the same fields as before:
 | `model:` | A network, wrapped in an `Emulator` whose target comes from `model.residual`, with `data.input_steps`/`output_steps` |
 | `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval` | `Rollout(loss_fn, detach_every=..., delayed_loss_estimate=...)` |
 | `steps:`, `rollout_stages:`, `batch_size`, `gradient_accumulation_steps` | The trainer's `Curriculum` |
-| `learning_rate`, `scheduler:`, `ema_decay`, `faster_decay_at_start`, `test_using_ema`, `use_bfloat16`, `model.checkpointing` | `Trainer` arguments (activation checkpointing stays a network setting) |
+| `learning_rate`, `scheduler:`, `ema_decay`, `faster_decay_at_start`, `test_using_ema`, `use_bfloat16`, `model.checkpointing` | `Trainer` arguments (`test_using_ema` becomes `eval_with_ema`; activation checkpointing stays a network setting) |
 | `experiment.wandb:`, `save_freq`, `rollout_validation:`, `validation_score`, `profiler:`, `experiment.search` | Callbacks |
 | `finetune`, `resume_ckpt_path`, `preemptible`, `debug`, `post_train_eval` | Handled by `Trainer.from_config()` and the CLI before and after `fit()` |
 

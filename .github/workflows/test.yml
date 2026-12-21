@@ -71,16 +71,14 @@ jobs:
           path: /tmp/property-pr/
           retention-days: 30
 
-  # Colab's default runtime is Python 3.13. Not a required check, so test-cpu keeps its name.
+  # Colab's default runtime is Python 3.13. Like the GPU tests, this suite runs in the merge
+  # queue, on main and before each release, but not on pull requests, so PR iteration stays fast.
+  # report-python-3-13-status is the required check.
   test-cpu-python-3-13:
     env:
       # uv run would otherwise follow .python-version (3.12) and rebuild the environment.
       UV_PYTHON: "3.13"
-    if: >-
-      github.event_name != 'pull_request' || (
-        !startsWith(github.head_ref, 'experiment/') &&
-        !contains(github.event.pull_request.labels.*.name, 'experiment')
-      )
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
@@ -110,3 +108,22 @@ jobs:
 
       - name: Run pytest
         run: uv run --locked pytest -n 2 -v -m "not manual and not cuda" --ignore-glob='tests/test_*_properties.py' --durations=20 --durations-min=1.0
+
+  report-python-3-13-status:
+    if: >-
+      always() && (github.event_name != 'pull_request' || (
+        !startsWith(github.head_ref, 'experiment/') &&
+        !contains(github.event.pull_request.labels.*.name, 'experiment')
+      ))
+    needs: [test-cpu-python-3-13]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Defer Python 3.13 tests to the merge queue
+        if: github.event_name == 'pull_request'
+        run: echo "::notice::Python 3.13 tests run in the merge queue, not on pull requests."
+
+      - name: Fail unless the Python 3.13 tests passed
+        if: github.event_name != 'pull_request' && needs['test-cpu-python-3-13'].result != 'success'
+        run: |
+          echo "Python 3.13 tests: ${{ needs['test-cpu-python-3-13'].result }}"
+          exit 1

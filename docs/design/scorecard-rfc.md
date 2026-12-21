@@ -52,7 +52,8 @@ Decisions for the reviewer are collected at the [end](#decisions-for-review).
   command.
 - A new [section on adding a metric](#adding-a-metric).
 - Resolution is settled at 2°, which the discussion and the Colab notebook both assume. No 2°
-  Samudra 2 model exists yet, so the starting model needs training.
+  Samudra 2 model exists yet. The organizers will train several before the hackathon and host
+  their checkpoints.
 - Colab's read speed from OSN has been measured. It is slow, so the scoring data moves with the
   hackathon data to a host near Colab.
 - Out of scope, after the discussion: alternative forcings for the hindcasts, and physical-balance
@@ -98,7 +99,7 @@ The library refactor (#1088) runs in parallel. Three things in it matter here:
 | Map figures: bias maps by depth band, snapshot maps, zonal means by basin, Niño 3.4, Gulf Stream | Yuan's paper-figure code (`viz_jupyter/functions.py` in [YuanYuan98/Ocean_Emulator](https://github.com/YuanYuan98/Ocean_Emulator)); part of it is ported to `samudra.viz` | Computing and drawing are mixed in each function, so it can't be reused as is. Its map conventions are the ones to keep ([Maps](#maps)) |
 | ACC | — | Doesn't exist. `area_weighted_pattern_corr` correlates full fields, not anomalies |
 | Published training climatology and lag-1 coefficients | #994 | Not published |
-| A 2° Samudra 2 model | — | Doesn't exist. The paper models are 1° and finer |
+| A 2° Samudra 2 model | — | Doesn't exist yet. The paper models are 1° and finer. The organizers will train several at 2° before the hackathon and host their checkpoints |
 | A Colab notebook that trains at 2° and scores one forecast against persistence | `experiment/hackathon-notebook-preview` | Preview. Its single-start RMSE plot is what the scorecard replaces |
 
 ## Proposal
@@ -390,9 +391,11 @@ team spends time building them.
 - The Colab notebook downloads 650 MB for six years of the same variables. By that measure, the
   bundle for 2013–2022 is about 1 GB.
 
-**4. The starting model at 2°:** a Samudra 2 preset trained at 2° by the organizers, with its
-scorecard on the dev and test starts. It is both the teams' starting point and the reference every
-cell compares with.
+**4. The starting model at 2°.** The organizers will train several Samudra 2 models at 2° and host
+their checkpoints. One of them is the starting model: the teams' starting point, and the reference
+every cell compares with. Its scorecard on the dev and test starts is published before the
+hackathon. The others can appear on the leaderboard as rows of their own, which shows teams how
+far a change of loss or architecture moves the scores.
 
 ### Cost
 
@@ -431,10 +434,10 @@ steps, so an 18-step hindcast is 9 calls.
 
 | By | What |
 | --- | --- |
-| Dec 23 | Decisions below settled. #991 and #997 rebased onto `main`. The starting model training at 2° |
+| Dec 23 | Decisions below settled. #991 and #997 rebased onto `main`. The 2° models training |
 | Dec 30 | ACC, regions, bands, heat-content drift and the indices as kernels, with tests. The hindcast runner. The 2° Niño 3.4 check |
 | Jan 6 | Climatology, masks and scoring bundle published at 2° on the hackathon data host. The HTML page and the command |
-| Jan 8 | The starting model's scorecard published (dev and test). API frozen together with the refactor |
+| Jan 8 | The 2° checkpoints hosted, and the starting model's scorecard published (dev and test). API frozen together with the refactor |
 | Jan 12 | The Colab notebook scores a checkpoint. Docs pages on reading the scorecard and adding a metric. The hackathon task list |
 | Jan 16 | Hackathon. Organizers score submissions on the test starts |
 
@@ -455,7 +458,8 @@ steps, so an 18-step hindcast is 9 calls.
 3. **Indices.** Are Niño 3.4, the Indian Ocean Dipole and equatorial Pacific sea level the right
    three for the headline? This is a question for the lab's ocean scientists.
 4. **ACC.** Uncentered (WeatherBench), or centered on each map's mean anomaly?
-5. **Starting model.** The Samudra 2 preset trained at 2° as is, or with the Δ-norm loss from the
-   December fine-tunes?
+5. **Starting model.** Which of the hosted 2° models is the reference every cell compares with?
+   A strong reference makes gains hard to find. A plain one, such as the preset as is, leaves room
+   to improve, and the stronger models still appear on the leaderboard.
 6. **#991 and #997.** Land them as they are, then add hindcasts on top? Or fold everything into one
    scorecard PR?

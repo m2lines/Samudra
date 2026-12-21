@@ -13,6 +13,29 @@ SPDX-License-Identifier: CC-BY-4.0
 | Date | 2026-12-18 |
 | Target | Public API frozen by 2027-01-08, a week before the 2027-01-16 hackathon |
 
+## Executive summary: the experiments this enables
+
+The library exists so that the lab's modeling ideas can each be tried by writing one small piece,
+not by forking the training loop, and so that ideas can be combined and compared on the same
+scorecard. The table lists the ideas the lab has raised, where each one plugs in, and how far
+along it is. Working examples are in the
+[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106). The hackathon scores
+models at leads up to three months on the
+[short-range scorecard](https://github.com/m2lines/Samudra/pull/1089). Before the hackathon,
+the organizers train several 2° models that test some of these choices one at a time and together.
+
+| Idea | Where it plugs in | Today |
+| --- | --- | --- |
+| 2-in-1-out vs 2-in-2-out | Configuration: input and output steps | Works; one of the organizers' 2° models (#969, #1000) |
+| Rollout length, and backpropagating through it or not | The objective's curriculum stages and gradient detaching | Works (#999); one of the organizers' 2° models |
+| Loss design: Δ-norm; CRPS; patch energy score ([Espinosa et al. 2026](https://arxiv.org/abs/2608.11545)); variogram score ([Howard & Barnes 2026](https://arxiv.org/abs/2608.08954)) | A loss, or an objective that scores ensemble members | Δ-norm works (#1043) and is one of the organizers' 2° models. CRPS has a demo. The energy and variogram scores are new losses on the same seam |
+| Deterministic vs diffusion vs other stochastic models | An emulator subclass and its objective | Demos: flow matching, and a noise-driven ensemble trained with CRPS |
+| Latent vs physical autoregression, or a mix | An emulator that carries memory from step to step | Demo: a recurrent emulator |
+| Perceiver | A network | Exists (#842, #848); one of the organizers' 2° models |
+| Multitask vs single task, such as infilling | An objective, with masks passed as step inputs | Design only |
+| Multi-resolution vs single resolution, in space, depth and time | The data and its grid, which can change from batch to batch | samudra-multi exists; not yet through the library |
+| The planned queue of additions to Samudra (#950) | Each one is a control-and-treatment comparison | The scorecard and long rollouts are the yardstick |
+
 ## Summary
 
 Samudra works well as a command-line tool: `samudra train`, `samudra eval` and `samudra viz` run

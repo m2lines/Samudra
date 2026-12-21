@@ -30,7 +30,7 @@ from samudra.search.config import (
 from samudra.search.executors import Executor, LocalExecutor, SlurmExecutor
 from samudra.search.report import write_search_report
 from samudra.search.state import SearchState
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.atomic import atomic_path
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import handle_logging, handle_warnings
@@ -407,13 +407,13 @@ class SuccessiveHalving:
         if is_main_process():
             write_search_worker_status(output, "launched", **status_details)
         try:
-            trainer = Trainer(train_config)
+            trainer = build_trainer(train_config)
             if is_main_process():
                 write_search_worker_status(output, "initialized", **status_details)
             if probe:
                 trainer.probe_optimizer_step()
             else:
-                trainer.run()
+                trainer.fit(train_config.epochs)
         except Exception as error:
             if is_main_process():
                 write_search_worker_status(

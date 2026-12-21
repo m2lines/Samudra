@@ -57,7 +57,6 @@ class PerceiverEncoder(nn.Module):
         [1]: https://ar5iv.labs.arxiv.org/html/2405.13063#A2.SS4
     """
 
-    # TODO(alxmrs): Implement gradient checkpointing
     def __init__(
         self,
         in_channels: int,

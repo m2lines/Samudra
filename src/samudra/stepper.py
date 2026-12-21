@@ -4,74 +4,53 @@
 
 """Time-stepping primitives for training, validation, and inference.
 
-Provides module-level functions that handle single-step forward passes
-(``train_batch``, ``validate_batch``) and multi-step autoregressive
-rollouts (``run_rollout``).
+Provides module-level functions for one-step validation
+(``validate_batch``) and multi-step autoregressive rollouts
+(``validate_rollout``, ``run_rollout``). Training rollouts are an
+objective's job (``samudra.objective``).
 """
 
 import logging
 from collections.abc import Callable, Mapping
-from functools import partial
 from itertools import batched, pairwise
 from os import PathLike
-from typing import cast
 
 import torch
 
 from samudra.aggregator import InferenceEvaluatorAggregator
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
-from samudra.constants import DataLayout
+from samudra.constants import DataLayout, Prognostic
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.models.base import BaseModel
+from samudra.emulator import Emulator, RolloutState
 from samudra.utils.data import BatchPreprocessor
-from samudra.utils.device import get_device
-from samudra.utils.output import ModelInferenceOutput, TrainBatchOutput, ValBatchOutput
+from samudra.utils.output import ModelInferenceOutput, ValBatchOutput
 from samudra.utils.wandb import get_record_to_wandb
 from samudra.utils.writer import ZarrWriter
 
 logger = logging.getLogger(__name__)
 
 
-def train_batch(
-    model: torch.nn.Module, batch: ModelBatch, loss_fn: Callable
-) -> TrainBatchOutput:
-    loss_per_channel = model(batch, loss_fn=partial(loss_fn, ctx=batch.ctx))
-    loss = torch.mean(loss_per_channel)
-    return TrainBatchOutput(loss, loss_per_channel)
-
-
-def loss_coordinates(
-    model: BaseModel | torch.nn.parallel.DistributedDataParallel,
-    prognostic: torch.Tensor,
-    prediction: torch.Tensor,
-    label: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The prediction and label in the units the model's loss compares."""
-    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-        model = cast(BaseModel, model.module)
-    return model.loss_coordinates(prognostic, prediction, label)
-
-
 @torch.no_grad()
 def validate_batch(
-    model: BaseModel | torch.nn.parallel.DistributedDataParallel,
+    model: Emulator,
     batch: ModelBatch,
     loss_fn: Callable,
 ) -> ValBatchOutput:
     assert len(batch) == 1  # Assert we are using one step of input and output
-    prognostic, boundary = batch.get_input(0)
-    label = batch.get_label(0)
-
-    outs = model(batch)[0]
+    first = batch[0]
+    state = model.start(first.prognostic, batch.ctx)
+    outs, _ = model.step(state, first.forcing, batch.ctx, **first.inputs)
     loss_per_channel = loss_fn(
-        *loss_coordinates(model, prognostic, outs, label), batch.ctx
+        *model.loss_coordinates(first.prognostic, outs, first.label), batch.ctx
     )
     loss = torch.mean(loss_per_channel)
     # `input_data` in ValBatchOutput is used for val visualization; pass the
     # channel-concatenated tensor for continuity with existing consumers.
     # We don't mix scales across boundary and prognostic during training.
-    input_data = torch.cat((prognostic, boundary), dim=1)
-    return ValBatchOutput(loss, loss_per_channel, input_data, label, outs, batch.ctx)
+    input_data = torch.cat((first.prognostic, first.forcing), dim=1)
+    return ValBatchOutput(
+        loss, loss_per_channel, input_data, first.label, outs, batch.ctx
+    )
 
 
 def _get_rollout_step_chunks(
@@ -119,7 +98,7 @@ def _record_rollout_horizon_batch(
 
 @torch.no_grad()
 def validate_rollout(
-    model: BaseModel,
+    model: Emulator,
     dataset: InferenceDataset,
     aggregators_by_step: Mapping[int, RolloutValidationAggregator],
     epoch: int,
@@ -135,7 +114,7 @@ def validate_rollout(
     if not aggregators_by_step:
         raise ValueError("At least one rollout validation aggregator is required")
 
-    dataset.to(get_device())
+    dataset.to(model.device)
     num_model_steps = min(num_model_steps, len(dataset))
     horizon_boundaries = _rollout_horizon_boundaries(
         aggregators_by_step,
@@ -147,21 +126,22 @@ def validate_rollout(
         boundaries=horizon_boundaries,
     )
 
-    initial_prognostic = dataset.initial_prognostic
+    initial: Prognostic | RolloutState = dataset.initial_prognostic
     step = 0
     for loop, num_steps in enumerate(chunks):
         logger.info(
             f"Rollout validation [epoch {epoch}]: loop {loop} of "
             f"{len(chunks) - 1}. Stepping {num_steps} steps forward."
         )
-        output = model.inference(
+        output = model._inference(
             dataset,
-            initial_prognostic=initial_prognostic,
+            initial,
             steps_completed=step,
             num_steps=num_steps,
             epoch=epoch,
         )
-        initial_prognostic = output.final_prognostic.clone()
+        assert output.final_state is not None
+        initial = output.final_state
         _record_rollout_horizon_batch(
             aggregators_by_step=aggregators_by_step,
             step=step,
@@ -173,7 +153,7 @@ def validate_rollout(
 
 @torch.no_grad()
 def run_rollout(
-    model: BaseModel,
+    model: Emulator,
     dataset: InferenceDataset,
     inf_aggregator: InferenceEvaluatorAggregator,
     epoch: int,
@@ -213,7 +193,7 @@ def run_rollout(
     record_logs = get_record_to_wandb(label="inference")
     logger.info(f"Inference [epoch {epoch}]: processing initial prognostic.")
     logs = inf_aggregator.record_initial_prognostic(
-        initial_prognostic=dataset.initial_prognostic.to(get_device()),
+        initial_prognostic=dataset.initial_prognostic.to(model.device),
     )
     record_logs(logs)
     num_model_steps = len(dataset)
@@ -223,23 +203,24 @@ def run_rollout(
     )
 
     num_loops = len(num_steps_list)
-    initial_prognostic = dataset.initial_prognostic
+    initial: Prognostic | RolloutState = dataset.initial_prognostic
     step = 0
     for loop, num_steps in enumerate(num_steps_list):
         logger.info(
             f"Inference [epoch {epoch}]: loop {loop} of {num_loops - 1}. "
             f"Stepping {num_steps} steps forward."
         )
-        dataset.to(get_device())
-        inference_output: ModelInferenceOutput = model.inference(
+        dataset.to(model.device)
+        inference_output: ModelInferenceOutput = model._inference(
             dataset,
-            initial_prognostic=initial_prognostic,
+            initial,
             steps_completed=step,
             num_steps=num_steps,
             epoch=epoch,
         )
-        # Setting initial prognostic for next loop
-        initial_prognostic = inference_output.final_prognostic.clone()
+        # The next loop continues from this one's rollout state.
+        assert inference_output.final_state is not None
+        initial = inference_output.final_state
         if writer:
             logger.info("Writing to zarr...")
             writer.record_batch(inference_output)

@@ -27,10 +27,16 @@ def collate_host_batches(data: Sequence[HostBatch]) -> HostBatch:
 
     steps = len(data[0].steps)
     for step in range(steps):
-        input_ = torch.stack([d.steps[step][0] for d in data])
-        boundary = torch.stack([d.steps[step][1] for d in data])
-        label = torch.stack([d.steps[step][2] for d in data])
-        batched_data.append(input_, boundary, label)
+        samples = [d.steps[step] for d in data]
+        batched_data.append(
+            torch.stack([s.prognostic for s in samples]),
+            torch.stack([s.forcing for s in samples]),
+            torch.stack([s.label for s in samples]),
+            {
+                name: torch.stack([s.inputs[name] for s in samples])
+                for name in samples[0].inputs
+            },
+        )
 
     stats = LoadStats.accumulated(
         [d.load_stats for d in data if d.load_stats is not None]

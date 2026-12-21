@@ -11,12 +11,12 @@ import time
 import traceback
 import warnings
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from torch.nn.parallel import DistributedDataParallel
 from torchinfo import summary
 
 from samudra.constants import Boundary, Prognostic
@@ -26,7 +26,7 @@ _SAMUDRA_HANDLER = "_samudra_managed_handler"
 
 if TYPE_CHECKING:
     from samudra.datasets import ModelBatch, TrainBatchLoader
-    from samudra.models.base import BaseModel
+    from samudra.emulator import Emulator
     from samudra.utils.ctx import BatchGrid
 
 
@@ -235,25 +235,30 @@ class MetricLogger:
         )
 
 
-class _ForwardOnceWrapper(torch.nn.Module):
-    """Wrapper that redirects forward() to forward_once() for torchinfo summary."""
+class _StepWrapper(torch.nn.Module):
+    """Wrapper that redirects forward() to the emulator's step for torchinfo summary."""
 
     def __init__(
         self,
-        model: "BaseModel | DistributedDataParallel",
+        model: "Emulator",
         ctx: "BatchGrid",
+        inputs: Mapping[str, torch.Tensor],
     ) -> None:
         super().__init__()
-        self._underlying: BaseModel = getattr(model, "module", model)  # type: ignore
+        self._underlying = model
         self._ctx = ctx
+        self._inputs = inputs
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        # Get the underlying model (handles DDP wrapping)
-        return self._underlying.forward_once(prognostic, boundary, self._ctx)
+        state = self._underlying.start(prognostic, self._ctx)
+        prediction, _ = self._underlying.step(
+            state, boundary, self._ctx, **self._inputs
+        )
+        return prediction
 
 
 def get_model_summary(
-    model: "BaseModel | DistributedDataParallel",
+    model: "Emulator",
     batch: "ModelBatch | None",
     debug: bool,
 ) -> None:
@@ -265,9 +270,9 @@ def get_model_summary(
     if batch is not None:
         # ModelBatch is a complex wrapper that torchinfo cannot traverse.
         # Extract the initial prognostic + boundary and wrap the model to
-        # use forward_once.
+        # use the emulator's step.
         prog_tensor, boundary_tensor = batch.get_initial_input()
-        wrapper = _ForwardOnceWrapper(model, batch.ctx)
+        wrapper = _StepWrapper(model, batch.ctx, batch[0].inputs)
         logger.info(
             summary(
                 wrapper,

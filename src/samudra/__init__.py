@@ -2,11 +2,67 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+"""Samudra: neural emulators of the ocean, as a library.
+
+A typical run builds data, a network wrapped in an emulator, and a trainer::
+
+    import samudra as sam
+
+    data = sam.data.om4("om4_twodeg", train=(...), val=(...))
+    emulator = sam.Emulator.for_data(sam.models.samudra2(data), data)
+    trainer = sam.Trainer(emulator, sam.objective.Rollout(sam.losses.mse), data,
+                          curriculum=sam.Curriculum.constant(length=1, batch_size=8))
+    trainer.fit(epochs=1)
+    forecast = emulator.forecast(data, steps=6)
+
+Names here load on first use, so ``import samudra`` stays cheap for the CLI.
+"""
+
+import importlib
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING, Any
 
 try:
     __version__ = version("samudra")
 except PackageNotFoundError:  # not installed (e.g. running from a bare source tree)
     __version__ = "0.0.0+unknown"
 
-__all__ = ["__version__"]
+# Each public name, and the module that defines it.
+_OBJECTS = {
+    "Callback": "samudra.callbacks",
+    "Curriculum": "samudra.curriculum",
+    "EMA": "samudra.utils.ema",
+    "Emulator": "samudra.emulator",
+    "OceanData": "samudra.data",
+    "RolloutState": "samudra.emulator",
+    "RolloutStep": "samudra.constants",
+    "StepContext": "samudra.utils.ctx",
+    "Trainer": "samudra.train",
+}
+_MODULES = ("callbacks", "data", "losses", "models", "objective", "targets")
+
+__all__ = ["__version__", *_OBJECTS, *_MODULES]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _OBJECTS:
+        return getattr(importlib.import_module(_OBJECTS[name]), name)
+    if name in _MODULES:
+        return importlib.import_module(f"samudra.{name}")
+    raise AttributeError(f"module 'samudra' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
+
+
+if TYPE_CHECKING:
+    from samudra import callbacks, data, losses, models, objective, targets
+    from samudra.callbacks import Callback
+    from samudra.constants import RolloutStep
+    from samudra.curriculum import Curriculum
+    from samudra.data import OceanData
+    from samudra.emulator import Emulator, RolloutState
+    from samudra.train import Trainer
+    from samudra.utils.ctx import StepContext
+    from samudra.utils.ema import EMA

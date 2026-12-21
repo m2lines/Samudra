@@ -4,7 +4,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-License-Identifier: MIT
 
-# TODO: Enable setting parameters for activation functions
 import torch
 
 

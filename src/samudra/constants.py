@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
-import enum
 import logging
-from typing import Literal, NamedTuple, Self
+from collections.abc import Mapping
+from typing import Literal, Self
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +38,27 @@ TimeIndices = Int[np.ndarray, "*sample"]
 CanonicalPlanes = Float[np.ndarray, "*sample channel lat lon"]
 
 
-class RolloutStep(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class RolloutStep:
+    """One model call's worth of a training sample.
+
+    ``prognostic`` is the input history the data supplies for this step (a
+    rollout uses only the first step's and feeds its own predictions back
+    after that), ``forcing`` the forcing it predicts under, and ``label`` the
+    states it should predict. ``inputs`` holds any other data the emulator
+    declared it needs at each step (``Emulator.inputs``), by name; rollouts
+    pass them to ``Emulator.step`` as keyword arguments. Fields are named, not
+    positional, so a new kind of input doesn't break code that reads a step.
+    """
+
     prognostic: Prognostic
-    boundary: Boundary
+    forcing: Boundary
     label: Prognostic
+    inputs: Mapping[str, Tensor] = dataclasses.field(default_factory=dict)
+
+    def tensors(self) -> list[Tensor]:
+        """Every tensor the step holds, in field order."""
+        return [self.prognostic, self.forcing, self.label, *self.inputs.values()]
 
 
 GridMask = Bool[Tensor, "lat lon"]
@@ -69,6 +86,8 @@ MAX_TRAIN_MODEL_STEPS_FORWARD = 200
 #     poles over land so the Arctic is not a hole in the model.
 #   "llc" is MITgcm's lat-lon-cap: 13 faces, regular within each face but not across
 #     them. See https://gmd.copernicus.org/articles/16/7143/2023/ section 2.2.
+#     LLC4320 data is read from stores already coarsened onto a Gaussian grid, so
+#     those sources report "gaussian"; "llc" names the native faces.
 #
 # Downstream code depends on the rectilinear/curvilinear split rather than on which
 # curvilinear grid it is, so branch with `is_rectilinear` and not on the name.
@@ -544,7 +563,3 @@ def construct_metadata(
                 }
 
     return metadata
-
-
-class LoaderVersion(enum.Enum):
-    OM4_TORCH = "om4-torch"

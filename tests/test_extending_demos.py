@@ -2,12 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Extending Samudra demos, written against the public API as a design test.
+"""Composability tests: research directions written against the public API.
 
-Each demo is written as cleanly as the API allows, against the seams in
-``docs/design/extending-samudra.md``: an emulator overrides ``predict`` (and
-``start``, if it carries memory), declares the data each step needs in
-``inputs``, and an objective drives ``start`` and ``step``.
+Each demo is a simplified research idea (a baseline, a probabilistic or
+recurrent emulator, a conservation-aware model) written as cleanly as the
+public API allows. An emulator overrides ``predict`` (and ``start``, if it
+carries memory) and declares the data each step needs in ``inputs``. An
+objective drives ``start`` and ``step``. A demo that fails, or that needs a
+private name to keep working, means a change closed an extension point that
+users build on.
 """
 
 from typing import Any, cast

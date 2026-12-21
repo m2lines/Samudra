@@ -161,11 +161,19 @@ class Emulator(torch.nn.Module):
         have no record, so they load into ``States``, or into unscaled
         ``Increments`` with one output step, which matches the head
         ``pred_residuals: true`` built. That head added each of several output
-        steps to the input in the same slot.
+        steps to the input in the same slot. Any other target was never
+        trained before the record existed, so it can't load them.
         """
         key = f"{prefix}target._extra_state"
         if key not in state_dict:
             target = self.target
+            kind = target.get_extra_state()["target"]
+            if kind not in (States.kind, Increments.kind):
+                raise ValueError(
+                    "This checkpoint records no target: it was trained before "
+                    "targets were recorded, with states or unscaled increments. "
+                    f"It can't load into {target.describe()}"
+                )
             if isinstance(target, Increments) and (
                 target.scale_kind != "none" or target.output_steps != 1
             ):

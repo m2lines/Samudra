@@ -37,7 +37,6 @@ class MultitonScope:
         self.scope = {}
 
     def __enter__(self):
-        # TODO(jder): Could make this thread/async-safe if needed.
         self.previous_scope = Multiton._current_scope
         Multiton._current_scope = self.scope
         return self

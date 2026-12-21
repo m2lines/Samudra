@@ -12,12 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 
 from samudra.constants import DataLayout
-from samudra.datasets import (
-    InferenceDataset,
-    TorchTrainDataset,
-    TrainBatchLoader,
-    TrainingWindows,
-)
+from samudra.datasets import InferenceDataset, TrainBatchLoader, TrainingWindows
 from samudra.objective import Window
 from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
 from samudra.utils.samplers import (
@@ -89,10 +84,6 @@ class OceanData:
     masked_fill_value: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.bundle.loader_version != TorchTrainDataset.FLAG:
-            raise NotImplementedError(
-                f"Loader version {self.bundle.loader_version} not supported."
-            )
         if not self.strides:
             raise ValueError("need at least one stride")
 

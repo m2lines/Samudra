@@ -109,7 +109,7 @@ def test_torch_loading_configs_preserve_batch_schedule(
                 actual.steps, expected.steps, strict=True
             ):
                 for actual_tensor, expected_tensor in zip(
-                    actual_step, expected_step, strict=True
+                    actual_step.tensors(), expected_step.tensors(), strict=True
                 ):
                     torch.testing.assert_close(
                         actual_tensor.cpu(), expected_tensor, rtol=0, atol=0
@@ -708,7 +708,8 @@ def test_llc_train_dataset_loads_compact_zarr_single_channel(tmp_path):
     host_batch = collate_host_batches([torch_dataset[0], torch_dataset[1]])
 
     model_batch = torch_dataset.to_model_batch(host_batch, torch.device("cpu"))
-    prognostic, boundary, label = model_batch[0]
+    step = model_batch[0]
+    prognostic, boundary, label = step.prognostic, step.forcing, step.label
     source = torch_dataset.sources[0]
 
     assert len(torch_dataset) == 3
@@ -742,7 +743,8 @@ def test_llc_train_dataset_loads_all_compact_variable_families(tmp_path):
     host_batch = collate_host_batches([torch_dataset[0]])
 
     model_batch = torch_dataset.to_model_batch(host_batch, torch.device("cpu"))
-    prognostic, boundary, label = model_batch[0]
+    step = model_batch[0]
+    prognostic, boundary, label = step.prognostic, step.forcing, step.label
     data_layout = torch_dataset.sources[0].data_layout
 
     assert len(torch_dataset) == 3

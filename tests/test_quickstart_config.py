@@ -87,6 +87,7 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "broader spatial context" in sources
     assert "backend: cuda" in sources
     assert "Bias (prediction − truth)" in sources
+    assert "trainer.model.step(state, first.forcing, batch.ctx)" in sources
     assert "class ColabTrainer(Trainer)" in sources
     assert "from tqdm.auto import tqdm" in sources
     assert "Epoch progress" not in sources

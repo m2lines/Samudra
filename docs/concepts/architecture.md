@@ -48,12 +48,12 @@ The emulator autoregressively predicts future ocean states. During training, sho
         │                 │                 │
         └────────┬────────┘                 │
                  ▼                          ▼
-          ┌──────────────┐         ┌──────────────┐
-          │   stepper    │◀───────▶│  Aggregator  │
-          │ train_batch  │         │  Metrics     │
-          │ validate_*   │         │  Plotting    │
-          │ run_rollout  │         └──────────────┘
-          └──────────────┘
+          ┌─────────────┐          ┌──────────────┐
+          │   Stepper   │◀────────▶│  Aggregator  │
+          │ validate    │          │  Metrics     │
+          │ rollout     │          │  Plotting    │
+          │ inference   │          └──────────────┘
+          └─────────────┘
 ```
 
 ### Models
@@ -63,7 +63,7 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 
 - Residual prediction (predict the change, not the absolute state)
 - Ocean masking (land vs. ocean)
-- Autoregressive rollout, with gradient detaching for multi-step training
+- Input history: feeding each prediction back in as the next input
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 
@@ -73,14 +73,25 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 
 **SamudraMini** (`samudra.models.samudra_mini`) is a single PerceiverIO model with one token per grid cell, for lightweight experiments.
 
+### Objective
+
+An *objective* (`samudra.objective`) turns an emulator and a batch into the
+loss training minimizes. `Rollout` rolls the emulator out over the batch's
+steps, sums the per-step losses, and cuts the gradient every `detach_every`
+steps. It also refreshes the dynamic loss's channel weights after each batch.
+
+The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
+batch size and gradient accumulation for each epoch. The objective's
+`window(stage)` says how many steps of forcing and labels each training
+sample holds in that stage, and the trainer rebuilds its data loaders when
+the stage changes.
+
 ### Stepper
 
-`samudra.stepper` provides module-level functions that the training and evaluation loops call:
+`samudra.stepper` holds the evaluation-side loops:
 
-- `train_batch`: one training rollout over a batch, returning the loss
-- `validate_batch`: one-step validation without gradient updates
-- `validate_rollout`: a bounded autoregressive rollout scored during training
-- `run_rollout`: a long autoregressive rollout for evaluation, optionally written to Zarr
+- `validate_batch` — one-step validation without gradient updates
+- `validate_rollout`, `run_rollout` — long autoregressive rollouts
 
 ### Data Pipeline
 
@@ -98,10 +109,9 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 
 `samudra.train` orchestrates the full training process:
 
-- The `Trainer` class initializes the model, optimizer, and learning rate scheduler
-- Runs the training loop: for each epoch, iterates over batches via `stepper.train_batch`
-- Performs multi-step autoregressive rollouts, with an optional curriculum of rollout lengths and gradient detaching
-- Runs one-step validation, optional rollout validation, checkpointing and logging as callbacks (`samudra.callbacks`)
+- Initializes the model, optimizer, and learning rate scheduler
+- Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Runs validation and checkpointing as callbacks at the end of each epoch
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption
 - Applies EMA (Exponential Moving Average) to model weights

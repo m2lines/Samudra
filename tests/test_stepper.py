@@ -151,7 +151,6 @@ def test_validate_batch_uses_absolute_predictions_for_residual_models():
         ConstantResidualNetwork(),
         out_channels=1,
         input_steps=1,
-        gradient_detach_interval=0,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
@@ -196,7 +195,6 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
         ConstantOneStepResidualNetwork(1),
         out_channels=1,
         input_steps=2,
-        gradient_detach_interval=0,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
@@ -213,34 +211,6 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
     assert output.final_prognostic.flatten().tolist() == [4.0, 5.0]
     assert output.target.flatten().tolist() == [4.0, 6.0, 8.0]
     assert output.time.values.tolist() == [2, 3, 4]
-
-
-def test_two_input_one_output_training_shifts_predicted_history():
-    grid = torch.zeros(1)
-    ctx = BatchGrid(
-        torch.ones((1, 1, 1), dtype=torch.bool),
-        (grid, grid),
-        (grid, grid),
-    )
-    batch = ModelBatch(ctx)
-    for label in (3.0, 4.0):
-        batch.append(
-            torch.tensor([[[[0.0]], [[2.0]]]]),
-            torch.zeros((1, 2, 1, 1)),
-            torch.tensor([[[[label]]]]),
-        )
-    model = Emulator(
-        ConstantOneStepResidualNetwork(1),
-        out_channels=1,
-        input_steps=2,
-        gradient_detach_interval=0,
-        target=Increments(scale=torch.ones(1), output_steps=1),
-    )
-
-    outputs = model(batch)
-
-    assert isinstance(outputs, list)
-    assert [output.item() for output in outputs] == [3.0, 4.0]
 
 
 def test_get_rollout_step_chunks_splits_by_forward_window():
@@ -316,7 +286,6 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
         MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
-        gradient_detach_interval=0,
     )
 
     model.eval()
@@ -366,7 +335,6 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
         MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
-        gradient_detach_interval=0,
     )
 
     model.eval()
@@ -462,9 +430,7 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
             return torch.full_like(state.history[:, -1:], float(count)), count
 
     dataset = two_input_one_output_dataset
-    model = Counter(
-        torch.nn.Identity(), out_channels=1, input_steps=2, gradient_detach_interval=0
-    )
+    model = Counter(torch.nn.Identity(), out_channels=1, input_steps=2)
 
     first = model.inference(dataset, dataset.initial_prognostic, num_steps=2)
     assert first.final_state is not None

@@ -53,6 +53,13 @@ A recurrent network (an LSTM, a state-space model) also overrides `start` to
 build its first memory. Memory is a tensor, or a tuple, list or dict of
 tensors, so a rollout can detach and move it without knowing what it holds.
 
+Training rollouts belong to an *objective*, not to the emulator: `Rollout`
+(`samudra.objective`) steps the emulator over a batch and sums the per-step
+losses, comparing them in `Emulator.loss_coordinates`, the target's coordinates, so
+that an `Increments` target trains on increments.
+
 ::: samudra.emulator
+
+::: samudra.objective
 
 ::: samudra.targets

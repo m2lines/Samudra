@@ -6,13 +6,13 @@
 
 import dataclasses
 import logging
-from typing import Any, final
+from typing import Any, ClassVar, final
 
 import torch
 from torch.utils import _pytree as pytree
 
 from samudra.constants import Boundary, Prognostic
-from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.datasets import InferenceDataset
 from samudra.targets import Increments, States, Target, describe_saved
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import get_device
@@ -67,8 +67,15 @@ class Emulator(torch.nn.Module):
     on the newest input; see ``samudra.targets``) and advances the rollout
     state. To change how an emulator predicts (a sampler, an ensemble, a
     baseline, a recurrent network), override ``predict``, and ``start`` if it
-    carries memory; ``step`` is the same for every emulator.
+    carries memory; ``step`` is the same for every emulator. ``inference``
+    runs a free-running rollout; training rollouts are an objective's job
+    (``samudra.objective.Rollout``).
     """
+
+    #: The data, beyond history and forcing, each step needs (``"time"``, say),
+    #: by name. Training, validation and forecasts supply them to ``step`` as
+    #: keyword arguments, from each step's ``RolloutStep.inputs``.
+    inputs: ClassVar[tuple[str, ...]] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -85,7 +92,6 @@ class Emulator(torch.nn.Module):
         *,
         out_channels: int,
         input_steps: int,
-        gradient_detach_interval: int,
         target: Target | None = None,
     ) -> None:
         super().__init__()
@@ -94,7 +100,6 @@ class Emulator(torch.nn.Module):
         self.network = network
         self.out_channels = out_channels
         self.input_steps = input_steps
-        self.gradient_detach_interval = gradient_detach_interval
         self.target: Target = States() if target is None else target
 
     def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
@@ -145,7 +150,7 @@ class Emulator(torch.nn.Module):
         output, memory = predicted
         output = torch.where(ctx.label_mask, output, 0.0)
         prediction = self.target.decode(state.history, output)
-        history = self._advance_prognostic_history(state.history, prediction)
+        history = self._advance_history(state.history, prediction)
         return prediction, RolloutState(history, memory)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
@@ -207,45 +212,11 @@ class Emulator(torch.nn.Module):
         """
         return self.target.loss_coordinates(prognostic, prediction, label)
 
-    def _advance_prognostic_history(
+    def _advance_history(
         self, prognostic: Prognostic, prediction: Prognostic
     ) -> Prognostic:
         """Drop the oldest predicted span and append the new prediction block."""
         return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
-
-    def forward(
-        self,
-        batch: ModelBatch,
-        loss_fn=None,
-    ) -> torch.Tensor | list[torch.Tensor]:
-        outputs: list[torch.Tensor] = []
-        loss = torch.tensor(torch.nan)
-        prog_tensor, _ = batch.get_initial_input()
-        state = self.start(prog_tensor, batch.ctx)
-        for step in range(len(batch)):
-            _, boundary_tensor = batch.get_input(step)
-            if step > 0:
-                if (
-                    self.gradient_detach_interval > 0
-                    and step % self.gradient_detach_interval == 0
-                ):
-                    state = state.detach()
-
-            pred, next_state = self.step(state, boundary_tensor, batch.ctx)
-
-            if loss_fn is not None:
-                step_loss = loss_fn(
-                    *self.loss_coordinates(state.history, pred, batch.get_label(step))
-                )
-                loss = step_loss if step == 0 else loss + step_loss
-
-            outputs.append(pred)
-            state = next_state
-
-        if loss_fn is None:
-            return outputs
-        else:
-            return loss
 
     def inference(
         self,

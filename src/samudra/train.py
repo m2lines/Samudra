@@ -35,33 +35,18 @@ from samudra.callbacks import (
     Validation,
     WandBLogging,
 )
-from samudra.config import (
-    RolloutValidationConfig,
-    TrainConfig,
-    TrainStage,
-    build_loss_fn,
-)
+from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.constants import (
     MAX_TRAIN_MODEL_STEPS_FORWARD,
     BoundaryVarNames,
     PrognosticVarNames,
 )
-from samudra.datasets import (
-    InferenceDataset,
-    ModelBatch,
-    TrainBatchLoader,
-    TrainingWindows,
-)
+from samudra.curriculum import TrainStage
+from samudra.datasets import InferenceDataset, TrainBatchLoader, TrainingWindows
 from samudra.emulator import Emulator
+from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.post_train_eval import CheckpointSweep
-from samudra.stepper import (
-    TrainBatchOutput,
-    ValBatchOutput,
-    loss_coordinates,
-    train_batch,
-    validate_batch,
-    validate_rollout,
-)
+from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.data import BatchPreprocessor
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -77,7 +62,8 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.loss import LossFnWithContext
+from samudra.utils.output import ValBatchOutput
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -136,7 +122,7 @@ class Trainer:
     scheduling, EMA, and Weights & Biases logging.
     """
 
-    model: Emulator | nn.parallel.DistributedDataParallel
+    model: Emulator
 
     def __init__(self, cfg: TrainConfig) -> None:
         cfg.prepare_output_dirs()
@@ -232,6 +218,11 @@ class Trainer:
             num_channels=self.N_prog,
             pad_mode=cfg.model.pad,
         )
+        self.objective: Objective = Rollout(
+            self.loss_fn,
+            detach_every=cfg.model.gradient_detach_interval,
+            delayed_loss_estimate=cfg.delayed_loss_estimate,
+        )
 
         # Optimizer
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.learning_rate)
@@ -324,14 +315,16 @@ class Trainer:
         else:
             self.start_epoch = 1
 
-        # Modify DDP setup based on device
+        # Training calls the objective's loss through this module, so that DDP,
+        # which synchronizes gradients only for work inside its own forward,
+        # sees the whole rollout. self.model stays the bare emulator.
+        self._objective_loss: nn.Module = ObjectiveLoss(self.model, self.objective)
         if self.distributed is not None:
-            self.model = nn.parallel.DistributedDataParallel(
-                nn.SyncBatchNorm.convert_sync_batchnorm(self.model),
+            self._objective_loss = nn.parallel.DistributedDataParallel(
+                nn.SyncBatchNorm.convert_sync_batchnorm(self._objective_loss),
                 device_ids=[self.distributed.gpu],
             )
 
-        # EMA (must come after DDP setup so parameter names match final self.model).
         # A fine-tune starts a fresh average of the loaded weights with this
         # config's decay, rather than the base run's decay and update count.
         if not loaded_checkpoint or cfg.finetune:
@@ -344,7 +337,7 @@ class Trainer:
         # Training
         self.epochs = cfg.epochs
         self.test_using_ema = cfg.test_using_ema
-        self.stage_at = cfg.stage_at
+        self.curriculum = cfg.curriculum()
         # The curriculum stage the data loaders were built for; see init_data_loaders.
         self.stage: TrainStage | None = None
         self.validation_image_log_freq = cfg.validation_image_log_freq
@@ -360,7 +353,6 @@ class Trainer:
         )
         self.normalize_before_mask: bool = cfg.data.normalize_before_mask
         self.masked_fill_value: float = cfg.data.masked_fill_value
-        self.delayed_loss_estimate: bool = cfg.delayed_loss_estimate
 
         self.validation_images_enabled = self._sync_flag_from_main(
             self.wandb_logger.enabled
@@ -399,7 +391,7 @@ class Trainer:
         for epoch in range(self.start_epoch, self.epochs + 1):
             # The stage depends only on the epoch, so a resumed run enters the same
             # stage as an unbroken one.
-            if (stage := self.stage_at(epoch)) != self.stage:
+            if (stage := self.curriculum.stage_at(epoch)) != self.stage:
                 self.init_data_loaders(stage)
 
             if hasattr(self.train_sampler, "set_epoch"):
@@ -435,7 +427,7 @@ class Trainer:
     def probe_optimizer_step(self) -> None:
         """Exercise the real loader and training path through one optimizer update."""
         logger.info("Starting optimizer-step probe")
-        self.init_data_loaders(self.stage_at(self.start_epoch))
+        self.init_data_loaders(self.curriculum.stage_at(self.start_epoch))
         if hasattr(self.train_sampler, "set_epoch"):
             self.train_sampler.set_epoch(self.start_epoch)
         starting_steps = self.train_progress.optimizer_steps
@@ -497,9 +489,7 @@ class Trainer:
             with self.train_progress.batch(
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
-                batch_output: TrainBatchOutput = train_batch(
-                    self.model, batch, self.loss_fn
-                )
+                batch_output: TrainBatchOutput = self._objective_loss(batch)
 
                 # Scale loss by this accumulation cycle's actual microbatch count.
                 scaled_loss = batch_output.loss / r
@@ -610,7 +600,10 @@ class Trainer:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            self._maybe_update_loss(batch_output, batch)
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None
@@ -623,45 +616,6 @@ class Trainer:
 
         logger.info(f"Aggregating train logs")
         return train_aggregator.get_logs()
-
-    def _maybe_update_loss(self, output: TrainBatchOutput, batch: ModelBatch):
-        if (update := getattr(self.loss_fn, "update", None)) is None:
-            return
-
-        if self.delayed_loss_estimate:
-            # Use the already-computed per-channel loss from the training
-            # rollout to update DynamicLoss scales, avoiding a second forward
-            # pass.  This introduces a delayed estimate but is more efficient.
-            loss_per_channel = output.loss_per_channel
-            # Undo the dynamic scaling to recover the raw per-channel loss.
-            if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
-                per_channel_scale = get_scales()
-                raw_loss = (
-                    loss_per_channel.detach().reshape(-1, per_channel_scale.shape[0])
-                    / per_channel_scale
-                ).reshape(-1)
-            else:
-                raise RuntimeError(
-                    "no `loss_scale_per_channel` — cannot recover unscaled per-channel loss."
-                )
-            update(raw_loss)
-        else:
-            # Run a fresh single-step forward pass so DynamicLoss sees an
-            # up-to-date, unscaled loss signal
-            with torch.no_grad():
-                single_step_batch = ModelBatch(batch.ctx)
-                prog_input, boundary_input, label = batch[0]
-                single_step_batch.append(prog_input, boundary_input, label)
-                pred = self.model(single_step_batch)
-                # Compute the raw (unscaled) per-channel loss via the inner
-                # loss function, bypassing DynamicLoss scaling.
-                if not isinstance(self.loss_fn, DynamicLoss):
-                    raise TypeError(f"Expected loss_fn to be DynamicLoss")
-                raw_loss = self.loss_fn.loss_fn(
-                    *loss_coordinates(self.model, prog_input, pred[0], label),
-                    ctx=batch.ctx,
-                )
-            update(raw_loss)
 
     def validate_one_epoch(self, epoch):
         self.model.eval()
@@ -793,11 +747,7 @@ class Trainer:
                         "enough timesteps for one autoregressive rollout step."
                     )
                     return {}
-            model = (
-                self.model.module
-                if isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
-                else self.model
-            )
+            model = self.model
             logs: dict[str, Any] = {}
             with torch.no_grad(), self.eval_weights():
                 aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
@@ -853,10 +803,12 @@ class Trainer:
             return logs
 
     def init_data_loaders(self, stage: TrainStage) -> None:
-        """Enter a curriculum stage: build the data loaders for its rollout length
-        and batch size. Training then uses its gradient accumulation.
+        """Enter a curriculum stage: build the data loaders for the objective's
+        window at its rollout length, and its batch size. Training then uses its
+        gradient accumulation.
         """
         self.stage = stage
+        window = self.objective.window(stage)
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(
@@ -892,7 +844,7 @@ class Trainer:
                 prognostic_var_names=self.prognostic_var_names,
                 boundary_var_names=self.boundary_var_names,
                 input_steps=self.input_steps,
-                steps=stage.length,
+                steps=window.steps,
                 output_steps=self.output_steps,
                 normalize_before_mask=self.normalize_before_mask,
                 masked_fill_value=self.masked_fill_value,

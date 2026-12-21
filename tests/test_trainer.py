@@ -25,6 +25,7 @@ from samudra.config import (
 )
 from samudra.datasets import InferenceDataset, TorchBatchLoader
 from samudra.emulator import Emulator
+from samudra.objective import Rollout, Window
 from samudra.train import (
     Trainer,
     checkpoint_monitor,
@@ -727,19 +728,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
         assert val_dataset.sources[0].grid_size == trainer.primary_source.grid_size
 
-        class PerfectModel(Emulator):
-            def __init__(self):
-                super().__init__(
-                    torch.nn.Identity(),
-                    out_channels=0,
-                    input_steps=1,
-                    gradient_detach_interval=0,
-                )
-
-            def forward(self, batch, loss_fn=None):
-                return [batch.get_label(0)]
-
-        trainer.model = PerfectModel()
+        trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
         val_logs = trainer.validate_one_epoch(epoch=1)
 
@@ -763,7 +752,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer = Trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
-        prognostic, _, label = batch[0]
+        prognostic, label = batch[0].prognostic, batch[0].label
 
         assert prognostic.shape[1] == 2 * trainer.N_prog
         assert label.shape[1] == trainer.N_prog
@@ -773,19 +762,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         assert trainer.output_steps == 1
         assert trainer.model.out_channels == label.shape[1]
 
-        class PerfectOneStepModel(Emulator):
-            def __init__(self):
-                super().__init__(
-                    torch.nn.Identity(),
-                    out_channels=0,
-                    input_steps=1,
-                    gradient_detach_interval=0,
-                )
-
-            def forward(self, batch, loss_fn=None):
-                return [batch.get_label(0)]
-
-        trainer.model = PerfectOneStepModel()
+        trainer.model = Persistence(trainer.N_prog)
         trainer.test_using_ema = False
         validation_logs = trainer.validate_one_epoch(epoch=2)
 
@@ -837,6 +814,16 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
     assert trainer.val_loader._host_loader.multiprocessing_context is None
     assert trainer.train_loader._host_loader.persistent_workers is False
     assert trainer.val_loader._host_loader.persistent_workers is False
+
+
+class Persistence(Emulator):
+    """Predicts that the newest state persists."""
+
+    def __init__(self, channels):
+        super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
+
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history[:, -self.out_channels :], state.memory
 
 
 def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
@@ -1071,9 +1058,9 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
             trainer.init_data_loaders(train_config.stage_at(epoch))
             batch = next(iter(trainer.train_loader))
             assert len(batch) == steps
-            assert batch[0][0].shape[0] == batch_size
+            assert batch[0].prognostic.shape[0] == batch_size
             val_batch = next(iter(trainer.val_loader))
-            assert val_batch[0][0].shape[0] == 2
+            assert val_batch[0].prognostic.shape[0] == 2
 
             # One optimizer step takes `accumulation` micro-batches of `batch_size`.
             progress = trainer.train_progress
@@ -1104,3 +1091,25 @@ def test_debug_epoch_steps_the_optimizer_with_long_accumulation(train_config):
         trainer.train_one_epoch(1)
         assert trainer.num_batches_seen == 4
         assert trainer.train_progress.optimizer_steps == 1
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_training_batches_hold_the_objectives_window(train_config):
+    class OneStepWindows(Rollout):
+        def window(self, length):
+            return Window(steps=1)
+
+    train_config.data.loading.num_workers = 0
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        stage = train_config.stage_at(1)
+        assert stage.length == 2
+        trainer.objective = OneStepWindows(trainer.loss_fn)
+        trainer.init_data_loaders(stage)
+
+        assert len(next(iter(trainer.train_loader))) == 1

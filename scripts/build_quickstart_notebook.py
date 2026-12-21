@@ -399,10 +399,11 @@ import numpy as np
 import torch
 
 batch = next(iter(trainer.val_loader))
+first = batch[0]
 trainer.model.eval()
 with torch.no_grad():
-    prediction = trainer.model(batch)[0]
-target = batch.get_label(0)
+    state = trainer.model.start(first.prognostic, batch.ctx)
+    prediction, _ = trainer.model.step(state, first.forcing, batch.ctx)
 
 prognostic_names = trainer.data_layout.prognostic_var_names
 zos_index = prognostic_names.index("zos")
@@ -411,7 +412,7 @@ predicted_zos = np.where(
     zos_mask, prediction[0, zos_index].detach().cpu().numpy(), np.nan
 )
 target_zos = np.where(
-    zos_mask, target[0, zos_index].detach().cpu().numpy(), np.nan
+    zos_mask, first.label[0, zos_index].detach().cpu().numpy(), np.nan
 )
 bias_zos = predicted_zos - target_zos
 

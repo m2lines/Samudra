@@ -5,7 +5,6 @@
 import pytest
 import torch
 
-from samudra.datasets import ModelBatch
 from samudra.emulator import (
     CHECKPOINT_FORMAT,
     Emulator,
@@ -24,9 +23,7 @@ class OnesNetwork(torch.nn.Module):
 def test_step_zeroes_land_in_the_network_output():
     wet = torch.tensor([[[True, False], [False, True]], [[True, True], [False, False]]])
     resolution = (torch.arange(2.0), torch.arange(2.0))
-    emulator = Emulator(
-        OnesNetwork(), out_channels=2, input_steps=1, gradient_detach_interval=0
-    )
+    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
 
     ctx = BatchGrid(wet, resolution, resolution)
     out, _ = emulator.step(
@@ -112,9 +109,7 @@ class TakesNoise(torch.nn.Module):
 
 
 def test_step_passes_keyword_inputs_to_the_network():
-    emulator = Emulator(
-        TakesNoise(), out_channels=1, input_steps=1, gradient_detach_interval=0
-    )
+    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1)
     ctx = BatchGrid(
         label_mask=torch.ones(1, 2, 2, dtype=torch.bool),
         input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
@@ -136,38 +131,6 @@ def _ctx(channels: int = 1) -> BatchGrid:
         input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
         output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
     )
-
-
-class Counter(Emulator):
-    """Carries a count in memory and predicts it, so each step sees the last."""
-
-    def __init__(self):
-        super().__init__(
-            torch.nn.Identity(),
-            out_channels=1,
-            input_steps=1,
-            gradient_detach_interval=0,
-        )
-
-    def start(self, history, ctx):
-        return RolloutState(history, memory={"count": torch.zeros(())})
-
-    def predict(self, state, forcing, ctx, **inputs):
-        count = state.memory["count"] + 1
-        return torch.full_like(state.history, float(count)), {"count": count}
-
-
-def test_a_rollout_carries_the_emulator_memory_from_step_to_step():
-    ctx = _ctx()
-    batch = ModelBatch(ctx)
-    for _ in range(3):
-        batch.append(
-            torch.zeros(1, 1, 2, 2), torch.zeros(1, 0, 2, 2), torch.zeros(1, 1, 2, 2)
-        )
-
-    outputs = Counter()(batch)
-
-    assert [float(out.mean()) for out in outputs] == [1.0, 2.0, 3.0]
 
 
 def test_detaching_a_rollout_state_detaches_its_memory():
@@ -193,9 +156,7 @@ def test_predict_must_return_the_output_and_the_memory():
         def predict(self, state, forcing, ctx, **inputs):  # type: ignore[override]
             return state.history
 
-    emulator = Bare(
-        torch.nn.Identity(), out_channels=1, input_steps=1, gradient_detach_interval=0
-    )
+    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1)
     ctx = _ctx()
 
     with pytest.raises(TypeError, match="returns `output, state.memory`"):

@@ -28,7 +28,7 @@ from samudra.config import (
     GpuDataLoadingConfig,
     TrainConfig,
 )
-from samudra.constants import DataLayout, LoaderVersion
+from samudra.constants import DataLayout
 from samudra.datasets import (
     InferenceDataset,
     ModelBatch,
@@ -210,74 +210,61 @@ def coarsen_masks(masks: Masks) -> Masks:
 def make_loader(
     cfg: TrainConfig,
     drop_last: bool = True,
-    version: LoaderVersion | None = None,
     multiscale: bool = False,
     shuffle: bool = True,
 ) -> Generator[TorchBatchLoader, None, None]:
-    data_config = (
-        cfg.data
-        if version is None
-        else cfg.data.model_copy(update={"loader_version": str(version.value)})
-    )
-    container = data_config.build(
+    container = cfg.data.build(
         cfg.experiment.resolved_data_root,
         include_inference=False,
     )
     data_layout = container.data_layout
     prognostic = data_layout.prognostic_var_names
     boundary = data_layout.boundary_var_names
-    version = container.loader_version
     source = container.train_sources[0]
     with MultitonScope():
         sources = [source]
         if multiscale:
             sources.append(coarsen_source(source, prognostic, boundary))
 
-        match version:
-            case LoaderVersion.OM4_TORCH:
-                dataset_list = [
-                    TorchTrainDataset(
-                        TrainingWindows(
-                            input_source=source,
-                            label_source=None,
-                            prognostic_var_names=prognostic,
-                            boundary_var_names=boundary,
-                            input_steps=cfg.data.input_steps,
-                            output_steps=cfg.data.output_steps,
-                            steps=cfg.stage_at(1).length,
-                            normalize_before_mask=cfg.data.normalize_before_mask,
-                            masked_fill_value=cfg.data.masked_fill_value,
-                            stride=stride,
-                        )
-                    )
-                    for source in sources
-                    for stride in cfg.data_stride
-                ]
-
-                host_dataset: ConcatDataset = ConcatDataset(dataset_list)
-                collate_fn = collate_host_batches
-
-                # Keep each batch within its public compatibility group.
-                batch_sampler = EquivalenceGroupBatchSampler.from_datasets(
-                    datasets=dataset_list,
-                    batch_size=cfg.batch_size,
-                    drop_last=drop_last,
-                    shuffle=shuffle,
-                    seed=cfg.experiment.rand_seed,
+        dataset_list = [
+            TorchTrainDataset(
+                TrainingWindows(
+                    input_source=source,
+                    label_source=None,
+                    prognostic_var_names=prognostic,
+                    boundary_var_names=boundary,
+                    input_steps=cfg.data.input_steps,
+                    output_steps=cfg.data.output_steps,
+                    steps=cfg.stage_at(1).length,
+                    normalize_before_mask=cfg.data.normalize_before_mask,
+                    masked_fill_value=cfg.data.masked_fill_value,
+                    stride=stride,
                 )
+            )
+            for source in sources
+            for stride in cfg.data_stride
+        ]
 
-                host_loader = DataLoader(
-                    host_dataset,
-                    batch_sampler=batch_sampler,
-                    collate_fn=collate_fn,
-                )
+        host_dataset: ConcatDataset = ConcatDataset(dataset_list)
+        collate_fn = collate_host_batches
 
-                loader = TorchBatchLoader(
-                    host_loader, dataset_list, torch.device("cpu")
-                )
-                yield loader
-            case _:
-                raise ValueError(f"Unknown loader version: {version}")
+        # Keep each batch within its public compatibility group.
+        batch_sampler = EquivalenceGroupBatchSampler.from_datasets(
+            datasets=dataset_list,
+            batch_size=cfg.batch_size,
+            drop_last=drop_last,
+            shuffle=shuffle,
+            seed=cfg.experiment.rand_seed,
+        )
+
+        host_loader = DataLoader(
+            host_dataset,
+            batch_sampler=batch_sampler,
+            collate_fn=collate_fn,
+        )
+
+        loader = TorchBatchLoader(host_loader, dataset_list, torch.device("cpu"))
+        yield loader
 
 
 def extract_sample_arrays(batch: ModelBatch) -> tuple[np.ndarray, np.ndarray]:
@@ -418,13 +405,11 @@ def test_test_util__data_source_roundtrip(
     assert decoded_var_index == data_var_index
 
 
-def test_loader__data_shape(
-    train_config: TrainConfig, history: int, loader_version: LoaderVersion
-):
+def test_loader__data_shape(train_config: TrainConfig, history: int):
     train_config.data.input_steps = history + 1
     train_config.data.output_steps = history + 1
 
-    with make_loader(train_config, version=loader_version) as loader:
+    with make_loader(train_config) as loader:
         dataset = next(iter(loader._datasets.values()))
         batch_size = train_config.batch_size
         num_input_timesteps = history + 1
@@ -488,7 +473,6 @@ def test_loader__data_shape__across_source_counts(
 
     with make_loader(
         train_config,
-        version=LoaderVersion.OM4_TORCH,
         multiscale=multiscale,
         # Keep grouped-sampler ordering deterministic for resolution coverage.
         shuffle=False,
@@ -634,13 +618,9 @@ def test_compact_loader__equals_flat_loader(
     compact_source = dataclasses.replace(data_source, name="compact")
     compact_config = make_config(compact_source)
 
-    with make_loader(
-        flat_config, version=LoaderVersion.OM4_TORCH, shuffle=False
-    ) as flat_loader:
+    with make_loader(flat_config, shuffle=False) as flat_loader:
         original_samples = [extract_sample_arrays(sample) for sample in flat_loader]
-    with make_loader(
-        compact_config, version=LoaderVersion.OM4_TORCH, shuffle=False
-    ) as compact_loader:
+    with make_loader(compact_config, shuffle=False) as compact_loader:
         new_samples = [extract_sample_arrays(sample) for sample in compact_loader]
 
     assert_equal_samples(original_samples, new_samples)
@@ -938,10 +918,10 @@ def test_train_dataset_normalize_pre_fill(
 @pytest.mark.parametrize(
     "data_source,config_name", [("mock", DEFAULT_CONFIG)], indirect=True
 )
-def test_profile__loader__1gb(train_config, loader_version, benchmark):
+def test_profile__loader__1gb(train_config, benchmark):
     cfg = train_config
 
-    with make_loader(cfg, version=loader_version) as loader:
+    with make_loader(cfg) as loader:
         indices = np.random.default_rng(0).integers(0, len(loader), size=len(loader))
 
         def bench():

@@ -4,55 +4,65 @@ SPDX-FileCopyrightText: 2026 Samudra Authors
 SPDX-License-Identifier: CC-BY-4.0
 -->
 
-# RFC: a short-range scorecard for the hackathon, and the metrics system behind it
+# RFC: a short-range scorecard for Samudra models
 
 | | |
 | --- | --- |
-| Status | Draft, revised after the December 18 lab discussion |
+| Status | Draft, revised after review |
 | Authors | Alex Merose, with Claude (Opus 5.5) |
 | Date | 2026-12-18; revised 2026-12-21 |
-| Needed by | 2027-01-08 (API freeze); used at the 2027-01-16 hackathon, and after it |
+| First release | By 2027-01-08, for its first use at the 2027-01-16 hackathon |
 
-## Executive summary
+## Summary
 
-**What we agreed on December 18.**
-- Teams improve a 2° Samudra 2 model at forecasting the ocean 5 to 90 days ahead.
-- Forecasts are scored from many past start dates, with the true forcing, as in the paper.
-- **Metrics:** RMSE and anomaly correlation (ACC) against lead time, per variable, reported by
-  ocean basin and depth band, never only as a global mean.
-- **Indices:** Niño 3.4, the Indian Ocean Dipole, and equatorial Pacific sea level.
-- **Heat content:** drift by basin and depth band, never a global total, which hides
-  compensating errors.
-- **Display:** a WeatherBench-style colored scorecard, curves against lead time, and a map atlas.
-- **Out of scope:** alternative forcings, physical-balance diagnostics such as thermal wind, and
-  ensemble scores.
+**The scorecard is a standard, reproducible way to measure how well a Samudra model forecasts the
+ocean from 5 to 90 days ahead.** Anyone changing a model (its architecture, loss, data or training
+schedule) runs the same protocol and gets scores that can be compared with every other model's.
+Today, each experiment chooses its own metrics, start dates and baselines, so results from
+different experiments rarely line up. The scorecard fixes those choices once, publishes them, and
+versions them.
 
-**Lab members' choices, and how they combine.** Before the hackathon, the organizers train and
-host about ten 2° models. They test the lab's recent choices one at a time and together:
-- the Δ-norm loss;
-- predicting one step per call instead of two (2-in-1-out);
-- the multi-stage rollout curriculum;
-- the Perceiver network.
+It answers two questions about any change: **did forecasts get better, and where?**
 
-All of them are scored on the same card, and they appear on the leaderboard
-[as rows](#the-organizers-models). Teams then start from one of them.
+- **Hindcasts.** Forecasts start from many past dates, with the true forcing over each forecast,
+  as in the Samudra papers. They're scored at leads from 5 to 90 days.
+- **Metrics.** RMSE and anomaly correlation (ACC) against lead time, for each variable, reported
+  by ocean basin and depth band rather than only as a global mean.
+- **Climate indices.** Niño 3.4, the Indian Ocean Dipole and equatorial Pacific sea level: the
+  large-scale signals that dominate this range.
+- **Heat content.** Drift by basin and depth band, never only as a global total, which hides
+  errors that cancel.
+- **Baselines.** Persistence, damped persistence and climatology are scored alongside every model,
+  so a score always says whether a model beats the simplest forecasts.
+- **Uncertainty.** Each score carries a bootstrap interval, so a reader can tell a real difference
+  from noise.
+- **Display.** A colored scorecard in the style of WeatherBench, curves against lead time, and a
+  map atlas, from one set of scores.
 
-**Decisions for this meeting.**
-1. Are those the right three headline indices?
-2. Which model is the reference every score compares with?
-3. Are the dev and test start dates right?
-4. Are those the right choices to combine?
+The scoring code takes any forecast laid out as xarray, so it can also score saved forecasts and
+models built outside Samudra. Adding a metric or an index is one small function.
 
-**Needed by January 8:** a 2° climatology, 2° region masks, a scoring data bundle hosted near
-Colab, and the trained models.
+**Out of scope:** long rollouts and climate drift, which `samudra eval` covers; alternative
+forcings; physical-balance diagnostics such as thermal wind; ensemble scores; and scoring against
+observations. Each could be added later as its own view.
 
-## The task
+**First use.** The scorecard's first release is the evaluation for the January 2027 hackathon,
+where teams improve a 2° Samudra 2 model (see [First use](#first-use-the-january-2027-hackathon)).
+The design doesn't depend on the hackathon: it runs at any published resolution, and its scores
+stay comparable for as long as the protocol version doesn't change.
 
-- **Teams start from a 2° Samudra 2 model** and may change anything: architecture, loss, data
-  window, rollout length.
-- **They work in Colab notebooks on a T4 GPU,** so scoring must take minutes and read little data.
-- **Some teams may contribute evaluation code instead,** so adding a metric must be easy
-  (see [Code](#code)).
+## Requirements
+
+- **Objective and fixed.** Start dates, leads, regions, climatology and metrics are fixed by a
+  versioned protocol, not chosen per experiment.
+- **Comparable over time.** Each set of scores records the protocol version, the data version and
+  the model checkpoint. Scores from different protocol versions are never compared.
+- **Cheap enough for a development loop.** Scoring a 2° model on the development start dates takes
+  minutes on one small GPU, such as Colab's T4, and reads little data.
+- **Regional.** Every score is available by basin, region and depth band. A global mean alone can
+  hide a model that improves one ocean by degrading another.
+- **Open to new metrics.** Adding a metric or an index doesn't require changing the scorecard (see
+  [Code](#code)).
 
 ## Metrics at a glance
 
@@ -61,10 +71,10 @@ Colab, and the trained models.
 | **RMSE** | How far off is the forecast? | Every variable, region, band and lead | Yes, as a ratio to the reference model |
 | **ACC** | Is the anomaly pattern right, whatever its size? | Every variable, region, band and lead | No: shown beside RMSE |
 | **Bias** | Is the forecast too warm, too salty, too high? | Every variable, region, band and lead | No |
-| **Skill** against persistence, damped persistence and climatology | Does the model beat the simplest forecasts? | Every row | No: the references are rows of their own |
+| **Skill** against persistence, damped persistence and climatology | Does the model beat the simplest forecasts? | Every row | No: the baselines are rows of their own |
 | **Climate indices** | Does the forecast get the large-scale signals right? | Each index and lead | Yes |
 | **Heat-content drift** | Is heat appearing or vanishing where it shouldn't? | Each basin, band and lead | Yes (upper bands) |
-| **Physical-bounds gate** (#991) | Is the forecast physically possible? | Each model | A model that fails doesn't place |
+| **Physical-bounds gate** (#991) | Is the forecast physically possible? | Each model | A model that fails isn't ranked |
 
 All metrics are weighted by cell area and restricted to wet cells. ACC uses anomalies from the
 training-period climatology (#986), uncentered as in WeatherBench. Each score is computed per start
@@ -87,13 +97,18 @@ A *hindcast* is a forecast started from a past state, so it can be checked again
 | | Proposal |
 | --- | --- |
 | **Leads** | 1, 2, 4, 8, 12 and 18 steps (5 to 90 days) |
-| **Dev start dates** | Every 4th step of 2013-10 to 2014-10, plus starts in 2015–2018 spread across seasons (about 50). Teams score on these freely |
-| **Test start dates** | Every 4th step of 2019–2022 (about 70). Organizers score submitted checkpoints on these |
+| **Development start dates** | Every 4th step of 2013-10 to 2014-10, plus starts in 2015–2018 spread across seasons (about 50). Use these freely while developing |
+| **Test start dates** | Every 4th step of 2019–2022 (about 70). Reserved for reported results: leaderboards, papers and release notes |
 | **Initial state** | The true state, with the model's required history |
-| **Forcing** | True forcing over the forecast window, as in `samudra eval` and the paper |
+| **Forcing** | True forcing over the forecast window, as in `samudra eval` and the papers |
 
-The data is public, so the test set can't be hidden. The split asks teams to tune on dev starts,
-and keeps the leaderboard honest.
+The data is public, so the test start dates can't be hidden. The split is a convention: tune on
+the development starts, and report on the test starts. Results tuned on the test starts aren't
+comparable with the rest.
+
+**Versioning.** The start dates, leads, regions, climatology and the definitions of the headline
+rows make up a protocol version. Changing any of them starts a new version. Adding a metric or an
+index that isn't in the headline doesn't.
 
 ## Climate indices
 
@@ -104,7 +119,7 @@ correlation with the truth across start dates, and against persistence of its st
 | --- | --- | --- |
 | **Niño 3.4** | SST, 5°S–5°N, 170°W–120°W | Headline: ENSO is the leading signal at this range |
 | **Indian Ocean Dipole** | SST, 10°S–10°N, 50°E–70°E minus 10°S–0°, 90°E–110°E | Headline: the Indian Ocean's leading mode |
-| **Equatorial Pacific sea level** | `zos`, 5°S–5°N, 120°E–80°W | Headline: the sea-level index the discussion asked for. It tracks the warm-water volume that leads ENSO |
+| **Equatorial Pacific sea level** | `zos`, 5°S–5°N, 120°E–80°W | Headline: it tracks the warm-water volume that leads ENSO |
 
 <details>
 <summary>Other candidates</summary>
@@ -113,8 +128,8 @@ correlation with the truth across start dates, and against persistence of its st
 | --- | --- |
 | Upper-ocean (0–300 m) heat in the Niño 3.4 box: the subsurface memory behind ENSO | Scorecard row |
 | Atlantic Niño (ATL3: SST, 3°S–3°N, 20°W–0°) | Scorecard row |
-| East–west Pacific sea-level tilt | Hackathon contribution |
-| Gulf Stream path (latitude of an SSH contour) | Hackathon contribution, at 1°: poorly resolved at 2° |
+| East–west Pacific sea-level tilt | Contribution welcome |
+| Gulf Stream path (latitude of an SSH contour) | Contribution welcome, at 1° or finer: poorly resolved at 2° |
 | PDO, AMV | Not proposed: too slow for 90 days |
 
 The standard Niño 3.4 index uses a three-month running mean. The scorecard scores the five-day
@@ -123,39 +138,16 @@ the 2° Niño 3.4 index should be checked against the 1° index.
 
 </details>
 
-## The organizers' models
-
-The lab has several recent choices that each helped in 1° experiments, but they have rarely been
-tested together. The organizers train every combination of three of them at 2°, from the Samudra
-2 preset:
-
-| Choice | Off (the preset) | On | Code and experiments |
-| --- | --- | --- | --- |
-| **Loss** | Dynamic variance-weighted MSE | Δ-norm | #1043; #984, #1000, #1004, #1065 |
-| **Steps per call** | 2 in, 2 out | 2 in, 1 out | #969, #1000 |
-| **Rollout training** | The preset's rollout | The multi-stage curriculum | #999; #987 |
-
-Three choices, each on or off, make eight models. Each choice is then measured alone, with each of
-the others, and with both. That shows whether the gains add up or get in each other's way. Three
-more runs complete the set:
-
-- **the Perceiver network** (#842, #848), with the preset's settings and with the best
-  combination;
-- **a second seed of the preset,** so readers can tell a real difference from seed noise.
-
-All eleven go on the leaderboard as rows, next to persistence and climatology. Training each takes
-a fraction of a 1° run, because 2° has a quarter of the cells.
-
 ## The three views
 
 **The scorecard** is a colored grid, as in WeatherBench. There are two layouts:
-- **one model's card,** for a team iterating. Rows are variables and bands, with a tab per region;
-  columns are leads. Each cell is the percent change in RMSE against the reference model: blue
-  where better, red where worse, darker for bigger changes. A second tab shows ACC.
-- **the leaderboard.** Rows are models: the organizers' models, the references and the teams.
+- **one model's card,** for someone iterating on a model. Rows are variables and bands, with a tab
+  per region; columns are leads. Each cell is the percent change in RMSE against the reference
+  model: blue where better, red where worse, darker for bigger changes. A second tab shows ACC.
+- **the leaderboard.** Rows are models: the baselines, released checkpoints and submitted models.
   Columns are variables at each lead.
 
-A cell whose 90% interval spans zero is drawn pale, so teams don't chase noise. The interval comes
+A cell whose 90% interval spans zero is drawn pale, so nobody chases noise. The interval comes
 from a block bootstrap over calendar years, which `samudra.metrics` already implements. Hovering
 over a cell shows the values behind it.
 
@@ -164,8 +156,8 @@ model, with persistence and climatology as references.
 
 **The atlas:** RMSE, bias and skill maps for each variable at a few depths and leads, with the
 difference from the reference model beside each. The error-map atlas in #920 is the model: shared
-color scales clipped at a high percentile, and blue for lower error. Yuan's paper figures add a
-Robinson projection centered on the Pacific and the area-weighted RMSE above each panel.
+color scales clipped at a high percentile, and blue for lower error. The Samudra 2 paper's figures
+add a Robinson projection centered on the Pacific and the area-weighted RMSE above each panel.
 
 **Where they appear:** as figures in a notebook, as one self-contained HTML page (no server; it
 also serves as the published leaderboard), and from a `samudra scorecard` command that writes both.
@@ -178,20 +170,31 @@ each basin; heat-content drift in the 0–300 and 0–700 m bands in each basin;
 headline indices.
 
 - **Ratios** don't depend on units, and can't be won by improving one variable with large errors.
-- **A curated set** keeps every row something a student can name and find on a map. The
-  scorecard still shows everything else.
+- **A curated set** keeps every row something a reader can name and find on a map. The scorecard
+  still shows everything else.
 - The physical-bounds gate applies on top.
 
-## What's missing
+The headline is a summary for ranking. Conclusions about a change should come from the full card,
+which shows where it helped and where it hurt.
+
+## Reference model
+
+Every cell compares with one reference model, fixed per protocol version and resolution. The
+reference should be a plain, reproducible model that is easy to beat in some places and hard in
+others: for example, the Samudra 2 preset trained with its published settings. Stronger models
+still appear on the leaderboard as rows; they just aren't the yardstick. A second seed of the
+reference is scored too, so readers can see how large a difference seed noise alone produces.
+
+## What's needed
 
 | Need | State |
 | --- | --- |
-| Training climatology and lag-1 coefficients at 2° | Not published (#994) |
-| Basin and region masks at 2° | Exist at 1°, ½° and ¼° only |
-| A scoring data bundle near Colab | Colab reads slowly from OSN (0.4–3.5 s per request). The bundle, about 1 GB, moves with the hackathon data |
+| Training climatology and lag-1 coefficients at each resolution | Not published (#994). 2° comes first |
+| Basin and region masks | Exist at 1°, ½° and ¼°. 2° to add |
+| A small scoring data bundle per resolution | About 1 GB at 2°. Hosted with the training data, near where models are trained: Colab reads slowly from OSN (0.4–3.5 s per request) |
 | ACC, the indices, heat-content drift, the hindcast runner | Not written. Damped persistence and the bounds gate exist in drafts #991 and #997 |
-| Batched `forecast` over many start dates, and the truth as xarray | Small additions to the library refactor (#1088) |
-| The organizers' models | To train |
+| Batched `forecast` over many start dates, and the truth as xarray | Small additions to the library (#1088) |
+| Reference models and published scorecards for released checkpoints | To train and publish |
 
 ## Code
 
@@ -211,8 +214,9 @@ sam.scorecard.render(table)                                   # the scorecard, c
 ```
 
 `hindcast` is the only step that runs a model. `score` only computes, so any forecast in this
-layout can be scored, including other groups' models and saved Zarr stores. `render` only draws.
-Latitude and longitude are 2-D coordinates, so the code also works on curvilinear grids.
+layout can be scored, including saved Zarr stores and models from other groups or frameworks.
+`render` only draws. Latitude and longitude are 2-D coordinates, so the code also works on
+curvilinear grids. Every table records the protocol version, the data version and the checkpoint.
 
 </details>
 
@@ -253,29 +257,56 @@ anomaly is zero), which is why scorecards report both.
 
 </details>
 
-## Timeline
+## First use: the January 2027 hackathon
+
+The first release is built for a hackathon on January 16, 2027, which also tests whether the
+scorecard works for people new to the project.
+
+- **Teams start from a 2° Samudra 2 model** and may change anything: architecture, loss, data
+  window, rollout length. They work in Colab notebooks on a T4 GPU, which sets the cost
+  requirement above.
+- **Teams score themselves on the development start dates.** The organizers score submitted
+  checkpoints on the test start dates for the leaderboard.
+- **Some teams may contribute evaluation code instead,** which tests how easy it is to add a
+  metric.
+
+Before the hackathon, the organizers train about ten 2° models from the Samudra 2 preset as the
+first leaderboard rows. They test, alone and in every combination, three choices that each helped
+in 1° experiments but have rarely been combined:
+
+| Choice | Off (the preset) | On | Code and experiments |
+| --- | --- | --- | --- |
+| **Loss** | Dynamic variance-weighted MSE | Δ-norm | #1043; #984, #1000, #1004, #1065 |
+| **Steps per call** | 2 in, 2 out | 2 in, 1 out | #969, #1000 |
+| **Rollout training** | The preset's rollout | The multi-stage curriculum | #999; #987 |
+
+Three choices, each on or off, make eight models, which show whether the gains add up or get in
+each other's way. Three more complete the set: the Perceiver network (#842, #848), with the
+preset's settings and with the best combination; and a second seed of the preset. Training each
+takes a fraction of a 1° run, because 2° has a quarter of the cells.
 
 | By | What |
 | --- | --- |
-| Dec 23 | Decisions settled. The organizers' models training |
+| Dec 23 | Open questions settled. The organizers' models training |
 | Dec 30 | Metrics, indices and the hindcast runner, with tests |
 | Jan 6 | Climatology, masks and scoring bundle published at 2°. The HTML page and the command |
 | Jan 8 | Checkpoints hosted and their scorecards published. API frozen with the library refactor |
 | Jan 12 | The Colab notebook scores a checkpoint. Docs on reading the scorecard and adding a metric |
-| Jan 16 | Hackathon. Organizers score submissions on the test starts |
+| Jan 16 | Hackathon. Organizers score submissions on the test start dates |
 
-## Decisions for review
+## Decisions
 
-**Settled:** 2° resolution; true forcing; the 0–300 m band; a curated headline.
+**Settled:** true forcing; the 0–300 m band; a curated headline; 2° for the first release.
 
 **Open:**
 1. **Indices.** Niño 3.4, the Indian Ocean Dipole and equatorial Pacific sea level for the
-   headline? A question for the lab's ocean scientists.
-2. **Reference model.** Which organizers' model does every cell compare with? A plain one, such as
-   the preset, leaves teams room to improve; the stronger ones still appear on the leaderboard.
-3. **Start dates.** Is the dev/test split right? Should test starts oversample ENSO-active years?
-4. **Choices to combine.** Are Δ-norm, 2-in-1-out and the rollout curriculum the right three?
-   Should another lab member's choice replace one?
-5. **Leads.** 1, 2, 4, 8, 12 and 18 steps, or every step to 18?
-6. **#991 and #997.** Land them as they are, then add hindcasts on top, or fold everything into one
+   headline? A question for ocean scientists.
+2. **Reference model.** Which model does every cell compare with? A plain one, such as the
+   preset, leaves room to improve; stronger ones still appear on the leaderboard.
+3. **Start dates.** Is the development/test split right? Should test starts oversample
+   ENSO-active years?
+4. **Leads.** 1, 2, 4, 8, 12 and 18 steps, or every step to 18?
+5. **#991 and #997.** Land them as they are, then add hindcasts on top, or fold everything into one
    scorecard PR?
+6. **The hackathon's models.** Are Δ-norm, 2-in-1-out and the rollout curriculum the right three
+   choices to combine?

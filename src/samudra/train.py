@@ -292,10 +292,12 @@ class Trainer:
                 "epoch_total_seconds": train_seconds,
                 **self.train_progress.to_metrics(),
             }
+            # The epoch is trained, so its state resumes at the next one, even
+            # when read from an epoch-end callback.
+            self.start_epoch = epoch + 1
             epoch_end = EpochEnd(epoch, train_stats, logs)
             for callback in self.callbacks:
                 callback.on_epoch_end(self, epoch_end)
-            self.start_epoch = epoch + 1
 
         total_time = time.perf_counter() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
@@ -500,13 +502,15 @@ class Trainer:
         self.val_loader = self.loaders.val
 
     def state_dict(self, *, include_ema_params: bool = True) -> dict[str, Any]:
-        """The state a resumed run needs: weights, optimizer, EMA, progress.
+        """The state a resumed run needs: weights, optimizer, EMA, progress,
+        and the last epoch trained, which ``load_state_dict`` resumes after.
 
         The tensors alias the live model, so serialize them before changing it.
         ``include_ema_params=False`` leaves out the EMA's copy of the weights,
         for a checkpoint whose model weights are already the EMA's.
         """
         state: dict[str, Any] = {
+            "epoch": self.start_epoch - 1,
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "ema": self._ema.get_state(include_ema_params=include_ema_params),

@@ -85,6 +85,7 @@ def _persistence(data: OceanData) -> Emulator:
 def test_forecast_is_in_physical_units_from_the_start_time(train_config):
     data = _validation_data(train_config)
     emulator = _persistence(data).train()
+    emulator.network.eval()  # a child kept in eval mode, as for a frozen part
     time = data.validation_source.time
     start_index = data.input_steps  # leaves room for the input history
 
@@ -106,7 +107,7 @@ def test_forecast_is_in_physical_units_from_the_start_time(train_config):
     # The mock data's means are ~2e4, so normalizing and back in float32 is
     # exact only to a few units in the last place there.
     xr.testing.assert_allclose(forecast, expected, rtol=1e-5, atol=1e-2)
-    assert emulator.training
+    assert emulator.training and not emulator.network.training
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)

@@ -8,7 +8,7 @@ SPDX-License-Identifier: CC-BY-4.0
 
 | | |
 | --- | --- |
-| Status | Revised after design review. Sections marked **As built** describe the code in the pull-request stack (#1092–#1106) |
+| Status | Revised after design review. Sections marked **As built** describe the code the library pull requests (#1092–#1106) merge into `main` |
 | Authors | Alex Merose, with Claude (Opus 5.5) |
 | Date | 2026-12-18; revised 2026-12-21 |
 | Target | Public API frozen by 2027-01-08, a week before the 2027-01-16 hackathon |
@@ -182,8 +182,8 @@ flowchart LR
     classDef c fill:#f2eaf8,stroke:#8a5bb5
 ```
 
-Sections marked **As built** match the code in the pull-request stack. The rest are still
-proposals.
+Sections marked **As built** match the code the library pull requests merge into `main`. The rest
+are still proposals.
 
 ### Variables
 
@@ -737,7 +737,7 @@ to rebuild its emulator belongs with the Hugging Face Hub discussion (see
 | W&B metric names and the checkpoint-selection score | Callback tests |
 | Training throughput | Benchmarks before and after each PR that touches the loop |
 
-**As built,** the golden tests pass on every pull request in the stack, and Samudra 2 trains as fast
+**As built,** the golden tests pass on every library pull request, and Samudra 2 trains as fast
 through the library as on `main`: 37.7 against 37.8 samples per second on four B200 GPUs. A
 full-length training run on each codebase checks that they reach the same skill.
 
@@ -801,16 +801,18 @@ adversarial review), and green in CI.
 
 | # | Pull request | State |
 | --- | --- | --- |
-| 0 | This RFC (#1088) | In review |
-| 1 | Housekeeping: verified bugs filed as issues, dead code removed, docs drift fixed (#1092) | Approved |
+| 0 | This RFC (#1088) | Merges after #1106 |
+| 1 | Housekeeping: verified bugs filed as issues, dead code removed, docs drift fixed (#1092) | Merged |
 | 2 | Golden tests (#1093): an unmerged experiment record; each refactoring PR runs them | Run on every PR |
-| 3 | Network / `Emulator` split, and checkpoint key migration (#1094) | Approved |
-| 4 | `Trainer` with callbacks: W&B, search status, profiler, validation and checkpointing (#1095, with #1096) | Approved |
-| 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss (#1098) | In review |
-| 6 | `Trainer(emulator, objective, data)`, and a configurable optimizer and clipping norm (#1100, with #1097) | In review |
-| 7 | The public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`) and the Python quickstart (#1103) | In review |
-| 8 | Extending Samudra: the seams from the design review, and the demos (#1106) | In review |
-| 9 | Quickstart polish; docs; a Sharp Edges page (#1108); Python 3.13, Colab's default (#1107) | By Jan 12 |
+| 3 | Network / `Emulator` split, and checkpoint key migration (#1094) | Merged |
+| 4 | `Trainer` with callbacks: W&B, search status, profiler, validation and checkpointing (#1095, with #1096) | Merged |
+| 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss (#1098) | Merged |
+| 6 | `Trainer(emulator, objective, data)`, and a configurable optimizer and clipping norm (#1100, with #1097) | Merged |
+| 7 | The public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`) and the Python quickstart (#1103) | In the merge queue |
+| 8 | The extending demos as composability tests (#1106). The design doc that guided the seams stays in that PR's history; this RFC is the record | Approved; merges after #1103 |
+| 9 | Python 3.13 support, for Colab, with 3.12 as the primary version (#1107) | In review |
+| 10 | From review: `Trainer.model` and `Trainer.objective` read-only; when a W&B run ends across `fit` calls | Before the freeze |
+| 11 | A Sharp Edges page (#1108), revised after hands-on use of the library | By Jan 12 |
 
 **The freeze on Jan 8 covers what hackathon users touch:** the network signature;
 `Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; the
@@ -828,7 +830,8 @@ After the hackathon:
 - for ensembles and generative models: a seeded generator, `forecast(members=...)`, and validation
   that scores members;
 - many start dates in one `forecast()` call, and streaming long forecasts to Zarr;
-- an optional WeatherNext 2 network adapter (`samudra[hf]`);
+- WeatherNext 2 networks that work when a user installs Hugging Face Transformers alongside
+  `samudra`, with no `samudra` extra;
 - from design tests against other emulators (Earth2Studio, Otter, U-Cast, WeatherNext 2): a way
   for a network to report auxiliary losses that `Rollout` adds (Otter's load-balancing losses), a
   documented recipe for forecast ensembles from dropout (U-Cast), and `Normalizer`, `Grid` and

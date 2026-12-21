@@ -51,7 +51,11 @@ version, the cell restarts the kernel once: when Colab reconnects, choose
 
 INSTALL_PY = f"""\
 # @title Install Samudra (about a minute)
-!pip install --quiet "samudra[cuda] @ git+https://github.com/m2lines/Samudra@{BRANCH}"
+# The preview installs this branch's files as an archive: a git URL would fetch the
+# repository's whole history. An archive has no git tags to version from, hence the
+# placeholder version.
+%env SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SAMUDRA=0.0.0+preview
+!pip install --quiet "samudra[cuda] @ https://github.com/m2lines/Samudra/archive/refs/heads/{BRANCH}.zip"
 
 import importlib.metadata, os, numpy
 if numpy.__version__ != importlib.metadata.version("numpy"):

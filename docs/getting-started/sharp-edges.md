@@ -25,6 +25,18 @@ installable release. Check with `python --version`. Support for 3.13 is on its
 way. Until it's released, on Colab, choose **Runtime → Change runtime version**
 and pick a runtime with Python 3.12.
 
+### Installing from a git URL takes minutes
+
+`pip install "samudra @ git+https://github.com/m2lines/Samudra@<branch>"`
+downloads the repository's whole history, which is 2.7 GB. To install an
+unreleased branch, install its files as an archive instead. The archive has no
+git tags to read a version from, so give it a placeholder version:
+
+```bash
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SAMUDRA=0.0.0+dev \
+  pip install "samudra @ https://github.com/m2lines/Samudra/archive/refs/heads/<branch>.zip"
+```
+
 ## Data
 
 ### The first epoch takes minutes, and so does every epoch after it

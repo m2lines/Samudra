@@ -28,7 +28,7 @@ from samudra.emulator import Emulator, migrate_checkpoint
 from samudra.objective import Rollout
 from samudra.stepper import validate_batch
 from samudra.targets import Increments, ResidualScale
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.location import LocalLocation, sibling_location
@@ -339,9 +339,9 @@ def scaled_head_config(
     train_config.data.output_steps = output_steps
     train_config.data.loading.num_workers = 0
     with MultitonScope():
-        probe = Trainer(train_config)
-        channels = probe.prognostic_var_names
-        stds = probe.primary_source.statistics(channels).std
+        probe = build_trainer(train_config)
+        channels = probe.data.layout.prognostic_var_names
+        stds = probe.data.primary_source.statistics(channels).std
     tau = np.linspace(0.01, 0.1, len(channels))
     # Written outside the shared test-data cache that serves as data_root.
     kept = len(channels) - drop
@@ -362,7 +362,7 @@ def test_trainer_takes_the_scale_from_the_source_and_trains(
 ):
     channels, q = scaled_head_config(train_config, tmp_path, output_steps=output_steps)
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         residual = trainer.model.target
         assert isinstance(residual, Increments)
         torch.testing.assert_close(residual.scale, q)
@@ -383,7 +383,7 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
     # per level; a run given one would train normally with wrong weights.
     scaled_head_config(train_config, tmp_path, over=over)
     with MultitonScope(), pytest.raises(ValueError, match="over='wet'"):
-        Trainer(train_config)
+        build_trainer(train_config)
 
 
 @CPU_BACKEND
@@ -391,7 +391,7 @@ def test_increment_rms_not_over_wet_cells_fails_loudly(train_config, tmp_path, o
 def test_increment_rms_missing_a_channel_fails_loudly(train_config, tmp_path):
     scaled_head_config(train_config, tmp_path, drop=1)
     with MultitonScope(), pytest.raises(ValueError, match="No increment RMS"):
-        Trainer(train_config)
+        build_trainer(train_config)
 
 
 @CPU_BACKEND
@@ -410,4 +410,4 @@ def test_increment_rms_over_another_interval_than_the_stds_fails_loudly(
     ds.to_netcdf(tmp_path / "stds.nc")
     source.data_stds_location = LocalLocation(path=tmp_path / "stds.nc")
     with MultitonScope(), pytest.raises(ValueError, match="compute both over one"):
-        Trainer(train_config)
+        build_trainer(train_config)

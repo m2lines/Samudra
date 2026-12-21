@@ -14,6 +14,7 @@ import torch
 import xarray as xr
 from jaxtyping import Int
 from torch.utils.data import Dataset
+from xarray.coding.times import encode_cf_datetime
 
 from samudra.constants import (
     Boundary,
@@ -251,6 +252,29 @@ class InferenceDataset(Dataset):
         return self._source.coordinates()
 
 
+#: The inputs, beyond history and forcing, that training windows can supply to
+#: each step. ``time`` is the times of the states the step predicts, ``(batch,
+#: output_steps)``, as int64 seconds since 1970-01-01 in the source's own
+#: calendar, so it works for no-leap and other model calendars as well.
+SUPPORTED_INPUTS = ("time",)
+
+
+def encode_times(times: np.ndarray) -> torch.Tensor:
+    """``times`` (datetime64 or cftime) as int64 seconds since 1970-01-01, in
+    their own calendar.
+    """
+    calendar = getattr(np.asarray(times).flat[0], "calendar", None)
+    seconds, _, _ = encode_cf_datetime(
+        np.asarray(times), units="seconds since 1970-01-01", calendar=calendar
+    )
+    return torch.from_numpy(np.asarray(seconds, dtype=np.int64))
+
+
+def step_times(source: CanonicalSource, time_indices: np.ndarray) -> torch.Tensor:
+    """The source's times at ``time_indices``; see ``encode_times``."""
+    return encode_times(np.asarray(source.time.values)[np.asarray(time_indices)])
+
+
 class HostBatch:
     def __init__(self, dataset_id: "TorchTrainDataset.Id"):
         self.dataset_id: TorchTrainDataset.Id = dataset_id
@@ -394,7 +418,15 @@ class TrainingWindows:
         masked_fill_value: float,
         stride: int = 1,
         windows_id: str | None = None,
+        inputs: tuple[str, ...] = (),
     ) -> None:
+        unsupported = sorted(set(inputs) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        self.inputs = tuple(inputs)
         self.id = windows_id or f"TrainingWindows_{id(self)}"
         self.input_source = input_source
         self.label_source = label_source or input_source
@@ -656,7 +688,12 @@ class TorchTrainDataset(Dataset[HostBatch]):
                     for use in reads
                 ]
             input_, boundary, label = map(torch.from_numpy, loaded)
-            host_batch.append(input_, boundary, label)
+            inputs = {}
+            if "time" in self.windows.inputs:
+                inputs["time"] = step_times(
+                    step.label.source, step.label.request.time_indices[0]
+                )
+            host_batch.append(input_, boundary, label, inputs)
         host_batch.load_stats = LoadStats(time.perf_counter() - start_time)
 
         return host_batch

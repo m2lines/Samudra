@@ -8,6 +8,7 @@ import pathlib
 import cftime
 import numpy as np
 import pytest
+import torch
 import yaml
 from pydantic import ValidationError
 
@@ -22,6 +23,7 @@ from samudra.config import (
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    OptimizerConfig,
     ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
@@ -823,3 +825,18 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
     assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+
+
+def test_optimizer_config_builds_the_optimizer_it_describes():
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    default = OptimizerConfig().build(1e-3)([parameter])
+    assert type(default) is torch.optim.Adam
+    assert default.defaults == torch.optim.Adam([parameter], lr=1e-3).defaults
+
+    adamw = OptimizerConfig(type="adamw", betas=(0.9, 0.95), weight_decay=0.1)
+    group = adamw.build(2e-4)([parameter]).param_groups[0]
+    assert (group["lr"], group["betas"], group["weight_decay"]) == (
+        2e-4,
+        (0.9, 0.95),
+        0.1,
+    )

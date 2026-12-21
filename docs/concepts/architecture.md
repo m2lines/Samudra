@@ -98,6 +98,7 @@ the stage changes.
 A data source config (`samudra.config`) opens a Zarr store and its normalization statistics, puts them in canonical channel form (`thetao_0` … `thetao_18`, `zos`, and so on), and returns a `CanonicalSource` (`samudra.utils.data`) for each time split. From there:
 
 - `TrainingWindows` (`samudra.datasets`) indexes the rollout windows a training sample needs. A loading backend (`cpu`, `gpu`, or `rust` for the Rust loader) turns them into `ModelBatch` objects, normalized and masked by `BatchPreprocessor`.
+- `OceanData` (`samudra.data`) is what the trainer sees: the sources, their layout, and the training and validation loaders for an objective's window.
 - `InferenceDataset` serves long evaluation rollouts. It supports a single resolution.
 - Published data covers 2°, 1°, 1/2°, and 1/4° (see [Data](../data.md)).
 
@@ -107,9 +108,9 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 
 ### Training Loop
 
-`samudra.train` orchestrates the full training process:
+`samudra.train` orchestrates the full training process. `Trainer(emulator, objective, data, *, curriculum, optimizer, schedule, ema, grad_clip, callbacks, ...)` holds the loop and the state that is part of the math, and `trainer.fit(epochs)` trains. `Trainer.from_config(cfg)` builds one from a training config, and `Trainer.from_yaml(path, overrides)` from a YAML file or packaged preset such as `samudra_om4/train.yaml`. Both do the setup a run needs outside the loop (output directories, seeds, the backend, the W&B run, and resuming or fine-tuning from a checkpoint), and `trainer.fit()` then trains for the config's epochs.
 
-- Initializes the model, optimizer, and learning rate scheduler
+- Builds the optimizer and learning rate scheduler from the functions it is given
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
 - Runs validation and checkpointing as callbacks at the end of each epoch
 - Supports distributed training via PyTorch DDP and SLURM

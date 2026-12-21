@@ -10,68 +10,73 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
 from pydantic import ValidationError
 
-from samudra.callbacks import Callback, Checkpoint, EpochEnd, SearchStatus
+from samudra.callbacks import (
+    Callback,
+    Checkpoint,
+    EpochEnd,
+    RolloutValidation,
+    SearchStatus,
+    Validation,
+)
 from samudra.config import (
     CpuDataLoadingConfig,
     DynamicLossConfig,
     RolloutCurriculum,
+    RustDataLoadingConfig,
     SearchRunConfig,
     TrainConfig,
 )
-from samudra.datasets import InferenceDataset, TorchBatchLoader
+from samudra.curriculum import Curriculum
+from samudra.data import OceanData
+from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
-from samudra.objective import Rollout, Window
-from samudra.train import (
-    Trainer,
-    checkpoint_monitor,
-    run_training,
-    should_log_validation_images,
-)
+from samudra.objective import Rollout, TrainBatchOutput, Window
+from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
-from samudra.utils.rollout_validation import should_run_on_epoch_freq
+from samudra.utils.rollout_validation import (
+    should_log_validation_images,
+    should_run_on_epoch_freq,
+)
 from samudra.utils.train_progress import TrainProgress
-from tests.conftest import DEFAULT_CONFIG, SAMUDRA_MULTI_CONFIG, TrainPair
+from tests.conftest import (
+    DEFAULT_CONFIG,
+    SAMUDRA_MULTI_CONFIG,
+    TEST_CONFIGS_DIR,
+    TEST_DATA_LAYOUT,
+    TrainPair,
+    cache_dir,
+)
 
 
-def test_rollout_validation_passes_source_to_inference_dataset(monkeypatch):
+def test_validation_rollout_reads_the_validation_source(monkeypatch):
     validation_source = object()
     captured_source = None
 
-    class EmptyInferenceDataset:
+    class InferenceDataset:
         def __init__(self, *, source, **kwargs):
             nonlocal captured_source
             captured_source = source
 
-        def __len__(self):
-            return 0
-
-    trainer = cast(Any, object.__new__(Trainer))
-    trainer.rollout_validation = object()
-    trainer.data_bundle = SimpleNamespace(
-        train_sources=[object()], val_sources=[validation_source]
+    bundle = SimpleNamespace(
+        train_sources=[object()],
+        val_sources=[validation_source],
+        data_layout=TEST_DATA_LAYOUT,
     )
-    trainer.distributed = None
-    trainer.model = SimpleNamespace(eval=lambda: None)
-    trainer.prognostic_var_names = []
-    trainer.boundary_var_names = []
-    trainer.input_steps = 1
-    trainer.output_steps = 1
-    trainer.normalize_before_mask = True
-    trainer.masked_fill_value = 0.0
+    data = OceanData(cast(Any, bundle), cast(Any, None), input_steps=1, output_steps=1)
+    monkeypatch.setattr("samudra.data.InferenceDataset", InferenceDataset)
 
-    monkeypatch.setattr("samudra.train.InferenceDataset", EmptyInferenceDataset)
-    monkeypatch.setattr("samudra.train.is_main_process", lambda: True)
+    data.validation_rollout()
 
-    assert trainer.validate_rollout_one_epoch(epoch=1) == {}
     assert captured_source is validation_source
 
 
@@ -102,9 +107,8 @@ def test_run_training_drops_trainer_before_post_train_sweep(monkeypatch):
 
     class FakeTrainer:
         distributed = object()
-        post_train_sweep = Sweep()
 
-        def run(self):
+        def fit(self, epochs):
             events.append("train")
 
     def build_trainer(_cfg):
@@ -113,7 +117,7 @@ def test_run_training_drops_trainer_before_post_train_sweep(monkeypatch):
         trainer_ref = weakref.ref(trainer)
         return trainer
 
-    monkeypatch.setattr("samudra.train.Trainer", build_trainer)
+    monkeypatch.setattr("samudra.train.build_trainer", build_trainer)
     monkeypatch.setattr("samudra.train.is_main_process", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
@@ -123,7 +127,15 @@ def test_run_training_drops_trainer_before_post_train_sweep(monkeypatch):
         lambda: events.append("destroy"),
     )
 
-    run_training(TrainConfig.model_construct())
+    unused = None
+    cfg = SimpleNamespace(
+        epochs=1,
+        post_train_eval=SimpleNamespace(build=lambda **_: Sweep()),
+        experiment=SimpleNamespace(
+            nets_dir=unused, output_dir=unused, resolved_data_root=unused
+        ),
+    )
+    run_training(cast(Any, cfg))
 
     assert events == ["train", "barrier", "destroy", "sweep"]
 
@@ -134,11 +146,11 @@ def test_run_training_drops_trainer_before_post_train_sweep(monkeypatch):
 )
 def test_trainer__mini_benchmark(trainer_pair: TrainPair, caplog, benchmark):
     caplog.set_level(logging.INFO)
-    _, trainer = trainer_pair
+    cfg, trainer = trainer_pair
 
     @benchmark
     def run():
-        trainer.run()
+        trainer.fit(cfg.epochs)
 
 
 @pytest.mark.parametrize(
@@ -148,7 +160,7 @@ def test_trainer__mini_benchmark(trainer_pair: TrainPair, caplog, benchmark):
 )
 def test_trainer__mini_2step(trainer_pair: TrainPair, caplog, monkeypatch):
     caplog.set_level(logging.INFO)
-    _, trainer = trainer_pair
+    cfg, trainer = trainer_pair
     monkeypatch.setattr(
         "samudra.callbacks.write_training_summary",
         lambda *args, **kwargs: pytest.fail(
@@ -156,7 +168,7 @@ def test_trainer__mini_2step(trainer_pair: TrainPair, caplog, monkeypatch):
         ),
     )
 
-    trainer.run()
+    trainer.fit(cfg.epochs)
 
 
 @pytest.mark.parametrize(
@@ -165,11 +177,11 @@ def test_trainer__mini_2step(trainer_pair: TrainPair, caplog, monkeypatch):
     indirect=True,
 )
 def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
-    _, trainer = trainer_pair
-    trainer.epochs = 2
-    history_path = trainer.output_dir / "search_metrics.parquet"
+    cfg, trainer = trainer_pair
+    output_dir = cfg.experiment.output_dir
+    history_path = output_dir / "search_metrics.parquet"
     history_path.unlink(missing_ok=True)
-    (trainer.output_dir / "search_worker_status.json").unlink(missing_ok=True)
+    (output_dir / "search_worker_status.json").unlink(missing_ok=True)
     search_run = SearchRunConfig(
         name="agent-observable-search",
         candidate="perceiver",
@@ -179,10 +191,10 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
         code_commit="f" * 40,
     )
     trainer.callbacks.append(
-        SearchStatus(trainer.output_dir, search_run, trainer.checkpoint)
+        SearchStatus(output_dir, search_run, checkpoint_of(trainer))
     )
 
-    trainer.run()
+    trainer.fit(2)
 
     history = pd.read_parquet(history_path)
     assert history["epoch"].tolist() == [1, 2]
@@ -191,11 +203,11 @@ def test_search_training_persists_full_epoch_history(trainer_pair: TrainPair):
     assert history["validation_loss"].notna().all()
     assert "val/mean/loss" in history
     summary = json.loads(
-        (trainer.output_dir / "training_summary.json").read_text(encoding="utf-8")
+        (output_dir / "training_summary.json").read_text(encoding="utf-8")
     )
     assert summary["val/mean/loss"] == pytest.approx(history.iloc[-1]["val/mean/loss"])
     worker_status = json.loads(
-        (trainer.output_dir / "search_worker_status.json").read_text(encoding="utf-8")
+        (output_dir / "search_worker_status.json").read_text(encoding="utf-8")
     )
     stages = [event["stage"] for event in worker_status["history"]]
     assert stages.count("first_batch") == 1
@@ -229,14 +241,13 @@ class RecordingCallback(Callback):
 )
 def test_callbacks_see_every_event_in_order(trainer_pair: TrainPair):
     _, trainer = trainer_pair
-    trainer.epochs = 2
     events: list[tuple[str, str, int | None]] = []
     trainer.callbacks += [
         RecordingCallback("a", events),
         RecordingCallback("b", events),
     ]
 
-    trainer.run()
+    trainer.fit(2)
 
     # Each event reaches the callbacks in list order.
     assert [name for name, _, _ in events] == ["a", "b"] * (len(events) // 2)
@@ -269,8 +280,7 @@ def test_sequential_trainers_construct_in_isolated_multiton_scopes(train_config)
     """Local searches can initialize more than one real Trainer per process."""
     for _ in range(2):
         with MultitonScope():
-            trainer = Trainer(train_config.model_copy(deep=True))
-            trainer.finish()
+            build_trainer(train_config.model_copy(deep=True))
 
 
 @pytest.mark.parametrize(
@@ -285,11 +295,11 @@ def test_sequential_trainers_construct_in_isolated_multiton_scopes(train_config)
 )
 def test_trainer__samudra_mini_smoke_cuda(trainer_pair: TrainPair, caplog):
     caplog.set_level(logging.INFO)
-    _, trainer = trainer_pair
+    cfg, trainer = trainer_pair
 
     # The torchinfo summary path can OOM on the shared CI GPU despite this tiny config.
     trainer.num_batches_seen = 1
-    trainer.run()
+    trainer.fit(cfg.epochs)
 
 
 def _resume_parity_config(
@@ -304,13 +314,13 @@ def _resume_parity_config(
 
 def _run_to_latest_checkpoint(cfg: TrainConfig) -> Path:
     with MultitonScope():
-        trainer = Trainer(cfg)
+        trainer = build_trainer(cfg)
         if cfg.resume_ckpt_path is None:
             # Match the existing CUDA smoke test: skip the torchinfo summary path,
             # which can OOM on shared CI GPUs even with this small config.
             trainer.num_batches_seen = 1
-        trainer.run()
-        checkpoint_path = trainer.ckpt_paths.latest_checkpoint_path
+        trainer.fit(cfg.epochs)
+        checkpoint_path = checkpoint_of(trainer).paths.latest_checkpoint_path
         del trainer
     return checkpoint_path
 
@@ -431,12 +441,14 @@ def test_checkpoint_ema(train_config, caplog):
     train_config.save_freq = 1
 
     with MultitonScope():
-        e2e_trainer = Trainer(train_config)
-        e2e_trainer.run()
+        e2e_trainer = build_trainer(train_config)
+        e2e_trainer.fit(train_config.epochs)
 
     with MultitonScope():
-        train_config.resume_ckpt_path = e2e_trainer.ckpt_paths.latest_checkpoint_path
-        resume_trainer = Trainer(train_config)
+        train_config.resume_ckpt_path = str(
+            checkpoint_of(e2e_trainer).paths.latest_checkpoint_path
+        )
+        resume_trainer = build_trainer(train_config)
 
     # TODO(jder): would be nice to generalize to testing the whole trainer state,
     # or even running it forward and checking the output is identical
@@ -453,16 +465,18 @@ def test_finetune_starts_fresh_ema_with_config_decay(train_config):
     train_config.save_freq = 1
     train_config.ema_decay = 0.999
     with MultitonScope():
-        base = Trainer(train_config)
-        base.run()
+        base = build_trainer(train_config)
+        base.fit(train_config.epochs)
     assert int(base._ema.num_updates) > 0
 
-    train_config.resume_ckpt_path = base.ckpt_paths.latest_checkpoint_path
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(base).paths.latest_checkpoint_path
+    )
     train_config.finetune = True
     train_config.ema_decay = 0.5
     train_config.faster_decay_at_start = False
     with MultitonScope():
-        finetune = Trainer(train_config)
+        finetune = build_trainer(train_config)
 
     assert float(finetune._ema.decay) == 0.5
     assert int(finetune._ema.num_updates) == 0
@@ -485,10 +499,11 @@ def test_checkpoint_dynamic_loss_state(train_config, caplog):
     train_config.loss = DynamicLossConfig(metric="mse", limit=100.0)
 
     with MultitonScope():
-        e2e_trainer = Trainer(train_config)
-        assert isinstance(e2e_trainer.loss_fn, DynamicLoss)
-        e2e_trainer.run()
-        scale_before = e2e_trainer.loss_fn.loss_scale_per_channel().detach().cpu()
+        e2e_trainer = build_trainer(train_config)
+        loss_fn = cast(Rollout, e2e_trainer.objective).loss_fn
+        assert isinstance(loss_fn, DynamicLoss)
+        e2e_trainer.fit(train_config.epochs)
+        scale_before = loss_fn.loss_scale_per_channel().detach().cpu()
 
         # Make the test meaningful: ensure at least one update away from the init value.
         assert torch.isfinite(scale_before).all()
@@ -504,24 +519,26 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     caplog.set_level(logging.INFO)
     _, trainer = trainer_pair
 
-    source = trainer.primary_source
+    data = trainer.data
+    source = data.primary_source
     resolution = source.resolution
-    wet = source.masks.prognostic_for_steps(trainer.output_steps)
+    wet = source.masks.prognostic_for_steps(data.output_steps)
     ctx = BatchGrid(wet, resolution, resolution).to(trainer.device)
     dataset = InferenceDataset(
         source=source,
-        prognostic_var_names=trainer.prognostic_var_names,
-        boundary_var_names=trainer.boundary_var_names,
-        input_steps=trainer.input_steps,
-        output_steps=trainer.output_steps,
-        normalize_before_mask=trainer.normalize_before_mask,
-        masked_fill_value=trainer.masked_fill_value,
+        prognostic_var_names=data.layout.prognostic_var_names,
+        boundary_var_names=data.layout.boundary_var_names,
+        input_steps=data.input_steps,
+        output_steps=data.output_steps,
+        normalize_before_mask=trainer.data.normalize_before_mask,
+        masked_fill_value=trainer.data.masked_fill_value,
         long_rollout=True,
     )
     prog, boundary, _label = dataset[0]
     prog = prog.to(trainer.device)
     boundary = boundary.to(trainer.device)
-    trainer.checkpoint.best_score = 10
+    checkpoint = checkpoint_of(trainer)
+    checkpoint.best_score = 10
     trainer.train_progress.sample_windows_seen = 2
     trainer.train_progress.model_examples_seen = 4
     trainer.train_progress.output_grid_cells_seen = 24
@@ -534,15 +551,15 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        trainer.checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
+        checkpoint.save(trainer, 1, Path(tmpdir) / "test.pt")
         saved = Checkpoint.read(Path(tmpdir) / "test.pt", trainer.device)
         trainer.load_state_dict(saved)
-        trainer.checkpoint.restore(saved)
+        checkpoint.restore(saved)
 
     out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
-    assert trainer.checkpoint.best_score == 10
+    assert checkpoint.best_score == 10
     assert trainer.train_progress.sample_windows_seen == 2
     assert trainer.train_progress.model_examples_seen == 4
     assert trainer.train_progress.output_grid_cells_seen == 24
@@ -567,9 +584,7 @@ def checkpoint_trainer():
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.num_batches_seen = 1
     trainer.train_progress = TrainProgress()
-    trainer.wandb_id = None
-    trainer.wandb_name = None
-    trainer.loss_fn = torch.nn.MSELoss()
+    trainer.objective = Rollout(torch.nn.MSELoss())
     trainer.scheduler = None
     return trainer
 
@@ -686,7 +701,7 @@ def test_should_run_on_epoch_freq_rejects_invalid_inputs():
         should_run_on_epoch_freq(1, 0)
 
 
-def test_run_closes_training_loaders():
+def test_fit_closes_training_loaders():
     class CloseSpy:
         def __init__(self):
             self.closed = False
@@ -695,12 +710,80 @@ def test_run_closes_training_loaders():
             self.closed = True
 
     trainer = cast(Any, Trainer.__new__(Trainer))
-    trainer.train_loader = CloseSpy()
-    trainer.val_loader = CloseSpy()
-    trainer._run = lambda: None
-    trainer.run()
-    assert trainer.train_loader.closed
-    assert trainer.val_loader.closed
+    trainer.loaders = spy = CloseSpy()
+    trainer._fit = lambda: None
+    trainer.fit(1)
+    assert spy.closed
+
+
+def test_a_second_fit_continues_after_the_last_epoch_with_fresh_loaders():
+    class Loaders:
+        closed = False
+
+        def set_epoch(self, epoch):
+            assert not self.closed, "a closed loader was reused"
+
+        def close(self):
+            self.closed = True
+
+    trained = []
+    trainer = cast(Any, Trainer.__new__(Trainer))
+    trainer.start_epoch, trainer.stage, trainer.loaders = 1, None, None
+    trainer.callbacks = []
+    trainer.curriculum = Curriculum.constant(length=1, batch_size=1)
+    trainer.train_progress = TrainProgress()
+
+    def init_data_loaders(stage):
+        trainer.stage, trainer.loaders = stage, Loaders()
+
+    def train_one_epoch(epoch):
+        trained.append(epoch)
+        return {"train/mean/loss": 0.0}
+
+    trainer.init_data_loaders = init_data_loaders
+    trainer.train_one_epoch = train_one_epoch
+
+    trainer.fit(2)
+    trainer.fit(3)
+    assert trained == [1, 2, 3]
+
+
+def test_fit_trains_through_the_configured_epoch_unless_given_one():
+    trainer = cast(Any, Trainer.__new__(Trainer))
+    trainer.loaders = None
+    trainer._fit = lambda: None
+
+    trainer.epochs = 0
+    with pytest.raises(ValueError, match="no configured number of epochs"):
+        trainer.fit()
+    trainer.epochs = 3
+    trainer.fit()
+    assert trainer.epochs == 3
+    trainer.fit(5)
+    assert trainer.epochs == 5
+
+
+@pytest.mark.parametrize("data_source", ["mock-om4"], indirect=True)
+def test_from_yaml_applies_overrides(data_source, pytestconfig, tmp_path):
+    with MultitonScope():
+        trainer = Trainer.from_yaml(
+            TEST_CONFIGS_DIR / DEFAULT_CONFIG,
+            [
+                "--experiment.data_root",
+                str(cache_dir(pytestconfig) / data_source.name),
+                "--experiment.base_output_dir",
+                str(tmp_path),
+                "--backend",
+                "cpu",
+                "--epochs",
+                "3",
+                "--learning_rate",
+                "0.5",
+            ],
+        )
+
+    assert trainer.epochs == 3
+    assert trainer.optimizer.param_groups[0]["lr"] == 0.5
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -718,7 +801,7 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
     train_config.debug = True
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
 
         assert isinstance(trainer.train_loader, TorchBatchLoader)
@@ -726,11 +809,12 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         assert len(trainer.train_loader._datasets) == 2
         assert len(trainer.val_loader._datasets) == 1
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
-        assert val_dataset.sources[0].grid_size == trainer.primary_source.grid_size
+        assert val_dataset.sources[0].grid_size == trainer.data.primary_source.grid_size
 
-        trainer.model = Persistence(trainer.N_prog)
-        trainer.test_using_ema = False
-        val_logs = trainer.validate_one_epoch(epoch=1)
+        trainer.model = Persistence(len(trainer.data.layout.prognostic_var_names))
+        trainer.eval_with_ema = False
+        loss_fn = cast(Rollout, trainer.objective).loss_fn
+        val_logs = Validation(trainer.data, loss_fn).validate(trainer, 1)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in val_logs)
 
@@ -749,22 +833,21 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
     train_config.steps = RolloutCurriculum.model_validate(2)
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
         prognostic, label = batch[0].prognostic, batch[0].label
+        n_prog = len(trainer.data.layout.prognostic_var_names)
 
-        assert prognostic.shape[1] == 2 * trainer.N_prog
-        assert label.shape[1] == trainer.N_prog
-        assert trainer.num_out == trainer.N_prog
-
-        assert trainer.input_steps == trainer.model.input_steps == 2
-        assert trainer.output_steps == 1
+        assert prognostic.shape[1] == 2 * n_prog
+        assert label.shape[1] == n_prog
+        assert trainer.model.input_steps == 2
         assert trainer.model.out_channels == label.shape[1]
 
-        trainer.model = Persistence(trainer.N_prog)
-        trainer.test_using_ema = False
-        validation_logs = trainer.validate_one_epoch(epoch=2)
+        trainer.model = Persistence(n_prog)
+        trainer.eval_with_ema = False
+        loss_fn = cast(Rollout, trainer.objective).loss_fn
+        validation_logs = Validation(trainer.data, loss_fn).validate(trainer, 2)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in validation_logs)
 
@@ -788,7 +871,7 @@ def test_data_loaders_enable_persistent_workers_on_positive_num_workers(
         assert context.get_start_method() == "spawn"
     assert trainer.train_loader._host_loader.persistent_workers is True
     assert trainer.val_loader._host_loader.persistent_workers is True
-    assert trainer.data_bundle.inference_source is None
+    assert trainer.data.bundle.inference_source is None
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -805,7 +888,7 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
     train_config.data.loading.persistent_workers = True
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
 
     assert isinstance(trainer.train_loader, TorchBatchLoader)
@@ -814,6 +897,12 @@ def test_data_loaders_disable_persistent_workers_when_num_workers_is_zero(
     assert trainer.val_loader._host_loader.multiprocessing_context is None
     assert trainer.train_loader._host_loader.persistent_workers is False
     assert trainer.val_loader._host_loader.persistent_workers is False
+
+
+def checkpoint_of(trainer: Trainer) -> Checkpoint:
+    """The trainer's checkpoint callback."""
+    (checkpoint,) = [c for c in trainer.callbacks if isinstance(c, Checkpoint)]
+    return checkpoint
 
 
 class Persistence(Emulator):
@@ -854,8 +943,6 @@ def test_search_summary_uses_best_configured_checkpoint_score(metric, monkeypatc
     trainer = cast(Any, object.__new__(Trainer))
     trainer.epochs = 2
     trainer.train_progress = TrainProgress()
-    trainer.wandb_id = None
-    trainer.wandb_name = None
     trainer.device = "cpu"
     trainer.world_size = 1
     monkeypatch.setattr("samudra.callbacks.using_gpu", lambda: False)
@@ -945,7 +1032,7 @@ def test_load_state_dict_resumes_after_the_saved_epoch():
     trainer.model = torch.nn.Linear(1, 1)
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
-    trainer.loss_fn = object()
+    trainer.objective = Rollout(cast(Any, object()))
     ema = EMATracker(trainer.model, decay=0.5)
     trainer.load_state_dict(
         {
@@ -973,21 +1060,23 @@ def test_training_selects_rollout_checkpoint(train_config, monkeypatch):
     train_config.rollout_validation = RolloutValidationConfig(model_steps=3)
     train_config.validation_score = "rollout_rmse"
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         recorded = {}
-        validate = trainer.validate_rollout_one_epoch
+        (rollout,) = [c for c in trainer.callbacks if isinstance(c, RolloutValidation)]
+        validate = rollout.validate
 
-        def capture_rollout(epoch):
-            stats = validate(epoch)
+        def capture_rollout(trainer, epoch):
+            stats = validate(trainer, epoch)
             recorded.update(stats)
             return stats
 
-        monkeypatch.setattr(trainer, "validate_rollout_one_epoch", capture_rollout)
-        trainer.run()
+        monkeypatch.setattr(rollout, "validate", capture_rollout)
+        trainer.fit(train_config.epochs)
         score = recorded["rollout_val/normalized_rmse/channel_mean"]
-        assert trainer.checkpoint.best_score == pytest.approx(score)
+        best = checkpoint_of(trainer)
+        assert best.best_score == pytest.approx(score)
         checkpoint = torch.load(
-            trainer.ckpt_paths.best_validation_checkpoint_path, map_location="cpu"
+            best.paths.best_validation_checkpoint_path, map_location="cpu"
         )
         assert checkpoint["best_validation_score"] == pytest.approx(score)
         assert checkpoint["validation_checkpoint_identity"] == {
@@ -1049,7 +1138,7 @@ def test_curriculum_stage_sets_rollout_length_batch_and_accumulation(train_confi
     train_config.data.loading.num_workers = 0
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         for epoch, steps, batch_size, accumulation in [
             (2, 1, 2, 1),
             (3, 2, 1, 2),
@@ -1085,7 +1174,7 @@ def test_debug_epoch_steps_the_optimizer_with_long_accumulation(train_config):
     train_config.data.loading.num_workers = 0
 
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         trainer.init_data_loaders(train_config.stage_at(1))
         assert len(trainer.train_loader) > 4
         trainer.train_one_epoch(1)
@@ -1106,10 +1195,122 @@ def test_training_batches_hold_the_objectives_window(train_config):
 
     train_config.data.loading.num_workers = 0
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = build_trainer(train_config)
         stage = train_config.stage_at(1)
         assert stage.length == 2
-        trainer.objective = OneStepWindows(trainer.loss_fn)
+        trainer.objective = OneStepWindows(cast(Rollout, trainer.objective).loss_fn)
         trainer.init_data_loaders(stage)
 
         assert len(next(iter(trainer.train_loader))) == 1
+
+
+class StatelessObjective:
+    """An objective with only the two required methods."""
+
+    def window(self, stage):
+        return Window(steps=stage.length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
+
+
+def test_a_stateless_objective_checkpoints_without_objective_state(
+    checkpoint_trainer,
+):
+    trainer = checkpoint_trainer
+    saved = trainer.state_dict()
+    trainer.objective = StatelessObjective()
+
+    assert "loss_fn_state" not in trainer.state_dict()
+    with pytest.raises(ValueError, match="keeps no state"):
+        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}, "epoch": 0})
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPair):
+    _, trainer = trainer_pair
+    data = trainer.data
+    loaders = data.loaders(
+        Window(steps=2, inputs=("time",)),
+        batch_size=2,
+        val_batch_size=2,
+        device=torch.device("cpu"),
+        seed=0,
+    )
+    try:
+        train, val = next(iter(loaders.train)), next(iter(loaders.val))
+    finally:
+        loaders.close()
+
+    source_times = encode_times(data.train_sources[0].time.values).numpy()
+    first, second = (step.inputs["time"].numpy() for step in train.steps)
+    assert first.shape == (2, data.output_steps)
+    assert np.isin(first, source_times).all()
+    # The second step predicts the states after the first step's.
+    later = np.searchsorted(source_times, second)
+    earlier = np.searchsorted(source_times, first)
+    assert (later - earlier == data.output_steps).all()
+    assert val[0].inputs["time"].shape == (2, data.output_steps)
+    with pytest.raises(ValueError, match="can't supply inputs named \\['ice'\\]"):
+        data.training_windows(Window(steps=1, inputs=("ice",)))
+
+
+def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
+    windows = cast(Any, SimpleNamespace(inputs=("time",)))
+
+    with pytest.raises(ValueError, match="Rust loader can't supply step inputs"):
+        RustDataLoadingConfig().build_batch_loader(
+            [windows], cast(Any, None), torch.device("cpu"), seed=0
+        )
+
+
+class WeightedRollout(torch.nn.Module):
+    """A rollout whose loss carries a learned scale, as learned loss weights do."""
+
+    def __init__(self, loss_fn):
+        super().__init__()
+        self.rollout = Rollout(loss_fn)
+        self.log_scale = torch.nn.Parameter(torch.zeros(()))
+
+    def window(self, stage):
+        return self.rollout.window(stage)
+
+    def loss(self, emulator, batch):
+        output = self.rollout.loss(emulator, batch)
+        return TrainBatchOutput(
+            output.loss * self.log_scale.exp() - self.log_scale,
+            output.loss_per_channel,
+        )
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
+    trainer_pair: TrainPair,
+):
+    _, base = trainer_pair
+    objective = WeightedRollout(cast(Rollout, base.objective).loss_fn)
+    trainer = Trainer(
+        base.model,
+        objective,
+        base.data,
+        curriculum=Curriculum.constant(1, batch_size=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+        eval_with_ema=False,
+        max_train_batches=1,
+    )
+
+    trainer.fit(1)
+
+    assert float(objective.log_scale) != 0.0
+    saved = trainer.state_dict()["loss_fn_state"]
+    torch.testing.assert_close(saved["log_scale"], objective.log_scale.detach())

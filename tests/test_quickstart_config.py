@@ -88,16 +88,16 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "backend: cuda" in sources
     assert "Bias (prediction − truth)" in sources
     assert "trainer.model.step(state, first.forcing, batch.ctx)" in sources
-    assert "class ColabTrainer(Trainer)" in sources
+    assert "trainer = Trainer.from_config(cfg)" in sources
+    assert "class TrainingProgress(Callback)" in sources
     assert "from tqdm.auto import tqdm" in sources
     assert "Epoch progress" not in sources
     assert "self.epoch_progress" not in sources
-    assert 'desc=f"Training epoch {epoch}/{self.epochs}"' in sources
-    assert 'desc=f"Validating epoch {epoch}/{self.epochs}"' in sources
+    assert 'desc=f"Training epoch {epoch}/{trainer.epochs}"' in sources
+    assert 'desc=f"Validating epoch {end.epoch}/{trainer.epochs}"' in sources
     assert "progress.set_postfix" in sources
     assert "leave=True" in sources
     assert "with tqdm(" in sources
-    assert "progress.close()" not in sources
     assert "### Training complete" in sources
     assert "Latest checkpoint" in sources
     assert "good first issues" in sources
@@ -110,7 +110,7 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "source.data_layout" not in sources
     assert "cfg.data.sources[0].data_layout" not in sources
     assert "prognostic_names = trainer.data_layout.prognostic_var_names" in sources
-    assert "trainer.primary_source.masks.prognostic" in sources
+    assert "trainer.data.primary_source.masks.prognostic" in sources
     assert "trainer.primary_src" not in sources
     for location_field in (
         "data_location",

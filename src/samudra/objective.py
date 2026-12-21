@@ -5,7 +5,7 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -30,13 +30,17 @@ class TrainBatchOutput:
 
 @dataclasses.dataclass(frozen=True)
 class Window:
-    """What each training sample holds: ``steps`` model calls' forcing and labels.
+    """What each training sample holds: ``steps`` model calls' forcing, labels
+    and other inputs.
 
     The input history and the steps each call predicts are the emulator's, so
     they aren't part of the window.
     """
 
     steps: int
+    #: The inputs, beyond history and forcing, each step needs, by name; the
+    #: trainer adds the emulator's (``Emulator.inputs``).
+    inputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -52,9 +56,11 @@ class Objective(Protocol):
     forward, so gradients synchronize across ranks however the objective calls
     the emulator.
 
-    An objective may also define ``after_batch(emulator, batch, output)``,
-    which the trainer calls after every micro-batch's backward pass, to update
-    the objective's own state. Objectives with no state leave it out.
+    An objective with state of its own may also define
+    ``after_batch(emulator, batch, output)``, which the trainer calls after
+    every micro-batch's backward pass to update that state, and
+    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
+    save and restore it. Objectives with no state leave all three out.
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -157,6 +163,22 @@ class Rollout:
                     batch.ctx,
                 )
             update(raw_loss)
+
+    def state_dict(self) -> dict[str, Any] | None:
+        """The loss's state, such as a ``DynamicLoss``'s channel weights."""
+        if (state_dict := getattr(self.loss_fn, "state_dict", None)) is None:
+            return None
+        return state_dict()
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if (load_state_dict := getattr(self.loss_fn, "load_state_dict", None)) is None:
+            return
+        if state is None:
+            raise ValueError(
+                f"Expected to load loss state for {self.loss_fn} but no state "
+                "found in checkpoint"
+            )
+        load_state_dict(state)
 
 
 class ObjectiveLoss(torch.nn.Module):

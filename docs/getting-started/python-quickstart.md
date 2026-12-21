@@ -62,6 +62,9 @@ forecast = emulator.forecast(data, steps=6)
 print(forecast)
 ```
 
+The data loader starts worker processes, so in a script, put this code under
+`if __name__ == "__main__":`. Notebooks don't need it.
+
 `forecast` is an `xarray.Dataset` laid out like the source data: `thetao`,
 `so`, `uo` and `vo` over `time, lev, y, x`, `zos` over `time, y, x`, with land as
 NaN and 2-D `lat` and `lon` coordinates. To plot the last day's surface

@@ -75,6 +75,9 @@ trainer.fit(epochs=1)
 forecast = emulator.forecast(data, steps=6)  # an xarray.Dataset, in physical units
 ```
 
+The data loader starts worker processes, so in a script, put this code under
+`if __name__ == "__main__":`. Notebooks don't need it.
+
 Swap in your own `torch.nn.Module` as the network, or your own loss, objective
 or callbacks. The [Python quickstart](https://m2lines.github.io/Samudra/docs/getting-started/python-quickstart/)
 walks through this example, and the [emulator guide](https://m2lines.github.io/Samudra/docs/models/emulator/)

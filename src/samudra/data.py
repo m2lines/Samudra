@@ -84,7 +84,8 @@ class OceanData:
     input_steps: int
     output_steps: int
     strides: Sequence[int] = (1,)
-    normalize_before_mask: bool = False
+    # The YAML default (DataConfig), so data built either way matches.
+    normalize_before_mask: bool = True
     masked_fill_value: float = 0.0
 
     def __post_init__(self) -> None:

@@ -19,7 +19,7 @@ The library exists so that the lab's modeling ideas can each be tried by writing
 not by forking the training loop, and so that ideas can be combined and compared on the same
 scorecard. The table lists the ideas the lab has raised, where each one plugs in, and how far
 along it is. Working examples, and the design behind each idea, are in the
-[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106) (`docs/design/extending-samudra.md`). The hackathon scores
+[extending-Samudra demos](https://github.com/m2lines/Samudra/pull/1106), which run as composability tests (`tests/test_extending_demos.py`). The hackathon scores
 models at leads up to three months on the
 [short-range scorecard](https://github.com/m2lines/Samudra/pull/1089). Before the hackathon,
 the organizers train several 2° models that test some of these choices one at a time and together.

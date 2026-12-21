@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797887471656,
+  "lastUpdate": 1797888542941,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14928,6 +14928,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.6915083979593024",
             "extra": "mean: 17.88353828580001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "de2ef58e7ebfd174ee92d72353a26d5ef1d3b58c",
+          "message": "Extending Samudra demos as composability tests (#1106)\n\nSeven composability tests in `tests/test_extending_demos.py`. Each is a\nsimplified research direction, written against the public API as cleanly\nas it allows. If a later change closes an extension point that users\nbuild on, one of these fails, or needs a private name to keep working.\nStacked on #1103. Written by Claude Opus 5.5 (Claude Code).\n\n<details>\n<summary>The demos, and what each one guards</summary>\n\n| Demo | Extension point it exercises |\n| --- | --- |\n| Your own network | A plain `torch.nn.Module` passed to\n`Emulator.for_data` |\n| Persistence baseline | An emulator that overrides `predict` with no\ntrainable network |\n| Learned seasonal climatology | A per-step data input the emulator\ndeclares (`inputs=(\"time\",)`) |\n| CRPS ensemble | A custom `Objective` that rolls out several members\nwith noise inputs |\n| Flow matching on increments | A generative objective with a flow-time\ninput, on the `Increments` target |\n| ConvLSTM | Recurrent memory carried in the rollout state (`start` and\n`predict`) |\n| Mass-conserving column LSTM | Memory plus a physics constraint: heat\nchanges by exactly the surface flux |\n\nEach test runs on the mock OM4 data and checks the demo's own contract:\nfor example, that persistence forecasts its initial state, that the CRPS\nmembers differ, or that the column model's heat changes by exactly the\nsurface flux.\n\nAn earlier version of this PR also held a design doc,\n`docs/design/extending-samudra.md`. It guided the library's design: the\nprinciples, one seam per category of change, and a log of the friction\neach demo met. The library RFC (#1088) is the lasting record of that\ndesign, so the doc isn't merged. It remains in this PR's history at\n0d994f2973c27366c814645771ed5359c9ed703b.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T21:02:01Z",
+          "tree_id": "2f99de75e9f78059beee0e21c01169767e4edb54",
+          "url": "https://github.com/m2lines/Samudra/commit/de2ef58e7ebfd174ee92d72353a26d5ef1d3b58c"
+        },
+        "date": 1797888540707,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0034228960507878,
+            "unit": "iter/sec",
+            "range": "stddev: 0.001236825878874634",
+            "extra": "mean: 996.5887801999941 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3387013706906662,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10260701358014829",
+            "extra": "mean: 2.9524533601999905 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05744952842326059,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12561583786661604",
+            "extra": "mean: 17.406583264400002 sec\nrounds: 5"
           }
         ]
       }

@@ -148,7 +148,12 @@ the 2° Niño 3.4 index should be checked against the 1° index.
   Columns are variables at each lead.
 
 A cell whose 90% interval spans zero is drawn pale, so nobody chases noise. The interval comes
-from a block bootstrap over calendar years, which `samudra.metrics` already implements. Hovering
+from a paired block bootstrap over start dates. The model's and the reference's scores are
+resampled together, so the interval is for their difference. Blocks are runs of consecutive starts
+spanning 90 days, the longest lead, so forecasts in one block share little of their verification
+period with the next. The test start dates make about 16 blocks, and the development start dates
+at least five. The calendar-year bootstrap in `samudra.metrics` doesn't fit here: it is built for
+multi-year rollouts, and needs at least five years, one more than the test period has. Hovering
 over a cell shows the values behind it.
 
 **Curves:** RMSE and ACC against lead time for each headline variable and index, one line per
@@ -192,7 +197,7 @@ reference is scored too, so readers can see how large a difference seed noise al
 | Training climatology and lag-1 coefficients at each resolution | Not published (#994). 2° comes first |
 | Basin and region masks | Exist at 1°, ½° and ¼°. 2° to add |
 | A small scoring data bundle per resolution | About 1 GB at 2°. Hosted with the training data, near where models are trained: Colab reads slowly from OSN (0.4–3.5 s per request) |
-| ACC, the indices, heat-content drift, the hindcast runner | Not written. Damped persistence and the bounds gate exist in drafts #991 and #997 |
+| ACC, the indices, heat-content drift, the start-date bootstrap, the hindcast runner | Not written. Damped persistence and the bounds gate exist in drafts #991 and #997 |
 | Batched `forecast` over many start dates, and the truth as xarray | Small additions to the library (#1088) |
 | Reference models and published scorecards for released checkpoints | To train and publish |
 

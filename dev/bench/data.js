@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797870136046,
+  "lastUpdate": 1797870138528,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -29415,6 +29415,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.14489967795169603",
             "extra": "mean: 16.494649872599997 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "0d000391e9bd5716df51a60312f248fe2066de12",
+          "message": "Remove dead code, fix docs drift, and prune stale TODOs (#1092)\n\nHousekeeping before the library refactor (RFC #1088, step 1). It removes\ncode that nothing reaches, fixes docs that no longer match the code, and\nprunes stale TODOs. Saved run configs keep loading. Two bugs found along\nthe way are filed instead of fixed here: #1090 (ρ₀ mismatch in viz) and\n#1091 (the ACC metric the docs advertise). Written by Claude Code\n(Claude Opus 5.5) with Alex, and reviewed by a separate adversarial\nagent, whose findings are addressed in the second commit. The third\ncommit keeps the GPU loader's kvikio settings, per review: nothing reads\nthem yet, but they may be meant for future GPU loading.\n\n<details>\n<summary>What changed</summary>\n\n**Removed**\n- `LoaderVersion` and the `use_dask` path it gated. `om4-torch` was the\nonly accepted value, so `use_dask` was always false in training; the\ninference source still reads through dask, sliced to `inference_time`,\nexactly as before.\n- Unused aggregator code: `SingleTargetMeanAggregator` with its metric\nand protocol, `get_gen_shape` (twice), and the empty time-dependent\naggregator loop in `InferenceEvaluatorAggregator`.\n- `WandBLogger.log_inference_metrics` and\n`BatchPreprocessor.unnormalize_tensor_boundary`.\n- `scripts/.local-train`, which ran the removed `ocean_emulators`\npackage.\n- TODOs that are done or won't be done (multiton, base model,\nactivations, encoder, samudra-multi, bf16). The viz step-order TODO\nbecame a comment saying why order matters.\n\n**Compatibility**\n- A saved `config.yaml` with `data.loader_version: om4-torch` still\nloads; any other value fails at validation (it already failed later,\nwhen the data was built).\n- The **command-line flag** `--data.loader_version` is gone: passing it\nnow fails with `unrecognized arguments`. Nothing in the repo passes it\nafter this PR.\n- The benchmark `test_profile__loader__1gb` loses its loader-version\nparameter, so its ID changes from `[LoaderVersion.OM4_TORCH-cpu-…]` to\n`[cpu-…]`. The first push to `main` after merge has no baseline to\ncompare against.\n\n**Docs**\n- `docs/concepts/architecture.md`: there is no `Stepper` class or\n`TrainData` any more; describes the stepper functions,\n`TrainingWindows`/`ModelBatch`, SamudraMini,\n`RolloutValidationAggregator`, and what eval computes (no anomaly\ncorrelation; see #1091).\n- `docs/getting-started/quick-start.md`: `--learning_rate` (not `--lr`),\nand `sources:` with `--experiment.data_root`. The corrected command was\nchecked to parse.\n- `docs/contributing.md` and `AGENTS.md`: `WandBLogger` is the remaining\nmultiton (`Normalize` was removed in #669).\n- `docs/index.md`: lists SamudraMini; the 19 depth levels are the OM4\npresets' choice.\n- The `from_canonical_datasets` docstring, and a comment on why LLC\nsources report a Gaussian grid.\n\n**Testing**\n- The full CPU suite passes locally (927 passed, 4 skipped, 10 xfailed,\nfrom the reviewer's run). A config saved by `origin/main` was loaded by\nthis branch through `TrainConfig` and `EvalConfig`. After the kvikio\nrestoration, `tests/test_config.py` and `tests/test_datasets.py` pass\nlocally (163 tests).\n- Local mypy reports `samudra_verification.profiles` missing at\n`tests/conftest.py:18`, a line this PR doesn't touch; it fails the same\nway on `main` in a fresh worktree.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:51:30Z",
+          "tree_id": "81867a89a103a451d7abba5befde36216ff4ffac",
+          "url": "https://github.com/m2lines/Samudra/commit/0d000391e9bd5716df51a60312f248fe2066de12"
+        },
+        "date": 1797870138123,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0131644854678061,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0024943862196988085",
+            "extra": "mean: 987.0065663999981 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3383531242467195,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0020457761830916374",
+            "extra": "mean: 2.9554921422000007 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.07658378440040102,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0790375942159805",
+            "extra": "mean: 13.057594474199993 sec\nrounds: 5"
           }
         ]
       }

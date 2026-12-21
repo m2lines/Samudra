@@ -65,13 +65,14 @@ A job that uses an environment gets an OIDC token whose subject names it:
 `repo:m2lines/Samudra:environment:ci-pr`, not `ref:...` or `pull_request`. The
 AWS launch role (`EC2_LAUNCH_ROLE`) must trust those subjects.
 
-## GPU tests and the container build in the merge queue
+## Suites that run in the merge queue
 
-GPU tests and the PhysicsNeMo container build don't run on pull requests. There,
-their required checks (`report-gpu-test-status` and
-`report-container-test-status`) pass with a note, so the pull request can enter
-the merge queue. They run for real in the merge queue, and again on `main`
-after merge.
+GPU tests, the PhysicsNeMo container build and the Python 3.13 CPU tests don't
+run on pull requests. There, their required checks (`report-gpu-test-status`,
+`report-container-test-status` and `report-python-3-13-status`) pass with a
+note, so the pull request can enter the merge queue. They run for real in the
+merge queue, and again on `main` after merge. The Python 3.13 tests also run
+before each release.
 
 Merge-queue runs use `ci-main` with no approval. Environments trust branches by
 name, so this is safe only because nobody but the merge queue can create a

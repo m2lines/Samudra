@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
-        python-version: ["3.12"]
+        python-version: ["3.12", "3.13"]
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out code
@@ -51,6 +51,9 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: rust/loader
+          # The test binary embeds the Python it was built against, so each Python version
+          # needs its own cache. Without this key, the matrix entries share one.
+          key: python-${{ matrix.python-version }}
 
       - name: Install extension and test dependencies
         run: uv sync --project rust/loader --python ${{ matrix.python-version }} --locked --group test

@@ -179,8 +179,12 @@ class Emulator(torch.nn.Module):
     ) -> tuple[Prognostic, RolloutState]:
         """One model call: the next ``output_steps`` states, and the next state.
 
-        The prediction is normalized, with land zeroed. Every rollout calls
-        this; subclasses override ``predict`` instead.
+        The prediction is normalized. Land is zeroed in ``predict``'s output,
+        before the target decodes it, as every model did before the emulator
+        existed; so land in the prediction is what the target decodes from
+        zero: zero for ``States``, the newest input's land value for
+        ``Increments``. Losses and forecasts mask land themselves. Every
+        rollout calls this; subclasses override ``predict`` instead.
         """
         predicted = self.predict(state, forcing, ctx, **inputs)
         if not (isinstance(predicted, tuple) and len(predicted) == 2):
@@ -353,7 +357,8 @@ class Emulator(torch.nn.Module):
                 f"steps after the start, fewer than the {steps} asked for"
             )
 
-        was_training = self.training
+        # Each module's own mode, so a child kept in eval mode stays there.
+        modes = [(module, module.training) for module in self.modules()]
         self.eval()
         try:
             dataset.to(self.device)
@@ -364,7 +369,8 @@ class Emulator(torch.nn.Module):
                 num_steps=model_steps,
             )
         finally:
-            self.train(was_training)
+            for module, training in modes:
+                module.training = training
 
         states = unnormalized_predictions(
             output.prediction, dataset.output_steps, dataset.preprocessor

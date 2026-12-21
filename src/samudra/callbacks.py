@@ -38,7 +38,6 @@ from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.device import using_gpu
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
@@ -522,8 +521,8 @@ class Checkpoint(Callback):
         ):
             checkpoint = {
                 "format_version": CHECKPOINT_FORMAT,
-                "epoch": epoch,
                 **trainer.state_dict(include_ema_params=not for_inference),
+                "epoch": epoch,
                 **self.extra,
                 "best_validation_score": self.best_score,
                 "validation_checkpoint_identity": self.identity,
@@ -703,7 +702,9 @@ class SearchStatus(Callback):
             "torch_version": torch.__version__,
             "device": str(trainer.device),
             "cuda_device_name": (
-                torch.cuda.get_device_name(trainer.device) if using_gpu() else None
+                torch.cuda.get_device_name(trainer.device)
+                if trainer.device.type == "cuda"
+                else None
             ),
             "world_size": trainer.world_size,
             "completed_at": datetime.datetime.now(datetime.UTC).isoformat(),

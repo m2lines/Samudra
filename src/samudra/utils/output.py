@@ -2,10 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import TYPE_CHECKING
+
 import torch
 import xarray as xr
 
 from samudra.utils.ctx import BatchGrid
+
+if TYPE_CHECKING:
+    from samudra.emulator import RolloutState
 
 
 class TrainBatchOutput:
@@ -38,14 +43,21 @@ class ModelInferenceOutput:
         prediction: torch.Tensor,
         target: torch.Tensor,
         time: xr.DataArray,
-        final_prognostic: torch.Tensor | None = None,
+        final_state: "RolloutState | None" = None,
     ):
         assert prediction.shape == target.shape
         self.prediction = prediction
         self.target = target
         self.time = time
-        self.final_prognostic = (
-            prediction[-1].unsqueeze(0)
-            if final_prognostic is None
-            else final_prognostic
-        )
+        # The rollout state after the last step: pass it as the next chunk's
+        # `initial` to continue the rollout, memory and all.
+        self.final_state = final_state
+
+    @property
+    def final_prognostic(self) -> torch.Tensor:
+        """The input history after the last step (the last prediction, for an
+        output built without a rollout state).
+        """
+        if self.final_state is None:
+            return self.prediction[-1].unsqueeze(0)
+        return self.final_state.history

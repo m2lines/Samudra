@@ -11,7 +11,6 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from samudra.constants import Boundary, Prognostic
-from samudra.models.base import BaseModel
 from samudra.models.modules import (
     Attention,
     FeedForward,
@@ -20,7 +19,6 @@ from samudra.models.modules import (
     PerceiverEncoder,
 )
 from samudra.models.modules.unet_backbone import UNetBackbone
-from samudra.models.residual import ResidualHead
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import autocast
 
@@ -39,7 +37,7 @@ _checkpoint_types: tuple[type, ...] = (
 )
 
 
-class SamudraMulti(BaseModel):
+class SamudraMulti(nn.Module):
     """Multi-resolution encoder-processor-decoder model.
 
     Currently, this model is used only as a physical ocean emulator.
@@ -47,29 +45,14 @@ class SamudraMulti(BaseModel):
 
     def __init__(
         self,
-        in_channels: int,
-        out_channels: int,
-        last_kernel_size: int,
-        pad: str,
         add_3d_coordinates: nn.Module | None,
         encoder: PerceiverEncoder,
         processor: UNetBackbone,
         decoder: PerceiverDecoder,
-        input_steps: int,
         checkpointing: "Checkpointing | None",
-        gradient_detach_interval: int,
         use_bfloat16: bool,
-        residual: ResidualHead | None = None,
     ):
-        super().__init__(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            residual=residual,
-            last_kernel_size=last_kernel_size,
-            pad=pad,
-            gradient_detach_interval=gradient_detach_interval,
-        )
+        super().__init__()
 
         self.maybe_add_3d_coordinates = add_3d_coordinates
         self.encoder = encoder
@@ -83,7 +66,7 @@ class SamudraMulti(BaseModel):
                 check_fn=lambda m: isinstance(m, _checkpoint_types),
             )
 
-    def forward_once(
+    def forward(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
         # Prognostic and boundary are carried as separate tensors through the
@@ -102,4 +85,4 @@ class SamudraMulti(BaseModel):
         # Convert back to float32
         fts = fts.to(torch.float32)
 
-        return torch.where(ctx.label_mask, fts, 0.0)
+        return fts

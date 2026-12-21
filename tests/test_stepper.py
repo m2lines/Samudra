@@ -8,9 +8,9 @@ import torch
 import xarray as xr
 
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.models.base import BaseModel
-from samudra.models.residual import ResidualHead
+from samudra.emulator import Emulator, RolloutState
 from samudra.stepper import _get_rollout_step_chunks, validate_batch
+from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import BatchPreprocessor, CanonicalSource
 from samudra.utils.multiton import MultitonScope
@@ -96,31 +96,24 @@ def inf_data_init(hist: int):
         yield inference_dataset, val.masks.prognostic_for_steps(input_steps)
 
 
-class MockModel(BaseModel):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def forward_once(
-        self,
-        prognostic: torch.Tensor,
-        boundary: torch.Tensor,
-        ctx: BatchGrid,
-    ):
+class MockNetwork(torch.nn.Module):
+    def forward(self, prognostic: torch.Tensor, boundary: torch.Tensor, ctx: BatchGrid):
         # Exercises the two streams independently: scale prog, add the last
         # boundary channel.
         return prognostic * 10.0 + boundary[:, -1]
 
 
-class ConstantResidualModel(BaseModel):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def forward_once(self, prognostic, boundary, ctx: BatchGrid):
+class ConstantResidualNetwork(torch.nn.Module):
+    def forward(self, prognostic, boundary, ctx: BatchGrid):
         return torch.ones_like(prognostic)
 
 
-class ConstantOneStepResidualModel(BaseModel):
-    def forward_once(self, prognostic, boundary, ctx: BatchGrid):
+class ConstantOneStepResidualNetwork(torch.nn.Module):
+    def __init__(self, out_channels: int) -> None:
+        super().__init__()
+        self.out_channels = out_channels
+
+    def forward(self, prognostic, boundary, ctx: BatchGrid):
         return torch.ones(
             prognostic.shape[0],
             self.out_channels,
@@ -154,14 +147,12 @@ def test_validate_batch_uses_absolute_predictions_for_residual_models():
     label = torch.tensor([[[[11.0]]]])
     batch.append(prog_input, boundary_input, label)
 
-    model = ConstantResidualModel(
-        in_channels=2,
+    model = Emulator(
+        ConstantResidualNetwork(),
         out_channels=1,
         input_steps=1,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = validate_batch(
@@ -201,14 +192,12 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
 ):
     assert hist == 1
     dataset = two_input_one_output_dataset
-    model = ConstantOneStepResidualModel(
-        in_channels=3,
+    model = Emulator(
+        ConstantOneStepResidualNetwork(1),
         out_channels=1,
         input_steps=2,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = model.inference(
@@ -240,14 +229,12 @@ def test_two_input_one_output_training_shifts_predicted_history():
             torch.zeros((1, 2, 1, 1)),
             torch.tensor([[[[label]]]]),
         )
-    model = ConstantOneStepResidualModel(
-        in_channels=4,
+    model = Emulator(
+        ConstantOneStepResidualNetwork(1),
         out_channels=1,
         input_steps=2,
-        residual=ResidualHead(scale=torch.ones(1), output_steps=1),
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
+        target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     outputs = model(batch)
@@ -325,12 +312,10 @@ def test_inference_dataset(inf_data_init, hist):
 @pytest.mark.parametrize("num_steps", [1, 2, 3])
 def test_inference_rollout(inf_data_init, hist, num_steps):
     inference_dataset, wet = inf_data_init
-    model = MockModel(
-        in_channels=1,
+    model = Emulator(
+        MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
     )
 
@@ -377,12 +362,10 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
 @pytest.mark.parametrize("merge_step", [1, 2, 3])
 def test_inference_rollout_methods(inf_data_init, hist, merge_step):
     inference_dataset, wet = inf_data_init
-    model = MockModel(
-        in_channels=1,
+    model = Emulator(
+        MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
     )
 
@@ -399,7 +382,7 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
     )
     assert torch.equal(input_tensor.flatten(), expected_input)
 
-    pred = model.forward_once(
+    pred = model.network(
         prog_tensor,
         boundary_tensor,
         BatchGrid(
@@ -462,3 +445,29 @@ def test_inference_rollout_time(inf_data_init, hist, num_steps, start_time):
     )
     assert target_time.size == expected_target_time.size
     assert target_time.equals(expected_target_time)
+
+
+@pytest.mark.parametrize("hist", [1])
+def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
+    two_input_one_output_dataset, hist
+):
+    class Counter(Emulator):
+        """Predicts how many steps it has taken, a count it keeps in memory."""
+
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
+
+        def predict(self, state, forcing, ctx, **inputs):
+            count = state.memory + 1
+            return torch.full_like(state.history[:, -1:], float(count)), count
+
+    dataset = two_input_one_output_dataset
+    model = Counter(
+        torch.nn.Identity(), out_channels=1, input_steps=2, gradient_detach_interval=0
+    )
+
+    first = model.inference(dataset, dataset.initial_prognostic, num_steps=2)
+    assert first.final_state is not None
+    second = model.inference(dataset, first.final_state, steps_completed=2, num_steps=1)
+
+    assert second.prediction.flatten().tolist() == [3.0]

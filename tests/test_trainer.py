@@ -22,7 +22,7 @@ from samudra.config import (
     TrainConfig,
 )
 from samudra.datasets import InferenceDataset, TorchBatchLoader
-from samudra.models.base import BaseModel
+from samudra.emulator import CHECKPOINT_FORMAT, Emulator
 from samudra.train import (
     Trainer,
     run_training,
@@ -466,14 +466,14 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     trainer.train_progress.gpu_seconds = 12.5
 
     model = trainer.model
-    assert isinstance(model, BaseModel)
-    out = model.forward_once(prog, boundary, ctx)
+    assert isinstance(model, Emulator)
+    out, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         trainer.save_checkpoint(1, Path(tmpdir) / "test.pt")
         trainer.load_checkpoint(Path(tmpdir) / "test.pt")
 
-    out2 = model.forward_once(prog, boundary, ctx)
+    out2, _ = model.step(model.start(prog, ctx), boundary, ctx)
 
     assert torch.allclose(out, out2)
     assert trainer.train_progress.sample_windows_seen == 2
@@ -496,7 +496,7 @@ def checkpoint_trainer():
     with torch.no_grad():
         for parameter in trainer.model.parameters():
             parameter.fill_(6.0)
-    trainer._ema(cast(BaseModel, trainer.model))
+    trainer._ema(cast(Emulator, trainer.model))
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.validation_score = "validation_loss"
     trainer.best_validation_score = 1.0
@@ -659,9 +659,14 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
         assert val_dataset.sources[0].grid_size == trainer.primary_source.grid_size
 
-        class PerfectModel(BaseModel):
+        class PerfectModel(Emulator):
             def __init__(self):
-                super().__init__(0, 0, 1, 1, "constant", 0)
+                super().__init__(
+                    torch.nn.Identity(),
+                    out_channels=0,
+                    input_steps=1,
+                    gradient_detach_interval=0,
+                )
 
             def forward(self, batch, loss_fn=None):
                 return [batch.get_label(0)]
@@ -700,9 +705,14 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         assert trainer.output_steps == 1
         assert trainer.model.out_channels == label.shape[1]
 
-        class PerfectOneStepModel(BaseModel):
+        class PerfectOneStepModel(Emulator):
             def __init__(self):
-                super().__init__(0, 0, 1, 1, "constant", 0)
+                super().__init__(
+                    torch.nn.Identity(),
+                    out_channels=0,
+                    input_steps=1,
+                    gradient_detach_interval=0,
+                )
 
             def forward(self, batch, loss_fn=None):
                 return [batch.get_label(0)]
@@ -865,6 +875,7 @@ def test_resume_resets_incompatible_validation_score(
     trainer.scheduler = None
     trainer.loss_fn = object()
     checkpoint = {
+        "format_version": CHECKPOINT_FORMAT,
         "model": trainer.model.state_dict(),
         "optimizer": trainer.optimizer.state_dict(),
         "epoch": 2,

@@ -30,4 +30,4 @@ Samudra provides tools to build models that learn to predict future ocean states
 - [Installation](getting-started/installation.md)
 - [Quick Start](getting-started/quick-start.md)
 - [Architecture](concepts/architecture.md)
-- [API Reference](models/base.md)
+- [API Reference](models/emulator.md)

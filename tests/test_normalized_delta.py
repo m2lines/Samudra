@@ -24,9 +24,9 @@ from pydantic import ValidationError
 
 from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
 from samudra.datasets import ModelBatch
-from samudra.models.base import BaseModel
-from samudra.models.residual import ResidualHead, ResidualScale
+from samudra.emulator import Emulator, migrate_checkpoint
 from samudra.stepper import train_batch, validate_batch
+from samudra.targets import Increments, ResidualScale
 from samudra.train import Trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import ChannelStatistics
@@ -47,14 +47,14 @@ CPU_BACKEND = pytest.mark.parametrize("backend", ["cpu"], indirect=True)
 mse = loss_fn_from_metric("mse")
 
 
-class ConstantModel(BaseModel):
+class ConstantNetwork(torch.nn.Module):
     """Emits a fixed network output, so its loss can be computed by hand."""
 
-    def __init__(self, output: torch.Tensor | None, **kwargs) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, output: torch.Tensor | None) -> None:
+        super().__init__()
         self.output = output
 
-    def forward_once(self, prognostic, boundary, ctx):
+    def forward(self, prognostic, boundary, ctx):
         return self.output
 
 
@@ -63,25 +63,25 @@ def residual_model(
     output_steps: int = 1,
     n_channels: int = N,
     output: torch.Tensor | None = None,
-) -> BaseModel:
+) -> Emulator:
     """A model with a scaled head (q), an unscaled head (ones), or none."""
     if q is None:
         residual = None
     else:
         scale_kind: ResidualScale = "none" if bool((q == 1).all()) else "increment_rms"
-        residual = ResidualHead(
-            scale=q, output_steps=output_steps, scale_kind=scale_kind
-        )
-    return ConstantModel(
-        output,
-        in_channels=2 * n_channels,
+        residual = Increments(scale=q, output_steps=output_steps, scale_kind=scale_kind)
+    return Emulator(
+        ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
-        last_kernel_size=3,
-        pad="circular",
         gradient_detach_interval=0,
-        residual=residual,
+        target=residual,
     )
+
+
+def head(model: Emulator) -> Increments:
+    assert isinstance(model.target, Increments)
+    return model.target
 
 
 def wet_mse(d, target, wet):
@@ -112,8 +112,8 @@ def test_matches_the_reference_normalized_delta_objective():
 
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
-    # forward_once zeroes land before assembly.
-    pred = model._assemble_prediction(prognostic, torch.where(wet, d_ours, 0.0))
+    # The emulator zeroes land before assembly.
+    pred = head(model).decode(prognostic, torch.where(wet, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
     ours.sum().backward()
 
@@ -140,7 +140,7 @@ def test_chained_two_heads_match_the_two_head_objective():
 
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
-    pred = model._assemble_prediction(prognostic, torch.where(wet2, d_ours, 0.0))
+    pred = head(model).decode(prognostic, torch.where(wet2, d_ours, 0.0))
     ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
     ours.sum().backward()
 
@@ -189,7 +189,7 @@ def test_an_unscaled_head_trains_any_loss_as_on_states():
     label = torch.randn(B, 2 * N, H, W, generator=g)
     d = torch.randn(B, 2 * N, H, W, generator=g)
     model = residual_model(torch.ones(N), output_steps=2)
-    pred = model._assemble_prediction(prognostic, d)
+    pred = head(model).decode(prognostic, d)
 
     mae = loss_fn_from_metric("mae")
     wet2 = grid(torch.cat((wet, wet)))
@@ -235,26 +235,38 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
     # Main's pred_residuals: true and false checkpoints have the same keys: no
     # residual state at all.
     legacy = residual_model(None).state_dict()
-    del legacy["_extra_state"]
+    del legacy["target._extra_state"]
 
     residual_model(None).load_state_dict(legacy)
     residual_model(torch.ones(N)).load_state_dict(legacy)
     with pytest.raises(ValueError, match="records no residual head"):
         residual_model(Q).load_state_dict(legacy)
+    # No other target existed before targets were recorded, so none loads them.
+
+    class Scaled(Increments):
+        pass
+
+    custom = residual_model(None)
+    custom.target = Scaled(scale=torch.ones(N), output_steps=1)
+    with pytest.raises(ValueError, match="records no target"):
+        custom.load_state_dict(legacy)
     # pred_residuals: true added each of several outputs to the input in the
     # same slot, not to the step before, so those checkpoints can't load.
     legacy = residual_model(None, output_steps=2).state_dict()
-    del legacy["_extra_state"]
+    del legacy["target._extra_state"]
     residual_model(None, output_steps=2).load_state_dict(legacy)
     with pytest.raises(ValueError, match="records no residual head"):
         residual_model(torch.ones(N), output_steps=2).load_state_dict(legacy)
-    # The Δ-norm experiment branches saved q as a residual_scale buffer.
-    experiment = residual_model(None).state_dict()
-    del experiment["_extra_state"]
+    # The Δ-norm experiment branches saved q as a residual_scale buffer, in the
+    # layout from before the emulator (no format_version, no network. prefix).
+    experiment = {
+        key.removeprefix("network."): value
+        for key, value in residual_model(None).state_dict().items()
+        if key != "target._extra_state"
+    }
     experiment["residual_scale"] = Q
-    for scale in (None, Q):
-        with pytest.raises(ValueError, match="Δ-norm experiment branches"):
-            residual_model(scale).load_state_dict(experiment)
+    with pytest.raises(ValueError, match="Δ-norm experiment branches"):
+        migrate_checkpoint({"model": experiment})
 
 
 def train_yaml(**changes) -> dict:
@@ -351,8 +363,8 @@ def test_trainer_takes_the_scale_from_the_source_and_trains(
     channels, q = scaled_head_config(train_config, tmp_path, output_steps=output_steps)
     with MultitonScope():
         trainer = Trainer(train_config)
-        residual = trainer.model.residual
-        assert isinstance(residual, ResidualHead)
+        residual = trainer.model.target
+        assert isinstance(residual, Increments)
         torch.testing.assert_close(residual.scale, q)
         assert residual.output_steps == output_steps
         trainer.init_data_loaders(train_config.stage_at(1))

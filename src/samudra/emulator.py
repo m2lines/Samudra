@@ -1,0 +1,347 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The emulator: a network, plus what turns one forward pass into a forecast."""
+
+import dataclasses
+import logging
+from typing import Any, final
+
+import torch
+from torch.utils import _pytree as pytree
+
+from samudra.constants import Boundary, Prognostic
+from samudra.datasets import InferenceDataset, ModelBatch
+from samudra.targets import Increments, States, Target, describe_saved
+from samudra.utils.ctx import BatchGrid
+from samudra.utils.device import get_device
+from samudra.utils.output import ModelInferenceOutput
+
+logger = logging.getLogger(__name__)
+
+# The version of the checkpoint layout this code saves. Version 0, saved before
+# the emulator existed, stored the network's weights at the top level of the
+# model's state; `migrate_checkpoint` reads it.
+CHECKPOINT_FORMAT = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class RolloutState:
+    """What a rollout carries from one step to the next.
+
+    ``history`` holds the newest ``input_steps`` states, normalized and stacked
+    by time into channels, ``(batch, input_steps * channels, lat, lon)``.
+    ``memory`` is anything else the emulator carries forward: an LSTM's hidden
+    and cell states, say. It is ``None`` for an emulator whose next state
+    depends only on the history. Memory is a tensor, or a tuple, list or dict
+    of them (what PyTorch calls a pytree), so a rollout can detach it from the
+    graph and move it between devices without knowing what it holds.
+    """
+
+    history: Prognostic
+    memory: Any = None
+
+    def detach(self) -> "RolloutState":
+        """The same state, cut from the autograd graph."""
+        return RolloutState(
+            self.history.detach(),
+            pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
+        )
+
+
+class Emulator(torch.nn.Module):
+    """A network, with what turns one forward pass into a forecast.
+
+    The network is any module whose ``forward(prognostic, forcing, ctx)`` maps
+    the input history and forcing to the next state. Its inputs are normalized
+    and stacked by time into channels, ``(batch, steps * channels, lat,
+    lon)``, and it returns ``(batch, output_steps * prognostic_channels, lat,
+    lon)``. Keyword inputs to ``step`` (a noise vector, say) pass through to
+    the network unchanged. A network doesn't mask land, add a residual or roll
+    out.
+
+    The emulator does those. A rollout begins from ``start``, and each
+    ``step`` calls ``predict``, zeroes land in its output, turns the output
+    into states through the target (``States`` by default, or ``Increments``
+    on the newest input; see ``samudra.targets``) and advances the rollout
+    state. To change how an emulator predicts (a sampler, an ensemble, a
+    baseline, a recurrent network), override ``predict``, and ``start`` if it
+    carries memory; ``step`` is the same for every emulator.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "step" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} overrides Emulator.step, which masks land and "
+                "applies the target the same way for every emulator: override "
+                "predict instead"
+            )
+
+    def __init__(
+        self,
+        network: torch.nn.Module,
+        *,
+        out_channels: int,
+        input_steps: int,
+        gradient_detach_interval: int,
+        target: Target | None = None,
+    ) -> None:
+        super().__init__()
+        if input_steps < 1:
+            raise ValueError(f"input_steps must be positive, got {input_steps}")
+        self.network = network
+        self.out_channels = out_channels
+        self.input_steps = input_steps
+        self.gradient_detach_interval = gradient_detach_interval
+        self.target: Target = States() if target is None else target
+
+    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
+        """The state a rollout begins from, given its input history.
+
+        An emulator with memory overrides this to build its first memory, from
+        the history and the grid.
+        """
+        return RolloutState(history)
+
+    def predict(
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: BatchGrid,
+        **inputs: Any,
+    ) -> tuple[torch.Tensor, Any]:
+        """The next output, in the target's coordinates, and the new memory.
+
+        The default calls the network on the history and keeps the memory as
+        it is. ``inputs`` pass through to the network, which raises a
+        ``TypeError`` for any it doesn't take. ``step`` masks land in the
+        output and decodes it, so an override returns raw output: an emulator
+        with no memory returns ``output, state.memory``.
+        """
+        return self.network(state.history, forcing, ctx, **inputs), state.memory
+
+    @final
+    def step(
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: BatchGrid,
+        **inputs: Any,
+    ) -> tuple[Prognostic, RolloutState]:
+        """One model call: the next ``output_steps`` states, and the next state.
+
+        The prediction is normalized, with land zeroed. Every rollout calls
+        this; subclasses override ``predict`` instead.
+        """
+        predicted = self.predict(state, forcing, ctx, **inputs)
+        if not (isinstance(predicted, tuple) and len(predicted) == 2):
+            raise TypeError(
+                f"{type(self).__name__}.predict returned "
+                f"{type(predicted).__name__}, not (output, memory); an emulator "
+                "with no memory returns `output, state.memory`"
+            )
+        output, memory = predicted
+        output = torch.where(ctx.label_mask, output, 0.0)
+        prediction = self.target.decode(state.history, output)
+        history = self._advance_prognostic_history(state.history, prediction)
+        return prediction, RolloutState(history, memory)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        """Reject a checkpoint trained with a different target.
+
+        Each target records its kind. Checkpoints from before models recorded
+        their head (main's, trained with or without ``pred_residuals: true``)
+        have no record, so they load into ``States``, or into unscaled
+        ``Increments`` with one output step, which matches the head
+        ``pred_residuals: true`` built. That head added each of several output
+        steps to the input in the same slot. Any other target was never
+        trained before the record existed, so it can't load them.
+        """
+        key = f"{prefix}target._extra_state"
+        if key not in state_dict:
+            target = self.target
+            kind = target.get_extra_state()["target"]
+            if kind not in (States.kind, Increments.kind):
+                raise ValueError(
+                    "This checkpoint records no target: it was trained before "
+                    "targets were recorded, with states or unscaled increments. "
+                    f"It can't load into {target.describe()}"
+                )
+            if isinstance(target, Increments) and (
+                target.scale_kind != "none" or target.output_steps != 1
+            ):
+                raise ValueError(
+                    "This checkpoint records no residual head: it was trained "
+                    "without model.residual, or with pred_residuals: true "
+                    "before heads were recorded. Load it without "
+                    "model.residual, or with `model.residual: true` and one "
+                    "output step for pred_residuals: true, not with "
+                    f"{target.describe()} and {target.output_steps} output steps"
+                )
+            # load_state_dict passes a copy, so the caller's dict is unchanged.
+            state_dict[key] = self.target.get_extra_state()
+        saved = state_dict[key]
+        if saved["target"] != self.target.get_extra_state()["target"]:
+            trained_with = describe_saved(saved)
+            if saved["target"] == States.kind:
+                raise ValueError(
+                    f"This checkpoint was trained with {trained_with}, but this "
+                    f"model was configured with {self.target.describe()}: remove "
+                    "model.residual"
+                )
+            raise ValueError(
+                f"This checkpoint was trained with {trained_with}, but this model "
+                f"was configured with {self.target.describe()}: set {trained_with}"
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def loss_coordinates(
+        self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic
+    ) -> tuple[Prognostic, Prognostic]:
+        """The prediction and label in the coordinates the target compares.
+
+        These are the target's increments, or the states themselves for
+        ``States``. Training and validation losses compare these.
+        """
+        return self.target.loss_coordinates(prognostic, prediction, label)
+
+    def _advance_prognostic_history(
+        self, prognostic: Prognostic, prediction: Prognostic
+    ) -> Prognostic:
+        """Drop the oldest predicted span and append the new prediction block."""
+        return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
+
+    def forward(
+        self,
+        batch: ModelBatch,
+        loss_fn=None,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        outputs: list[torch.Tensor] = []
+        loss = torch.tensor(torch.nan)
+        prog_tensor, _ = batch.get_initial_input()
+        state = self.start(prog_tensor, batch.ctx)
+        for step in range(len(batch)):
+            _, boundary_tensor = batch.get_input(step)
+            if step > 0:
+                if (
+                    self.gradient_detach_interval > 0
+                    and step % self.gradient_detach_interval == 0
+                ):
+                    state = state.detach()
+
+            pred, next_state = self.step(state, boundary_tensor, batch.ctx)
+
+            if loss_fn is not None:
+                step_loss = loss_fn(
+                    *self.loss_coordinates(state.history, pred, batch.get_label(step))
+                )
+                loss = step_loss if step == 0 else loss + step_loss
+
+            outputs.append(pred)
+            state = next_state
+
+        if loss_fn is None:
+            return outputs
+        else:
+            return loss
+
+    def inference(
+        self,
+        dataset: InferenceDataset,
+        initial: Prognostic | RolloutState,
+        steps_completed=0,
+        num_steps=None,
+        epoch=None,
+    ) -> ModelInferenceOutput:
+        """A free-running rollout of ``num_steps`` model steps through ``dataset``.
+
+        ``initial`` is an input history to start from, or the ``final_state``
+        of an earlier call, to continue a rollout run in chunks with the
+        emulator's memory intact.
+        """
+        # `dataset[idx]` returns `(prog, boundary, label)`.
+        out_shape = (num_steps, *dataset[0][-1].shape[1:])
+
+        pred_tensor = torch.zeros(out_shape, device=get_device())
+        target_time = dataset.get_target_time(steps_completed, num_steps)
+
+        if isinstance(initial, RolloutState):
+            state = initial
+        else:
+            state = self.start(initial.to(get_device()), dataset.ctx)
+        for step in range(num_steps):
+            logger.info(
+                f"Inference [epoch {epoch}]: Rollout step {steps_completed + step} "
+                f"of {steps_completed + num_steps - 1}."
+            )
+            boundary_tensor = dataset.get_boundary(
+                steps_completed + step,
+            ).to(device=state.history.device)
+
+            pred, state = self.step(state, boundary_tensor, dataset.ctx)
+
+            pred_tensor[step] = pred[0]
+
+        target_tensor = dataset.inference_target(
+            slice(steps_completed, steps_completed + num_steps)
+        ).to(device=get_device())
+
+        inference_output = ModelInferenceOutput(
+            pred_tensor,
+            target_tensor,
+            target_time,
+            final_state=state,
+        )
+        return inference_output
+
+
+def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """A checkpoint in the layout this code loads, from any layout it has saved.
+
+    Format 0, saved before the emulator existed, stored the network's weights
+    at the top level of the model's state (``unet.*``, ``decoder.*``); format 1
+    stores them under ``network.``. Format 0 recorded a residual head as
+    ``residual._extra_state`` and whether there was one as the model's
+    ``_extra_state``; format 1 records the target as ``target._extra_state``.
+    The EMA names its weights after the parameters with the dots removed, so ``unetlayers0...`` (or, from older
+    trackers under DDP, ``moduleunetlayers0...``) becomes
+    ``networkunetlayers0...``. The optimizer keys its state by parameter
+    position, which is unchanged, and the loss state has no parameter names.
+    """
+    version = checkpoint.get("format_version", 0)
+    if version == CHECKPOINT_FORMAT:
+        return checkpoint
+    if version != 0:
+        raise ValueError(
+            f"This checkpoint has format {version}; this version of samudra reads "
+            f"formats 0 to {CHECKPOINT_FORMAT}. Load it with a newer samudra"
+        )
+    migrated = dict(checkpoint)
+    model = {key.removeprefix("module."): v for key, v in checkpoint["model"].items()}
+    if "residual_scale" in model:
+        raise ValueError(
+            "This checkpoint saved its residual scale as residual_scale, as "
+            "the Δ-norm experiment branches did; this version can't load it. "
+            "Evaluate it with the code it was trained with"
+        )
+    marker = model.pop("_extra_state", None)
+    head = model.pop("residual._extra_state", None)
+    migrated["model"] = {f"network.{key}": value for key, value in model.items()}
+    if head is not None:
+        migrated["model"]["target._extra_state"] = {"target": "increments", **head}
+    elif marker is not None:
+        migrated["model"]["target._extra_state"] = {"target": "states"}
+    ema = checkpoint.get("ema")
+    if ema is not None and (ema_params := ema.get("ema_params")) is not None:
+        migrated["ema"] = {
+            **ema,
+            "ema_params": {
+                # Older trackers kept DDP's prefix, without its dot.
+                "network" + name.removeprefix("module"): value
+                for name, value in ema_params.items()
+            },
+        }
+    migrated["format_version"] = CHECKPOINT_FORMAT
+    return migrated

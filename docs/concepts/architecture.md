@@ -41,7 +41,7 @@ The emulator autoregressively predicts future ocean states. During training, sho
             ▼              ▼              ▼
  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
  │   Datasets   │  │    Models    │  │   Training   │
- │  Training    │  │  Base Model  │  │   Trainer    │
+ │  Training    │  │   Emulator   │  │   Trainer    │
  │  Windows     │  │   Samudra    │  │   stepper    │
  │  Inference   │  │  [-multi]    │  │   Scheduler  │
  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
@@ -58,11 +58,12 @@ The emulator autoregressively predicts future ocean states. During training, sho
 
 ### Models
 
-All models inherit from a common base class (`samudra.models.base`) that provides configuration for:
+Each model is a *network* (the architecture, one forward pass) wrapped in an
+`Emulator` (`samudra.emulator`), which adds:
 
 - Residual prediction (predict the change, not the absolute state)
 - Ocean masking (land vs. ocean)
-- Gradient detaching for multi-step rollouts
+- Autoregressive rollout, with gradient detaching for multi-step training
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 
@@ -71,8 +72,6 @@ All models inherit from a common base class (`samudra.models.base`) that provide
 **samudra-multi** (`samudra.models.samudra_multi`) uses an encoder → processor → decoder architecture, supporting multi-scale training on different resolutions simultaneously.
 
 **SamudraMini** (`samudra.models.samudra_mini`) is a single PerceiverIO model with one token per grid cell, for lightweight experiments.
-
-Each model implements `forward_once(prognostic, boundary, ctx)`, one model call. `BaseModel.forward` runs a multi-step training rollout over a batch and applies the loss at each step; `BaseModel.inference` runs a free-running rollout from an `InferenceDataset`.
 
 ### Stepper
 

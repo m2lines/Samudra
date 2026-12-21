@@ -237,8 +237,9 @@ class Trainer:
 
         Without ``epochs``, it trains through the configured last epoch: the
         config's ``epochs`` for a trainer built from a config. A resumed run
-        continues from the epoch after its checkpoint's. The loaders are
-        closed afterwards, whether training succeeds or fails.
+        continues from the epoch after its checkpoint's, and a second ``fit``
+        from the epoch after the last one trained. The loaders are closed
+        afterwards, whether training succeeds or fails.
         """
         if epochs is None:
             epochs = self.epochs
@@ -251,8 +252,14 @@ class Trainer:
         try:
             self._fit()
         finally:
-            if self.loaders is not None:
-                self.loaders.close()
+            self._close_loaders()
+
+    def _close_loaders(self) -> None:
+        # The next epoch builds its stage's loaders again.
+        if self.loaders is not None:
+            self.loaders.close()
+        self.loaders = None
+        self.stage = None
 
     def _fit(self) -> None:
         logger.info(f"Starting training")
@@ -288,6 +295,7 @@ class Trainer:
             epoch_end = EpochEnd(epoch, train_stats, logs)
             for callback in self.callbacks:
                 callback.on_epoch_end(self, epoch_end)
+            self.start_epoch = epoch + 1
 
         total_time = time.perf_counter() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
@@ -308,8 +316,7 @@ class Trainer:
                 max_optimizer_steps=starting_steps + 1,
             )
         finally:
-            if self.loaders is not None:
-                self.loaders.close()
+            self._close_loaders()
         if self.train_progress.optimizer_steps <= starting_steps:
             raise RuntimeError("Probe completed without an optimizer update")
         logger.info("Optimizer-step probe completed")

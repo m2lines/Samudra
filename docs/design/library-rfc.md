@@ -809,7 +809,7 @@ adversarial review), and green in CI.
 | 5 | `Objective`, `Rollout`, and the `Curriculum`; DDP wraps the objective's loss (#1098) | Merged |
 | 6 | `Trainer(emulator, objective, data)`, and a configurable optimizer and clipping norm (#1100, with #1097) | Merged |
 | 7 | The public API (`import samudra as sam`, `sam.data.om4(...)`, `Emulator.forecast()`) and the Python quickstart (#1103) | In the merge queue |
-| 8 | The extending demos as composability tests (#1106). The design doc that guided the seams stays in that PR's history; this RFC is the record | Approved; merges after #1103 |
+| 8 | The extending demos as composability tests (#1106). The design doc that guided the seams stays in that PR's history; this RFC is the record | Ready; merges after #1103 |
 | 9 | Python 3.13 support, for Colab, with 3.12 as the primary version (#1107) | In review |
 | 10 | From review: `Trainer.model` and `Trainer.objective` read-only; when a W&B run ends across `fit` calls | Before the freeze |
 | 11 | A Sharp Edges page (#1108), revised after hands-on use of the library | By Jan 12 |

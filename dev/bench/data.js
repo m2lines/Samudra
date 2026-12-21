@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797888549931,
+  "lastUpdate": 1797890774999,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -14973,6 +14973,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12561583786661604",
             "extra": "mean: 17.406583264400002 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "0a3a986e65f4dede6083a37e44382b12a16b2705",
+          "message": "Support Python 3.13, Colab's default runtime (#1107)\n\nSupport Python 3.13 alongside 3.12. Colab's default runtime moved to\nPython 3.13 in 2026, and Samudra required `<3.13`, so `pip install\nsamudra` failed on a fresh Colab runtime: that would stop the January\nhackathon at its first cell. Written by Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>What changes, and how it was checked</summary>\n\n- **`requires-python`** becomes `>=3.12,<3.14` in the root package and\nin `verification/` (a workspace member, so its pin bounds the lock too).\nThe package gains a 3.13 classifier. `data/` stays pinned to 3.12.\n- **`uv.lock`** gains 3.13 wheels only. No package changes version for\n3.12.\n- **CI:** a new `test-cpu-python-3-13` job runs the CPU pytest suite on\n3.13. It is a separate job, not a matrix on `test-cpu`, because a matrix\nwould rename `test-cpu`, a required status check, and block the merge\nqueue. It skips the property campaign, which `test-cpu` already runs.\nLike the GPU tests, it runs in the merge queue, on `main` and before\neach release, but not on pull requests, so iterating on a PR stays fast.\nA new `report-python-3-13-status` job is the check to require: it passes\non pull requests and, everywhere else, fails unless the 3.13 suite\npassed. The job sets `UV_PYTHON`, because `uv run` otherwise follows\n`.python-version` back to 3.12. The Rust loader workflow tests both\nversions, with a build cache per Python version, because its test binary\nembeds the Python it was built against.\n- **Docs:** the installation page and the agent notes name both\nversions.\n\nChecked locally on Python 3.13: 304 tests passed (trainer, datasets,\nstepper, config, writer, canonical dataset and eval suites). A fresh\n3.13 environment installed the package with the `cuda` extra and\nimported it.\n\nColab's runtime versions: [colabtools\n#6081](https://github.com/googlecolab/colabtools/issues/6081) and the\n[runtime version\nFAQ](https://research.google.com/colaboratory/runtime-version-faq.html).\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T21:33:14Z",
+          "tree_id": "465bc95c694b7acea4e674a6d4a02d5b46cafc7f",
+          "url": "https://github.com/m2lines/Samudra/commit/0a3a986e65f4dede6083a37e44382b12a16b2705"
+        },
+        "date": 1797890772618,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0532294893460865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009833988052651243",
+            "extra": "mean: 949.4606922000116 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3318432213024559,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011680663629878924",
+            "extra": "mean: 3.0134712292000017 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05589875814475503,
+            "unit": "iter/sec",
+            "range": "stddev: 0.5130349338535696",
+            "extra": "mean: 17.889485083200007 sec\nrounds: 5"
           }
         ]
       }

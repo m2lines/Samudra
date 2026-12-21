@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797892367589,
+  "lastUpdate": 1797892783565,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15108,6 +15108,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.24286593206926946",
             "extra": "mean: 17.617844375000015 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "99644116+Salty-duck0@users.noreply.github.com",
+            "name": "Nitish Singla",
+            "username": "Salty-duck0"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "b913d5f155ac9dce96b36012bace32a98143fb98",
+          "message": "Measure rollout validation day horizons from the newest input state (#1105)\n\nRollout validation measured day horizons from the oldest input state, so\n`360d` ended at +350 days (2-in/2-out) or +355 days (2-in/1-out).\nHorizons now start at the newest input state. **New `rollout_val/<N>d`\nscores aren't comparable with earlier multi-input runs.**\n\nCloses #1039.\n\nImplemented using Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n- The first and last lead scored are logged, with a warning when whole\nmodel calls can't reach the requested horizon.\n- The checkpoint's score identity now records the horizon's origin.\nOtherwise a resumed run would compare its old 350-day best score with\nnew 360-day scores. Every run that selects on a day horizon resets its\nbest score once on resume.\n\n**Overlap with the library refactor.** This conflicts in `train.py` with\ntwo PRs in the stack, which carry the same bug:\n\n- #1101 moves rollout validation to `callbacks.py`, where\n`RolloutValidation.validate` still passes `time.values[0]`. It needs\n`start_time=data.validation_source.time.values[data.input_steps - 1]`\nand `target_times = data.validation_source.time.values[data.input_steps\n:]`.\n- #1096 moves the score identity to `checkpoint_monitor`. Its day\nhorizon needs `\"origin\": \"newest_input\"`.\n\nI'm happy to rebase onto the stack instead.\n\n**Validation windows.** The OM4 split fits 360 days exactly with two\ninputs; three or more now raise the existing coverage error.\n`data/cm4.yaml` is too short for 360 days with two inputs. I left it\nunchanged.\n\n**Tests** cover 1–3 inputs, 1–2 outputs, NumPy and CF times, rounding\ndown, insufficient coverage, and resuming from an old checkpoint. GPU\ntests and real OM4 data were not run.\n\n</details>\n\n---------\n\nCo-authored-by: Alexander Merose <alex@openathena.ai>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T22:11:24Z",
+          "tree_id": "bcd023da726af1889158a4000b45d148ffae6809",
+          "url": "https://github.com/m2lines/Samudra/commit/b913d5f155ac9dce96b36012bace32a98143fb98"
+        },
+        "date": 1797892781266,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9599058079601589,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0833023947925835",
+            "extra": "mean: 1.0417688816000008 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3341064866594503,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004615530186761658",
+            "extra": "mean: 2.993057722399999 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05732531773025359,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15019427848006",
+            "extra": "mean: 17.44429930079999 sec\nrounds: 5"
           }
         ]
       }

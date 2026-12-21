@@ -43,7 +43,7 @@ uvx samudra viz samudra_om4/viz.yaml --data @data/om4_demo.yaml
 
 To learn more, check out the [installation](https://m2lines.github.io/Samudra/docs/getting-started/installation/) and [quick start](https://m2lines.github.io/Samudra/docs/getting-started/quick-start/) guides.
 
-## Use it as a Python library
+## Use Samudra as a Python library
 
 Every piece the `samudra` command builds from YAML can also be built in Python.
 This trains Samudra 2 for one epoch on public 2° OM4 data, streamed from the

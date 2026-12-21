@@ -829,6 +829,10 @@ After the hackathon:
   that scores members;
 - many start dates in one `forecast()` call, and streaming long forecasts to Zarr;
 - an optional WeatherNext 2 network adapter (`samudra[hf]`);
+- from design tests against other emulators (Earth2Studio, Otter, U-Cast, WeatherNext 2): a way
+  for a network to report auxiliary losses that `Rollout` adds (Otter's load-balancing losses), a
+  documented recipe for forecast ensembles from dropout (U-Cast), and `Normalizer`, `Grid` and
+  `from_pretrained`, so that an Earth2Studio wrapper needs only public names;
 - observation training on the core;
 - `samudra.viz` as plain plotting functions.
 

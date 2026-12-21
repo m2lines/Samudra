@@ -59,6 +59,10 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          # The build scripts run on this runner; keep the job's GHCR-publishing
+          # token off disk while they do. Docker login gets it separately.
+          persist-credentials: false
 
       - name: Confirm x86_64 runner
         run: |
@@ -243,6 +247,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
+          # As in build-and-smoke: keep the publishing token off disk.
+          persist-credentials: false
 
       - name: Confirm arm64 runner
         run: |

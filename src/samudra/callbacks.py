@@ -162,6 +162,9 @@ class ProgressBar(Callback):
     main process draws it.
     """
 
+    # None outside an epoch, as in the optimizer-step probe a search runs.
+    _bar: tqdm | None = None
+
     def on_epoch_start(self, trainer: "Trainer", epoch: int) -> None:
         total = len(trainer.train_loader)
         if trainer.max_train_batches is not None:
@@ -175,15 +178,20 @@ class ProgressBar(Callback):
         )
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        if self._bar is None:
+            return
         self._bar.set_postfix(loss=f"{float(end.logs['train/batch/loss']):.4f}")
         self._bar.update()
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
+        if self._bar is None:
+            return
         postfix = {"loss": f"{float(end.train_logs['train/mean/loss']):.4f}"}
         if "val/mean/loss" in end.logs:
             postfix["val_loss"] = f"{float(end.logs['val/mean/loss']):.4f}"
         self._bar.set_postfix(postfix)
         self._bar.close()
+        self._bar = None
 
 
 class Validation(Callback):

@@ -9,7 +9,9 @@ import itertools
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar, final
 
+import cftime
 import numpy as np
+import pandas as pd
 import torch
 import xarray as xr
 from torch.utils import _pytree as pytree
@@ -322,8 +324,9 @@ class Emulator(torch.nn.Module):
         """A free-running forecast through ``data``'s validation split.
 
         The forecast starts from the data's state at time ``start``, a time in
-        the split matched exactly (a string such as ``"2015-01-03"`` or a
-        datetime). By default it starts from the first state with enough input
+        the split: a string naming a period that holds exactly one time (such
+        as the day ``"2015-01-03"``), or a datetime matched exactly, read in the
+        data's calendar. By default it starts from the first state with enough input
         history before it. It then runs ``steps`` time steps, each prediction
         fed back in and the forcing read from the data, so the first forecast
         time is the one after ``start``.
@@ -378,6 +381,22 @@ def _start_window(dataset: InferenceDataset, time: xr.DataArray, start: Any) -> 
     """The rollout window whose newest input state is at ``start``."""
     if start is None:
         return 0
+    index = time.indexes["time"]
+    if isinstance(index, xr.CFTimeIndex) and not isinstance(
+        start, (str, cftime.datetime)
+    ):
+        # A datetime, numpy or pandas time names the same fields in the data's
+        # calendar (OM4's is Julian).
+        stamp = pd.Timestamp(start)
+        start = index.date_type(
+            stamp.year,
+            stamp.month,
+            stamp.day,
+            stamp.hour,
+            stamp.minute,
+            stamp.second,
+            stamp.microsecond,
+        )
     try:
         selected = time.sel(time=start)
     except KeyError:
@@ -385,11 +404,14 @@ def _start_window(dataset: InferenceDataset, time: xr.DataArray, start: Any) -> 
             f"start {start!r} is not a time in the validation split, which runs "
             f"from {time.values[0]} to {time.values[-1]}"
         ) from None
+    # A string names a period, such as a day, and must hold exactly one time.
     if selected.ndim:
-        raise ValueError(
-            f"start {start!r} matches {selected.size} times in the validation "
-            "split; give one time"
-        )
+        if selected.size != 1:
+            raise ValueError(
+                f"start {start!r} matches {selected.size} times in the validation "
+                "split; give one time"
+            )
+        selected = selected.isel(time=0)
     index = int(np.flatnonzero(time.values == selected.values)[0])
     # Window k's inputs are times k * output_steps onward, input_steps of them.
     offset = index - (dataset.input_steps - 1)

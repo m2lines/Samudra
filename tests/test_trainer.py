@@ -20,6 +20,7 @@ from samudra.callbacks import (
     Callback,
     Checkpoint,
     EpochEnd,
+    ProgressBar,
     RolloutValidation,
     SearchStatus,
     Validation,
@@ -1314,3 +1315,9 @@ def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
     assert float(objective.log_scale) != 0.0
     saved = trainer.state_dict()["loss_fn_state"]
     torch.testing.assert_close(saved["log_scale"], objective.log_scale.detach())
+
+
+def test_progress_bar_ignores_a_batch_outside_an_epoch():
+    # The optimizer-step probe a search runs ends a batch without an epoch.
+    end = SimpleNamespace(logs={"train/batch/loss": 1.0})
+    ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))

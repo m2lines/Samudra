@@ -93,12 +93,12 @@ forecast.thetao.isel(time=-1, lev=0).plot()
   and [ecosystem](https://docs.xarray.dev/en/stable/user-guide/ecosystem.html)
   for plotting, regridding and statistics.
 - **Other emulators.** Weather and climate emulators such as Microsoft's
-  [Aurora](https://github.com/microsoft/aurora),
-  [Otter](https://github.com/cambridge-mlg/otter),
+  [Aurora](https://github.com/microsoft/aurora), Cambridge's
+  [Otter](https://github.com/cambridge-mlg/otter), UC San Diego's
   [U-Cast](https://github.com/Rose-STL-Lab/u-cast), Google DeepMind's
   [WeatherNext 2](https://huggingface.co/docs/transformers/model_doc/weathernext2)
   (in Hugging Face Transformers) and the models in NVIDIA's
   [Earth2Studio](https://github.com/NVIDIA/earth2studio) are built from similar
   pieces: a network, a target, a rollout and a loss. Comparing their designs is
-  a good source of ideas. Earth2Studio already runs SamudrACE, a Samudra ocean
-  coupled to an atmosphere emulator.
+  a good source of ideas. Adapting them to Samudra is left as an exercise to
+  the reader.

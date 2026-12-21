@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797876718049,
+  "lastUpdate": 1797876725633,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -29685,6 +29685,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 1.37695562769996",
             "extra": "mean: 13.966303637800001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "61bc087093f4357b65a953583be2ec2814c51e2d",
+          "message": "Objectives own training rollouts and say what each sample holds; the curriculum is an object (#1098)\n\nTraining rollouts move out of `Emulator.forward` into an `Objective`,\nwhich provides `loss(emulator, batch)`, `window(stage)` and an optional\n`after_batch`. `Rollout` is today's rollout loss, unchanged in its\nnumerics. It threads the emulator's `RolloutState` (#1094) from step to\nstep and detaches it, memory included, every `detach_every` steps. Each\nbatch step is now a `RolloutStep` with named fields (`prognostic`,\n`forcing`, `label`, and `inputs` for the per-step data an emulator\ndeclares) rather than a tuple. The trainer gives DDP a small module\nwhose forward calls the objective, so the emulator stays a bare module.\nEach objective's `window(stage)` says what a training sample holds, and\nthe rollout curriculum becomes a `Curriculum` object made of stages.\n\nPart of the library refactor (RFC #1088), stacked on #1095. Folds in\n#1099. Written by Claude Opus 5.5 (Claude Code).\n\n<details>\n<summary>From #1098: Training rollouts are an objective's job, not the\nemulator's</summary>\n\nTraining rollouts move out of `Emulator.forward` into an `Objective`.\n`Rollout` is today's rollout loss, unchanged; the dynamic loss's refresh\nmoves with it as `after_batch`. To keep DDP's gradient sync, the trainer\ngives DDP a small module whose `forward` is `objective.loss(emulator,\nbatch)`, so `self.model` is now always the bare emulator. Step 5 of the\nlibrary RFC (#1088), stacked on #1096. Written by Claude Opus 5.5\n(Claude Code).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- **`samudra.objective`** (new):\n- `Objective` protocol: `loss(emulator, batch) -> TrainBatchOutput` and\n`after_batch(emulator, batch, output)`.\n- `Rollout(loss_fn, *, detach_every=0, delayed_loss_estimate=False)`.\nIts `loss` is the body of the old `Emulator.forward(batch, loss_fn)`:\nstep, compare in `emulator.loss_coordinates` (so a residual head trains\non increments), sum the per-step losses, detach every `detach_every`\nsteps. Its `after_batch` is the old `Trainer._maybe_update_loss`, moved\nverbatim, and still runs after every micro-batch at the same point.\n- `ObjectiveLoss(emulator, objective)`: an `nn.Module` whose `forward`\nis `objective.loss`. This is what DDP wraps.\n- **`Emulator`** loses `forward` and `gradient_detach_interval`.\n(`advance_history` was public here at first; it is now the private\n`_advance_history`, since objectives call `step`.)\n- **Trainer:**\n- builds `Rollout` from config (`model.gradient_detach_interval` →\n`detach_every`, `delayed_loss_estimate`);\n- trains with `self._objective_loss(batch)`, DDP-wrapped when\ndistributed;\n- `self.model` is always the bare `Emulator`, so the DDP-unwrapping\nbranches go away.\n- **`stepper`** loses `train_batch` and its DDP-unwrapping\n`loss_coordinates`. `validate_batch` calls `emulator.step`.\n\n### Behavior to check\n\n- **Same math.** The rollout loop and the dynamic-loss refresh are\nmoved, not rewritten. I'll run the golden tests (#1093) on\n`experiment/golden-tests-on-objective` and report back here.\n- **Checkpoint keys under DDP.** Before this PR, a distributed run saved\n`module.network.*`, because `self.model` was the DDP wrapper. Now it\nsaves `network.*`. Both load: `load_state_dict` and `eval.py` still\nstrip `module.`. EMA parameter names don't change, because the tracker\nalready strips the prefix. Optimizer state is positional and unaffected.\n- **Validation and the dynamic-loss refresh** now call the bare emulator\nrather than going through DDP. Both run under `no_grad`, so DDP had no\ngradients to sync for them. The RFC said they would go through the\nwrapped module; this is simpler and equivalent.\n\n### Tests\n\n- `test_gradient_detaching.py` is removed. It checked only that the loss\nwas finite and that every parameter got a gradient, never that detaching\ncut anything.\n- New `test_objective.py`:\n- `detach_every=1` leaves only the first step's gradient on the initial\nstate;\n- a 2-in/1-out training rollout feeds each prediction into the history.\nThis test moved here from `test_stepper.py`.\n- Test emulators that overrode `forward` now override `step`\n(`Persistence` in `test_trainer.py`).\n\n### Left for follow-ups, before the Jan 8 freeze\n\n- **The curriculum and `window()`.** The RFC's protocol also has\n`window(epoch)` and an `epoch` argument on `loss`, so the objective can\ntell the data side how long a sample it needs. Today the trainer's\ncurriculum sets the rollout length directly. I'd do this as its own\nstacked PR.\n- **Where `detach_every` is configured.** It still lives on the model\nconfig, as `gradient_detach_interval`. Moving it to the training config\nbreaks existing YAML, so that belongs with the config changes in step 6.\n\n</details>\n\n</details>\n\n<details>\n<summary>From #1099: The objective says what each training sample holds;\nthe curriculum is an object</summary>\n\nThe objective now says what each training sample holds,\n`Objective.window(length) -> Window`, and the trainer builds its\ntraining windows from it rather than from the curriculum's rollout\nlength directly. The curriculum becomes an object,\n`samudra.curriculum.Curriculum`, so the trainer built from objects in PR\n6 can take one without a config. No behavior changes:\n`Rollout.window(length)` asks for `length` steps, as before. Follow-up\nto #1098 (step 5 of the library RFC, #1088), stacked on it. Written by\nClaude Opus 5.5 (Claude Code).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- **`samudra.curriculum`** (new):\n- `TrainStage(index, length, batch_size, gradient_accumulation_steps)`,\nmoved from `config.py`.\n- `Curriculum(starts, stages)`, with `stage_at(epoch)`,\n`Curriculum.constant(length, batch_size, accumulation)` and\n`Curriculum.from_stages(...)`. It checks what the YAML validator checks\n(first stage at epoch 1, strictly increasing starts), so a curriculum\nbuilt in Python fails just as loudly.\n- **Config.** `TrainConfig.curriculum()` builds the curriculum from\n`steps`, filling in the top-level batch defaults. `TrainConfig.stage_at`\ndelegates to it, so the YAML and the tests' `train_config.stage_at(1)`\nare unchanged. `RolloutCurriculum.index_at` had no other callers and is\nremoved.\n- **`samudra.objective`**:\n- `Window(steps)`, a frozen dataclass: the steps of forcing and labels\neach sample holds. It is a dataclass rather than an int, so fields can\nbe added after the freeze without breaking anyone's objective.\n- `Objective.window(length)`, and `Rollout.window(length) =\nWindow(steps=length)`. These later became `window(stage)`; see the last\nsection.\n- **Trainer:** `self.curriculum` replaces `self.stage_at`.\n`init_data_loaders` builds the training windows with\n`objective.window(stage.length).steps`.\n\n### Why\n\n- A rollout objective trains on `length` steps, but an objective that\ntrains on single steps would ask for `Window(steps=1)` whatever the\nstage, instead of wasting I/O on unused steps. Examples are denoising\nand flow matching, both listed in the RFC as later objectives.\n- The batch size and accumulation stay with the trainer's curriculum, as\nthe RFC says, because they're about memory, not the loss.\n\n### Tests\n\n`test_training_batches_hold_the_objectives_window`: an objective asking\nfor one-step windows gets one-step training batches from a stage of\nlength 2. Without this change the batches have 2 steps and it fails. The\nexisting curriculum tests in `test_config.py` now run through\n`Curriculum`.\n\n### Decided in review\n\n`loss` takes no `epoch` argument (YAGNI). It can be added if an\nobjective truly needs one, even after the freeze.\n\n</details>\n\n</details>\n\n<details>\n<summary>The rollout state, named batch steps and\n<code>window(stage)</code> (added after the design review)</summary>\n\n- **`Rollout.loss`** begins with `emulator.start(batch[0].prognostic,\nctx)` and calls `emulator.step(state, step.forcing, ctx, **step.inputs)`\nfor each step, detaching the whole state every `detach_every` steps. The\nfresh-estimate pass in `after_batch`, validation\n(`stepper.validate_batch`) and the model summary use `start`/`step` the\nsame way, so every caller passes each step's inputs.\n- **`RolloutStep`** (`samudra.constants`) is a frozen dataclass:\n`prognostic`, `forcing`, `label`, `inputs: Mapping[str, Tensor]` (empty\nby default), and `tensors()` for code that moves or checks every tensor.\n`ModelBatch.append` and `HostBatch.append` take `inputs=`; pinning,\nstream recording, device moves and collation cover them.\n- **`Emulator.inputs`**, a class attribute, names the per-step inputs an\nemulator needs (empty by default). The data side supplies them in #1100.\n- **`Objective.window(stage: TrainStage) -> Window`**: an objective sees\nthe whole curriculum stage, not just its length.\n- **`Rollout`** passes the context to the loss positionally, as\nvalidation does.\n- **Tests:** the rollout carries the emulator's memory from step to\nstep, and passes each step its own inputs. Tests and helpers that\nunpacked steps as tuples read them by field.\n- **Goldens** on `experiment/golden-tests-on-objective`: 29 passed, 1\nskipped, with harness changes only.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T17:46:28Z",
+          "tree_id": "f4f038ac8aec109d3f06a8b406bdb84605a42db9",
+          "url": "https://github.com/m2lines/Samudra/commit/61bc087093f4357b65a953583be2ec2814c51e2d"
+        },
+        "date": 1797876725324,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0077142570018154,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0020546773359757164",
+            "extra": "mean: 992.3447971999849 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3373506724670043,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003915626212316998",
+            "extra": "mean: 2.964274511999997 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.07170075280539225,
+            "unit": "iter/sec",
+            "range": "stddev: 1.962012918239728",
+            "extra": "mean: 13.946854961400003 sec\nrounds: 5"
           }
         ]
       }

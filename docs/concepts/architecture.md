@@ -101,7 +101,7 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 - The `Trainer` class initializes the model, optimizer, and learning rate scheduler
 - Runs the training loop: for each epoch, iterates over batches via `stepper.train_batch`
 - Performs multi-step autoregressive rollouts, with an optional curriculum of rollout lengths and gradient detaching
-- Runs one-step validation via `stepper.validate_batch`, and optionally rollout validation via `stepper.validate_rollout`
+- Runs one-step validation, optional rollout validation, checkpointing and logging as callbacks (`samudra.callbacks`)
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption
 - Applies EMA (Exponential Moving Average) to model weights

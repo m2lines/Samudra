@@ -29,7 +29,8 @@ set -euo pipefail
 test "$(git -C "$CODE_DIR" rev-parse HEAD)" = "$CODE_COMMIT"
 test -z "$(git -C "$CODE_DIR" status --porcelain)"
 
-IMAGE=${IMAGE:-ghcr.io/m2lines/ocean-emulator-physicsnemo:26.05-24092e36cd995d7323a0df9076276a8b3daabcfa}
+IMAGE=${IMAGE:-ghcr.io/m2lines/ocean-emulator-physicsnemo:26.05-arm64-24092e36cd995d7323a0df9076276a8b3daabcfa}
+# Beta is arm64, and pyxis gets 404 for the multi-arch tag; use the -arm64- one.
 SCR=/ddn/scratch/nyu/$USER
 PY=/workspace/.venv/bin/python
 EXP=/opt/samudra-code/experiments/lstm-vs-samudra2

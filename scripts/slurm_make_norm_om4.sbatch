@@ -23,6 +23,8 @@
 #   CONDA_SH     path to conda.sh (autodetected from $CONDA_EXE / common dirs)
 #   REPO_DIR     repo checkout (default: $SLURM_SUBMIT_DIR)
 #   NORM_WRITE_RETRIES  retries per failed Dask task during writes (default: 5)
+#   NORM_ARGS    extra make_norm_datasets arguments, split on whitespace, e.g.
+#                "--statistics increment_rms --start 1958-01-03 --end 2022-12-29"
 #
 # Credentials (required to WRITE to OSN):
 #   export FSSPEC_S3_ENDPOINT_URL=https://nyu1.osn.mghpcc.org/
@@ -117,10 +119,13 @@ if [[ ! "${NORM_WRITE_RETRIES}" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
-echo "Building means/stds for: ${OUTPUT_PATH}"
+# -d '' reads past newlines; read returns 1 at end of input, which is expected.
+read -r -d '' -a NORM_EXTRA <<< "${NORM_ARGS:-}" || true
+echo "Building normalization statistics for: ${OUTPUT_PATH} ${NORM_EXTRA[*]}"
 # Import the shared encoding helper from the selected checkout, as preprocessing does.
 python -m ocean_preprocessing.make_norm_datasets \
   "${OUTPUT_PATH}" \
-  --write-retries="${NORM_WRITE_RETRIES}"
+  --write-retries="${NORM_WRITE_RETRIES}" \
+  "${NORM_EXTRA[@]}"
 
 echo "Normalization datasets written next to ${OUTPUT_PATH}"

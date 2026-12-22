@@ -7,6 +7,10 @@ name: Authenticated EC2 runner
 on:
   workflow_call:
     secrets:
+      # Callers must pass GH_SA_TOKEN by name even though it now exists only in
+      # the ci-main and ci-pr environments: a reusable workflow sees only the
+      # secrets its caller passes, and the launch job's environment then
+      # supplies the value. Unpassed, it resolves to an empty string.
       GH_SA_TOKEN:
         required: true
     inputs:
@@ -22,6 +26,14 @@ on:
       ec2_root_device_size:
         type: string
         default: "0"
+      max_instance_lifetime:
+        description: Instance lifetime ceiling in minutes; empty uses vars.MAX_INSTANCE_LIFETIME
+        type: string
+        default: ""
+      aws_tags:
+        description: JSON list of EC2 tags
+        type: string
+        default: '[{"Key": "project", "Value": "fomo"}]'
     outputs:
       id:
         description: Runner label for the consuming job's runs-on
@@ -35,13 +47,31 @@ jobs:
   launch:
     name: Launch ${{ inputs.ec2_instance_type }}
     runs-on: ubuntu-latest
+    # GH_SA_TOKEN lives only in these environments, and the AWS launch role is
+    # meant to trust only their OIDC subjects. `ci-main` serves `main` and the
+    # merge queue's `gh-readonly-queue/main/*` branches, with no approval. That
+    # is safe only because the `merge-queue-branches` ruleset lets nobody but
+    # the merge queue create those branches. Everything else (in practice,
+    # manual runs on other branches; callers skip pull requests) uses `ci-pr`,
+    # which waits for a maintainer to approve. See .github/CI-README.md.
+    environment: >-
+      ${{ (github.ref == 'refs/heads/main' ||
+           startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))
+          && 'ci-main' || 'ci-pr' }}
     outputs:
       id: ${{ steps.aws-start.outputs.label }}
     steps:
-      - name: Check launch role configuration
+      - name: Check launch configuration
         env:
           EC2_LAUNCH_ROLE: ${{ vars.EC2_LAUNCH_ROLE }}
-        run: test -n "${EC2_LAUNCH_ROLE}"
+          HAS_GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          test -n "${EC2_LAUNCH_ROLE}"
+          if [ "${HAS_GH_SA_TOKEN}" != "true" ]; then
+            echo "::error::GH_SA_TOKEN is missing from this job's environment." >&2
+            exit 1
+          fi
 
       # Use a checked-out local action so its Dockerfile is built at this step,
       # after login, rather than during GitHub's initial action preparation.
@@ -51,6 +81,30 @@ jobs:
           repository: Open-Athena/ec2-gha
           ref: e021da12a946b653a717738bc704aa7baa95ae8e # pragma: allowlist secret
           persist-credentials: false
+
+      # ec2-gha is pinned above, but its pyproject.toml installs gha_runner from
+      # the movable `v1` branch of Open-Athena/gha-runner. The "Create cloud
+      # runner" step builds and runs that code with GH_SA_TOKEN and AWS
+      # credentials in its environment, so pin the dependency to a commit as
+      # well. Drop this step once ec2-gha pins gha_runner itself and the ref
+      # above includes that change.
+      - name: Pin ec2-gha's gha_runner dependency
+        env:
+          GHA_RUNNER_SHA: 195de1b3cdcd42a6e90c5374d4509d112a96bdb2 # pragma: allowlist secret
+        run: |
+          set -euo pipefail
+          unpinned='gha-runner.git@v1"'
+          # Count occurrences, not lines, so the check covers what sed rewrites.
+          if [ "$(grep -o -F "${unpinned}" pyproject.toml | wc -l)" -ne 1 ]; then
+            echo "::error::Expected exactly one '${unpinned}' in ec2-gha's pyproject.toml; update this step." >&2
+            exit 1
+          fi
+          sed -i "s|gha-runner\.git@v1\"|gha-runner.git@${GHA_RUNNER_SHA}\"|g" pyproject.toml
+          if grep -q -F "${unpinned}" pyproject.toml; then
+            echo "::error::'${unpinned}' is still in ec2-gha's pyproject.toml after pinning." >&2
+            exit 1
+          fi
+          grep -F "gha-runner.git@${GHA_RUNNER_SHA}\"" pyproject.toml
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -74,7 +128,7 @@ jobs:
           # Keep bootstrap scripts at the same revision as the checked-out action.
           action_ref: e021da12a946b653a717738bc704aa7baa95ae8e # pragma: allowlist secret
           aws_region: ${{ inputs.aws_region }}
-          aws_tags: '[{"Key": "project", "Value": "fomo"}]'
+          aws_tags: ${{ inputs.aws_tags }}
           ec2_instance_type: ${{ inputs.ec2_instance_type }}
           ec2_image_id: ${{ inputs.ec2_image_id }}
           ec2_root_device_size: ${{ inputs.ec2_root_device_size }}
@@ -83,7 +137,7 @@ jobs:
           ec2_instance_profile: ${{ vars.EC2_INSTANCE_PROFILE }}
           ec2_key_name: ${{ vars.EC2_KEY_NAME }}
           ec2_security_group_id: ${{ vars.EC2_SECURITY_GROUP_ID }}
-          max_instance_lifetime: ${{ vars.MAX_INSTANCE_LIFETIME }}
+          max_instance_lifetime: ${{ inputs.max_instance_lifetime || vars.MAX_INSTANCE_LIFETIME }}
           runner_grace_period: ${{ vars.RUNNER_GRACE_PERIOD }}
           runner_initial_grace_period: ${{ vars.RUNNER_INITIAL_GRACE_PERIOD }}
           runner_poll_interval: ${{ vars.RUNNER_POLL_INTERVAL }}

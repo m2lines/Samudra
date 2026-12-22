@@ -14,7 +14,7 @@ from samudra.backend import init_eval_backend
 from samudra.config import EvalConfig, ObsMetricsConfig
 from samudra.constants import BoundaryVarNames, Grid, PrognosticVarNames
 from samudra.datasets import InferenceDataset
-from samudra.emulator import migrate_checkpoint
+from samudra.emulator import migrate_checkpoint, require_saved_by
 from samudra.metrics.run import open_predictions, run_observation_metrics
 from samudra.stepper import run_rollout
 from samudra.utils.data import BatchPreprocessor, get_inference_steps
@@ -139,6 +139,7 @@ class Eval:
         checkpoint = migrate_checkpoint(
             torch.load(ckpt_path, map_location=torch.device(self.device))
         )
+        require_saved_by(checkpoint, self.model)
         model_state_dict = checkpoint["model"]
         new_state_dict = OrderedDict()
         for k, v in model_state_dict.items():

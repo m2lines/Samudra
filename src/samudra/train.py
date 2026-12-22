@@ -41,7 +41,7 @@ from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, emulator_kind, require_saved_by
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -107,6 +107,9 @@ def checkpoint_monitor(
 
 
 OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
+#: Builds the emulator to train from the one a config describes and the data;
+#: see ``build_trainer``.
+EmulatorFactory = Callable[[Emulator, OceanData], Emulator]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
@@ -210,17 +213,26 @@ class Trainer:
         self.val_loader: TrainBatchLoader
 
     @staticmethod
-    def from_config(cfg: TrainConfig) -> "Trainer":
+    def from_config(
+        cfg: TrainConfig, *, emulator: "EmulatorFactory | None" = None
+    ) -> "Trainer":
         """The trainer a training config describes; see ``build_trainer``.
 
         It is set up to run as ``samudra train`` does, including resuming or
         fine-tuning from the config's checkpoint. ``trainer.fit()`` trains for
-        the config's ``epochs``.
+        the config's ``epochs``. ``emulator`` replaces the emulator the
+        config's ``model`` describes with one built in code; see
+        ``build_trainer``.
         """
-        return build_trainer(cfg)
+        return build_trainer(cfg, emulator=emulator)
 
     @staticmethod
-    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+    def from_yaml(
+        path: str | os.PathLike,
+        overrides: Sequence[str] = (),
+        *,
+        emulator: "EmulatorFactory | None" = None,
+    ) -> "Trainer":
         """The trainer a YAML training config describes; see ``from_config``.
 
         ``path`` is a YAML file or the name of a packaged preset, such as
@@ -230,9 +242,12 @@ class Trainer:
         Like ``samudra train``, building it writes the run's output directory
         and ``config.yaml``, sets the seeds, starts a W&B run if the config
         enables one, and resumes or fine-tunes from the config's checkpoint.
-        ``trainer.fit()`` trains for the config's ``epochs``.
+        ``trainer.fit()`` trains for the config's ``epochs``. ``emulator`` is
+        as in ``from_config``.
         """
-        return build_trainer(TrainConfig.from_yaml_and_cli([str(path), *overrides]))
+        return build_trainer(
+            TrainConfig.from_yaml_and_cli([str(path), *overrides]), emulator=emulator
+        )
 
     def fit(self, epochs: int | None = None) -> None:
         """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
@@ -513,6 +528,7 @@ class Trainer:
         """
         state: dict[str, Any] = {
             "epoch": self.start_epoch - 1,
+            "emulator": emulator_kind(self.model),
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "ema": self._ema.get_state(include_ema_params=include_ema_params),
@@ -545,6 +561,7 @@ class Trainer:
             return new_state_dict
 
         # Load model state
+        require_saved_by(checkpoint, self.model)
         model_state_dict = checkpoint["model"]
         new_state_dict = remove_module_prefix(model_state_dict)
         self.model.load_state_dict(new_state_dict)
@@ -620,7 +637,9 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
-def build_trainer(cfg: TrainConfig) -> Trainer:
+def build_trainer(
+    cfg: TrainConfig, *, emulator: "EmulatorFactory | None" = None
+) -> Trainer:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
     Besides building the emulator, objective, data and callbacks, this does what
@@ -628,6 +647,16 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
     latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
     from ``resume_ckpt_path``. ``trainer.fit()`` trains for ``cfg.epochs``.
+
+    ``emulator``, when given, is called with the emulator the config's
+    ``model`` describes and the data, and returns the emulator to train: a
+    network of your own, say, or a subclass that carries memory, which can
+    reuse the built emulator's network and target. Everything else still
+    comes from the config. Checkpoints save the returned emulator and record
+    its class, so they resume or fine-tune only into the same kind of
+    emulator, built by the same function; ``samudra eval`` and the
+    ``samudra train`` CLI refuse them. To start from another emulator's
+    weights (a stock Samudra checkpoint, say), load them in the function.
     """
     cfg.prepare_output_dirs()
     cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
@@ -662,7 +691,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     )
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
-    emulator = cfg.model.build(
+    configured = cfg.model.build(
         prog_channels=num_prog_in,
         boundary_channels=num_boundary_in,
         out_channels=num_out,
@@ -670,6 +699,12 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         grid_sizes=[source.grid_size for source in data.train_sources],
         statistics=data.primary_source.statistics(layout.prognostic_var_names),
     )
+    model = configured if emulator is None else emulator(configured, data)
+    if not isinstance(model, Emulator):
+        raise TypeError(
+            f"The emulator function {emulator!r} returned "
+            f"{type(model).__name__}, not an Emulator"
+        )
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,
@@ -768,7 +803,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     ]
 
     trainer = Trainer(
-        emulator,
+        model,
         objective,
         data,
         curriculum=cfg.curriculum(),

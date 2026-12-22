@@ -1397,3 +1397,89 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
     # The optimizer-step probe a search runs ends a batch without an epoch.
     end = SimpleNamespace(logs={"train/batch/loss": 1.0})
     ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))
+
+
+class _ScaledEmulator(Emulator):
+    """An emulator built in code around a configured one, with its own weight."""
+
+    def __init__(self, configured: Emulator) -> None:
+        super().__init__(
+            configured.network,
+            out_channels=configured.out_channels,
+            input_steps=configured.input_steps,
+            target=configured.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(1.0))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_an_emulator_built_in_code_trains_and_resumes_from_its_checkpoint(
+    train_config,
+):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    with MultitonScope():
+        trained = build_trainer(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+        trained.fit()
+    trained_gain = cast(_ScaledEmulator, trained.model).gain.item()
+    assert trained_gain != 1.0
+
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(trained).paths.latest_checkpoint_path
+    )
+    with MultitonScope():
+        resumed = Trainer.from_config(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+    assert isinstance(resumed.model, _ScaledEmulator)
+    assert resumed.model.gain.item() == trained_gain
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_config_built_trainer_refuses_a_checkpoint_of_an_emulator_built_in_code(
+    train_config,
+):
+    train_config.epochs = 1
+    with MultitonScope():
+        trained = build_trainer(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+        trained.fit()
+
+    # As relaunching the run with `samudra train` would.
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(trained).paths.latest_checkpoint_path
+    )
+    with (
+        MultitonScope(),
+        pytest.raises(ValueError, match="saved from a .*_ScaledEmulator"),
+    ):
+        build_trainer(train_config)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_an_emulator_function_must_return_an_emulator(train_config):
+    with MultitonScope(), pytest.raises(TypeError, match="not an Emulator"):
+        build_trainer(
+            train_config,
+            # Not an Emulator, on purpose.
+            emulator=cast(Any, lambda configured, data: configured.network),
+        )

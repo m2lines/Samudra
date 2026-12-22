@@ -41,7 +41,7 @@ from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, emulator_kind, require_saved_by
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -528,6 +528,7 @@ class Trainer:
         """
         state: dict[str, Any] = {
             "epoch": self.start_epoch - 1,
+            "emulator": emulator_kind(self.model),
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "ema": self._ema.get_state(include_ema_params=include_ema_params),
@@ -560,6 +561,7 @@ class Trainer:
             return new_state_dict
 
         # Load model state
+        require_saved_by(checkpoint, self.model)
         model_state_dict = checkpoint["model"]
         new_state_dict = remove_module_prefix(model_state_dict)
         self.model.load_state_dict(new_state_dict)
@@ -650,8 +652,11 @@ def build_trainer(
     ``model`` describes and the data, and returns the emulator to train: a
     network of your own, say, or a subclass that carries memory, which can
     reuse the built emulator's network and target. Everything else still
-    comes from the config, and resuming, fine-tuning and checkpoints load
-    into and save the returned emulator.
+    comes from the config. Checkpoints save the returned emulator and record
+    its class, so they resume or fine-tune only into the same kind of
+    emulator, built by the same function; ``samudra eval`` and the
+    ``samudra train`` CLI refuse them. To start from another emulator's
+    weights (a stock Samudra checkpoint, say), load them in the function.
     """
     cfg.prepare_output_dirs()
     cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")

@@ -12,6 +12,9 @@
 #     --export=ALL,CODE_DIR=...,CODE_COMMIT=...,SCRIPT=memory.py,ARGS="train --arm mem ..." \
 #     beta.sbatch
 #
+# The standard QOS needs N >= 4 (a whole node); for one GPU, use
+# --partition=beta_test --qos=test, as smoke.sh does.
+#
 # A `train` command runs under torchrun on every GPU the job has; anything else
 # runs as one process. SCRIPT is relative to this folder. The job refuses a
 # checkout with uncommitted changes, or one at a commit other than CODE_COMMIT,

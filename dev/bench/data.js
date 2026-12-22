@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797893782326,
+  "lastUpdate": 1797971690908,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15198,6 +15198,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.23108000112657917",
             "extra": "mean: 17.521651704399993 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fomobot640@gmail.com",
+            "name": "fomo-bot",
+            "username": "fomo-bot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "93a4ffa5853ccbffee50f46f60b056a3ecc927fd",
+          "message": "Include the Python quickstart page in PhysicsNeMo test images (#1113)\n\nCodex added the Markdown page that the Python quickstart test reads at\nruntime. The shared sources stage now includes it for both architectures\nwithout adding a final image layer.\n\n<details>\n<summary>Failure evidence and validation</summary>\n\nThe test introduced in #1103 reads the first Python block from the page.\nCollection succeeds without reading it. Four completed main builds\nfailed, most recently on a7fffc77 in\n[ARM64](https://github.com/m2lines/Samudra/actions/runs/50917878130/job/157195462496)\nand\n[amd64](https://github.com/m2lines/Samudra/actions/runs/50917878130/job/157204287288)\nwith FileNotFoundError for\n/workspace/docs/getting-started/python-quickstart.md. #1109 also\nexercises the README, already included.\n\nI built the changed sources stage and copied its docs directory into a\nlocal derivative of the ARM64 CI image at the failing SHA. With no\ncheckout mount, all 10 tests in tests/test_python_quickstart.py and\ntests/test_extending_demos.py passed with two pytest workers. Staged\npre-commit checks and git diff --check passed.\n\nThe full image rebuild and native amd64 execution remain for CI.\nSeparate amd64 DataLoader shutdown failures are tracked in #1112.\n\n</details>",
+          "timestamp": "2026-12-22T20:03:22Z",
+          "tree_id": "6340c2bceb4c959ba98512e470dbf907205c8285",
+          "url": "https://github.com/m2lines/Samudra/commit/93a4ffa5853ccbffee50f46f60b056a3ecc927fd"
+        },
+        "date": 1797971688513,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9811457818635431,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08635294542608134",
+            "extra": "mean: 1.0192165307999859 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.34193513356614325,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007060410865221277",
+            "extra": "mean: 2.924531298000011 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05739447399274776,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12691392615947333",
+            "extra": "mean: 17.423280159800015 sec\nrounds: 5"
           }
         ]
       }

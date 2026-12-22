@@ -2,20 +2,27 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checks of memory.py's contract, on a tiny network with no data.
+"""Checks of memory.py's contract, on a tiny network.
 
 uv run pytest experiments/lstm-vs-samudra2/test_memory.py
+
+The end-to-end check uses the mock OM4 data the root test suite caches; it is
+skipped until a root test (e.g. tests/test_trainer.py) has built that cache.
 """
 
 import importlib.util
+import os
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import torch
+import xarray as xr
 
-from samudra.config import SamudraConfig
+from samudra.config import JulianDate, SamudraConfig, TrainConfig
 from samudra.emulator import Emulator, RolloutState
+from samudra.utils.multiton import MultitonScope
 
 _spec = importlib.util.spec_from_file_location(
     "memory", Path(__file__).with_name("memory.py")
@@ -123,3 +130,46 @@ def test_the_controls_weights_load_into_a_memory_arm_and_others_do_not(tmp_path)
     torch.save({"format_version": 1, "model": stray}, path)
     with pytest.raises(ValueError, match="doesn't fit"):
         memory.load_weights(recurrent, path)
+
+
+ROOT = Path(__file__).parents[2]
+MOCK_OM4 = (
+    Path(os.environ["SAMUDRA_TEST_DATA_CACHE"]).expanduser() / "v1"
+    if "SAMUDRA_TEST_DATA_CACHE" in os.environ
+    else ROOT / ".data_cache"
+) / "mock-om4"
+
+
+@pytest.mark.skipif(not MOCK_OM4.exists(), reason="mock OM4 data not cached")
+def test_a_trained_memory_arm_forecasts_through_the_inference_window(tmp_path):
+    config = ROOT / "tests" / "configs" / "train_default.yaml"
+    overrides = [
+        f"--experiment.data_root={MOCK_OM4}",
+        f"--experiment.base_output_dir={tmp_path}",
+        "--backend=cpu",
+        "--model.unet.ch_width=[4,4,4,4]",
+        "--model.unet.dilation=[1,1,1,1]",
+        "--model.unet.n_layers=[1,1,1,1]",
+        "--data.loading.num_workers=0",
+        "--data.inference_loading.num_workers=0",
+        "--data.inference_loading.persistent_workers=false",
+    ]
+    with MultitonScope():
+        memory.train("mem", None, [*overrides, "--experiment.name=mem"], config=config)
+    weights = tmp_path / "mem" / "saved_nets" / "ema_ckpt.pt"
+
+    memory.forecast(
+        "mem", str(weights), tmp_path / "fc", None, overrides, config=config
+    )
+
+    rollout = xr.open_zarr(tmp_path / "fc" / "predictions.zarr", decode_timedelta=False)
+    source = TrainConfig.from_yaml_and_cli([str(config)]).data.sources[0]
+    window = source.inference_time
+    assert window is not None
+    assert isinstance(window.start, JulianDate) and isinstance(window.end, JulianDate)
+    start, end = window.start.datetime, window.end.datetime
+    times = rollout.indexes["time"]
+    # The whole window, to within one five-day step of its end.
+    assert start <= times[0] and end - timedelta(days=5) <= times[-1] <= end
+    assert rollout.attrs["arm"] == "mem"
+    assert rollout["thetao"].dims == ("time", "lev", "y", "x")

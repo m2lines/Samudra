@@ -313,10 +313,15 @@ def emulator_for(arm: Arm, init_from: str | None):
     return build
 
 
-def train(arm_name: str, init_from: str | None, overrides: list[str]) -> None:
+def train(
+    arm_name: str,
+    init_from: str | None,
+    overrides: list[str],
+    config: Path = CONFIG,
+) -> None:
     arm = ARMS[arm_name]
     trainer = sam.Trainer.from_yaml(
-        CONFIG, overrides, emulator=emulator_for(arm, init_from)
+        config, overrides, emulator=emulator_for(arm, init_from)
     )
     trainer.fit()
     if torch.cuda.is_available():
@@ -325,23 +330,33 @@ def train(arm_name: str, init_from: str | None, overrides: list[str]) -> None:
 
 
 def forecast(
-    arm_name: str, weights: str, out: Path, steps: int | None, overrides: list[str]
+    arm_name: str,
+    weights: str,
+    out: Path,
+    steps: int | None,
+    overrides: list[str],
+    config: Path = CONFIG,
 ) -> None:
     """The free-running forecast through the config's inference window."""
     from samudra.config import TrainConfig
     from samudra.utils.multiton import MultitonScope
 
-    cfg = TrainConfig.from_yaml_and_cli([str(CONFIG), *overrides])
+    cfg = TrainConfig.from_yaml_and_cli([str(config), *overrides])
     if any(source.inference_time is None for source in cfg.data.sources):
         raise ValueError("The config has no inference window to forecast through")
     # Forecasts run through the data's validation split, so make that split the
-    # inference window. The config is frozen, so this builds a changed copy.
+    # inference window. A forecast is one process on one device: the auto
+    # backend would try distributed mode wherever RANK is set, as it is in a
+    # Beta job. The config is frozen, so this builds a changed copy.
     sources = [
         source.model_copy(update={"val_time": source.inference_time})
         for source in cfg.data.sources
     ]
     cfg = cfg.model_copy(
-        update={"data": cfg.data.model_copy(update={"sources": sources})}
+        update={
+            "data": cfg.data.model_copy(update={"sources": sources}),
+            "backend": "cuda" if torch.cuda.is_available() else "cpu",
+        }
     )
     with MultitonScope():
         trainer = sam.Trainer.from_config(

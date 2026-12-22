@@ -332,11 +332,17 @@ def forecast(
     from samudra.utils.multiton import MultitonScope
 
     cfg = TrainConfig.from_yaml_and_cli([str(CONFIG), *overrides])
-    for source in cfg.data.sources:
-        if source.inference_time is None:
-            raise ValueError("The config has no inference window to forecast through")
-        # Forecasts run through the data's validation split.
-        source.val_time = source.inference_time
+    if any(source.inference_time is None for source in cfg.data.sources):
+        raise ValueError("The config has no inference window to forecast through")
+    # Forecasts run through the data's validation split, so make that split the
+    # inference window. The config is frozen, so this builds a changed copy.
+    sources = [
+        source.model_copy(update={"val_time": source.inference_time})
+        for source in cfg.data.sources
+    ]
+    cfg = cfg.model_copy(
+        update={"data": cfg.data.model_copy(update={"sources": sources})}
+    )
     with MultitonScope():
         trainer = sam.Trainer.from_config(
             cfg, emulator=emulator_for(ARMS[arm_name], weights)

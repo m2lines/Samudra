@@ -27,7 +27,7 @@ for arm in ${ARMS:-control mem reset}; do
   name=lstm-smoke-$arm-${CODE_COMMIT:0:9}
   args="train --arm $arm --init-from $CONTROL -- --experiment.name=$name \
 --experiment.data_root=$DATA_ROOT --experiment.base_output_dir=$SCR/runs \
---experiment.wandb.mode=disabled --debug=true --epochs=1 --steps=[64] \
+--experiment.wandb.mode=disabled --debug=true --epochs=1 --steps=64 \
 --batch_size=2 --gradient_accumulation_steps=1"
   sbatch --account=ny_lz1955_multiscale --partition=beta_test --qos=test \
     --gres=gpu:1 --time=01:00:00 --job-name="$name" --output="$LOGS/%x-%j.out" \

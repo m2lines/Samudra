@@ -107,6 +107,9 @@ def checkpoint_monitor(
 
 
 OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
+#: Builds the emulator to train from the one a config describes and the data;
+#: see ``build_trainer``.
+EmulatorFactory = Callable[[Emulator, OceanData], Emulator]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
@@ -210,17 +213,26 @@ class Trainer:
         self.val_loader: TrainBatchLoader
 
     @staticmethod
-    def from_config(cfg: TrainConfig) -> "Trainer":
+    def from_config(
+        cfg: TrainConfig, *, emulator: "EmulatorFactory | None" = None
+    ) -> "Trainer":
         """The trainer a training config describes; see ``build_trainer``.
 
         It is set up to run as ``samudra train`` does, including resuming or
         fine-tuning from the config's checkpoint. ``trainer.fit()`` trains for
-        the config's ``epochs``.
+        the config's ``epochs``. ``emulator`` replaces the emulator the
+        config's ``model`` describes with one built in code; see
+        ``build_trainer``.
         """
-        return build_trainer(cfg)
+        return build_trainer(cfg, emulator=emulator)
 
     @staticmethod
-    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+    def from_yaml(
+        path: str | os.PathLike,
+        overrides: Sequence[str] = (),
+        *,
+        emulator: "EmulatorFactory | None" = None,
+    ) -> "Trainer":
         """The trainer a YAML training config describes; see ``from_config``.
 
         ``path`` is a YAML file or the name of a packaged preset, such as
@@ -230,9 +242,12 @@ class Trainer:
         Like ``samudra train``, building it writes the run's output directory
         and ``config.yaml``, sets the seeds, starts a W&B run if the config
         enables one, and resumes or fine-tunes from the config's checkpoint.
-        ``trainer.fit()`` trains for the config's ``epochs``.
+        ``trainer.fit()`` trains for the config's ``epochs``. ``emulator`` is
+        as in ``from_config``.
         """
-        return build_trainer(TrainConfig.from_yaml_and_cli([str(path), *overrides]))
+        return build_trainer(
+            TrainConfig.from_yaml_and_cli([str(path), *overrides]), emulator=emulator
+        )
 
     def fit(self, epochs: int | None = None) -> None:
         """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
@@ -620,7 +635,9 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
-def build_trainer(cfg: TrainConfig) -> Trainer:
+def build_trainer(
+    cfg: TrainConfig, *, emulator: "EmulatorFactory | None" = None
+) -> Trainer:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
     Besides building the emulator, objective, data and callbacks, this does what
@@ -628,6 +645,13 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
     latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
     from ``resume_ckpt_path``. ``trainer.fit()`` trains for ``cfg.epochs``.
+
+    ``emulator``, when given, is called with the emulator the config's
+    ``model`` describes and the data, and returns the emulator to train: a
+    network of your own, say, or a subclass that carries memory, which can
+    reuse the built emulator's network and target. Everything else still
+    comes from the config, and resuming, fine-tuning and checkpoints load
+    into and save the returned emulator.
     """
     cfg.prepare_output_dirs()
     cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
@@ -662,7 +686,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     )
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
-    emulator = cfg.model.build(
+    configured = cfg.model.build(
         prog_channels=num_prog_in,
         boundary_channels=num_boundary_in,
         out_channels=num_out,
@@ -670,6 +694,12 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         grid_sizes=[source.grid_size for source in data.train_sources],
         statistics=data.primary_source.statistics(layout.prognostic_var_names),
     )
+    model = configured if emulator is None else emulator(configured, data)
+    if not isinstance(model, Emulator):
+        raise TypeError(
+            f"The emulator function {emulator!r} returned "
+            f"{type(model).__name__}, not an Emulator"
+        )
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,
@@ -768,7 +798,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     ]
 
     trainer = Trainer(
-        emulator,
+        model,
         objective,
         data,
         curriculum=cfg.curriculum(),

@@ -4,7 +4,7 @@
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Protocol, final
@@ -14,11 +14,11 @@ import torch
 import xarray as xr
 from jaxtyping import Int
 from torch.utils.data import Dataset
+from xarray.coding.times import encode_cf_datetime
 
 from samudra.constants import (
     Boundary,
     BoundaryVarNames,
-    LoaderVersion,
     Prognostic,
     PrognosticVarNames,
     RolloutStep,
@@ -164,6 +164,24 @@ class InferenceDataset(Dataset):
             )
         )
 
+    def step_inputs(self, step: int, names: tuple[str, ...]) -> dict[str, torch.Tensor]:
+        """The inputs ``names`` for model step ``step``, for a batch of one.
+
+        ``time`` is the times of the states the step predicts, ``(1,
+        output_steps)``; see ``SUPPORTED_INPUTS``.
+        """
+        unsupported = sorted(set(names) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        inputs = {}
+        if "time" in names:
+            times = self.get_target_time(step, 1).values
+            inputs["time"] = encode_times(times).unsqueeze(0)
+        return inputs
+
     def get_boundary(self, step: int) -> Boundary:
         """Return boundary at the requested step."""
         x_index = self._get_x_index(step)
@@ -252,6 +270,29 @@ class InferenceDataset(Dataset):
         return self._source.coordinates()
 
 
+#: The inputs, beyond history and forcing, that training windows can supply to
+#: each step. ``time`` is the times of the states the step predicts, ``(batch,
+#: output_steps)``, as int64 seconds since 1970-01-01 in the source's own
+#: calendar, so it works for no-leap and other model calendars as well.
+SUPPORTED_INPUTS = ("time",)
+
+
+def encode_times(times: np.ndarray) -> torch.Tensor:
+    """``times`` (datetime64 or cftime) as int64 seconds since 1970-01-01, in
+    their own calendar.
+    """
+    calendar = getattr(np.asarray(times).flat[0], "calendar", None)
+    seconds, _, _ = encode_cf_datetime(
+        np.asarray(times), units="seconds since 1970-01-01", calendar=calendar
+    )
+    return torch.from_numpy(np.asarray(seconds, dtype=np.int64))
+
+
+def step_times(source: CanonicalSource, time_indices: np.ndarray) -> torch.Tensor:
+    """The source's times at ``time_indices``; see ``encode_times``."""
+    return encode_times(np.asarray(source.time.values)[np.asarray(time_indices)])
+
+
 class HostBatch:
     def __init__(self, dataset_id: "TorchTrainDataset.Id"):
         self.dataset_id: TorchTrainDataset.Id = dataset_id
@@ -263,18 +304,20 @@ class HostBatch:
         input_: torch.Tensor,
         boundary: torch.Tensor,
         label: torch.Tensor,
+        inputs: Mapping[str, torch.Tensor] | None = None,
     ):
-        """Add a prognostic input, boundary, and prognostic label as the last step."""
-        self.steps.append(RolloutStep(input_, boundary, label))
+        """Add a prognostic input, forcing, label and other inputs as the last step."""
+        self.steps.append(RolloutStep(input_, boundary, label, dict(inputs or {})))
 
     def pin_memory(self):
         self.steps = [
             RolloutStep(
-                input_.pin_memory(),
-                boundary.pin_memory(),
-                label.pin_memory(),
+                step.prognostic.pin_memory(),
+                step.forcing.pin_memory(),
+                step.label.pin_memory(),
+                {name: value.pin_memory() for name, value in step.inputs.items()},
             )
-            for input_, boundary, label in self.steps
+            for step in self.steps
         ]
         return self
 
@@ -282,10 +325,9 @@ class HostBatch:
 class ModelBatch:
     """A single batch of training data.
 
-    A single batch contains multiple steps worth of ``RolloutStep`` entries, each
-    of which is a ``(prognostic_input, boundary_input, label)`` triple. The
-    prognostic and boundary tensors are carried separately because the
-    samudra-multi model encodes them separately (Samudra just concatenates them later).
+    A batch holds ``steps``, one ``RolloutStep`` per model call: its input
+    history, forcing, label and any other inputs the emulator declared, by
+    name. ``ctx`` is what stays the same at every step: the grid and masks.
     """
 
     def __init__(self, ctx: BatchGrid):
@@ -294,23 +336,27 @@ class ModelBatch:
         self.load_stats: LoadStats | None = None
 
     def append(
-        self, prognostic_input: Prognostic, boundary_input: Boundary, label: Prognostic
+        self,
+        prognostic_input: Prognostic,
+        boundary_input: Boundary,
+        label: Prognostic,
+        inputs: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         """Add another RolloutStep as a new step."""
-        self.steps.append(RolloutStep(prognostic_input, boundary_input, label))
+        self.steps.append(
+            RolloutStep(prognostic_input, boundary_input, label, dict(inputs or {}))
+        )
 
     def get_initial_input(self) -> tuple[Prognostic, Boundary]:
         return self.get_input(0)
 
     def get_input(self, step: int) -> tuple[Prognostic, Boundary]:
-        prog, boundary, _ = self.steps[step]
-        return prog, boundary
+        return self.steps[step].prognostic, self.steps[step].forcing
 
     def get_label(self, step: int) -> Prognostic:
-        return self.steps[step][2]
+        return self.steps[step].label
 
     def __getitem__(self, step: int) -> RolloutStep:
-        """Converts index (step) into (prognostic, boundary, label) triple."""
         return self.steps[step]
 
     def __len__(self) -> int:
@@ -322,10 +368,9 @@ class ModelBatch:
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Keep batch storage alive until work queued on ``stream`` completes."""
         self.ctx.label_mask.record_stream(stream)
-        for prognostic, boundary, label in self.steps:
-            prognostic.record_stream(stream)
-            boundary.record_stream(stream)
-            label.record_stream(stream)
+        for step in self.steps:
+            for tensor in step.tensors():
+                tensor.record_stream(stream)
 
 
 class TrainBatchLoader(Protocol):
@@ -391,7 +436,15 @@ class TrainingWindows:
         masked_fill_value: float,
         stride: int = 1,
         windows_id: str | None = None,
+        inputs: tuple[str, ...] = (),
     ) -> None:
+        unsupported = sorted(set(inputs) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        self.inputs = tuple(inputs)
         self.id = windows_id or f"TrainingWindows_{id(self)}"
         self.input_source = input_source
         self.label_source = label_source or input_source
@@ -522,11 +575,15 @@ class BatchPreparer:
         self, host_batch: HostBatch, device: torch.device
     ) -> ModelBatch:
         model_batch = self.new_model_batch(device)
-        for input_, boundary, label in host_batch.steps:
+        for step in host_batch.steps:
             model_batch.append(
-                self._input.prepare_prognostic(input_, device),
-                self._input.prepare_boundary(boundary, device),
-                self._label.prepare_prognostic(label, device),
+                self._input.prepare_prognostic(step.prognostic, device),
+                self._input.prepare_boundary(step.forcing, device),
+                self._label.prepare_prognostic(step.label, device),
+                {
+                    name: value.to(device, non_blocking=True)
+                    for name, value in step.inputs.items()
+                },
             )
         model_batch.load_stats = host_batch.load_stats
         return model_batch
@@ -563,8 +620,6 @@ class TorchTrainDataset(Dataset[HostBatch]):
     """Adapt training windows to PyTorch's per-sample Dataset interface."""
 
     type Id = str
-
-    FLAG = LoaderVersion.OM4_TORCH
 
     # Shared across all instances within a process. Created lazily on first
     # __getitem__ call so that each DataLoader worker gets its own clean
@@ -651,7 +706,12 @@ class TorchTrainDataset(Dataset[HostBatch]):
                     for use in reads
                 ]
             input_, boundary, label = map(torch.from_numpy, loaded)
-            host_batch.append(input_, boundary, label)
+            inputs = {}
+            if "time" in self.windows.inputs:
+                inputs["time"] = step_times(
+                    step.label.source, step.label.request.time_indices[0]
+                )
+            host_batch.append(input_, boundary, label, inputs)
         host_batch.load_stats = LoadStats(time.perf_counter() - start_time)
 
         return host_batch

@@ -2,48 +2,45 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
 
 from samudra.constants import Boundary, GridSize, Prognostic
-from samudra.models.base import BaseModel
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import autocast
 
+if TYPE_CHECKING:
+    from samudra.data import OceanData
 
-class Samudra(BaseModel):
+
+class Samudra(nn.Module):
     """Samudra ocean emulator using a ConvNeXt U-Net backbone.
 
-    Implements the Samudra (and Samudra 2) model architecture for
-    single-scale ocean emulation.
+    Implements the Samudra (and Samudra 2) network architecture for
+    single-scale ocean emulation. Wrap it in an ``Emulator`` to roll it out.
     """
 
     def __init__(
         self,
         in_channels: int,
         out_channels: int,
-        pred_residuals: bool,
         last_kernel_size: int,
         pad: str,
         unet: UNetBackbone,
         pos_channels: int,
         add_3d_coordinates: nn.Module | None,
-        input_steps: int,
         grid_size: GridSize,
-        gradient_detach_interval: int,
         use_bfloat16: bool,
     ):
-        super().__init__(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            pred_residuals=pred_residuals,
-            last_kernel_size=last_kernel_size,
-            pad=pad,
-            gradient_detach_interval=gradient_detach_interval,
-        )
+        super().__init__()
+        if last_kernel_size % 2 == 0:
+            raise ValueError(f"last_kernel_size must be odd, got {last_kernel_size}")
+        self.N_pad = (last_kernel_size - 1) // 2
+        self.pad = pad
 
         if pos_channels > 0:
             self.positional_params = nn.Parameter(torch.empty(pos_channels, *grid_size))
@@ -57,7 +54,7 @@ class Samudra(BaseModel):
 
         self.use_bfloat16 = use_bfloat16
 
-    def forward_once(
+    def forward(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
         # Samudra is a single-scale model; fuse prognostic + boundary into
@@ -84,6 +81,53 @@ class Samudra(BaseModel):
         # TODO(jder): would be nice to keep inputs in bfloat16 and
         # have the convolution use float32 internally & in output dtype.
         fts = fts.to(torch.float32)
-        fts = self.decoder(fts)
+        return self.decoder(fts)
 
-        return torch.where(ctx.label_mask, fts, 0.0)
+
+# Samudra 2's architecture, as in the samudra_om4_v2 preset's model.yaml.
+SAMUDRA2: dict[str, Any] = {
+    "checkpointing": "all",
+    "last_kernel_size": 3,
+    "pad": "circular",
+    "unet": {
+        "ch_width": [280, 380, 480, 520],
+        "dilation": [1, 2, 4, 8],
+        "n_layers": [1, 1, 1, 1],
+        "core_block": {
+            "block_type": "conv_next_block",
+            "kernel_size": 3,
+            "activation": "capped_gelu",
+            "upscale_factor": 2,
+            "norm": "batch",
+        },
+        "down_sampling_block": "avg_pool",
+        "up_sampling_block": "zonally_periodic_upsample",
+    },
+}
+
+
+def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
+    """Samudra 2's network, sized for ``data``'s variables, steps and grid.
+
+    It is the ConvNeXt U-Net of the ``samudra_om4_v2`` preset. Keyword
+    arguments replace fields of its model config (``samudra.config.
+    SamudraConfig``), for example ``checkpointing=None`` to keep activations
+    in memory, or a whole ``unet={...}``. Wrap it with
+    ``Emulator.for_data(network, data)``.
+    """
+    from samudra.config import SamudraConfig
+
+    config = SamudraConfig.model_validate({**SAMUDRA2, **overrides})
+    if config.residual is not None:
+        raise ValueError(
+            "residual prediction belongs to the emulator: pass "
+            "target=sam.targets.Increments.for_data(data) to Emulator.for_data"
+        )
+    layout = data.layout
+    return config.build_network(
+        prog_channels=data.input_steps * len(layout.prognostic_var_names),
+        boundary_channels=data.input_steps * len(layout.boundary_var_names),
+        out_channels=data.out_channels,
+        input_steps=data.input_steps,
+        grid_sizes=[source.grid_size for source in data.train_sources],
+    )

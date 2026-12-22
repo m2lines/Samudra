@@ -50,7 +50,80 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
+        id: install
         run: uv sync --locked --dev
 
       - name: Run pytest
-        run: uv run --locked pytest -n 2 -v -m "not manual and not cuda" --durations=20 --durations-min=1.0
+        run: uv run --locked pytest -n 2 -v -m "not manual and not cuda" --ignore-glob='tests/test_*_properties.py' --durations=20 --durations-min=1.0
+
+      - name: Bounded CPU property checks with replay artifacts
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          uv run --locked python -m samudra_verification.campaign \
+            --project samudra --lane pinned --tests tests/test_*_properties.py verification/tests --dependency-file uv.lock \
+            --output /tmp/property-pr --examples 40 --timeout 600 \
+            -- -m "not manual and not cuda"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: property-pr-samudra
+          path: /tmp/property-pr/
+          retention-days: 30
+
+  # Colab's default runtime is Python 3.13. Like the GPU tests, this suite runs in the merge
+  # queue, on main and before each release, but not on pull requests, so PR iteration stays fast.
+  # report-python-3-13-status is the required check.
+  test-cpu-python-3-13:
+    env:
+      # uv run would otherwise follow .python-version (3.12) and rebuild the environment.
+      UV_PYTHON: "3.13"
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+        # Invalidate the data cache every time the data source changes.
+        # If an exact cache isn't found, fall back to previous cache.
+      - name: Cache test data
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c
+        with:
+          path: .data_cache/
+          key: ${{ runner.os }}-test-data-${{ hashFiles('tests/conftest.py', 'tests/configs/*.yaml') }}
+
+      - name: Install uv and set the python version
+        uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        id: install
+        run: uv sync --locked --dev
+
+      - name: Run pytest
+        run: uv run --locked pytest -n 2 -v -m "not manual and not cuda" --ignore-glob='tests/test_*_properties.py' --durations=20 --durations-min=1.0
+
+  report-python-3-13-status:
+    if: >-
+      always() && (github.event_name != 'pull_request' || (
+        !startsWith(github.head_ref, 'experiment/') &&
+        !contains(github.event.pull_request.labels.*.name, 'experiment')
+      ))
+    needs: [test-cpu-python-3-13]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Defer Python 3.13 tests to the merge queue
+        if: github.event_name == 'pull_request'
+        run: echo "::notice::Python 3.13 tests run in the merge queue, not on pull requests."
+
+      - name: Fail unless the Python 3.13 tests passed
+        if: github.event_name != 'pull_request' && needs['test-cpu-python-3-13'].result != 'success'
+        run: |
+          echo "Python 3.13 tests: ${{ needs['test-cpu-python-3-13'].result }}"
+          exit 1

@@ -14,6 +14,7 @@ from samudra.backend import init_eval_backend
 from samudra.config import EvalConfig, ObsMetricsConfig, ScorecardConfig
 from samudra.constants import BoundaryVarNames, Grid, PrognosticVarNames
 from samudra.datasets import InferenceDataset
+from samudra.emulator import migrate_checkpoint
 from samudra.metrics.run import open_predictions, run_observation_metrics
 from samudra.metrics.scorecard import run as scorecard_run
 from samudra.stepper import run_rollout
@@ -100,6 +101,7 @@ class Eval:
             out_channels=self.num_out,
             input_steps=self.input_steps,
             grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
+            statistics=self.source.statistics(self.prognostic_var_names),
         ).to(self.device)
 
         get_model_summary(self.model, None, cfg.debug)
@@ -109,8 +111,6 @@ class Eval:
                 "ckpt_path must be set; try --ckpt_path=path/to/checkpoint"
             )
         self.load_checkpoint(cfg.ckpt_path)
-
-        self.network = self.model.__class__.__name__
 
         # Initialize WandB
         self.wandb_logger = WandBLogger.init_instance()
@@ -141,7 +141,9 @@ class Eval:
         self.init_inference_store()
 
     def load_checkpoint(self, ckpt_path: str):
-        checkpoint = torch.load(ckpt_path, map_location=torch.device(self.device))
+        checkpoint = migrate_checkpoint(
+            torch.load(ckpt_path, map_location=torch.device(self.device))
+        )
         model_state_dict = checkpoint["model"]
         new_state_dict = OrderedDict()
         for k, v in model_state_dict.items():

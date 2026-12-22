@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generate ``notebooks/quickstart.ipynb`` from reviewable cell sources.
+"""Generate ``notebooks/samudra-quickstart.ipynb`` from reviewable cell sources.
 
 Run this script whenever a quickstart cell changes:
 
@@ -15,7 +15,7 @@ from pathlib import Path
 import nbformat as nbf
 
 REPO = Path(__file__).resolve().parent.parent
-OUT = REPO / "notebooks" / "quickstart.ipynb"
+OUT = REPO / "notebooks" / "samudra-quickstart.ipynb"
 
 
 INTRO_MD = """\
@@ -45,102 +45,41 @@ By the end of this notebook, you will be able to:
 5. Identify the controls to extend the run with more data, epochs, or variables.
 """
 
-RUNTIME_MD = """\
+SETUP_MD = """\
 ## Setup
 
-### 1. Check the runtime
+### 1. Install Samudra 2
 
-Choose **Runtime → Change runtime type → T4 GPU** before continuing. Samudra
-currently supports Python 3.12; the explicit check below gives a useful error
-before any project module is imported.
-"""
+First choose **Runtime → Change runtime type** and set:
 
-RUNTIME_PY = """\
-import sys
+- **Hardware accelerator:** T4 GPU.
+- **Runtime version:** 2026.07, which uses Python 3.12. Samudra doesn't support
+  Python 3.13 yet, so on newer runtime versions pip finds no installable release.
 
-SUPPORTED_PYTHON = (3, 12)
-if sys.version_info[:2] != SUPPORTED_PYTHON:
-    raise RuntimeError(
-        "The current Samudra package supports Python 3.12, but this runtime is "
-        f"Python {sys.version.split()[0]}. Select Colab's latest runtime."
-    )
+Then run the cell below. It installs the latest stable `samudra` release from
+PyPI; the `cuda` extra adds torchvision, and PyTorch supplies the GPU attention
+kernels.
 
-print(f"Python: {sys.version.split()[0]}")
-!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-"""
-
-INSTALL_MD = """\
-### 2. Install Samudra 2
-
-This tracks and installs the latest stable `samudra` release from PyPI.
-
-Samudra's Perceiver uses PyTorch's native scaled dot product attention, so it
-does not need separately compiled `flash-attn`, `flash-perceiver`, or
-`perceiver-pytorch` packages. The published `cuda` extra now describes the
-complete GPU-capable installation, including torchvision, while PyTorch itself
-supplies the compiled attention kernels. Pip retains Colab's CUDA-enabled
-PyTorch when it satisfies Samudra's supported version range. The following cell
-verifies CUDA and PyTorch's compiled FlashAttention support before training.
-
-Colab may have already loaded NumPy 2 before this installation replaces it.
-The following cell detects that one-time mismatch and restarts the Python
-kernel automatically. After Colab reconnects, click **Runtime → Run all** once
-more to continue automatically through the remaining cells.
+Colab starts with NumPy already loaded. If installing Samudra changes the NumPy
+version, the cell restarts the Python kernel once so the new version takes
+effect. After Colab reconnects, choose **Runtime → Run all** again; the install
+is then a no-op and the notebook runs through. When Samudra's NumPy requirement
+matches Colab's, no restart happens.
 """
 
 INSTALL_PY = """\
-!pip install --quiet --progress-bar off "samudra[cuda]"
-"""
+!pip install --quiet "samudra[cuda]"
 
-RESTART_PY = """\
-from importlib.metadata import version
-import os
-import signal
-import sys
-import time
-
-from packaging.version import Version
-
-installed_numpy_version = Version(version("numpy"))
-loaded_numpy = sys.modules.get("numpy")
-loaded_numpy_version = (
-    Version(loaded_numpy.__version__) if loaded_numpy is not None else None
-)
-
-if (
-    loaded_numpy_version is not None
-    and loaded_numpy_version != installed_numpy_version
-):
-    print(
-        "Setup installed NumPy "
-        f"{installed_numpy_version}, replacing the preloaded "
-        f"{loaded_numpy_version}. Restarting the Python kernel now. "
-        "After Colab reconnects, click Runtime → Run all once more."
-    )
-    time.sleep(1)
-    os.kill(os.getpid(), signal.SIGKILL)
-else:
-    print(f"Python environment ready (NumPy {installed_numpy_version}).")
-
-import torch
-
-if not torch.cuda.is_available():
-    raise RuntimeError(
-        "The installed PyTorch cannot access CUDA. Select a Colab GPU runtime "
-        "and rerun setup."
-    )
-
-print(f"PyTorch: {torch.__version__} (CUDA {torch.version.cuda})")
-print(
-    "PyTorch FlashAttention compiled: "
-    f"{torch.backends.cuda.is_flash_attention_available()}"
-)
+import importlib.metadata, os, numpy
+if numpy.__version__ != importlib.metadata.version("numpy"):
+    print("Restarting to load the newly installed NumPy. Then choose Runtime → Run all again.")
+    os.kill(os.getpid(), 9)
 """
 
 CONFIG_MD = """\
 ## Steps
 
-### 3. Write the YAML configuration
+### 2. Write the YAML configuration
 
 Samudra is configured primarily through YAML and secondarily through CLI
 overrides. The first cell below uses Colab's `%%writefile` magic to create a
@@ -179,11 +118,9 @@ finetune: false
 resume_ckpt_path: null
 # Temporal spacing between input and target frames; 1 uses consecutive frames.
 data_stride: [1]
-# Autoregressive forecast steps used at each training-curriculum stage.
-steps: [1]
-# Epochs at which training switches to the next value in `steps`.
-# For example: steps: [1, 4] with step_transition: [20].
-step_transition: []
+# Autoregressive forecast steps per training rollout. A curriculum lists stages,
+# for example: steps: [{length: 1}, {length: 4, from_epoch: 20}].
+steps: 1
 preemptible: false
 backend: cuda
 
@@ -243,7 +180,6 @@ data:
 model:
   # Recompute U-Net layers during backpropagation to reduce GPU memory use.
   checkpointing: all
-  pred_residuals: false
   last_kernel_size: 3
   # Longitude is periodic, so circular padding avoids a seam at 0°/360°.
   pad: circular
@@ -295,13 +231,15 @@ display(Markdown(
 
 
 DATA_MD = """\
-### 4. Inspect the selected public OM4 data
+### 3. Inspect the selected public OM4 data
 
 The YAML points to `OM4.zarr`, `OM4_means.zarr`, and `OM4_stds.zarr` in the
 public `s3://m2lines-pubs/Samudra/v2026-09/om4_twodeg/` directory. The cell
 opens remote metadata, selects the exact train and validation windows, and
-loads one sea-surface-height value as a connectivity check. Only the selected
-chunks stream into Colab.
+loads the first frame's area-weighted global-mean sea-surface height (`zos`) as
+a connectivity check. Following the CMIP convention, `zos` is dynamic sea level
+with its global area-weighted mean removed, so this value should be close to
+zero. Only the selected chunks stream into Colab.
 
 These locations match Samudra's bundled
 [`data/om4_demo.yaml`](https://github.com/m2lines/Samudra/blob/main/src/samudra/configs/data/om4_demo.yaml).
@@ -334,7 +272,11 @@ assert (ds.sizes[lat_dim], ds.sizes[lon_dim]) == (90, 180)
 assert expected_variables.issubset(ds.data_vars)
 assert train_window.sizes["time"] == 17
 assert val_window.sizes["time"] == 7
-probe = train_window["zos"].isel(time=0, **{lat_dim: 0, lon_dim: 0}).load()
+# Global statistics must be area-weighted: high-latitude cells are smaller.
+# Land cells are NaN and drop out of both the sum and the weights.
+first_zos = train_window["zos"].isel(time=0)
+probe = first_zos.weighted(ds["areacello"].fillna(0)).mean().load()
+assert abs(probe.item()) < 0.05, "area-mean sea-surface height should be ~0 m"
 
 display(Markdown(
     "| Observed experiment setting | Selected value | YAML control |\\n"
@@ -350,19 +292,19 @@ display(Markdown(
     f"| Batch size | {cfg.batch_size} | `batch_size` |"
 ))
 print(f"Anonymous stream: {source.data_location}")
-print(f"Connectivity probe — first source zos value: {probe.item()}")
+print(f"Connectivity probe — area-weighted mean zos of the first frame: {probe.item():.4f} m (≈ 0, as expected)")
 print("Requested chunks streamed directly from public storage.")
 ds.close()
 """
 
 TRAIN_MD = """\
-### 5. Train and validate Samudra 2
+### 4. Train and validate Samudra 2
 
-The normal `Trainer` handles normalization, masking, dynamic
-variance-weighted loss, validation, and checkpointing. The small wrapper below
-adds one `tqdm` bar for the training batches and another for the validation
-batches. Each completed bar shows its final loss and elapsed time while keeping
-the output focused on progress, warnings, and errors.
+`Trainer.from_config` builds the normal `Trainer` from the config: normalization,
+masking, dynamic variance-weighted loss, validation, and checkpointing. Two
+small callbacks below add one `tqdm` bar for the training batches and another
+for the validation batches. Each completed bar shows its final loss and elapsed
+time while keeping the output focused on progress, warnings, and errors.
 
 Warnings and errors remain visible. The final table presents the run settings,
 losses, and saved checkpoint separately.
@@ -372,8 +314,10 @@ TRAIN_PY = """\
 import logging
 
 from IPython.display import Markdown, display
+from samudra.callbacks import Callback, Validation
 from samudra.train import Trainer
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.train import CheckpointPaths
 from tqdm.auto import tqdm
 
 samudra_logger = logging.getLogger("samudra")
@@ -384,66 +328,81 @@ for handler in tuple(samudra_logger.handlers):
 samudra_logger.setLevel(logging.WARNING)
 
 
-class ColabTrainer(Trainer):
-    def train_one_epoch(self, epoch):
-        original_loader = self.train_loader
-        try:
-            with tqdm(
-                original_loader,
-                total=len(original_loader),
-                desc=f"Training epoch {epoch}/{self.epochs}",
-                unit="batch",
-                dynamic_ncols=True,
-                leave=True,
-            ) as progress:
-                self.train_loader = progress
-                stats = super().train_one_epoch(epoch)
-                self.quickstart_train_loss = float(stats["train/mean/loss"])
-                progress.set_postfix(loss=f"{self.quickstart_train_loss:.4f}")
-                return stats
-        finally:
-            self.train_loader = original_loader
+# Draws a progress bar over each epoch's training batches.
+class TrainingProgress(Callback):
+    def on_epoch_start(self, trainer, epoch):
+        self.progress = tqdm(
+            total=len(trainer.train_loader),
+            desc=f"Training epoch {epoch}/{trainer.epochs}",
+            unit="batch",
+            dynamic_ncols=True,
+            leave=True,
+        )
 
-    def validate_one_epoch(self, epoch):
-        original_loader = self.val_loader
+    def on_batch_end(self, trainer, end):
+        self.progress.update()
+
+    def on_epoch_end(self, trainer, end):
+        self.loss = float(end.train_logs["train/mean/loss"])
+        self.progress.set_postfix(loss=f"{self.loss:.4f}")
+        self.progress.close()
+
+
+# Runs the trainer's validation callback with a progress bar over its batches.
+class ValidationProgress(Callback):
+    def __init__(self, validation):
+        self.validation = validation
+
+    def on_epoch_end(self, trainer, end):
+        original_loader = trainer.val_loader
         try:
             with tqdm(
                 original_loader,
                 total=len(original_loader),
-                desc=f"Validating epoch {epoch}/{self.epochs}",
+                desc=f"Validating epoch {end.epoch}/{trainer.epochs}",
                 unit="batch",
                 dynamic_ncols=True,
                 leave=True,
             ) as progress:
-                self.val_loader = progress
-                stats = super().validate_one_epoch(epoch)
-                self.quickstart_val_loss = float(stats["val/mean/loss"])
-                progress.set_postfix(loss=f"{self.quickstart_val_loss:.4f}")
-                return stats
+                trainer.val_loader = progress
+                self.validation.on_epoch_end(trainer, end)
+                self.loss = float(end.logs["val/mean/loss"])
+                progress.set_postfix(loss=f"{self.loss:.4f}")
         finally:
-            self.val_loader = original_loader
+            trainer.val_loader = original_loader
 
 
 with MultitonScope():
-    trainer = ColabTrainer(cfg)
-    trainer.run()
+    trainer = Trainer.from_config(cfg)
+    training_progress = TrainingProgress()
+    # The training bar closes before validation starts, so it comes first.
+    trainer.callbacks = [training_progress] + [
+        ValidationProgress(callback) if isinstance(callback, Validation) else callback
+        for callback in trainer.callbacks
+    ]
+    validation_progress = next(
+        callback
+        for callback in trainer.callbacks
+        if isinstance(callback, ValidationProgress)
+    )
+    trainer.fit(cfg.epochs)
 
 display(Markdown(
     "### Training complete\\n\\n"
     "| Epochs | Batch size | Train loss | Validation loss |\\n"
     "|---:|---:|---:|---:|\\n"
     f"| {cfg.epochs} | {cfg.batch_size} | "
-    f"{trainer.quickstart_train_loss:.4f} | "
-    f"{trainer.quickstart_val_loss:.4f} |\\n\\n"
+    f"{training_progress.loss:.4f} | "
+    f"{validation_progress.loss:.4f} |\\n\\n"
     "#### Latest checkpoint\\n\\n"
-    f"`{trainer.ckpt_paths.latest_checkpoint_path}`"
+    f"`{CheckpointPaths(cfg.experiment.nets_dir).latest_checkpoint_path}`"
 ))
 """
 
 PREDICTION_MD = """\
 ## Checks
 
-### 6. Compare one prediction with ground truth
+### 5. Compare one prediction with ground truth
 
 The final cell runs the trained model on one held-out validation batch and
 plots normalized sea-surface height (`zos`). Ground truth, prediction, and
@@ -457,19 +416,20 @@ import numpy as np
 import torch
 
 batch = next(iter(trainer.val_loader))
+first = batch[0]
 trainer.model.eval()
 with torch.no_grad():
-    prediction = trainer.model(batch)[0]
-target = batch.get_label(0)
+    state = trainer.model.start(first.prognostic, batch.ctx)
+    prediction, _ = trainer.model.step(state, first.forcing, batch.ctx)
 
 prognostic_names = trainer.data_layout.prognostic_var_names
 zos_index = prognostic_names.index("zos")
-zos_mask = trainer.primary_source.masks.prognostic[zos_index].cpu().numpy()
+zos_mask = trainer.data.primary_source.masks.prognostic[zos_index].cpu().numpy()
 predicted_zos = np.where(
     zos_mask, prediction[0, zos_index].detach().cpu().numpy(), np.nan
 )
 target_zos = np.where(
-    zos_mask, target[0, zos_index].detach().cpu().numpy(), np.nan
+    zos_mask, first.label[0, zos_index].detach().cpu().numpy(), np.nan
 )
 bias_zos = predicted_zos - target_zos
 
@@ -540,11 +500,8 @@ def build_notebook() -> nbf.NotebookNode:
     notebook = nbf.v4.new_notebook()
     notebook.cells = [
         _markdown_cell(INTRO_MD, "intro"),
-        _markdown_cell(RUNTIME_MD, "runtime"),
-        _code_cell(RUNTIME_PY, "runtime-code"),
-        _markdown_cell(INSTALL_MD, "install"),
+        _markdown_cell(SETUP_MD, "setup"),
         _code_cell(INSTALL_PY, "install-code"),
-        _code_cell(RESTART_PY, "restart-code"),
         _markdown_cell(CONFIG_MD, "config"),
         _code_cell(CONFIG_YAML_CELL, "config-yaml"),
         _code_cell(CONFIG_LOAD_PY, "config-load-code"),
@@ -576,7 +533,7 @@ def main(*, check: bool = False) -> None:
     if check:
         if not OUT.exists() or nbf.read(OUT, as_version=4) != notebook:
             raise SystemExit(
-                "notebooks/quickstart.ipynb is stale; run "
+                "notebooks/samudra-quickstart.ipynb is stale; run "
                 "`uv run python scripts/build_quickstart_notebook.py`"
             )
         print(f"{OUT.relative_to(REPO)} is current")

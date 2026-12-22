@@ -8,6 +8,7 @@ import pathlib
 import cftime
 import numpy as np
 import pytest
+import torch
 import yaml
 from pydantic import ValidationError
 
@@ -22,14 +23,17 @@ from samudra.config import (
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    OptimizerConfig,
+    ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
+    SamudraConfig,
     TrainConfig,
 )
 from samudra.config_schema import get_pydantic_models
 from samudra.utils.location import LocalLocation, S3Location, UnresolvedLocation
 from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
-from tests.llc_fixtures import write_raw_llc_datasets
+from tests.llc_fixtures import write_coarse_llc_dataset
 
 
 def om4_source_config(**kwargs) -> Om4DataSourceConfig:
@@ -40,11 +44,81 @@ def om4_source_config(**kwargs) -> Om4DataSourceConfig:
         val_time=Om4TimeConfig(
             start=JulianDate("2013-10-05"), end=JulianDate("2014-10-05")
         ),
-        data_location=UnresolvedLocation(path="data.zarr"),
-        data_means_location=UnresolvedLocation(path="means.zarr"),
-        data_stds_location=UnresolvedLocation(path="stds.zarr"),
-        **kwargs,
+        **{
+            "data_location": UnresolvedLocation(path="data.zarr"),
+            "data_means_location": UnresolvedLocation(path="means.zarr"),
+            "data_stds_location": UnresolvedLocation(path="stds.zarr"),
+            **kwargs,
+        },
     )
+
+
+@pytest.mark.parametrize(
+    "data_location, expected_means",
+    [
+        (
+            UnresolvedLocation(path="om4_onedeg/OM4.zarr"),
+            UnresolvedLocation(path="om4_onedeg/OM4_means.zarr"),
+        ),
+        (
+            LocalLocation(path=pathlib.Path("/data/om4_onedeg/OM4.zarr")),
+            LocalLocation(path=pathlib.Path("/data/om4_onedeg/OM4_means.zarr")),
+        ),
+        (
+            S3Location(
+                bucket="m2lines-pubs", path="Samudra/v2026-09/om4_onedeg/OM4.zarr"
+            ),
+            S3Location(
+                bucket="m2lines-pubs", path="Samudra/v2026-09/om4_onedeg/OM4_means.zarr"
+            ),
+        ),
+    ],
+)
+def test_statistics_default_to_the_release_naming_convention(
+    data_location, expected_means
+):
+    source = om4_source_config(
+        data_location=data_location, data_means_location=None, data_stds_location=None
+    )
+    assert source.statistic_locations()["means"] == expected_means
+    # Filled in at validation, so a saved run config records the stores used.
+    assert source.data_means_location == expected_means
+    explicit = UnresolvedLocation(path="elsewhere/means.zarr")
+    overridden = om4_source_config(
+        data_location=data_location, data_means_location=explicit
+    )
+    assert overridden.statistic_locations()["means"] == explicit
+
+
+@pytest.mark.parametrize("path", [".", "", "./"])
+def test_statistics_beside_a_path_without_a_name_need_explicit_locations(path):
+    with pytest.raises(ValidationError, match="set its location explicitly"):
+        om4_source_config(
+            data_location=UnresolvedLocation(path=path),
+            data_means_location=None,
+            data_stds_location=None,
+        )
+
+
+def test_llc_statistics_default_to_the_data_store():
+    # The LLC producer embeds *_mean and *_std arrays in its data store.
+    source = LlcDataSourceConfig.model_validate(
+        {
+            "train_time": {
+                "start": "2011-09-13T00:00:00Z",
+                "end": "2012-09-13T23:00:00Z",
+            },
+            "val_time": {
+                "start": "2012-09-14T00:00:00Z",
+                "end": "2012-11-15T14:00:00Z",
+            },
+            "data_location": "LLC4320.zarr",
+        }
+    )
+    assert source.statistic_locations() == {
+        "means": UnresolvedLocation(path="LLC4320.zarr"),
+        "stds": UnresolvedLocation(path="LLC4320.zarr"),
+    }
 
 
 def test_data_config_rejects_legacy_num_workers_field():
@@ -253,67 +327,53 @@ def test_llc_time_config_requires_utc_offset():
 
 
 def test_data_config_accepts_llc_dataset_type():
-    cfg = DataConfig.model_validate(
+    source = LlcDataSourceConfig.model_validate(
         {
-            "sources": [
-                {
-                    "type": "llc",
-                    "face": 2,
-                    "i_start": 10,
-                    "i_end": 20,
-                    "j_start": 30,
-                    "j_end": 40,
-                    "train_time": {
-                        "start": "2011-09-10T12:00:00Z",
-                        "end": "2012-09-01T12:00:00Z",
-                    },
-                    "val_time": {
-                        "start": "2012-09-01T12:00:00Z",
-                        "end": "2012-11-15T12:00:00Z",
-                    },
-                    "inference_time": {
-                        "start": "2012-11-15T12:00:00Z",
-                        "end": "2012-12-15T12:00:00Z",
-                    },
-                    "data_location": "data.zarr",
-                    "data_means_location": "means.zarr",
-                    "data_stds_location": "stds.zarr",
-                }
-            ],
+            "train_time": {
+                "start": "2011-09-13T00:00:00Z",
+                "end": "2012-09-13T23:00:00Z",
+            },
+            "val_time": {
+                "start": "2012-09-14T00:00:00Z",
+                "end": "2012-11-15T14:00:00Z",
+            },
+            "data_location": "data.zarr",
+            "data_means_location": "data.zarr",
+            "data_stds_location": "data.zarr",
         }
     )
+    assert source.grid_type == "gaussian"
+    assert source.prognostic_vars_key == "all"
+    assert len(source.build_layout().prognostic_var_names) == 205
+    assert source.build_layout().boundary_var_names == [
+        "oceTAUX",
+        "oceTAUY",
+        "oceQnet",
+        "oceFWflx",
+    ]
 
-    source = cfg.sources[0]
-    assert isinstance(source, LlcDataSourceConfig)
-    assert source.face == 2
-    assert isinstance(source.inference_time, LlcTimeConfig)
-    assert source.prognostic_vars_key == "single_1"
 
-
-def test_data_config_rejects_invalid_llc_crop():
-    with pytest.raises(ValidationError, match="i_start < i_end"):
-        DataConfig.model_validate(
-            {
-                "sources": [
-                    {
-                        "type": "llc",
-                        "i_start": 20,
-                        "i_end": 20,
-                        "train_time": {
-                            "start": "2011-09-10T12:00:00Z",
-                            "end": "2012-09-01T12:00:00Z",
-                        },
-                        "val_time": {
-                            "start": "2012-09-01T12:00:00Z",
-                            "end": "2012-11-15T12:00:00Z",
-                        },
-                        "data_location": "data.zarr",
-                        "data_means_location": "means.zarr",
-                        "data_stds_location": "stds.zarr",
-                    }
-                ],
-            }
-        )
+@pytest.mark.parametrize(
+    "val_start, overlaps",
+    [
+        ("2012-09-13T22:00:00Z", True),
+        ("2012-09-13T23:00:00Z", True),
+        ("2012-09-14T00:00:00Z", False),
+    ],
+)
+def test_llc_inclusive_split_boundaries(val_start, overlaps):
+    values = {
+        "train_time": {"start": "2011-09-13T00:00:00Z", "end": "2012-09-13T23:00:00Z"},
+        "val_time": {"start": val_start, "end": "2012-11-15T14:00:00Z"},
+        "data_location": "data.zarr",
+        "data_means_location": "data.zarr",
+        "data_stds_location": "data.zarr",
+    }
+    if overlaps:
+        with pytest.raises(ValidationError, match="Training time range.*overlaps"):
+            LlcDataSourceConfig.model_validate(values)
+    else:
+        LlcDataSourceConfig.model_validate(values)
 
 
 def test_data_source_rejects_overlapping_time_splits():
@@ -364,32 +424,29 @@ def test_ocean_source_splits_use_inclusive_endpoints(
 
 
 def test_data_config_builds_llc_source_from_local_files(tmp_path):
-    write_raw_llc_datasets(tmp_path)
+    write_coarse_llc_dataset(tmp_path)
     cfg = DataConfig.model_validate(
         {
             "sources": [
                 {
                     "type": "llc",
-                    "face": 1,
-                    "i_start": 1,
-                    "i_end": 4,
-                    "j_start": 1,
-                    "j_end": 3,
+                    "prognostic_vars_key": "single_1",
+                    "boundary_vars_key": "single_1",
                     "train_time": {
-                        "start": "2011-09-10T12:00:00Z",
-                        "end": "2011-09-11T12:00:00Z",
+                        "start": "2011-09-13T00:00:00Z",
+                        "end": "2011-09-13T01:00:00Z",
                     },
                     "val_time": {
-                        "start": "2011-09-11T12:00:00Z",
-                        "end": "2011-09-12T12:00:00Z",
+                        "start": "2011-09-13T02:00:00Z",
+                        "end": "2011-09-13T03:00:00Z",
                     },
                     "inference_time": {
-                        "start": "2011-09-10T12:00:00Z",
-                        "end": "2011-09-11T12:00:00Z",
+                        "start": "2011-09-13T00:00:00Z",
+                        "end": "2011-09-13T01:00:00Z",
                     },
                     "data_location": "data.zarr",
-                    "data_means_location": "means.nc",
-                    "data_stds_location": "stds.nc",
+                    "data_means_location": "data.zarr",
+                    "data_stds_location": "data.zarr",
                 }
             ],
         }
@@ -405,7 +462,7 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
     assert "face" not in source_data.dims
     assert source_data["Theta_0"].dims == ("time", "lat", "lon")
     assert source_data["mask_0"].dims == ("lat", "lon")
-    assert source_data["Theta_0"].shape == (2, 2, 3)
+    assert source_data["Theta_0"].shape == (2, 3, 4)
     assert np.issubdtype(source.time.dtype, np.datetime64)
     assert container.train_sources[0].time.size == 2
     assert container.val_sources[0].time.size == 2
@@ -428,28 +485,28 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
 
     sliced = source.slice_time(
         LlcTimeConfig(
-            start=np.datetime64("2011-09-10T12:00:00", "ns"),
-            end=np.datetime64("2011-09-11T12:00:00", "ns"),
+            start=np.datetime64("2011-09-13T00:00:00", "ns"),
+            end=np.datetime64("2011-09-13T01:00:00", "ns"),
         )
     )
     assert sliced.time.size == 2
 
 
 def test_data_config_rejects_multiple_data_layouts(tmp_path):
-    write_raw_llc_datasets(tmp_path)
+    write_coarse_llc_dataset(tmp_path)
     source = {
         "type": "llc",
         "train_time": {
-            "start": "2011-09-10T12:00:00Z",
-            "end": "2011-09-11T12:00:00Z",
+            "start": "2011-09-13T00:00:00Z",
+            "end": "2011-09-13T01:00:00Z",
         },
         "val_time": {
-            "start": "2011-09-11T12:00:00Z",
-            "end": "2011-09-12T12:00:00Z",
+            "start": "2011-09-13T02:00:00Z",
+            "end": "2011-09-13T03:00:00Z",
         },
         "data_location": "data.zarr",
-        "data_means_location": "means.nc",
-        "data_stds_location": "stds.nc",
+        "data_means_location": "data.zarr",
+        "data_stds_location": "data.zarr",
         "prognostic_vars_key": "single_1",
     }
     cfg = DataConfig.model_validate(
@@ -495,6 +552,40 @@ def test_data_config_accepts_gpu_loading():
     assert isinstance(cfg.loading, GpuDataLoadingConfig)
     assert cfg.loading.kvikio_task_size == 32 * 1024 * 1024
     assert cfg.loading.kvikio_num_threads == 4
+
+
+def test_data_config_accepts_loader_version_from_saved_run_configs():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            # Saved run configs carry the only loader version there was.
+            "loader_version": "om4-torch",
+        }
+    )
+
+    assert "loader_version" not in cfg.model_dump()
+
+
+def test_data_config_rejects_unknown_loader_version():
+    with pytest.raises(ValueError, match="loader_version"):
+        DataConfig.model_validate(
+            {"sources": [{"data_location": "data.zarr"}], "loader_version": "dask"}
+        )
 
 
 def test_train_config_allows_cli_override_for_cpu_loading_options(tmp_path):
@@ -558,7 +649,29 @@ def test_shipped_eval_presets_load(preset: pathlib.Path):
     ids=lambda path: path.parent.name,
 )
 def test_shipped_train_presets_load(preset: pathlib.Path):
+    if preset.parent.name == "observations":
+        from samudra.observations.config import ObservationTrainConfig
+
+        ObservationTrainConfig.from_yaml_and_cli([str(preset)])
+        return
     TrainConfig.from_yaml_and_cli([str(preset)])
+
+
+def test_saved_train_config_reloads_to_an_equal_config(tmp_path):
+    """Training saves its config so the run can be reproduced from it.
+
+    A structured local location holds a `pathlib.Path`, which must not be
+    written as a Python-specific YAML tag that the loader rejects.
+    """
+    cfg = TrainConfig.from_yaml_and_cli(["samudra_om4/train.yaml"])
+    cfg.data.sources[0].data_location = LocalLocation(
+        path=pathlib.Path("/scratch/om4/OM4.zarr")
+    )
+    path = tmp_path / "config.yaml"
+
+    cfg.save_yaml(path)
+
+    assert TrainConfig.from_yaml_and_cli([str(path)]) == cfg
 
 
 def test_rust_loading_rejects_derived_channels_before_opening_data(
@@ -602,3 +715,128 @@ def test_validation_loss_score_rejects_dynamic_weighting():
 def test_multi_source_preset_uses_one_step_rmse():
     cfg = TrainConfig.from_yaml_and_cli(["samudra_multi_om4/train.yaml"])
     assert cfg.validation_score == "one_step_rmse"
+
+
+def _train_config(**overrides) -> TrainConfig:
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        raw = yaml.safe_load(f)
+    return TrainConfig.model_validate({**raw, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"steps": [{"length": 1, "from_epoch": 2}]},
+        {"steps": [{"length": 1}, {"length": 2}]},
+        {
+            "steps": [
+                {"length": 1},
+                {"length": 2, "from_epoch": 9},
+                {"length": 4, "from_epoch": 9},
+            ]
+        },
+        {"steps": 0},
+        {"steps": [{"length": 1}, {"length": 2, "from_epoch": 3, "batch_size": 0}]},
+        {"steps": [1, 2], "step_transition": []},
+        {"steps": 4, "step_transition": [3]},
+    ],
+    ids=[
+        "first-stage-after-epoch-1",
+        "later-stage-without-from_epoch",
+        "from_epoch-not-increasing",
+        "zero-length",
+        "zero-stage-batch",
+        "legacy-transitions-wrong-count",
+        "transitions-with-new-form-steps",
+    ],
+)
+def test_train_config_rejects_inconsistent_curriculum(overrides):
+    with pytest.raises(ValidationError):
+        _train_config(**overrides)
+
+
+def test_stage_at_follows_from_epoch_and_defaults_to_top_level_batch():
+    cfg = _train_config(
+        epochs=100,
+        batch_size=4,
+        gradient_accumulation_steps=1,
+        steps=[
+            {"length": 1},
+            {"length": 16, "from_epoch": 30, "batch_size": 2},
+            {"length": 32, "from_epoch": 40, "gradient_accumulation_steps": 4},
+        ],
+    )
+
+    def resolved(epoch):
+        stage = cfg.stage_at(epoch)
+        return stage.length, stage.batch_size, stage.gradient_accumulation_steps
+
+    assert resolved(1) == resolved(29) == (1, 4, 1)
+    assert resolved(30) == resolved(39) == (16, 2, 1)
+    assert resolved(40) == resolved(10_000) == (32, 4, 4)
+    with pytest.raises(ValueError, match="1-based"):
+        cfg.stage_at(0)
+
+
+def test_legacy_parallel_lists_mean_the_same_stages():
+    with pytest.warns(FutureWarning, match="step_transition"):
+        legacy = _train_config(epochs=100, steps=[1, 4, 8], step_transition=[20, 30])
+    stages = _train_config(
+        epochs=100,
+        steps=[
+            {"length": 1},
+            {"length": 4, "from_epoch": 20},
+            {"length": 8, "from_epoch": 30},
+        ],
+    )
+    assert legacy.steps == stages.steps
+
+
+@pytest.mark.parametrize(
+    "arg,lengths",
+    [
+        ("--steps=64", [64]),
+        ('--steps=[{"length": 1}, {"length": 4, "from_epoch": 20}]', [1, 4]),
+    ],
+)
+def test_cli_sets_steps_as_a_length_or_stages(arg, lengths):
+    cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), arg])
+    assert [stage.length for stage in cfg.steps.stages] == lengths
+
+
+def test_new_form_steps_over_an_old_config_drop_its_empty_step_transition():
+    # An old YAML (`steps: [4]`, `step_transition: []`) with a `--steps=64` override.
+    cfg = _train_config(steps=64, step_transition=[])
+    assert [stage.length for stage in cfg.steps.stages] == [64]
+
+
+def test_stage_after_the_last_epoch_warns():
+    with pytest.warns(UserWarning, match="never run"):
+        _train_config(epochs=10, steps=[{"length": 1}, {"length": 4, "from_epoch": 11}])
+
+
+@pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])
+def test_residual_flag_selects_the_default_head_or_none(flag, expected):
+    assert SamudraConfig.model_validate({"residual": flag}).residual == expected
+
+
+def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
+    with pytest.raises(ValidationError, match="replaced by model.residual"):
+        SamudraConfig.model_validate({"pred_residuals": True})
+    # Saved run configs spell out the old default.
+    assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+
+
+def test_optimizer_config_builds_the_optimizer_it_describes():
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    default = OptimizerConfig().build(1e-3)([parameter])
+    assert type(default) is torch.optim.Adam
+    assert default.defaults == torch.optim.Adam([parameter], lr=1e-3).defaults
+
+    adamw = OptimizerConfig(type="adamw", betas=(0.9, 0.95), weight_decay=0.1)
+    group = adamw.build(2e-4)([parameter]).param_groups[0]
+    assert (group["lr"], group["betas"], group["weight_decay"]) == (
+        2e-4,
+        (0.9, 0.95),
+        0.1,
+    )

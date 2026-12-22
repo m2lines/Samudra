@@ -15,12 +15,25 @@ import pytest
 import torch
 import xarray as xr
 from numpy.typing import ArrayLike, NDArray
+from samudra_verification.profiles import (
+    configure_profiles,
+    register_torch_random,
+    tag_project_items,
+)
 
 import samudra.constants as c
 from samudra.config import Om4DataSourceConfig, TrainBackendConfig, TrainConfig
 from samudra.train import Trainer
-from samudra.utils.data import CanonicalSource, Masks, compact_dataset
+from samudra.utils.data import CanonicalSource, Masks, SourceTree, compact_dataset
 from samudra.utils.multiton import MultitonScope
+
+configure_profiles(default_profile="unit")
+register_torch_random()
+
+
+def pytest_collection_modifyitems(items):
+    tag_project_items(items, project="samudra", root=pathlib.Path(__file__).parent)
+
 
 REMOTE_DATA = "https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/"
 # Test-only config fixtures live alongside the tests (they aren't shipped in the
@@ -48,8 +61,13 @@ def canonicalize_mock_om4(
         prognostic_vars_key="thermo_dynamic_all",
         boundary_vars_key="hfds",
     )
-    canonical_data, canonical_means, canonical_stds, _ = (
-        canonicalizer.canonicalize_datasets(data, means, stds)
+    canonical, _ = canonicalizer.canonicalize_datasets(
+        SourceTree.from_datasets(data, means=means, stds=stds)
+    )
+    canonical_data, canonical_means, canonical_stds = (
+        canonical.data,
+        canonical.means,
+        canonical.stds,
     )
     return canonical_data, canonical_means, canonical_stds
 
@@ -326,11 +344,6 @@ def config_name(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-@pytest.fixture(scope="session", params=[e for e in c.LoaderVersion])
-def loader_version(request: pytest.FixtureRequest) -> c.LoaderVersion:
-    return request.param
-
-
 @pytest.fixture(scope="session", params=[0, 1], ids=lambda x: f"hist{x}")
 def history(request: pytest.FixtureRequest) -> int:
     return request.param
@@ -518,8 +531,14 @@ def _write_cache(cache_root: pathlib.Path, data_source: CanonicalSource) -> None
 @pytest.fixture(scope="session", params=["mock", "mock-om4", "compact"])
 def data_source(request, pytestconfig) -> CanonicalSource:
     """Returns remote and in-memory `xarray.Dataset`s for tests."""
-    our_cache_dir = cache_dir(pytestconfig)
-    data_type = request.param
+    return cached_data_source(cache_dir(pytestconfig), request.param)
+
+
+def cached_data_source(our_cache_dir: pathlib.Path, data_type: str) -> CanonicalSource:
+    """The named test source, written to the on-disk cache first if it isn't there.
+
+    A file lock keeps parallel test workers from writing the same cache at once.
+    """
     with filelock.FileLock(our_cache_dir / f"{data_type}.lock"):
         # Use cached data if available.
         if cached_data := _maybe_read_cache(our_cache_dir, data_type):
@@ -589,10 +608,10 @@ def trainer_pair(
 ) -> Generator[tuple[TrainConfig, Trainer], None, None]:
     """Provides a state-scoped config and trainer for tests."""
     with MultitonScope():
-        trainer = Trainer(train_config)
+        trainer = Trainer.from_config(train_config)
 
         # cur_step will set the number of pairs in the input/output sample
-        trainer.init_data_loaders(cur_step=train_config.steps[0])
+        trainer.init_data_loaders(train_config.stage_at(1))
 
         yield train_config, trainer
 

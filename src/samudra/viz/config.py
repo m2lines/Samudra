@@ -210,9 +210,8 @@ logger = logging.getLogger(__name__)
 def run_steps(viz: Viz, steps: list[VizStep]) -> None:
     logger.info(f"Running steps: {', '.join(steps)}")
 
-    # TODO(jder): could use a ProcessPoolExecutor here, but steps currently
-    # are not exactly independent (some write to pred_dict which others read,
-    # there's some appending to a metrics file.)
+    # Steps run in order: some write to pred_dict that later steps read, and
+    # some append to a shared metrics file.
     for step in steps:
         _run_step(viz, step)
 

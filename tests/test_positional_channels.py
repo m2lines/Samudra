@@ -24,7 +24,7 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
         ),
         pos_channels=1,
     )
-    model = config.build(
+    model = config.build_network(
         prog_channels=1,
         boundary_channels=1,
         out_channels=1,
@@ -45,7 +45,7 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
     prog = torch.randn(1, 1, h, w)
     boundary = torch.randn(1, 1, h, w)
     optimizer.zero_grad()
-    out = model.forward_once(
+    out = model(
         prog,
         boundary,
         BatchGrid(masks.prognostic, source.resolution, source.resolution),

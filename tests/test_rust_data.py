@@ -23,6 +23,7 @@ from samudra.config import (
     InferenceDataLoadingConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
+    RolloutCurriculum,
     RustDataLoadingConfig,
     TrainConfig,
 )
@@ -31,10 +32,11 @@ from samudra.datasets import TorchTrainDataset
 from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 from samudra.native_reader import NativeOm4Reader, PhysicalVariable, build_om4_reader
 from samudra.rust_reader import RustIoRuntime
-from samudra.train import Trainer
+from samudra.train import build_trainer
 from samudra.utils.data import (
     CanonicalReadRequest,
     CanonicalSource,
+    SourceTree,
     XarrayCanonicalReader,
 )
 from samudra.utils.location import LocalLocation, UnresolvedLocation
@@ -244,8 +246,13 @@ def compact_om4_source(tmp_path):
         prognostic_vars_key="thetao_1",
         boundary_vars_key="hfds",
     )
-    canonical_data, canonical_means, canonical_stds, _ = (
-        canonicalizer.canonicalize_datasets(data, means, stds)
+    canonical, _ = canonicalizer.canonicalize_datasets(
+        SourceTree.from_datasets(data, means=means, stds=stds)
+    )
+    canonical_data, canonical_means, canonical_stds = (
+        canonical.data,
+        canonical.means,
+        canonical.stds,
     )
     source = CanonicalSource.from_datasets(
         canonical_data,
@@ -296,7 +303,9 @@ def test_compact_rust_loader_consumes_existing_prefetch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -515,7 +524,9 @@ def test_rust_loader_consumes_existing_batch_schedule(
         )
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
                 )
@@ -554,7 +565,9 @@ def test_rust_loader_matches_cpu_with_separate_destination(
     expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -614,7 +627,9 @@ def test_rust_loader_deduplicates_full_rollout_before_preprocessing(
     # other. Neither transform is repeated for each rollout step.
     assert calls == 2
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -737,7 +752,9 @@ def test_rust_batch_reads_correct_times_after_time_slice(flat_om4_source):
     actual = next(iter(loader))
 
     for actual_step, expected_step in zip(actual.steps, expected.steps):
-        for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+        for actual_tensor, expected_tensor in zip(
+            actual_step.tensors(), expected_step.tensors(), strict=True
+        ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
             )
@@ -788,7 +805,7 @@ def test_native_reader_maps_an_already_sliced_canonical_dataset(
 
     for actual_step, expected_step in zip(actual.steps, expected.steps, strict=True):
         for actual_tensor, expected_tensor in zip(
-            actual_step, expected_step, strict=True
+            actual_step.tensors(), expected_step.tensors(), strict=True
         ):
             torch.testing.assert_close(
                 actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True
@@ -832,27 +849,27 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
     config.data.inference_loading = InferenceDataLoadingConfig(num_workers=3)
     config.batch_size = 2
     config.data_stride = [1, 2]
-    config.steps = [1]
-    config.step_transition = []
+    config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
+        trainer = build_trainer(config)
 
         def no_torch_dataset(*args, **kwargs):
             pytest.fail("Native batch construction created a TorchTrainDataset")
 
         monkeypatch.setattr(TorchTrainDataset, "__init__", no_torch_dataset)
-        trainer.init_data_loaders(cur_step=1)
+        trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
-    assert trainer.data_bundle.inference_source is None
+    assert trainer.data.bundle.inference_source is None
     assert isinstance(trainer.train_loader, NativeBatchLoader)
     assert isinstance(trainer.val_loader, NativeBatchLoader)
     assert not hasattr(trainer.train_loader, "_dataloader")
     assert len(trainer.train_loader._batch_readers) == 2
-    for batch_indices in trainer.train_sampler:
+    assert trainer.loaders is not None
+    for batch_indices in trainer.loaders.train_sampler:
         trainer.train_loader._resolve_batch(batch_indices)
-    for batch_indices in trainer.val_sampler:
+    for batch_indices in trainer.loaders.val_sampler:
         trainer.val_loader._resolve_batch(batch_indices)
     assert len(batch) == 1
 
@@ -891,12 +908,11 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
     )
     config.batch_size = 2
     config.data_stride = [1, 2]
-    config.steps = [1]
-    config.step_transition = []
+    config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
-        trainer = Trainer(config)
-        trainer.init_data_loaders(cur_step=1)
+        trainer = build_trainer(config)
+        trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
     assert isinstance(trainer.train_loader, NativeBatchLoader)
@@ -1202,7 +1218,9 @@ def test_rust_loader_prefetches_pinned_batch_on_dedicated_cuda_stream(
         expected = dataset.to_model_batch(expected_raw, torch.device("cpu"))
         assert actual.ctx.label_mask.device.type == "cuda"
         for actual_step, expected_step in zip(actual.steps, expected.steps):
-            for actual_tensor, expected_tensor in zip(actual_step, expected_step):
+            for actual_tensor, expected_tensor in zip(
+                actual_step.tensors(), expected_step.tensors(), strict=True
+            ):
                 torch.testing.assert_close(
                     actual_tensor.cpu(),
                     expected_tensor,
@@ -1402,3 +1420,39 @@ def test_native_bulk_reads_use_positions_in_the_current_time_slice(
     reader.read_into(indices, channels, output)
 
     np.testing.assert_array_equal(output, expected)
+
+
+def test_rust_source_serves_the_increment_rms(flat_om4_source, tmp_path):
+    # The native reader serves statistics through its xarray reader, so the
+    # residual head's scale is the same whichever loader reads the planes.
+    tau = {"thetao_0": 0.25, "hfds": 0.5}
+    rms = xr.Dataset({name: xr.DataArray(value) for name, value in tau.items()})
+    rms.attrs["over"] = "wet"
+    rms.to_zarr(tmp_path / "data_increment_rms.zarr")
+    source_cfg = Om4DataSourceConfig(
+        train_time=Om4TimeConfig.model_validate(
+            {"start": "2000-01-01", "end": "2000-02-10"}
+        ),
+        val_time=Om4TimeConfig.model_validate(
+            {"start": "2000-02-15", "end": "2000-03-20"}
+        ),
+        data_location=UnresolvedLocation(path="data.zarr"),
+        data_means_location=UnresolvedLocation(path="means.zarr"),
+        data_stds_location=UnresolvedLocation(path="stds.zarr"),
+        prognostic_vars_key="thetao_1",
+        boundary_vars_key="hfds",
+    )
+    source_cfg.require_increment_rms()
+    source = source_cfg.build(
+        LocalLocation(path=tmp_path),
+        is_primary=True,
+        include_inference=False,
+        source_backend=RustDataLoadingConfig().build_source_backend(),
+    ).train
+
+    assert isinstance(source.reader, NativeOm4Reader)
+    statistics = source.statistics(("thetao_0", "hfds"))
+    np.testing.assert_allclose(
+        statistics.normalized_increment_rms(),
+        np.array([tau["thetao_0"], tau["hfds"]]) / statistics.std,
+    )

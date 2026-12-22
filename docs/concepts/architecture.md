@@ -15,7 +15,7 @@ Samudra is organized around a few core components that work together to train an
  ┌─────────────────────────────────────────────────────────┐
  │                                                         │
  │  ┌──────────┐    ┌─────────┐    ┌──────────────────┐    │
- │  │ DataSet  │───▶│ Stepper │───▶│ Model            │    │
+ │  │ Data     │───▶│ Trainer │───▶│ Model            │    │
  │  │ (Zarr)   │    │         │    │ (Samudra[-multi])│    │
  │  └──────────┘    │         │◀───│                  │    │
  │                  │         │    └──────────────────┘    │
@@ -41,28 +41,34 @@ The emulator autoregressively predicts future ocean states. During training, sho
             ▼              ▼              ▼
  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
  │   Datasets   │  │    Models    │  │   Training   │
- │  TrainData   │  │  Base Model  │  │    train.py  │
- │  Inference   │  │   Samudra    │  │   Stepper    │
- │  Dataset     │  │  [-multi]    │  │   Scheduler  │
+ │  Training    │  │   Emulator   │  │   Trainer    │
+ │  Windows     │  │   Samudra    │  │   stepper    │
+ │  Inference   │  │  [-multi]    │  │   Scheduler  │
  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
         │                 │                 │
         └────────┬────────┘                 │
                  ▼                          ▼
           ┌─────────────┐          ┌──────────────┐
           │   Stepper   │◀────────▶│  Aggregator  │
-          │ train_batch │          │  Metrics     │
-          │ validate    │          │  Plotting    │
+          │ validate    │          │  Metrics     │
+          │ rollout     │          │  Plotting    │
           │ inference   │          └──────────────┘
           └─────────────┘
 ```
 
 ### Models
 
-All models inherit from a common base class (`samudra.models.base`) that provides configuration for:
+Each model is a *network* (the architecture, one forward pass) wrapped in an
+`Emulator` (`samudra.emulator`), which adds:
 
 - Residual prediction (predict the change, not the absolute state)
 - Ocean masking (land vs. ocean)
-- Gradient detaching for multi-step rollouts
+- Input history: feeding each prediction back in as the next input
+
+`emulator.forecast(data, steps, start=...)` runs a free-running forecast through
+the data's validation split and returns an `xr.Dataset` in physical units, laid
+out like the source (depth-stacked variables, land as NaN, the source's
+coordinates), so it lines up with the truth.
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 
@@ -70,34 +76,48 @@ All models inherit from a common base class (`samudra.models.base`) that provide
 
 **samudra-multi** (`samudra.models.samudra_multi`) uses an encoder → processor → decoder architecture, supporting multi-scale training on different resolutions simultaneously.
 
+**SamudraMini** (`samudra.models.samudra_mini`) is a single PerceiverIO model with one token per grid cell, for lightweight experiments.
+
+### Objective
+
+An *objective* (`samudra.objective`) turns an emulator and a batch into the
+loss training minimizes. `Rollout` rolls the emulator out over the batch's
+steps, sums the per-step losses, and cuts the gradient every `detach_every`
+steps. It also refreshes the dynamic loss's channel weights after each batch.
+
+The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
+batch size and gradient accumulation for each epoch. The objective's
+`window(stage)` says how many steps of forcing and labels each training
+sample holds in that stage, and the trainer rebuilds its data loaders when
+the stage changes.
+
 ### Stepper
 
-The `Stepper` class (`samudra.stepper`) coordinates model execution:
+`samudra.stepper` holds the evaluation-side loops:
 
-- `train_batch` — single training step with loss computation
-- `validate_batch` — validation without gradient updates
-- `inference` — long autoregressive rollouts
+- `validate_batch` — one-step validation without gradient updates
+- `validate_rollout`, `run_rollout` — long autoregressive rollouts
 
 ### Data Pipeline
 
-`samudra.datasets` handles OM4 ocean model data in Zarr format:
+A data source config (`samudra.config`) opens a Zarr store and its normalization statistics, puts them in canonical channel form (`thetao_0` … `thetao_18`, `zos`, and so on), and returns a `CanonicalSource` (`samudra.utils.data`) for each time split. From there:
 
-- `TrainData` — training dataset with time-based splits. Supports single or multiscale training.
-- `InferenceDataset` — evaluation dataset for long rollouts. Only supports a single scale of data.
-- Supports 1°, 1/2°, and 1/4° resolutions
+- `TrainingWindows` (`samudra.datasets`) indexes the rollout windows a training sample needs. A loading backend (`cpu`, `gpu`, or `rust` for the Rust loader) turns them into `ModelBatch` objects, normalized and masked by `BatchPreprocessor`.
+- `OceanData` (`samudra.data`) is what the trainer sees: the sources, their layout, and the training and validation loaders for an objective's window.
+- `InferenceDataset` serves long evaluation rollouts. It supports a single resolution.
+- Published data covers 2°, 1°, 1/2°, and 1/4° (see [Data](../data.md)).
 
 ### Configuration
 
-YAML-based configuration with Pydantic validation (`samudra.config`). Supports `!include` directives and command-line overrides. See the [Contributing Guide](../contributing.md) for details on working with the configuration system.
+YAML-based configuration with Pydantic validation (`samudra.config`). Supports `!include` directives and command-line overrides. See [Configuration](../config.md).
 
 ### Training Loop
 
-`samudra.train` orchestrates the full training process:
+`samudra.train` orchestrates the full training process. `Trainer(emulator, objective, data, *, curriculum, optimizer, schedule, ema, grad_clip, callbacks, ...)` holds the loop and the state that is part of the math, and `trainer.fit(epochs)` trains. `Trainer.from_config(cfg)` builds one from a training config, and `Trainer.from_yaml(path, overrides)` from a YAML file or packaged preset such as `samudra_om4/train.yaml`. Both do the setup a run needs outside the loop (output directories, seeds, the backend, the W&B run, and resuming or fine-tuning from a checkpoint), and `trainer.fit()` then trains for the config's epochs.
 
-- Initializes the model, optimizer, and learning rate scheduler
-- Runs the training loop: for each epoch, iterates over batches via `Stepper.train_batch`
-- Performs multi-step autoregressive rollouts (K steps) with gradient detaching
-- Runs validation at configured intervals via `Stepper.validate_batch`
+- Builds the optimizer and learning rate scheduler from the functions it is given
+- Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Runs validation and checkpointing as callbacks at the end of each epoch
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption
 - Applies EMA (Exponential Moving Average) to model weights
@@ -108,8 +128,9 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 `samudra.eval` runs long autoregressive rollouts for model evaluation:
 
 - Loads a trained checkpoint and runs free-running inference (hundreds of steps, no ground-truth feedback)
-- Computes metrics against ground-truth data: RMSE, bias, anomaly correlation
+- Computes metrics against ground-truth data: area-weighted RMSE and bias
 - Produces per-variable, per-depth, and spatial metric breakdowns
+- Optionally scores the rollout against observation products (`samudra.metrics`)
 - Writes predicted fields to Zarr output for downstream analysis and visualization
 
 ### Aggregator
@@ -117,5 +138,6 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 The aggregator system (`samudra.aggregator`) is a separate component that collects and organizes metrics during both training and evaluation:
 
 - `ValidateAggregator` — computes map metrics, reduced metrics, and snapshot visualizations during training validation
+- `RolloutValidationAggregator` — scores rollout validation during training, including the normalized RMSE used to select checkpoints
 - `InferenceEvaluatorAggregator` — collects metrics during long inference rollouts
 - `TrainAggregator` — tracks training loss breakdowns by channel, depth, and variable

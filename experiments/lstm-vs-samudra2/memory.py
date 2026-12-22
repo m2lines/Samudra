@@ -319,6 +319,9 @@ def train(arm_name: str, init_from: str | None, overrides: list[str]) -> None:
         CONFIG, overrides, emulator=emulator_for(arm, init_from)
     )
     trainer.fit()
+    if torch.cuda.is_available():
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        logger.info("Peak GPU memory on %s: %.1f GiB", trainer.device, peak)
 
 
 def forecast(

@@ -19,8 +19,8 @@ exactly what the control does. Each arm starts from the control's trained
 weights (``--init-from``) and takes the same fine-tune. They differ only in the
 cells and in whether their state carries.
 
-A cell's state is a gated running average of values in (-1, 1), so it stays in
-(-1, 1) however long the rollout runs. DLWP-HPX's ConvGRU state, by contrast,
+A cell's state is a gated running average of values in [-1, 1], so it stays in
+[-1, 1] however long the rollout runs. DLWP-HPX's ConvGRU state, by contrast,
 had to be reset every day to keep it from exploding.
 
 Run inside the experiment branch's environment, from the repository root::
@@ -106,8 +106,8 @@ class MinConvGRU(nn.Module):
 
         z = sigmoid(conv(x)),  h' = (1 - z) h + z tanh(conv(x)),  x' = x + W h'
 
-    ``h'`` is a convex combination of ``h`` and a value in (-1, 1), so a state
-    that starts at zero stays in (-1, 1). ``W``, a 1x1 convolution, starts at
+    ``h'`` is a convex combination of ``h`` and a value in [-1, 1], so a state
+    that starts at zero stays in [-1, 1]. ``W``, a 1x1 convolution, starts at
     zero, so the cell starts as the identity on ``x``.
     """
 

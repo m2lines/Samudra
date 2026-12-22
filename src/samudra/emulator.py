@@ -430,6 +430,32 @@ def _start_window(dataset: InferenceDataset, time: xr.DataArray, start: Any) -> 
     return offset // dataset.output_steps
 
 
+def emulator_kind(emulator: Emulator) -> str:
+    """The emulator's class, as checkpoints record it: ``module.QualifiedName``."""
+    cls = type(emulator)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def require_saved_by(checkpoint: dict[str, Any], emulator: Emulator) -> None:
+    """Fail clearly when ``checkpoint`` was saved from another kind of emulator.
+
+    Checkpoints record their emulator's class (``emulator_kind``), so one
+    trained with an emulator built in code, such as through
+    ``Trainer.from_config(cfg, emulator=...)``, isn't loaded into the emulator
+    a config builds. Its weights wouldn't fit, and the error would only list
+    missing keys. Checkpoints from before the record load as they did.
+    """
+    saved = checkpoint.get("emulator")
+    if saved is None or saved == (built := emulator_kind(emulator)):
+        return
+    raise ValueError(
+        f"This checkpoint was saved from a {saved}, but this run built a {built}. "
+        "An emulator built in code loads its checkpoints only through the same "
+        "code: pass the same emulator function to Trainer.from_config. To start "
+        "a new emulator from another one's weights, load them in that function"
+    )
+
+
 def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
     """A checkpoint in the layout this code loads, from any layout it has saved.
 

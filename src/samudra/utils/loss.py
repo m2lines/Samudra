@@ -288,3 +288,137 @@ class GradientLoss:
         target = target * wet
         grad_loss = gradient_l1_loss(pred=pred, target=target, pad_mode=self._pad_mode)
         return base_loss + self._gradient_weight * grad_loss
+
+
+GLOBAL_BLOCK = "global"
+"""The block that spans the whole grid."""
+
+BlockSize = Literal["global"] | int
+"""A block's width in grid cells along each axis, or the whole grid."""
+
+
+def block_mean_error(
+    pred: Float[torch.Tensor, "batch hist*var lat lon"],
+    target: Float[torch.Tensor, "batch hist*var lat lon"],
+    ctx: BatchGrid,
+    block: BlockSize,
+) -> Float[torch.Tensor, " hist*var"]:
+    """Per-channel mean square of block-mean errors, scaled to match the cell MSE.
+
+    The grid is cut into ``block`` x ``block`` cell tiles (``"global"`` is one
+    tile spanning the grid; tiles at the edges may be smaller). Each tile's error
+    is the area-weighted mean of ``pred - target`` over its wet cells. Its
+    square is multiplied by the tile's effective number of cells,
+    ``(sum w)^2 / sum w^2`` for area weights ``w``, so errors that are
+    independent from cell to cell score their variance at every block size,
+    just as a cell MSE does. Errors shared by many cells, such as a basin-wide
+    warm bias, score that many times more: this is what an integral (heat,
+    salt, volume) sees and a cell MSE does not. Tiles are averaged with their
+    wet area as weight, then the batch is averaged.
+
+    Area weights are ``cos(lat)`` from the 1-D latitudes the training grid
+    carries, as the rest of training uses. Dry cells and all-dry tiles add
+    nothing, and non-finite values on land are ignored; non-finite values on
+    wet cells propagate.
+    """
+    lat = ctx.output_resolution_cpu[0]
+    if lat.ndim != 1 or lat.shape[0] != pred.shape[-2]:
+        raise ValueError(
+            "block_mean_error needs 1-D latitudes matching the grid's rows, got "
+            f"latitudes of shape {tuple(lat.shape)} for a grid of shape "
+            f"{tuple(pred.shape[-2:])}"
+        )
+    dtype = torch.promote_types(
+        torch.promote_types(pred.dtype, target.dtype), torch.float32
+    )
+    wet = torch.broadcast_to(
+        ctx.label_mask.to(device=pred.device, dtype=torch.bool), pred.shape
+    )
+    # A pole row has no area. cos(90°) is not exactly 0 in floating point
+    # (slightly negative in float32, 6e-17 in float64), so set it explicitly.
+    lat = lat.to(device=pred.device, dtype=dtype)
+    area = torch.cos(torch.deg2rad(lat)).clamp_min(0).masked_fill(lat.abs() >= 90, 0)
+    weight = wet * area[:, None]
+    error = pred.to(dtype).masked_fill(~wet, 0) - target.to(dtype).masked_fill(~wet, 0)
+
+    height, width = pred.shape[-2:]
+    if block == GLOBAL_BLOCK:
+        kernel = (height, width)
+    elif isinstance(block, int) and block >= 1:
+        kernel = (min(block, height), min(block, width))
+    else:
+        raise ValueError(f"block must be 'global' or a positive int, got {block!r}")
+
+    def tile_sum(x: torch.Tensor) -> torch.Tensor:
+        if block == GLOBAL_BLOCK:
+            # One plain reduction; a grid-sized pooling window is slow on GPU.
+            return x.sum(dim=(-2, -1), keepdim=True)
+        return F.avg_pool2d(
+            x, kernel, stride=kernel, ceil_mode=True, divisor_override=1
+        )
+
+    w_sum = tile_sum(weight)
+    w_sq_sum = tile_sum(weight.square())
+    we_sum = tile_sum(weight * error)
+    # Tiles without wet area (all land, or only pole rows) score nothing.
+    has_area = w_sum > 0
+    w_sum = torch.where(has_area, w_sum, 0)
+    safe_w_sum = torch.where(has_area, w_sum, 1)
+    tile_error = we_sum / safe_w_sum
+    effective_cells = w_sum.square() / torch.where(has_area, w_sq_sum, 1)
+    score = torch.where(has_area, effective_cells * tile_error.square(), 0)
+    tiny = torch.finfo(dtype).tiny
+    return (score * w_sum).sum(dim=(0, 2, 3)) / w_sum.sum(dim=(0, 2, 3)).clamp_min(tiny)
+
+
+class MultiscaleLoss:
+    """A cell loss plus block-mean error terms at several spatial scales.
+
+    A cell MSE barely sees a small error that many cells share: a warm bias of
+    1e-4 in every cell costs 1e-8, while it adds up to a large error in an
+    integral such as heat content. :func:`block_mean_error` adds, for every
+    channel, the mean square of the error averaged over blocks of each size in
+    ``scales``, scaled so that cell-to-cell noise scores the same at every
+    scale and errors shared across a block score more. ``scales`` maps a block
+    size to its weight. The terms compare prediction and label only; they use
+    no physics beyond the grid's cell areas.
+
+    The cell term is ``metric``, a mean square. ``legacy_mse`` averages over the
+    whole grid with land as zero error, so it is the wet-cell MSE times the
+    channel's wet fraction; the block terms are then scaled by that fraction too,
+    so that cell-to-cell noise scores the cell term at every scale either way.
+    """
+
+    def __init__(
+        self,
+        metric: Literal["mse", "legacy_mse"],
+        *,
+        scales: dict[BlockSize, float],
+    ):
+        if not scales:
+            raise ValueError("MultiscaleLoss needs at least one scale")
+        if metric not in ("mse", "legacy_mse"):
+            raise ValueError(
+                f"MultiscaleLoss needs a mean-square metric, got {metric!r}"
+            )
+        self.loss_fn = loss_fn_from_metric(metric)
+        self._land_counts_as_zero = metric == "legacy_mse"
+        self._scales = dict(scales)
+
+    def __call__(
+        self,
+        pred: Float[torch.Tensor, "batch hist*var lat lon"],
+        target: Float[torch.Tensor, "batch hist*var lat lon"],
+        ctx: BatchGrid,
+    ) -> Float[torch.Tensor, " hist*var"]:
+        loss = self.loss_fn(pred, target, ctx)
+        blocks = torch.stack(
+            [
+                weight * block_mean_error(pred, target, ctx, block)
+                for block, weight in self._scales.items()
+            ]
+        ).sum(dim=0)
+        if self._land_counts_as_zero:
+            wet = ctx.label_mask.to(device=pred.device, dtype=blocks.dtype)
+            blocks = blocks * wet.mean(dim=(-2, -1))
+        return loss + blocks.to(loss.dtype)

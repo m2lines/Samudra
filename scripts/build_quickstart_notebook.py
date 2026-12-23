@@ -53,8 +53,8 @@ SETUP_MD = """\
 First choose **Runtime → Change runtime type** and set:
 
 - **Hardware accelerator:** T4 GPU.
-- **Runtime version:** 2026.07, which uses Python 3.12. Samudra doesn't support
-  Python 3.13 yet, so on newer runtime versions pip finds no installable release.
+- **Runtime version:** keep the default. Samudra supports Python 3.12 and 3.13,
+  which Colab's current runtimes use.
 
 Then run the cell below. It installs the latest stable `samudra` release from
 PyPI; the `cuda` extra adds torchvision, and PyTorch supplies the GPU attention
@@ -519,7 +519,7 @@ def build_notebook() -> nbf.NotebookNode:
             "language": "python",
             "name": "python3",
         },
-        "language_info": {"name": "python", "version": "3.12"},
+        "language_info": {"name": "python", "version": "3.13"},
         "colab": {"provenance": [], "gpuType": "T4"},
         "accelerator": "GPU",
     }

@@ -9,7 +9,7 @@
 #
 #   sbatch --account=ny_lz1955_multiscale --partition=beta --qos=standard \
 #     --gres=gpu:N --time=HH:MM:SS --job-name=NAME --output=LOGDIR/%x-%j.out \
-#     --export=ALL,CODE_DIR=...,CODE_COMMIT=...,SCRIPT=memory.py,ARGS="train --arm mem ..." \
+#     --export=ALL,CODE_DIR=...,CODE_COMMIT=...,SCRIPT=memory.py,ARGS="train --stage base --arm mem ..." \
 #     beta.sbatch
 #
 # The standard QOS needs N >= 4 (a whole node); for one GPU, use

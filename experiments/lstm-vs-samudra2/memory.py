@@ -15,9 +15,12 @@ Three arms share one network and one training run's settings (see README.md):
   cells add parameters but no memory.
 
 Every cell's readout starts at zero, so at initialization all three arms compute
-exactly what the control does. Each arm starts from the control's trained
-weights (``--init-from``) and takes the same fine-tune. They differ only in the
-cells and in whether their state carries.
+exactly what the control does. Training comes in two stages, the same for every
+arm: ``base`` (``configs/train.yaml``, the control's recipe, from fresh weights)
+and ``finetune`` (``configs/finetune.yaml``, from base weights given by
+``--init-from``). An arm trained with memory from the start takes both stages;
+one that fine-tunes from the control's base weights takes only the second. The
+arms differ only in the cells and in whether their state carries.
 
 A cell's state is a gated running average of values in [-1, 1], so it stays in
 [-1, 1] however long the rollout runs. DLWP-HPX's ConvGRU state, by contrast,
@@ -25,13 +28,15 @@ had to be reset every day to keep it from exploding.
 
 Run inside the experiment branch's environment, from the repository root::
 
-    python experiments/lstm-vs-samudra2/memory.py train --arm mem \\
-        --init-from CONTROL/saved_nets/ema_ckpt.pt -- --experiment.name=NAME ...
+    python experiments/lstm-vs-samudra2/memory.py train --stage base --arm mem \\
+        -- --experiment.name=NAME ...
+    python experiments/lstm-vs-samudra2/memory.py train --stage finetune --arm mem \\
+        --init-from BASE/saved_nets/ema_ckpt.pt -- --experiment.name=NAME ...
     python experiments/lstm-vs-samudra2/memory.py forecast --arm mem \\
         --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
 
-Arguments after ``--`` override fields of ``configs/finetune.yaml``, in the
-``samudra train`` syntax. Training runs under ``torchrun`` for several GPUs.
+Arguments after ``--`` override fields of the stage's config (the forecast
+reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training runs under ``torchrun`` for several GPUs.
 """
 
 import argparse
@@ -66,7 +71,11 @@ from samudra.utils.device import autocast
 logger = logging.getLogger(__name__)
 
 HERE = Path(__file__).resolve().parent
-CONFIG = HERE / "configs" / "finetune.yaml"
+STAGES = {
+    "base": HERE / "configs" / "train.yaml",
+    "finetune": HERE / "configs" / "finetune.yaml",
+}
+CONFIG = STAGES["finetune"]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -376,6 +385,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     t = commands.add_parser("train")
+    t.add_argument("--stage", choices=STAGES, required=True)
     t.add_argument("--arm", choices=ARMS, required=True)
     t.add_argument("--init-from", help="Checkpoint whose weights the arm starts from")
     f = commands.add_parser("forecast")
@@ -387,12 +397,16 @@ def main() -> None:
     overrides = [o for o in overrides if o != "--"]
     record = {
         "command": args.command,
+        "stage": getattr(args, "stage", None),
         "arm": args.arm,
         "commit": os.environ.get("CODE_COMMIT"),
     }
     logger.info("Experiment: %s", json.dumps(record))
     if args.command == "train":
-        train(args.arm, args.init_from, overrides)
+        # A fine-tune starts from base weights; a base run starts fresh.
+        if (args.stage == "finetune") != (args.init_from is not None):
+            parser.error("--init-from is required for --stage finetune, and only there")
+        train(args.arm, args.init_from, overrides, config=STAGES[args.stage])
     else:
         forecast(args.arm, args.weights, args.out, args.steps, overrides)
 

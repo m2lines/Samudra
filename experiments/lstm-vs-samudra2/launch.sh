@@ -30,7 +30,7 @@ test -e "$DATA_ROOT/OM4.zarr"
 for arm in ${ARMS:-control mem reset}; do
   name=lstm-vs-samudra2-q1-$arm-${CODE_COMMIT:0:9}
   test ! -e "$RUNS/$name"
-  args="train --arm $arm --init-from $CONTROL -- --experiment.name=$name \
+  args="train --stage finetune --arm $arm --init-from $CONTROL -- --experiment.name=$name \
 --experiment.data_root=$DATA_ROOT --experiment.base_output_dir=$RUNS \
 --experiment.wandb.mode=online --experiment.wandb.group=lstm-vs-samudra2-q1 \
 --experiment.wandb.tags=[$arm]"

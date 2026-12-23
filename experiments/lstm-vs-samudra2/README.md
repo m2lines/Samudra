@@ -81,6 +81,12 @@ and compare it with the same recipe without memory, trained by the same code on 
 Q1-mem and Q1-reset train with the long-rollout ladder from #1007. Otherwise the memory can't span more than the
 training window.
 
+Each arm trains in two stages, as the control did: a base run (70 epochs of 8-call rollouts, `configs/train.yaml`),
+then the long-rollout fine-tune (`configs/finetune.yaml`) from its own base weights. The primary comparison trains
+the memory arms this way, with memory from the start. A secondary comparison adds the memory cells late: it
+fine-tunes each arm from the control's base weights, which is cheaper but lets the network learn its features
+without memory first.
+
 **Q2, backbone.** Each arm is matched in parameter count and GPU-hours with Samudra 2.
 
 | Arm | What it is |
@@ -152,3 +158,5 @@ Every number is reported, not just the verdict.
   then tested as an explicit addition, not smuggled in through a longer input window.
 - **Data fixes:** we start now, on today's data; see the fairness rules.
 - **Scorecard:** it stays unmerged for now. Experiment branches stack on #991 and #997.
+- **Training route:** the memory arms train with memory from the start (base run, then fine-tune). That answers the
+  modeling question. Adding memory to the control's trained weights is a secondary result.

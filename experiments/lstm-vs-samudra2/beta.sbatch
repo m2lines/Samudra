@@ -7,10 +7,14 @@
 # project's container through pyxis, with a clean checkout of the experiment
 # branch mounted over it. Adapted from #1065's beta_job.sbatch.
 #
+#   CODE_DIR=... CODE_COMMIT=... SCRIPT=memory.py ARGS="train --stage base --arm mem ..." \
 #   sbatch --account=ny_lz1955_multiscale --partition=beta --qos=standard \
 #     --gres=gpu:N --time=HH:MM:SS --job-name=NAME --output=LOGDIR/%x-%j.out \
-#     --export=ALL,CODE_DIR=...,CODE_COMMIT=...,SCRIPT=memory.py,ARGS="train --stage base --arm mem ..." \
-#     beta.sbatch
+#     --export=ALL beta.sbatch
+#
+# Pass the variables through the environment, not in --export's list: Slurm
+# splits that list on commas, which would cut ARGS at a list override such as
+# --experiment.wandb.tags=[mem,base].
 #
 # The standard QOS needs N >= 4 (a whole node); for one GPU, use
 # --partition=beta_test --qos=test, as smoke.sh does.

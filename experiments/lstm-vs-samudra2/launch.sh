@@ -34,8 +34,9 @@ for arm in ${ARMS:-control mem reset}; do
 --experiment.data_root=$DATA_ROOT --experiment.base_output_dir=$RUNS \
 --experiment.wandb.mode=online --experiment.wandb.group=lstm-vs-samudra2-q1 \
 --experiment.wandb.tags=[$arm]"
-  sbatch --account=ny_lz1955_multiscale --partition=beta --qos=standard \
+  CODE_DIR="$CODE_DIR" CODE_COMMIT="$CODE_COMMIT" SCRIPT=memory.py ARGS="$args" \
+    sbatch --account=ny_lz1955_multiscale --partition=beta --qos=standard \
     --gres=gpu:4 --time=1-00:00:00 --job-name="$name" --output="$LOGS/%x-%j.out" \
-    --export=ALL,CODE_DIR="$CODE_DIR",CODE_COMMIT="$CODE_COMMIT",SCRIPT=memory.py,ARGS="$args" \
+    --export=ALL \
     "$CODE_DIR/experiments/lstm-vs-samudra2/beta.sbatch"
 done

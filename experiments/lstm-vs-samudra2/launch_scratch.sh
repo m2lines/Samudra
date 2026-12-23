@@ -29,9 +29,10 @@ test -e "$DATA_ROOT/OM4.zarr"
 submit() {  # submit NAME ARGS [SBATCH_OPTIONS...]
   local name=$1 args=$2
   shift 2
-  sbatch --parsable --account=ny_lz1955_multiscale --partition=beta --qos=standard \
+  CODE_DIR="$CODE_DIR" CODE_COMMIT="$CODE_COMMIT" SCRIPT=memory.py ARGS="$args" \
+    sbatch --parsable --account=ny_lz1955_multiscale --partition=beta --qos=standard \
     --gres=gpu:4 --time=1-00:00:00 --job-name="$name" --output="$LOGS/%x-%j.out" \
-    --export=ALL,CODE_DIR="$CODE_DIR",CODE_COMMIT="$CODE_COMMIT",SCRIPT=memory.py,ARGS="$args" \
+    --export=ALL \
     "$@" "$CODE_DIR/experiments/lstm-vs-samudra2/beta.sbatch"
 }
 

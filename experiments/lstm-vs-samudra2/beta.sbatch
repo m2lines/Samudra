@@ -20,7 +20,8 @@
 # --partition=beta_test --qos=test, as smoke.sh does.
 #
 # A `train` command runs under torchrun on every GPU the job has; anything else
-# runs as one process. SCRIPT is relative to this folder. The job refuses a
+# runs as one process. SCRIPT is relative to this folder, or "-m MODULE" for a
+# library module such as samudra.metrics.scorecard. The job refuses a
 # checkout with uncommitted changes, or one at a commit other than CODE_COMMIT,
 # so a run's commit is its code.
 #SBATCH --nodes=1
@@ -40,7 +41,9 @@ PY=/workspace/.venv/bin/python
 EXP=/opt/samudra-code/experiments/lstm-vs-samudra2
 GPUS=$(nvidia-smi -L 2>/dev/null | wc -l || echo 0)
 
-if [[ $ARGS == train* ]]; then
+if [[ $SCRIPT == -m\ * ]]; then  # a library module, e.g. SCRIPT="-m samudra.metrics.scorecard"
+  cmd="$PY $SCRIPT $ARGS"
+elif [[ $ARGS == train* ]]; then
   cmd="$PY -m torch.distributed.run --standalone --nproc_per_node=$GPUS $EXP/$SCRIPT $ARGS --backend=nccl"
 else
   cmd="$PY $EXP/$SCRIPT $ARGS"

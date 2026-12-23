@@ -84,10 +84,9 @@ write access could then push such a branch and read `ci-main`'s secrets.
 
 A merge-queue run executes the queued pull request's own workflow files, so a
 pull request that edits `.github/` runs that code with `ci-main`'s secrets and
-AWS access before it merges. Approval is therefore the other half of the gate:
-the `main-permit-prs` ruleset requires an approving review of the last push
-before a pull request can enter the queue. Review changes under `.github/` with
-that in mind.
+AWS access before it merges. Code-owner review is therefore the other half of
+the gate (see [Review](#review)). Review changes under `.github/` with that in
+mind.
 
 The ruleset needs two patterns, `refs/heads/gh-readonly-queue/**` and
 `refs/heads/gh-readonly-queue/**/*`. In rulesets, a trailing `/**` matches only
@@ -112,6 +111,25 @@ token and AWS access.
 AWS credentials authenticate ECR pulls only. Published Samudra images on GHCR
 continue to use the existing GitHub-token login; the NVIDIA PhysicsNeMo base
 image is pulled from NGC. Jobs that do not pull ECR images do not need AWS access.
+
+## Review
+
+The `main-permit-prs` ruleset requires no approval for most pull requests, so
+an author can queue their own. It does require a code owner's approval for a
+pull request that changes a file listed in [`CODEOWNERS`](CODEOWNERS): the
+files that decide what runs with CI secrets, AWS access or the GHCR publishing
+token. Those are `.github/` (workflows, the W&B archive config, and
+`CODEOWNERS` itself), the container build files, and `.dockerignore`. Ordinary
+code can't reach those credentials:
+- The jobs that hold `GH_SA_TOKEN` and assume the AWS role run only workflow
+  steps and ec2-gha at a pinned commit, never Samudra code.
+- The W&B archive job checks out only `.github/wandb-archive.yaml`.
+- Tests run on EC2 runners whose instance role can only write CloudWatch logs.
+
+A push after an approval dismisses it. Keep at least two owners on each
+`CODEOWNERS` line, since an author can't approve their own pull request. If
+you add a step that runs repository code while holding a secret, add that code
+to `CODEOWNERS` too.
 
 # Fresh-install smoke test
 

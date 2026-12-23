@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Files that decide what runs with CI secrets, AWS access or the GHCR publish
+# token. The `main-permit-prs` ruleset requires a code owner's approval for any
+# pull request that changes them; other pull requests need no approval. The
+# author can't approve their own pull request, so keep at least two owners on
+# each line. See "Review" in .github/CI-README.md before changing this file.
+
+# Workflows, their Environments' secrets, the W&B archive config, and this file.
+/.github/            @alxmrs @jder @LaureZanna
+
+# The container build runs these in jobs that can publish images to GHCR.
+# .dockerignore keeps .git out of the image build.
+/containers/         @alxmrs @jder @LaureZanna
+/scripts/container/  @alxmrs @jder @LaureZanna
+/.dockerignore       @alxmrs @jder @LaureZanna

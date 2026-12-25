@@ -2,11 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import dataclasses
 import json
 import logging
 import tempfile
 import weakref
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -42,7 +45,7 @@ from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
-from samudra.utils.ema import EMATracker
+from samudra.utils.ema import EMA, EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
@@ -1469,6 +1472,81 @@ def test_a_config_built_trainer_refuses_a_checkpoint_of_an_emulator_built_in_cod
         pytest.raises(ValueError, match="saved from a .*_ScaledEmulator"),
     ):
         build_trainer(train_config)
+
+
+def _replacing(name: str) -> tuple[Callable[[Any], Any], Callable[[Trainer], bool]]:
+    """A replacement for the part ``name``, and a check that the trainer uses it."""
+    out: list[Any] = []
+    if name == "data":
+
+        def data(configured: OceanData) -> OceanData:
+            out.append(copy.copy(configured))
+            return out[0]
+
+        return data, lambda t: t.data is out[0]
+    if name == "objective":
+
+        def objective(configured: Rollout) -> Rollout:
+            assert isinstance(configured, Rollout)
+            out.append(Rollout(configured.loss_fn))
+            return out[0]
+
+        return objective, lambda t: t.objective is out[0]
+    if name == "callbacks":
+        marker = Callback()
+
+        def callbacks(configured: list[Callback]) -> list[Callback]:
+            assert any(isinstance(c, Checkpoint) for c in configured)
+            return [*configured, marker]
+
+        return callbacks, lambda t: t.callbacks[-1] is marker
+    if name == "optimizer":
+        return (
+            lambda configured: partial(torch.optim.SGD, lr=0.1),
+            lambda t: type(t.optimizer) is torch.optim.SGD,
+        )
+    if name == "schedule":
+        return (
+            lambda configured: partial(torch.optim.lr_scheduler.ConstantLR, factor=1.0),
+            lambda t: type(t.scheduler) is torch.optim.lr_scheduler.ConstantLR,
+        )
+    if name == "curriculum":
+
+        def curriculum(configured: Curriculum) -> Curriculum:
+            out.append(copy.copy(configured))
+            return out[0]
+
+        return curriculum, lambda t: t.curriculum is out[0]
+    if name == "ema":
+        replacement = EMA(decay=0.5)
+        return lambda configured: replacement, lambda t: t.ema is replacement
+    raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "part",
+    ["data", "objective", "callbacks", "optimizer", "schedule", "curriculum", "ema"],
+)
+def test_a_part_built_in_code_replaces_the_configured_one(train_config, part):
+    replacement, used = _replacing(part)
+    with MultitonScope():
+        trainer = build_trainer(train_config, **cast(Any, {part: replacement}))
+    assert used(trainer)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_trainer_refuses_to_replace_a_part_it_does_not_build(train_config):
+    with MultitonScope(), pytest.raises(TypeError, match="can't replace"):
+        build_trainer(train_config, **cast(Any, {"loss": lambda configured: None}))
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,412 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+r"""Q2 of the LSTM experiment: autoregression across latents, with an LSTM.
+
+WeatherMesh-3 (Du et al. 2025) encodes the atmosphere once into a coarse
+latent, steps that latent forward with a processor, and decodes it only for
+output: the forecast is never re-encoded from its own predictions. Here the
+latent is an LSTM's cell and hidden state on a 1/4-resolution grid (4° at 1°),
+so its gates give every channel a learned memory timescale:
+
+    c_0 = E(x_{t-1}, x_t),  h_0 = tanh(c_0)
+    f, i, o, g = P(h_t, F(forcing_t))
+    c_{t+1} = f c_t + i g,  h_{t+1} = o tanh(c_{t+1})
+    x_{t+1} = x_t + q D(h_{t+1}, F(forcing_t))     (the control's residual head)
+
+E encodes the two starting states, F the forcing (to the latent grid, with
+finer features for the decoder, since forcing is known at every step), P is a
+stack of dilated ConvNeXt blocks on the latent grid that ends in the LSTM's
+gates, and D decodes to the full grid.
+
+Two arms share every module:
+
+- ``latent``: the latent rolls forward; the encoder sees only the two true
+  starting states, as Samudra 2 does. Its memory is ``(c, h)``.
+- ``markov``: the latent is re-encoded from the newest two states at every
+  call, so the network is Markovian, like the control.
+
+Run inside the experiment branch's environment, from the repository root::
+
+    python experiments/lstm-vs-samudra2/backbone.py train --stage base --arm latent \\
+        -- --experiment.name=NAME ...
+    python experiments/lstm-vs-samudra2/backbone.py forecast --arm latent \\
+        --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
+
+The stages and forecast options are memory.py's (``--init-from``, ``--ema``,
+``--state-stats``); a latent forecast's ``--state-stats`` logs the LSTM's
+state at every call.
+"""
+
+import argparse
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+import torch.nn.functional as F
+import torch.utils.checkpoint
+from torch import nn
+
+import samudra as sam
+from samudra.constants import Boundary, Prognostic
+from samudra.emulator import Emulator, RolloutState
+from samudra.utils.ctx import BatchGrid
+
+logger = logging.getLogger(__name__)
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("memory", HERE / "memory.py")
+assert _spec is not None and _spec.loader is not None
+memory = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(memory)
+
+ARMS = {"latent": True, "markov": False}  # Whether the latent rolls forward.
+
+# Widths of the encoder's and decoder's three levels (full, 1/2, 1/4
+# resolution); the last is the latent's. About 84M parameters in all, like the
+# control's U-Net.
+WIDTHS = (192, 384, 768)
+FORCING_WIDTHS = (64, 128, 256)
+# The processor's blocks and their dilations on the 45 x 90 latent grid: with
+# 7x7 kernels, one cycle spans the whole latitude range.
+DILATIONS = (1, 2, 4, 8) * 3
+# Blocks at each encoder and decoder level, coarsest last.
+LEVEL_BLOCKS = (1, 1, 2)
+# The forget gate's starting bias: sigmoid(1) ≈ 0.73, the usual LSTM start.
+FORGET_BIAS = 1.0
+
+STATE_STATS = (
+    "call",
+    "c_rms",
+    "c_absmax",
+    "h_rms",
+    "h_saturated",
+    "forget_mean",
+    "input_mean",
+)
+
+
+def _pad_globe(x: torch.Tensor, n: int) -> torch.Tensor:
+    """Pad periodically in longitude and with zeros in latitude."""
+    x = F.pad(x, (n, n, 0, 0), mode="circular")
+    return F.pad(x, (0, 0, n, n), mode="constant")
+
+
+class Block(nn.Module):
+    """A ConvNeXt block on the globe: a dilated 7x7 depthwise convolution,
+    LayerNorm over channels, and an inverted-bottleneck MLP, added to its input.
+
+    LayerNorm, not the control's BatchNorm: a recurrent latent's statistics
+    shift along a rollout, and BatchNorm's running averages would freeze one
+    point of it into evaluation.
+    """
+
+    def __init__(self, channels: int, dilation: int = 1) -> None:
+        super().__init__()
+        self.dilation = dilation
+        self.depthwise = nn.Conv2d(
+            channels, channels, 7, dilation=dilation, groups=channels
+        )
+        self.norm = nn.LayerNorm(channels)
+        self.up = nn.Linear(channels, 4 * channels)
+        self.down = nn.Linear(4 * channels, channels)
+        self.scale = nn.Parameter(torch.full((channels,), 1e-2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.depthwise(_pad_globe(x, 3 * self.dilation)).permute(0, 2, 3, 1)
+        y = self.down(F.gelu(self.up(self.norm(y))))
+        return x + (self.scale * y).permute(0, 3, 1, 2)
+
+
+def _level(channels: int, blocks: int) -> nn.Sequential:
+    return nn.Sequential(*(Block(channels) for _ in range(blocks)))
+
+
+class Encoder(nn.Module):
+    """Full-resolution input to the 1/4-resolution grid, keeping each level's features."""
+
+    def __init__(
+        self, in_channels: int, widths: tuple[int, ...], blocks: tuple[int, ...]
+    ):
+        super().__init__()
+        self.stem = nn.Conv2d(in_channels, widths[0], 3)
+        self.levels = nn.ModuleList(_level(w, b) for w, b in zip(widths, blocks))
+        self.widen = nn.ModuleList(
+            nn.Conv2d(a, b, 1) for a, b in zip(widths[:-1], widths[1:])
+        )
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        x = self.levels[0](self.stem(_pad_globe(x, 1)))
+        features = [x]
+        for widen, level in zip(self.widen, self.levels[1:]):
+            x = level(widen(F.avg_pool2d(x, 2)))
+            features.append(x)
+        return features
+
+
+class Decoder(nn.Module):
+    """The latent back to the full grid, with the forcing's features at each level."""
+
+    def __init__(
+        self,
+        widths: tuple[int, ...],
+        forcing: tuple[int, ...],
+        blocks: tuple[int, ...],
+        out_channels: int,
+    ):
+        super().__init__()
+        self.levels = nn.ModuleList(_level(w, b) for w, b in zip(widths, blocks))
+        self.narrow = nn.ModuleList(
+            nn.Conv2d(b, a, 1) for a, b in zip(widths[:-1], widths[1:])
+        )
+        self.inject = nn.ModuleList(nn.Conv2d(f, w, 1) for f, w in zip(forcing, widths))
+        self.head = nn.Conv2d(widths[0], out_channels, 3)
+
+    def forward(self, h: torch.Tensor, forcing: list[torch.Tensor]) -> torch.Tensor:
+        x = self.levels[-1](h + self.inject[-1](forcing[-1]))
+        for i in reversed(range(len(self.narrow))):
+            x = self.narrow[i](_upsample(x, forcing[i].shape[-2:]))
+            x = self.levels[i](x + self.inject[i](forcing[i]))
+        return self.head(_pad_globe(x, 1))
+
+
+def _upsample(x: torch.Tensor, size: Any) -> torch.Tensor:
+    """Bilinear upsampling, periodic in longitude."""
+    padded = F.pad(x, (1, 1, 0, 0), mode="circular")
+    up = F.interpolate(padded, scale_factor=2, mode="bilinear", align_corners=False)
+    up = up[..., 2:-2]
+    return up[..., : size[0], : size[1]]
+
+
+class Processor(nn.Module):
+    """One LSTM step on the latent grid, its gates from dilated ConvNeXt blocks."""
+
+    def __init__(self, channels: int, forcing: int, dilations: tuple[int, ...]):
+        super().__init__()
+        self.mix = nn.Conv2d(channels + forcing, channels, 1)
+        self.blocks = nn.Sequential(*(Block(channels, d) for d in dilations))
+        self.gates = nn.Conv2d(channels, 4 * channels, 1)
+        assert self.gates.bias is not None
+        with torch.no_grad():
+            self.gates.bias[:channels].fill_(FORGET_BIAS)
+
+    def forward(
+        self, c: torch.Tensor, h: torch.Tensor, forcing: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.blocks(self.mix(torch.cat((h, forcing), dim=1)))
+        f, i, o, g = self.gates(x).chunk(4, dim=1)
+        f, i = torch.sigmoid(f), torch.sigmoid(i)
+        c = f * c + i * torch.tanh(g)
+        h = torch.sigmoid(o) * torch.tanh(c)
+        return c, h, f, i
+
+
+class LatentLSTM(nn.Module):
+    """The encoder, forcing encoder, processor and decoder."""
+
+    def __init__(self, prognostic_in: int, forcing_in: int, out_channels: int):
+        super().__init__()
+        self.encoder = Encoder(prognostic_in, WIDTHS, LEVEL_BLOCKS)
+        self.forcing = Encoder(forcing_in, FORCING_WIDTHS, (1, 1, 1))
+        self.processor = Processor(WIDTHS[-1], FORCING_WIDTHS[-1], DILATIONS)
+        self.decoder = Decoder(WIDTHS, FORCING_WIDTHS, LEVEL_BLOCKS, out_channels)
+
+
+class Log(list):
+    """State records that a copy of the emulator (a forecast deep-copies it)
+    still appends to.
+    """
+
+    def __deepcopy__(self, memo: Any) -> "Log":
+        return self
+
+
+class LatentEmulator(Emulator):
+    """Steps an LSTM latent forward and decodes each step's increment."""
+
+    def __init__(self, configured: Emulator, data: Any, *, rolls: bool) -> None:
+        layout = data.layout
+        steps = configured.input_steps
+        network = LatentLSTM(
+            steps * len(layout.prognostic_var_names),
+            steps * len(layout.boundary_var_names),
+            configured.out_channels,
+        )
+        super().__init__(
+            network,
+            out_channels=configured.out_channels,
+            input_steps=steps,
+            target=configured.target,
+        )
+        self.rolls = rolls
+        self.records: list[dict[str, float]] | None = None  # Set to log the state.
+        self._calls = 0
+
+    @property
+    def net(self) -> LatentLSTM:
+        return cast(LatentLSTM, self.network)
+
+    def encode(self, history: Prognostic) -> tuple[torch.Tensor, torch.Tensor]:
+        c = self.net.encoder(history)[-1]
+        return c, torch.tanh(c)
+
+    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
+        self._calls = 0
+        if not self.rolls:
+            return RolloutState(history)
+        return RolloutState(history, self._run(self.encode, history))
+
+    def predict(
+        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
+    ) -> tuple[torch.Tensor, Any]:
+        if inputs:
+            raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
+        c, h = state.memory if self.rolls else self._run(self.encode, state.history)
+        output, c, h = self._run(self._step, c, h, forcing)
+        return output, ((c, h) if self.rolls else None)
+
+    def _step(
+        self, c: torch.Tensor, h: torch.Tensor, forcing: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        features = self.net.forcing(forcing)
+        c, h, f, i = self.net.processor(c, h, features[-1])
+        if self.records is not None:
+            self._record(c, h, f, i)
+        return self.net.decoder(h, features), c, h
+
+    def _run(self, fn: Any, *args: torch.Tensor) -> Any:
+        """``fn(*args)``, recomputed in the backward pass when training: a
+        rollout then keeps only each call's inputs, not its activations.
+        """
+        if self.training and torch.is_grad_enabled():
+            return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False)
+        return fn(*args)
+
+    @torch.no_grad()
+    def _record(
+        self, c: torch.Tensor, h: torch.Tensor, f: torch.Tensor, i: torch.Tensor
+    ) -> None:
+        assert self.records is not None
+        self.records.append(
+            {
+                "call": self._calls,
+                "c_rms": c.float().pow(2).mean().sqrt().item(),
+                "c_absmax": c.float().abs().max().item(),
+                "h_rms": h.float().pow(2).mean().sqrt().item(),
+                "h_saturated": (h.abs() > 0.95).float().mean().item(),
+                "forget_mean": f.float().mean().item(),
+                "input_mean": i.float().mean().item(),
+            }
+        )
+        self._calls += 1
+
+
+def emulator_for(arm: str, init_from: str | None, *, ema: bool = False):
+    """The function ``Trainer.from_config`` calls to build this arm's emulator."""
+
+    def build(configured: Emulator, data: sam.OceanData) -> Emulator:
+        emulator = LatentEmulator(configured, data, rolls=ARMS[arm])
+        if init_from is not None:
+            weights = memory.read_weights(init_from, ema=ema)
+            emulator.load_state_dict(weights)
+        n = sum(p.numel() for p in emulator.parameters())
+        logger.info("Q2 %s arm: %.1fM parameters", arm, n / 1e6)
+        return emulator
+
+    return build
+
+
+def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
+    trainer = sam.Trainer.from_yaml(
+        config, overrides, emulator=emulator_for(arm, init_from)
+    )
+    trainer.fit()
+    if torch.cuda.is_available():
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        logger.info("Peak GPU memory on %s: %.1f GiB", trainer.device, peak)
+
+
+def forecast(
+    arm: str,
+    weights: str,
+    out: Path,
+    steps: int | None,
+    overrides: list[str],
+    config: Path = memory.CONFIG,
+    *,
+    ema: bool = False,
+    state_stats: Path | None = None,
+) -> None:
+    def observe(model: nn.Module) -> list[dict[str, float]]:
+        emulator = cast(LatentEmulator, model)
+        if not emulator.rolls:
+            raise ValueError("Only the latent arm carries a state to log")
+        emulator.records = Log()
+        return emulator.records
+
+    rows = memory.run_forecast(
+        emulator_for(arm, weights, ema=ema),
+        out,
+        steps,
+        overrides,
+        config,
+        attrs={"arm": arm, "weights": str(weights), "ema": int(ema)},
+        observe=observe if state_stats is not None else None,
+    )
+    if state_stats is not None:
+        memory.write_records(state_stats, rows, STATE_STATS)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    t = commands.add_parser("train")
+    t.add_argument("--stage", choices=memory.STAGES, required=True)
+    t.add_argument("--arm", choices=ARMS, required=True)
+    t.add_argument("--init-from", help="Checkpoint whose weights the arm starts from")
+    f = commands.add_parser("forecast")
+    f.add_argument("--arm", choices=ARMS, required=True)
+    f.add_argument("--weights", required=True, help="The arm's EMA checkpoint")
+    f.add_argument("--out", type=Path, required=True)
+    f.add_argument("--steps", type=int, help="Default: the whole inference window")
+    f.add_argument(
+        "--ema",
+        action="store_true",
+        help="Take the EMA's weights from a training checkpoint (ckpt_N.pt)",
+    )
+    f.add_argument(
+        "--state-stats", type=Path, help="CSV to log the LSTM's state to, at every call"
+    )
+    args, overrides = parser.parse_known_args()
+    overrides = [o for o in overrides if o != "--"]
+    record = {
+        "command": args.command,
+        "stage": getattr(args, "stage", None),
+        "arm": args.arm,
+        "commit": os.environ.get("CODE_COMMIT"),
+    }
+    logger.info("Experiment: %s", json.dumps(record))
+    if args.command == "train":
+        if (args.stage == "finetune") != (args.init_from is not None):
+            parser.error("--init-from is required for --stage finetune, and only there")
+        train(args.arm, args.init_from, overrides, config=memory.STAGES[args.stage])
+    else:
+        forecast(
+            args.arm,
+            args.weights,
+            args.out,
+            args.steps,
+            overrides,
+            ema=args.ema,
+            state_stats=args.state_stats,
+        )
+
+
+if __name__ == "__main__":
+    main()

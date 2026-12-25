@@ -439,6 +439,34 @@ def forecast(
     state_stats: Path | None = None,
 ) -> None:
     """The free-running forecast through the config's inference window."""
+    rows = run_forecast(
+        emulator_for(ARMS[arm_name], weights, ema=ema),
+        out,
+        steps,
+        overrides,
+        config,
+        attrs={"arm": arm_name, "weights": str(weights), "ema": int(ema)},
+        observe=record_state_stats if state_stats is not None else None,
+    )
+    if state_stats is not None:
+        write_records(state_stats, rows, STATE_STATS)
+
+
+def run_forecast(
+    build: Any,
+    out: Path,
+    steps: int | None,
+    overrides: list[str],
+    config: Path,
+    *,
+    attrs: dict[str, Any],
+    observe: Any = None,
+) -> list[dict[str, float]]:
+    """Forecast through the config's inference window with the emulator ``build`` makes.
+
+    ``observe(model)``, if given, may return a list that the rollout fills
+    (``record_state_stats``'s); it is returned.
+    """
     from samudra.config import TrainConfig
     from samudra.utils.multiton import MultitonScope
 
@@ -460,23 +488,27 @@ def forecast(
         }
     )
     with MultitonScope():
-        trainer = sam.Trainer.from_config(
-            cfg, emulator=emulator_for(ARMS[arm_name], weights, ema=ema)
-        )
-        stats = record_state_stats(trainer.model) if state_stats else None
+        trainer = sam.Trainer.from_config(cfg, emulator=build)
+        rows = observe(trainer.model) if observe else []
         dataset = trainer.data.validation_rollout()
         steps = steps or len(dataset) * dataset.output_steps
         rollout = trainer.model.forecast(trainer.data, steps=steps)
-    rollout.attrs.update(arm=arm_name, weights=str(weights), ema=int(ema))
+    rollout.attrs.update(attrs)
     out.mkdir(parents=True, exist_ok=True)
-    if state_stats is not None and stats is not None:
-        with open(state_stats, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=STATE_STATS)
-            writer.writeheader()
-            writer.writerows(stats)
-        logger.info("Wrote %d state records to %s", len(stats), state_stats)
     rollout.to_zarr(out / "predictions.zarr", mode="w-")
     logger.info("Wrote %d steps to %s", rollout.sizes["time"], out / "predictions.zarr")
+    return rows
+
+
+def write_records(
+    path: Path, rows: list[dict[str, float]], fields: Sequence[str]
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(fields))
+        writer.writeheader()
+        writer.writerows(rows)
+    logger.info("Wrote %d state records to %s", len(rows), path)
 
 
 def main() -> None:

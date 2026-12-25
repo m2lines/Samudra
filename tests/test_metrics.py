@@ -1289,3 +1289,43 @@ def test_two_products_shallow_in_different_places_disagree_more():
     # Yet one pair integrates the same water and the other does not.
     assert agreeing == pytest.approx(0.0)
     assert disagreeing > 0.0
+
+
+def _series(values) -> xr.DataArray:
+    return xr.DataArray(np.asarray(values, dtype=float), dims="time")
+
+
+def test_timeseries_scores_are_an_absolute_error_and_a_correlation():
+    """Opposite trends must score -1, and errors must not cancel in the MAE."""
+    model, reference = _series([4, 3, 2, 1]), _series([1, 2, 3, 4])
+    assert kernels.timeseries_corr(model, reference) == pytest.approx(-1.0)
+    assert kernels.timeseries_mae(model, reference) == pytest.approx(2.0)
+
+
+def test_zonal_section_volume_counts_only_wet_cells():
+    """Land cells must add no volume to their row and level."""
+    wet = xr.DataArray(
+        [[[True, True], [True, False]], [[True, False], [False, False]]],
+        dims=("lev", "y", "x"),
+    )
+    area = xr.DataArray([[1.0, 2.0], [3.0, 4.0]], dims=("y", "x"))
+    dz = xr.DataArray([10.0, 100.0], dims="lev")
+    volume = kernels.zonal_section_volume(wet, area, dz).transpose("lev", "y")
+    np.testing.assert_allclose(volume, [[30.0, 30.0], [100.0, 0.0]])
+
+
+def test_area_weighted_mean_reads_a_lazy_field_once():
+    """Both sums must share one compute, or a lazy rollout is loaded twice."""
+    import dask.array as da
+
+    reads = []
+
+    def load(block):
+        reads.append(1)
+        return np.ones_like(block)
+
+    data = da.map_blocks(load, da.zeros((2, 3), chunks=-1), meta=np.empty((0, 0)))
+    field = xr.DataArray(data, dims=("y", "x"))
+    area = xr.DataArray(np.ones((2, 3)), dims=("y", "x"))
+    assert kernels.area_weighted_mean(field, area) == pytest.approx(1.0)
+    assert len(reads) == 1

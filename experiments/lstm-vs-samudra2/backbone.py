@@ -20,12 +20,18 @@ finer features for the decoder, since forcing is known at every step), P is a
 stack of dilated ConvNeXt blocks on the latent grid that ends in the LSTM's
 gates, and D decodes to the full grid.
 
-Two arms share every module:
+Three arms share every module:
 
 - ``latent``: the latent rolls forward; the encoder sees only the two true
   starting states, as Samudra 2 does. Its memory is ``(c, h)``.
 - ``markov``: the latent is re-encoded from the newest two states at every
   call, so the network is Markovian, like the control.
+- ``anchored``: ``latent``, kept near the states training saw. Its forget gate
+  is capped, so every channel's memory settles within the longest training
+  rollout, and training adds a consistency loss that pulls the rolled latent
+  toward the encoding of the true state (``ConsistentRollout``). Q1's memory
+  arm drifted because its state, over years, left the range training showed
+  it; these are two cheap guards against that.
 
 Run inside the experiment branch's environment, from the repository root::
 
@@ -40,6 +46,7 @@ state at every call.
 """
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import logging
@@ -54,7 +61,9 @@ from torch import nn
 
 import samudra as sam
 from samudra.constants import Boundary, Prognostic
+from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
+from samudra.objective import Rollout, TrainBatchOutput
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
@@ -65,7 +74,26 @@ assert _spec is not None and _spec.loader is not None
 memory = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(memory)
 
-ARMS = {"latent": True, "markov": False}  # Whether the latent rolls forward.
+
+@dataclasses.dataclass(frozen=True)
+class Arm:
+    rolls: bool  # Whether the latent rolls forward, or is re-encoded every call.
+    forget_max: float | None = None  # A cap on the forget gate, if any.
+    consistency: float = 0.0  # The consistency loss's weight.
+
+
+# The anchored arm's cap: every channel forgets at least 1/64 of its state a
+# call, so its memory settles within the longest training rollout (64 calls).
+FORGET_MAX = 1 - 1 / 64
+# The anchored arm's consistency weight, on a scale-free error (see
+# ConsistentRollout): small, so the latent can still hold more than the
+# encoder extracts from two states.
+CONSISTENCY = 0.1
+ARMS = {
+    "latent": Arm(rolls=True),
+    "markov": Arm(rolls=False),
+    "anchored": Arm(rolls=True, forget_max=FORGET_MAX, consistency=CONSISTENCY),
+}
 
 # Widths of the encoder's and decoder's three levels (full, 1/2, 1/4
 # resolution); the last is the latent's. About 84M parameters in all, like the
@@ -186,8 +214,15 @@ def _upsample(x: torch.Tensor, size: Any) -> torch.Tensor:
 class Processor(nn.Module):
     """One LSTM step on the latent grid, its gates from dilated ConvNeXt blocks."""
 
-    def __init__(self, channels: int, forcing: int, dilations: tuple[int, ...]):
+    def __init__(
+        self,
+        channels: int,
+        forcing: int,
+        dilations: tuple[int, ...],
+        forget_max: float | None = None,
+    ):
         super().__init__()
+        self.forget_max = forget_max
         self.mix = nn.Conv2d(channels + forcing, channels, 1)
         self.blocks = nn.Sequential(*(Block(channels, d) for d in dilations))
         self.gates = nn.Conv2d(channels, 4 * channels, 1)
@@ -201,6 +236,8 @@ class Processor(nn.Module):
         x = self.blocks(self.mix(torch.cat((h, forcing), dim=1)))
         f, i, o, g = self.gates(x).chunk(4, dim=1)
         f, i = torch.sigmoid(f), torch.sigmoid(i)
+        if self.forget_max is not None:
+            f = self.forget_max * f
         c = f * c + i * torch.tanh(g)
         h = torch.sigmoid(o) * torch.tanh(c)
         return c, h, f, i
@@ -209,11 +246,19 @@ class Processor(nn.Module):
 class LatentLSTM(nn.Module):
     """The encoder, forcing encoder, processor and decoder."""
 
-    def __init__(self, prognostic_in: int, forcing_in: int, out_channels: int):
+    def __init__(
+        self,
+        prognostic_in: int,
+        forcing_in: int,
+        out_channels: int,
+        forget_max: float | None = None,
+    ):
         super().__init__()
         self.encoder = Encoder(prognostic_in, WIDTHS, LEVEL_BLOCKS)
         self.forcing = Encoder(forcing_in, FORCING_WIDTHS, (1, 1, 1))
-        self.processor = Processor(WIDTHS[-1], FORCING_WIDTHS[-1], DILATIONS)
+        self.processor = Processor(
+            WIDTHS[-1], FORCING_WIDTHS[-1], DILATIONS, forget_max
+        )
         self.decoder = Decoder(WIDTHS, FORCING_WIDTHS, LEVEL_BLOCKS, out_channels)
 
 
@@ -229,13 +274,14 @@ class Log(list):
 class LatentEmulator(Emulator):
     """Steps an LSTM latent forward and decodes each step's increment."""
 
-    def __init__(self, configured: Emulator, data: Any, *, rolls: bool) -> None:
+    def __init__(self, configured: Emulator, data: Any, *, arm: Arm) -> None:
         layout = data.layout
         steps = configured.input_steps
         network = LatentLSTM(
             steps * len(layout.prognostic_var_names),
             steps * len(layout.boundary_var_names),
             configured.out_channels,
+            arm.forget_max,
         )
         super().__init__(
             network,
@@ -243,7 +289,7 @@ class LatentEmulator(Emulator):
             input_steps=steps,
             target=configured.target,
         )
-        self.rolls = rolls
+        self.rolls = arm.rolls
         self.records: list[dict[str, float]] | None = None  # Set to log the state.
         self._calls = 0
 
@@ -310,7 +356,7 @@ def emulator_for(arm: str, init_from: str | None, *, ema: bool = False):
     """The function ``Trainer.from_config`` calls to build this arm's emulator."""
 
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
-        emulator = LatentEmulator(configured, data, rolls=ARMS[arm])
+        emulator = LatentEmulator(configured, data, arm=ARMS[arm])
         if init_from is not None:
             weights = memory.read_weights(init_from, ema=ema)
             emulator.load_state_dict(weights)
@@ -321,10 +367,58 @@ def emulator_for(arm: str, init_from: str | None, *, ema: bool = False):
     return build
 
 
+class ConsistentRollout(Rollout):
+    """The configured rollout, plus a pull of the rolled latent toward the
+    encoding of the true state.
+
+    After each call the cell state ``c`` is compared with ``E`` of the true
+    newest two states, which gets no gradient (as in BYOL and JEPA), so the
+    encoder can't meet the latent halfway by collapsing. The error is divided
+    by the target's power, so ``weight`` doesn't depend on the latent's scale;
+    each call's term is added, as the rollout adds each call's loss.
+    """
+
+    def __init__(self, configured: Rollout, weight: float) -> None:
+        super().__init__(
+            configured.loss_fn,
+            detach_every=configured.detach_every,
+            delayed_loss_estimate=configured.delayed_loss_estimate,
+        )
+        self.weight = weight
+
+    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
+        latent = cast(LatentEmulator, emulator)
+        loss_per_channel = torch.tensor(torch.nan)
+        consistency = torch.zeros(())
+        state = latent.start(batch[0].prognostic, batch.ctx)
+        truth = batch[0].prognostic
+        for index, step in enumerate(batch.steps):
+            if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
+                state = state.detach()
+            pred, next_state = latent.step(
+                state, step.forcing, batch.ctx, **step.inputs
+            )
+            step_loss = self.loss_fn(
+                *latent.loss_coordinates(state.history, pred, step.label), batch.ctx
+            )
+            loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
+            truth = latent._advance_history(truth, step.label)
+            with torch.no_grad():
+                target, _ = latent.encode(truth)
+            c = next_state.memory[0]
+            error = (c - target).float().pow(2).mean() / target.float().pow(2).mean()
+            consistency = consistency.to(error.device) + error
+            state = next_state
+        total = torch.mean(loss_per_channel) + self.weight * consistency
+        return TrainBatchOutput(total, loss_per_channel)
+
+
 def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
-    trainer = sam.Trainer.from_yaml(
-        config, overrides, emulator=emulator_for(arm, init_from)
-    )
+    weight = ARMS[arm].consistency
+    replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from)}
+    if weight:
+        replace["objective"] = lambda rollout: ConsistentRollout(rollout, weight)
+    trainer = sam.Trainer.from_yaml(config, overrides, **replace)
     trainer.fit()
     if torch.cuda.is_available():
         peak = torch.cuda.max_memory_allocated() / 2**30

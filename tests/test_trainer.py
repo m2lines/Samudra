@@ -42,7 +42,14 @@ from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
-from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
+from samudra.train import (
+    Trainer,
+    build_data,
+    build_trainer,
+    checkpoint_monitor,
+    load_emulator,
+    run_training,
+)
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
 from samudra.utils.ema import EMA, EMATracker
@@ -1446,6 +1453,38 @@ def test_an_emulator_built_in_code_trains_and_resumes_from_its_checkpoint(
         )
     assert isinstance(resumed.model, _ScaledEmulator)
     assert resumed.model.gain.item() == trained_gain
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_trained_emulator_loads_from_its_config_and_forecasts_the_inference_window(
+    train_config,
+):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    scaled = lambda configured, data: _ScaledEmulator(configured)  # noqa: E731
+    with MultitonScope():
+        trained = build_trainer(train_config, emulator=scaled)
+        trained.fit()
+        paths = checkpoint_of(trained).paths
+        data = build_data(train_config, include_inference=True)
+        loaded = load_emulator(
+            train_config, data, paths.ema_checkpoint_path, emulator=scaled
+        )
+        from_training = load_emulator(
+            train_config, data, paths.latest_checkpoint_path, emulator=scaled, ema=True
+        )
+        rollout = loaded.forecast(data, 2, split="inference")
+    with trained.eval_weights():
+        gain = cast(_ScaledEmulator, trained.model).gain.item()
+    # The EMA weights, from either checkpoint.
+    assert cast(_ScaledEmulator, loaded).gain.item() == pytest.approx(gain)
+    assert cast(_ScaledEmulator, from_training).gain.item() == pytest.approx(gain)
+    window = data.inference_source.time.values
+    assert window[0] < rollout.time.values[0] <= window[-1]
 
 
 @pytest.mark.parametrize(

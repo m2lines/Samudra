@@ -24,7 +24,7 @@ from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
 if TYPE_CHECKING:
-    from samudra.data import OceanData
+    from samudra.data import OceanData, Split
 
 logger = logging.getLogger(__name__)
 
@@ -323,9 +323,17 @@ class Emulator(torch.nn.Module):
 
     @torch.no_grad()
     def forecast(
-        self, data: "OceanData", steps: int, *, start: Any = None
+        self,
+        data: "OceanData",
+        steps: int,
+        *,
+        start: Any = None,
+        split: "Split" = "validation",
     ) -> xr.Dataset:
-        """A free-running forecast through ``data``'s validation split.
+        """A free-running forecast through one of ``data``'s splits.
+
+        ``split`` is ``"validation"`` (the default) or ``"inference"``, the
+        held-out window, which data built with ``include_inference=True`` has.
 
         The forecast starts from the data's state at time ``start``, a time in
         the split: a string naming a period that holds exactly one time (such
@@ -342,18 +350,18 @@ class Emulator(torch.nn.Module):
         with its current weights; for a trainer's EMA weights, call it inside
         ``trainer.eval_weights()``.
         """
-        dataset = data.validation_rollout()
+        dataset = data.rollout(split)
         if steps < 1 or steps % dataset.output_steps:
             raise ValueError(
                 f"steps must be a positive multiple of output_steps "
                 f"({dataset.output_steps}), got {steps}"
             )
-        window = _start_window(dataset, data.validation_source.time, start)
+        window = _start_window(dataset, data.split_source(split).time, start)
         model_steps = steps // dataset.output_steps
         available = len(dataset) - window
         if model_steps > available:
             raise ValueError(
-                f"the validation split has {available * dataset.output_steps} "
+                f"the {split} split has {available * dataset.output_steps} "
                 f"steps after the start, fewer than the {steps} asked for"
             )
 

@@ -41,7 +41,12 @@ from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
-from samudra.emulator import Emulator, emulator_kind, require_saved_by
+from samudra.emulator import (
+    Emulator,
+    emulator_kind,
+    migrate_checkpoint,
+    require_saved_by,
+)
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -49,7 +54,7 @@ from samudra.utils.distributed import (
     is_main_process,
     set_seed,
 )
-from samudra.utils.ema import EMA, EMATracker
+from samudra.utils.ema import EMA, EMATracker, ema_parameter_name
 from samudra.utils.logging import (
     MetricLogger,
     SmoothedValue,
@@ -664,6 +669,104 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
+def build_data(cfg: TrainConfig, *, include_inference: bool = False) -> OceanData:
+    """The data a training config describes.
+
+    ``include_inference`` adds the primary source's held-out inference window
+    (``inference_time``), for ``Emulator.forecast(..., split="inference")``.
+    """
+    bundle = cfg.data.build(
+        data_root=cfg.experiment.resolved_data_root,
+        include_inference=include_inference,
+    )
+    assert isinstance(cfg.data_stride, list)
+    return OceanData(
+        bundle,
+        cfg.data.loading,
+        input_steps=cfg.data.input_steps,
+        output_steps=cfg.data.output_steps,
+        strides=cfg.data_stride,
+        normalize_before_mask=cfg.data.normalize_before_mask,
+        masked_fill_value=cfg.data.masked_fill_value,
+    )
+
+
+def build_emulator(
+    cfg: TrainConfig, data: OceanData, *, emulator: "EmulatorFactory | None" = None
+) -> Emulator:
+    """The emulator a config's ``model`` describes for ``data``, with fresh weights.
+
+    ``emulator``, when given, replaces it, as in ``build_trainer``.
+    """
+    layout = data.layout
+    input_steps, output_steps = cfg.data.input_steps, cfg.data.output_steps
+    num_prog_in = input_steps * len(layout.prognostic_var_names)
+    num_boundary_in = input_steps * len(layout.boundary_var_names)
+    num_out = output_steps * len(layout.prognostic_var_names)
+    logger.info(f"Prognostic variables: {', '.join(layout.prognostic_var_names)}")
+    logger.info(f"Boundary variables: {', '.join(layout.boundary_var_names)}")
+    logger.info(f"Levels: {layout.num_prognostic_depth_levels}")
+    logger.info(
+        f"Number of inputs (prognostic + boundary): {num_prog_in + num_boundary_in}"
+    )
+    logger.info(f"Number of outputs (prognostic): {num_out}")
+
+    configured = cfg.model.build(
+        prog_channels=num_prog_in,
+        boundary_channels=num_boundary_in,
+        out_channels=num_out,
+        input_steps=input_steps,
+        grid_sizes=[source.grid_size for source in data.train_sources],
+        statistics=data.primary_source.statistics(layout.prognostic_var_names),
+    )
+    model = configured if emulator is None else emulator(configured, data)
+    if not isinstance(model, Emulator):
+        raise TypeError(
+            f"The emulator function {emulator!r} returned "
+            f"{type(model).__name__}, not an Emulator"
+        )
+    return model
+
+
+def load_emulator(
+    cfg: TrainConfig,
+    data: OceanData,
+    checkpoint: str | os.PathLike,
+    *,
+    emulator: "EmulatorFactory | None" = None,
+    ema: bool = False,
+) -> Emulator:
+    """The emulator a config describes, with a checkpoint's weights, on the CPU.
+
+    ``emulator`` is the function the checkpoint's run was trained with, if
+    any; a checkpoint saved from another kind of emulator is refused.
+    ``ema`` takes the trained parameters from the EMA that a training
+    checkpoint (``ckpt_N.pt``, ``ckpt.pt``) carries, as ``ema_ckpt.pt`` holds
+    them; buffers stay the model's. A forecast from the result::
+
+        data = build_data(cfg, include_inference=True)
+        model = load_emulator(cfg, data, "RUN/saved_nets/ema_ckpt.pt")
+        rollout = model.to("cuda").forecast(data, steps, split="inference")
+    """
+    model = build_emulator(cfg, data, emulator=emulator)
+    saved = migrate_checkpoint(torch.load(checkpoint, map_location="cpu"))
+    require_saved_by(saved, model)
+    weights = dict(saved["model"])
+    if ema:
+        averaged = (saved.get("ema") or {}).get("ema_params")
+        if not averaged:
+            raise ValueError(
+                f"{checkpoint} carries no EMA weights; only training checkpoints do"
+            )
+        names = {ema_parameter_name(key): key for key, _ in model.named_parameters()}
+        if missing := set(names) - set(averaged):
+            raise ValueError(f"{checkpoint}'s EMA lacks {sorted(missing)}")
+        for name, key in names.items():
+            weights[key] = averaged[name]
+    model.load_state_dict(weights)
+    return model
+
+
 def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
@@ -707,20 +810,7 @@ def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
     dask.config.set(scheduler="synchronous")
     set_seed(cfg.experiment.rand_seed)
 
-    bundle = cfg.data.build(
-        data_root=cfg.experiment.resolved_data_root,
-        include_inference=False,
-    )
-    assert isinstance(cfg.data_stride, list)
-    data = OceanData(
-        bundle,
-        cfg.data.loading,
-        input_steps=cfg.data.input_steps,
-        output_steps=cfg.data.output_steps,
-        strides=cfg.data_stride,
-        normalize_before_mask=cfg.data.normalize_before_mask,
-        masked_fill_value=cfg.data.masked_fill_value,
-    )
+    data = build_data(cfg)
     if (replace_data := replace.get("data")) is not None:
         data = replace_data(data)
         if not isinstance(data, OceanData):
@@ -729,33 +819,7 @@ def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
                 f"{type(data).__name__}, not OceanData"
             )
     layout = data.layout
-    input_steps, output_steps = cfg.data.input_steps, cfg.data.output_steps
-    num_prog_in = input_steps * len(layout.prognostic_var_names)
-    num_boundary_in = input_steps * len(layout.boundary_var_names)
-    num_out = output_steps * len(layout.prognostic_var_names)
-    logger.info(f"Prognostic variables: {', '.join(layout.prognostic_var_names)}")
-    logger.info(f"Boundary variables: {', '.join(layout.boundary_var_names)}")
-    logger.info(f"Levels: {layout.num_prognostic_depth_levels}")
-    logger.info(
-        f"Number of inputs (prognostic + boundary): {num_prog_in + num_boundary_in}"
-    )
-    logger.info(f"Number of outputs (prognostic): {num_out}")
-
-    configured = cfg.model.build(
-        prog_channels=num_prog_in,
-        boundary_channels=num_boundary_in,
-        out_channels=num_out,
-        input_steps=input_steps,
-        grid_sizes=[source.grid_size for source in data.train_sources],
-        statistics=data.primary_source.statistics(layout.prognostic_var_names),
-    )
-    emulator = replace.get("emulator")
-    model = configured if emulator is None else emulator(configured, data)
-    if not isinstance(model, Emulator):
-        raise TypeError(
-            f"The emulator function {emulator!r} returned "
-            f"{type(model).__name__}, not an Emulator"
-        )
+    model = build_emulator(cfg, data, emulator=replace.get("emulator"))
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,
@@ -780,7 +844,7 @@ def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
         if os.path.isfile(ckpt_paths.latest_checkpoint_path):
             cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
     wandb_id, wandb_name = wandb_logger.setup_run(
-        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=cfg.finetune
+        cfg.resume_ckpt_path, cfg, data_bundle=data.bundle, finetune=cfg.finetune
     )
     saved = (
         Checkpoint.read(cfg.resume_ckpt_path, device)

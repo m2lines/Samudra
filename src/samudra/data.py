@@ -9,7 +9,7 @@ import functools
 import os
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 
@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 PUBLIC_DATA_ENDPOINT = "https://nyu1.osn.mghpcc.org"
 PUBLIC_DATA_BUCKET = "m2lines-pubs"
 PUBLIC_DATA_PREFIX = "Samudra/v2026-09"
+
+#: A split that forecasts run through.
+Split = Literal["validation", "inference"]
 
 
 class LoaderBackend(Protocol):
@@ -129,6 +132,25 @@ class OceanData:
     def validation_source(self) -> CanonicalSource:
         return self.bundle.val_sources[0]
 
+    @property
+    def inference_source(self) -> CanonicalSource:
+        """The held-out inference window, which the data has only if built with it."""
+        if self.bundle.inference_source is None:
+            raise ValueError(
+                "This data has no inference split: build it with "
+                "include_inference=True, from a config whose primary source sets "
+                "inference_time"
+            )
+        return self.bundle.inference_source
+
+    def split_source(self, split: Split) -> CanonicalSource:
+        """The source of ``split``: ``"validation"`` or ``"inference"``."""
+        if split == "validation":
+            return self.validation_source
+        if split == "inference":
+            return self.inference_source
+        raise ValueError(f"split must be 'validation' or 'inference', not {split!r}")
+
     @functools.cached_property
     def preprocessor(self) -> BatchPreprocessor:
         """Prepares the primary source's batches for physical-space metrics."""
@@ -180,8 +202,12 @@ class OceanData:
 
     def validation_rollout(self) -> InferenceDataset:
         """The validation source as one long rollout, read step by step."""
+        return self.rollout("validation")
+
+    def rollout(self, split: Split) -> InferenceDataset:
+        """A split's source as one long rollout, read step by step."""
         return InferenceDataset(
-            source=self.validation_source,
+            source=self.split_source(split),
             prognostic_var_names=self.layout.prognostic_var_names,
             boundary_var_names=self.layout.boundary_var_names,
             input_steps=self.input_steps,

@@ -10,6 +10,7 @@ The end-to-end check uses the mock OM4 data the root test suite caches; it is
 skipped until a root test (e.g. tests/test_trainer.py) has built that cache.
 """
 
+import csv
 import importlib.util
 import os
 from datetime import timedelta
@@ -132,6 +133,32 @@ def test_the_controls_weights_load_into_a_memory_arm_and_others_do_not(tmp_path)
         memory.load_weights(recurrent, path)
 
 
+def test_ema_weights_come_from_a_training_checkpoints_average(tmp_path):
+    raw, averaged = _control(), _arm("mem", _control())
+    with torch.no_grad():
+        for p in averaged.parameters():
+            p.normal_()
+    ema = {k.replace(".", ""): p.detach() for k, p in averaged.named_parameters()}
+    path = tmp_path / "ckpt_6.pt"
+    torch.save(
+        {
+            "format_version": 1,
+            "model": _arm("mem", raw).state_dict(),
+            "ema": {"ema_params": ema},
+        },
+        path,
+    )
+
+    loaded = _arm("mem", _control())
+    memory.load_weights(loaded, path, ema=True)
+
+    for name, p in loaded.named_parameters():
+        torch.testing.assert_close(p, dict(averaged.named_parameters())[name])
+    with pytest.raises(ValueError, match="no EMA"):
+        torch.save({"format_version": 1, "model": raw.state_dict()}, path)
+        memory.load_weights(loaded, path, ema=True)
+
+
 ROOT = Path(__file__).parents[2]
 MOCK_OM4 = (
     Path(os.environ["SAMUDRA_TEST_DATA_CACHE"]).expanduser() / "v1"
@@ -158,8 +185,15 @@ def test_a_trained_memory_arm_forecasts_through_the_inference_window(tmp_path):
         memory.train("mem", None, [*overrides, "--experiment.name=mem"], config=config)
     weights = tmp_path / "mem" / "saved_nets" / "ema_ckpt.pt"
 
+    stats = tmp_path / "fc" / "state.csv"
     memory.forecast(
-        "mem", str(weights), tmp_path / "fc", None, overrides, config=config
+        "mem",
+        str(weights),
+        tmp_path / "fc",
+        None,
+        overrides,
+        config=config,
+        state_stats=stats,
     )
 
     rollout = xr.open_zarr(tmp_path / "fc" / "predictions.zarr", decode_timedelta=False)
@@ -173,3 +207,7 @@ def test_a_trained_memory_arm_forecasts_through_the_inference_window(tmp_path):
     assert start <= times[0] and end - timedelta(days=5) <= times[-1] <= end
     assert rollout.attrs["arm"] == "mem"
     assert rollout["thetao"].dims == ("time", "lev", "y", "x")
+    # One state record per cell per call: a call per forecast step.
+    records = list(csv.DictReader(stats.open()))
+    assert len(records) == memory.LEVELS * rollout.sizes["time"]
+    assert all(0 <= float(r["h_saturated"]) <= 1 for r in records)

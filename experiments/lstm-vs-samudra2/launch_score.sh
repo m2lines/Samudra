@@ -11,9 +11,11 @@
 # the scoring jobs wait for; an existing one is reused. Run on a Beta login
 # node from a clean checkout:
 #
-#   bash experiments/lstm-vs-samudra2/launch_score.sh RUN [RUN ...]
+#   bash experiments/lstm-vs-samudra2/launch_score.sh RUN[:LABEL] ...
 #
-# Each writes RUN/forecast-8yr/scorecard/. One that exists is refused.
+# Each scores RUN/LABEL (forecast-8yr by default) into RUN/LABEL/scorecard/. One
+# that exists is refused. A forecast that fails the gate exits 1, so Slurm marks
+# its job FAILED even though the scorecard is written.
 set -euo pipefail
 export PATH=/cm/local/apps/slurm/current/bin:$PATH
 SCR=/ddn/scratch/nyu/$USER
@@ -48,10 +50,12 @@ if [[ ! -e $CLIM ]]; then
   after=(--dependency=afterok:"$clim_job" --kill-on-invalid-dep=yes)
 fi
 
-for run in "$@"; do
-  test -e "$RUNS/$run/forecast-8yr/predictions.zarr" && test ! -e "$RUNS/$run/forecast-8yr/scorecard"
-  job=$(submit "score-$run" samudra.metrics.scorecard "$COMMON \
---experiment.base_output_dir=$RUNS/$run --experiment.name=forecast-8yr \
+for spec in "$@"; do
+  IFS=: read -r run label <<<"$spec"
+  label=${label:-forecast-8yr}
+  test -e "$RUNS/$run/$label/predictions.zarr" && test ! -e "$RUNS/$run/$label/scorecard"
+  job=$(submit "score-$run-$label" samudra.metrics.scorecard "$COMMON \
+--experiment.base_output_dir=$RUNS/$run --experiment.name=$label \
 --scorecard.champion=$CHAMPION" "${after[@]}")
-  echo "$run: $job"
+  echo "$spec: $job"
 done

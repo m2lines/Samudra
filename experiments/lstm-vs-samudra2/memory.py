@@ -35,11 +35,18 @@ Run inside the experiment branch's environment, from the repository root::
     python experiments/lstm-vs-samudra2/memory.py forecast --arm mem \\
         --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
 
+A forecast can take the EMA's weights from a periodic training checkpoint
+(``--ema``, e.g. with ``ckpt_12.pt``), and can log each memory cell's state at
+every call (``--state-stats FILE.csv``). A memory arm's weights can be run as
+another arm: ``--arm reset`` with ``mem``'s weights runs its network with the
+state zeroed every call.
+
 Arguments after ``--`` override fields of the stage's config (the forecast
 reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training runs under ``torchrun`` for several GPUs.
 """
 
 import argparse
+import csv
 import dataclasses
 import json
 import logging
@@ -290,15 +297,42 @@ def _downsampler(unet: UNetBackbone) -> nn.Module:
     return layers[layers.index(_down_blocks(unet)[0]) + 1]
 
 
-def read_weights(path: str | os.PathLike) -> dict[str, torch.Tensor]:
-    """The emulator weights in a checkpoint, in this code's layout."""
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    return migrate_checkpoint(checkpoint)["model"]
+def read_weights(
+    path: str | os.PathLike, *, ema: bool = False
+) -> dict[str, torch.Tensor]:
+    """The emulator weights in a checkpoint, in this code's layout.
+
+    With ``ema``, the trained parameters are the EMA's, from a training
+    checkpoint that carries them (``ckpt_N.pt``), as ``ema_ckpt.pt`` holds them;
+    buffers, which the EMA doesn't track, stay the model's.
+    """
+    checkpoint = migrate_checkpoint(
+        torch.load(path, map_location="cpu", weights_only=False)
+    )
+    weights = dict(checkpoint["model"])
+    if not ema:
+        return weights
+    averaged = checkpoint.get("ema", {}).get("ema_params")
+    if not averaged:
+        raise ValueError(f"{path} holds no EMA weights; is it a training checkpoint?")
+    used = set()
+    for key in weights:
+        name = key.removeprefix("module.").replace(".", "")
+        if name in averaged:
+            weights[key] = averaged[name]
+            used.add(name)
+    if unused := set(averaged) - used:
+        raise ValueError(f"{path}'s EMA has weights the model lacks: {sorted(unused)}")
+    return weights
 
 
-def load_weights(emulator: Emulator, path: str | os.PathLike) -> None:
+def load_weights(
+    emulator: Emulator, path: str | os.PathLike, *, ema: bool = False
+) -> None:
     """Load ``path`` into ``emulator``. The control's weights leave only new cells unset."""
-    missing, unexpected = emulator.load_state_dict(read_weights(path), strict=False)
+    missing, unexpected = emulator.load_state_dict(
+        read_weights(path, ema=ema), strict=False
+    )
     stray = [k for k in missing if not k.startswith("cells.")]
     if unexpected or stray:
         raise ValueError(
@@ -308,7 +342,7 @@ def load_weights(emulator: Emulator, path: str | os.PathLike) -> None:
         logger.info("Loaded %s; %d new cell tensors start fresh", path, len(missing))
 
 
-def emulator_for(arm: Arm, init_from: str | None):
+def emulator_for(arm: Arm, init_from: str | None, *, ema: bool = False):
     """The function ``Trainer.from_config`` calls to build this arm's emulator."""
 
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
@@ -316,10 +350,65 @@ def emulator_for(arm: Arm, init_from: str | None):
             RecurrentEmulator(configured, carry=arm.carry) if arm.cells else configured
         )
         if init_from is not None:
-            load_weights(emulator, init_from)
+            load_weights(emulator, init_from, ema=ema)
         return emulator
 
     return build
+
+
+STATE_STATS = (
+    "cell",
+    "call",
+    "h_rms",
+    "h_mean",
+    "h_saturated",
+    "dh_rms",
+    "gate_mean",
+    "readout_rms",
+    "features_rms",
+)
+
+
+def record_state_stats(model: nn.Module) -> list[dict[str, float]]:
+    """Log each memory cell's state at every call, into the returned list.
+
+    Per cell and call: the state's RMS and mean, the share of it beyond ±0.95,
+    the RMS change from the state it got, the mean update gate, and the RMS of
+    what the readout adds to the features beside the features' own RMS.
+    """
+    rows: list[dict[str, float]] = []
+    cells = [m for m in model.modules() if isinstance(m, MinConvGRU)]
+    if not cells:
+        raise ValueError("This emulator has no memory cells to log")
+    calls = [0] * len(cells)
+
+    def rms(t: torch.Tensor) -> float:
+        return t.float().pow(2).mean().sqrt().item()
+
+    for i, cell in enumerate(cells):
+
+        def hook(module: nn.Module, args: Any, output: Any, i: int = i) -> None:
+            x, h_in = args
+            x_out, h = output
+            with torch.no_grad():
+                gate, _ = cast(MinConvGRU, module).gates(_pad_globe(x)).chunk(2, dim=1)
+                rows.append(
+                    {
+                        "cell": i,
+                        "call": calls[i],
+                        "h_rms": rms(h),
+                        "h_mean": h.float().mean().item(),
+                        "h_saturated": (h.abs() > 0.95).float().mean().item(),
+                        "dh_rms": rms(h - h_in),
+                        "gate_mean": torch.sigmoid(gate.float()).mean().item(),
+                        "readout_rms": rms(x_out - x),
+                        "features_rms": rms(x),
+                    }
+                )
+            calls[i] += 1
+
+        cell.register_forward_hook(hook)
+    return rows
 
 
 def train(
@@ -345,6 +434,9 @@ def forecast(
     steps: int | None,
     overrides: list[str],
     config: Path = CONFIG,
+    *,
+    ema: bool = False,
+    state_stats: Path | None = None,
 ) -> None:
     """The free-running forecast through the config's inference window."""
     from samudra.config import TrainConfig
@@ -369,13 +461,20 @@ def forecast(
     )
     with MultitonScope():
         trainer = sam.Trainer.from_config(
-            cfg, emulator=emulator_for(ARMS[arm_name], weights)
+            cfg, emulator=emulator_for(ARMS[arm_name], weights, ema=ema)
         )
+        stats = record_state_stats(trainer.model) if state_stats else None
         dataset = trainer.data.validation_rollout()
         steps = steps or len(dataset) * dataset.output_steps
         rollout = trainer.model.forecast(trainer.data, steps=steps)
-    rollout.attrs.update(arm=arm_name, weights=str(weights))
+    rollout.attrs.update(arm=arm_name, weights=str(weights), ema=int(ema))
     out.mkdir(parents=True, exist_ok=True)
+    if state_stats is not None and stats is not None:
+        with open(state_stats, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=STATE_STATS)
+            writer.writeheader()
+            writer.writerows(stats)
+        logger.info("Wrote %d state records to %s", len(stats), state_stats)
     rollout.to_zarr(out / "predictions.zarr", mode="w-")
     logger.info("Wrote %d steps to %s", rollout.sizes["time"], out / "predictions.zarr")
 
@@ -393,6 +492,16 @@ def main() -> None:
     f.add_argument("--weights", required=True, help="The arm's EMA checkpoint")
     f.add_argument("--out", type=Path, required=True)
     f.add_argument("--steps", type=int, help="Default: the whole inference window")
+    f.add_argument(
+        "--ema",
+        action="store_true",
+        help="Take the EMA's weights from a training checkpoint (ckpt_N.pt)",
+    )
+    f.add_argument(
+        "--state-stats",
+        type=Path,
+        help="CSV to log each memory cell's state to, at every call",
+    )
     args, overrides = parser.parse_known_args()
     overrides = [o for o in overrides if o != "--"]
     record = {
@@ -408,7 +517,15 @@ def main() -> None:
             parser.error("--init-from is required for --stage finetune, and only there")
         train(args.arm, args.init_from, overrides, config=STAGES[args.stage])
     else:
-        forecast(args.arm, args.weights, args.out, args.steps, overrides)
+        forecast(
+            args.arm,
+            args.weights,
+            args.out,
+            args.steps,
+            overrides,
+            ema=args.ema,
+            state_stats=args.state_stats,
+        )
 
 
 if __name__ == "__main__":

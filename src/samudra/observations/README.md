@@ -39,7 +39,10 @@ which sources take turns during the main phase:
 | `om4-cm4-obs` | obs, om4, obs, cm4 |
 | `om4-cm4` | om4, cm4 |
 
-A post-training phase on observations alone follows the main phase in every recipe.
+A post-training phase follows the main phase in every recipe. By default it trains
+on observations alone. `post_training_mix` names a mix to cycle instead, which must
+use only pretraining sources. Keeping a simulation in the mix rehearses it, which
+limits how much of that source's skill post-training erases.
 
 ![One fresh observation example: the initializer turns 19 five-day frames of observed SST and SSH into two ocean states, and the processor advances them with ERA5 forcing through about six five-day steps. Surface losses compare each step with observations; the calendar-month mean of predicted T/S is compared with IAP.](../../../docs/static/assets/obs-training.png)
 
@@ -86,6 +89,28 @@ their phase's update budget. Post-training starts at `post_training_learning_rat
 or at `learning_rate` if that is unset. Scheduler state is saved and resumed with
 the optimizer.
 
+### Residual scaling
+
+`--model.residual increment_rms` makes the processor predict each five-day change in
+units of the channel's typical five-day change, q, rather than the next state: the
+scaled residual head of #1043. Forecast losses (monthly T/S, SST, SSH, and OM4 and CM4
+fields) then compare errors in those units; the initializer's reconstruction and
+completion terms don't change. q is τ/σ: τ comes from an increment RMS store named by
+`data.increment_rms`, and σ is the run's own normalization std. Observations can't
+measure the five-day change of monthly profiles or of velocities, so τ comes from
+OM4 for every channel, e.g. the published v2026-09 store:
+
+```bash
+samudra train-obs observations/train.yaml --model.residual increment_rms \
+  --data.increment_rms om4_onedeg/OM4_increment_rms.zarr
+```
+
+The loss divides q by its geometric mean over the channels. Per channel, the
+weighting is #1043's, while the forecast losses keep about their whole-state size
+beside the initializer's terms and under the gradient clip. The run manifest
+records the store's files, and checkpoints save q, so a resumed or evaluated run
+can't silently use another one.
+
 ### Outputs and resuming
 
 A run writes to `experiment.base_output_dir/experiment.name`. That directory holds
@@ -125,14 +150,14 @@ common grid, daily shards, monthly samples and a separate normalization artifact
 
 ```bash
 python data/prepare_observation_baseline.py grid \
-  --om4 /data/om4_onedeg_v3/OM4.zarr --output /data/obs/grid.npz
+  --om4 /data/om4_onedeg/OM4.zarr --output /data/obs/grid.npz
 python data/prepare_observation_baseline.py daily \
   --source /data/products --grid /data/obs/grid.npz --output /data/obs/daily \
   --product sst --year 1993
 # Repeat for sst, adt, era5 and iap, for every year the observation splits need.
 python data/prepare_observation_baseline.py months --root /data/obs
 python data/prepare_observation_normalization.py /data/obs \
-  --om4 /data/om4_onedeg_v3
+  --om4 /data/om4_onedeg
 ```
 
 [archive.py](archive.py) defines the splits. Keep the daily shards after building
@@ -240,9 +265,9 @@ selected by `shared_era5.required_indices`; the cache builder rejects missing
 support. Then prepare the exact-interval caches:
 
 ```bash
-PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg_v3 /data/obs/era5-cache
+PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg /data/obs/era5-cache
 PYTHONPATH=src python data/prepare_observation_native.py /data/obs/daily /data/obs/native-observations-v1
-PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg_v3 /data/obs/grid.npz /data/obs/native-om4-v1
+PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg /data/obs/grid.npz /data/obs/native-om4-v1
 ```
 
 The ERA5 cache must cover all OM4 training intervals as well as observation

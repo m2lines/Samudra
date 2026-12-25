@@ -183,7 +183,9 @@ def run(cfg: ObservationTrainConfig) -> None:
             write_json(input_parity(cfg, sources), parity_path)
     world.broadcast(True)
     data = sources.obs.to(device)
-    model = cfg.model.build(data.grid["names"].tolist()).to(device)
+    model = cfg.model.build(data.grid["names"].tolist(), data.increment_scale).to(
+        device
+    )
     state = TrainingState(
         model,
         torch.optim.AdamW(

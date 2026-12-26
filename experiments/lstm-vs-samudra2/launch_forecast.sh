@@ -17,7 +17,8 @@
 # forecast-8yr for ema_ckpt.pt, forecast-8yr-<CKPT without .pt> otherwise. ARM
 # may differ from the run's own (mem's weights run as reset zero the state every
 # call). A memory arm also logs its cells' state, to RUN/LABEL/state-stats.csv.
-# An existing output directory is refused.
+# An existing output directory is refused. SCRIPT=backbone.py forecasts Q2's
+# arms; the default is memory.py.
 set -euo pipefail
 export PATH=/cm/local/apps/slurm/current/bin:$PATH
 SCR=/ddn/scratch/nyu/$USER
@@ -43,7 +44,7 @@ for spec in "$@"; do
   args="forecast --arm $arm --weights $weights --out $out $ema $stats -- \
 --experiment.name=forecast-$run-$label --experiment.data_root=$DATA_ROOT \
 --experiment.base_output_dir=$RUNS/forecasts --experiment.wandb.mode=disabled"
-  CODE_DIR="$CODE_DIR" CODE_COMMIT="$CODE_COMMIT" SCRIPT=memory.py ARGS="$args" \
+  CODE_DIR="$CODE_DIR" CODE_COMMIT="$CODE_COMMIT" SCRIPT="${SCRIPT:-memory.py}" ARGS="$args" \
     sbatch --parsable --account=ny_lz1955_multiscale --partition=beta_test --qos=test \
     --gres=gpu:1 --time=01:00:00 --job-name="forecast-$run-$label" --output="$LOGS/%x-%j.out" \
     --export=ALL "$CODE_DIR/experiments/lstm-vs-samudra2/beta.sbatch"

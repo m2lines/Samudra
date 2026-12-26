@@ -34,6 +34,7 @@ _OBJECTS = {
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
     "OceanData": "samudra.data",
+    "ForecastStep": "samudra.emulator",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
-    from samudra.emulator import Emulator, RolloutState
+    from samudra.emulator import Emulator, ForecastStep, RolloutState
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA

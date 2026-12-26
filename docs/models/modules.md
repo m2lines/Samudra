@@ -16,8 +16,11 @@ A `UNetBackbone` is built from config, and changed in code through its stages:
 | `unet.middle` | `block` | `channels`, `dilation` |
 | `unet.up_levels[j]`, coarsest first | `upsample`, `merge`, `block` | `skip_channels`, `channels`, `dilation` |
 
-Assigning a stage's module replaces it in the U-Net. For example, axial attention
-after the two coarsest levels' blocks and in the middle:
+The widths and dilations are the network's as built, for sizing modules to insert;
+they don't follow later changes. Assigning a stage's module replaces it in the
+U-Net. For example, with `AxialAttention(channels)` an attention module of your
+own (any module that keeps its input's shape), attention after the two coarsest
+levels' blocks and in the middle is:
 
 ```python
 import samudra as sam

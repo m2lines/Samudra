@@ -13,7 +13,7 @@ import torch.utils._pytree as pytree
 from torch import nn
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
-from samudra.models import UNetBackbone, UNetFeatures
+from samudra.models import CoreBlock, UNetBackbone, UNetFeatures, Upsample
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
 
@@ -99,7 +99,11 @@ def test_modules_sized_from_the_stages_fit_every_stage():
         model.middle.block, Conditioning(static, model.middle.channels)
     )
     for up in model.up_levels:
-        up.block = nn.Sequential(Conditioning(static, up.skip_channels), up.block)
+        up.block = nn.Sequential(
+            Conditioning(static, up.skip_channels),
+            up.block,
+            Conditioning(static, up.channels),
+        )
     assert model(x()).shape == (2, model.out_channels, 16, 32)
 
 
@@ -116,10 +120,46 @@ def test_features_are_a_pytree():
     assert len(zeros.skips) == len(features.skips)
 
 
-def test_checkpoints_keep_the_unets_parameter_names():
-    # Checkpoints from before the U-Net had stages name every parameter
-    # under `layers`; the stages and merges must not add or move any.
-    assert all(key.startswith("layers.") for key in unet().state_dict())
+LEVELS = [
+    UNetBackboneConfig(ch_width=[4], dilation=[2], n_layers=[1]),
+    UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 4], n_layers=[1, 1, 1]),
+]
+
+
+@pytest.mark.parametrize("config", LEVELS, ids=["one-level", "three-levels"])
+def test_stages_report_their_modules_widths_and_dilations(config: UNetBackboneConfig):
+    model = config.build(in_channels=3, pad="circular", checkpointing=None)
+    widths = [3, *config.ch_width]
+    for level, a, b, d in zip(model.levels, widths, widths[1:], config.dilation):
+        assert (level.block.in_channels, level.block.out_channels) == (a, b)
+        assert (level.channels, level.dilation) == (b, d)
+    assert model.middle.channels == model.middle.block.out_channels == widths[-1]
+    assert model.middle.dilation == config.dilation[-1]
+    for up in model.up_levels:
+        assert up.block.in_channels == up.skip_channels
+        assert up.block.out_channels == up.channels
+    assert [up.skip_channels for up in model.up_levels] == widths[:0:-1]
+    # An odd grid: pooling floors it, and the merges pad back to each skip's.
+    assert model(torch.randn(1, 3, 15, 64)).shape == (1, widths[1], 15, 64)
+
+
+@pytest.mark.parametrize("config", LEVELS, ids=["one-level", "three-levels"])
+def test_checkpoints_keep_the_unets_parameter_names(config: UNetBackboneConfig):
+    # Checkpoints from before the U-Net had stages name every parameter by
+    # its index in `layers`, laid out as below; the stages and merges must not
+    # add or move any.
+    model = config.build(in_channels=3, pad="circular", checkpointing=None)
+    n = len(config.ch_width)
+    kinds = [
+        "block"
+        if isinstance(m, CoreBlock)
+        else "up"
+        if isinstance(m, Upsample)
+        else "down"
+        for m in model.layers
+    ]
+    assert kinds == ["block", "down"] * n + ["block"] + ["up", "block"] * n
+    assert all(key.startswith("layers.") for key in model.state_dict())
 
 
 def test_a_network_is_its_head_after_its_unet_after_its_embedding():

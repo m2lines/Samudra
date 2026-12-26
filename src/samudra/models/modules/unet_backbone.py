@@ -164,8 +164,8 @@ class UNetBackbone(nn.Module):
         self.N_pad = first_block.N_pad
         self.layers = nn.ModuleList(layers)
         self.num_steps = int(len(ch_width) - 1)
-        self.drop_path = DropPath(drop_path_rate)
-        self.merges = nn.ModuleList(SkipMerge(self.drop_path) for _ in up_stages)
+        drop_path = DropPath(drop_path_rate)
+        self.merges = nn.ModuleList(SkipMerge(drop_path) for _ in up_stages)
         self._down_stages = down_stages
         self._middle_stage = middle_stage
         self._up_stages = up_stages
@@ -248,7 +248,7 @@ class UNetBackbone(nn.Module):
         return self.decode(dataclasses.replace(features, bottleneck=middle))
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class UNetFeatures:
     """What a U-Net's encoder makes and its decoder reads.
 
@@ -266,8 +266,11 @@ pytree.register_dataclass(UNetFeatures)
 
 
 class SkipMerge(nn.Module):
-    """Adds a skip to upsampled features: pads (or crops) them to the skip's
-    grid, then adds the skip through drop-path.
+    """Adds a skip to upsampled features: pads them to the skip's grid, then
+    adds the skip through drop-path.
+
+    Pooling floors an odd grid, so upsampled features can be one row or column
+    short of the skip's; anything else is a mismatch and raises.
 
     Replace a level's merge to change how skips join: to drop one, say, or to
     gate it.
@@ -279,6 +282,11 @@ class SkipMerge(nn.Module):
 
     def forward(self, fts: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         pads = np.array(skip.shape[2:]) - np.array(fts.shape[2:])
+        if not ((pads >= 0) & (pads <= 1)).all():
+            raise ValueError(
+                f"Upsampled features {tuple(fts.shape[2:])} don't fit the skip's "
+                f"grid {tuple(skip.shape[2:])}"
+            )
         fts = nn.functional.pad(
             fts,
             [

@@ -71,7 +71,6 @@ class UNetBackbone(nn.Module):
         ch_width = [in_channels] + ch_width.copy()
         dilation = dilation.copy()
         n_layers = n_layers.copy()
-        self.pad = pad
         self.padding = as_padding(pad)
         self.create_block = create_block
 
@@ -124,7 +123,7 @@ class UNetBackbone(nn.Module):
         )
 
         # First upsampling
-        layers.append(create_upsampling_block(in_channels=b, out_channels=b))
+        layers.append(self._upsampler(create_upsampling_block, b))
 
         # Reverse for upsampling path
         ch_width.reverse()
@@ -144,7 +143,7 @@ class UNetBackbone(nn.Module):
                     checkpoint_simple=checkpoint_simple,
                 )
             )
-            layers.append(create_upsampling_block(in_channels=b, out_channels=b))
+            layers.append(self._upsampler(create_upsampling_block, b))
 
         # Final conv block
         up_stages.append((b, b, dilation[i]))
@@ -229,6 +228,18 @@ class UNetBackbone(nn.Module):
             fts = level.merge(fts, skip)
             fts = self._run(level.block, fts)
         return fts
+
+    @staticmethod
+    def _upsampler(build: UpsamplingBlockBuilder, channels: int) -> Upsample:
+        # forward finds upsamplers by type, to add the skips after them: one
+        # that isn't an Upsample would silently leave them out.
+        upsampler = build(in_channels=channels, out_channels=channels)
+        if not isinstance(upsampler, Upsample):
+            raise TypeError(
+                f"create_upsampling_block must build an Upsample, "
+                f"got {type(upsampler).__name__}"
+            )
+        return upsampler
 
     def forward(self, fts: torch.Tensor) -> torch.Tensor:
         features = self.encode(fts)

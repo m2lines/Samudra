@@ -29,9 +29,10 @@ sees the coarser levels' new state:
     m'   = m   + B_4(m + F_4)
     s_l' = s_l + B_l(s_l + F_l + U_l(s_{l+1}'))      for l = 3, 2, 1, 0
 
-B_l is a block of the control's own type (ConvNeXt, BatchNorm, capped GELU) at
-level l's width and dilation, with its last layer zeroed so P starts as the
-identity. F_l is the forcing at level l, from one shared convolution, pooled.
+B_l is the residual branch of a block of the control's own type (ConvNeXt,
+BatchNorm, capped GELU) at level l's width and dilation: the block computes
+``x + B_l(x)``, and P adds only ``B_l(x)``, its last layer zeroed so P starts
+as the identity. F_l is the forcing at level l, from one shared convolution, pooled.
 U_l upsamples as the U-Net does. P is new; everything else is the control's.
 
 Run inside the experiment branch's environment, from the repository root::
@@ -172,7 +173,9 @@ class Split:
 
 
 def _identity_at_start(block: ConvNeXtBlock) -> ConvNeXtBlock:
-    """Zero the block's last layer, so it adds nothing until it trains."""
+    """Zero the last layer of the block's branch, so ``block(x) == x`` until it trains."""
+    if block.in_channels != block.out_channels:
+        raise ValueError("Only a same-width block adds its input back")
     last = block.convblock[-1]
     assert isinstance(last, nn.Conv2d)
     nn.init.zeros_(last.weight)
@@ -235,7 +238,8 @@ class Processor(nn.Module):
             if level < len(latent) - 1:
                 coarse = _upsample(new[level + 1])
                 x = x + self.context[level](_pad_to(coarse, z.shape))
-            new[level] = z + self.blocks[level](x)
+            # The block returns x + branch(x); the update is the branch alone.
+            new[level] = z + (self.blocks[level](x) - x)
         if self.records is not None:
             self._record(latent, new)
         return new

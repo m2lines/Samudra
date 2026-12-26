@@ -8,7 +8,9 @@
 # batch 2); STAGE=base trains from fresh weights at the base recipe's shape
 # (8 calls, batch 4). SHAPE overrides the stage's rollout and batch flags.
 # SCRIPT=backbone.py smokes Q2's arms (base stage only: no control weights fit
-# them). Each job logs its peak GPU memory and time per batch.
+# them). SCRIPT=samudra_latent.py smokes the rolled Samudra 2 arm (base stage),
+# and first checks that its markov arm reproduces the control's forecast from
+# the control's weights. Each job logs its peak GPU memory and time per batch.
 # The test QOS runs only in the beta_test partition, one job per user at a
 # time; the beta partition's QOS need at least 4 GPUs. Run on a Beta login
 # node from a clean checkout of the experiment branch:
@@ -37,6 +39,18 @@ esac
 shape=${SHAPE:-$shape}
 default_arms="control mem reset"
 [[ $SCRIPT == backbone.py ]] && default_arms="latent markov"
+[[ $SCRIPT == samudra_latent.py ]] && default_arms="rolled"
+
+if [[ $SCRIPT == samudra_latent.py && -z ${SKIP_CHECK:-} ]]; then
+  name=lstm-smoke-check-${CODE_COMMIT:0:9}
+  args="check --weights $CONTROL --out $SCR/runs/$name --steps 8 -- \
+--experiment.name=$name --experiment.data_root=$DATA_ROOT \
+--experiment.base_output_dir=$SCR/runs/forecasts --experiment.wandb.mode=disabled"
+  CODE_DIR="$CODE_DIR" CODE_COMMIT="$CODE_COMMIT" SCRIPT="$SCRIPT" ARGS="$args" \
+    sbatch --account=ny_lz1955_multiscale --partition=beta_test --qos=test \
+    --gres=gpu:1 --time=00:30:00 --job-name="$name" --output="$LOGS/%x-%j.out" \
+    --export=ALL "$CODE_DIR/experiments/lstm-vs-samudra2/beta.sbatch"
+fi
 
 for arm in ${ARMS:-$default_arms}; do
   name=lstm-smoke-${SCRIPT%.py}-$STAGE-$arm-$(echo "$shape" | tr -dc 0-9)-${CODE_COMMIT:0:9}

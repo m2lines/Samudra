@@ -34,6 +34,7 @@ _OBJECTS = {
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "ForecastStep": "samudra.emulator",
     "ModelBatch": "samudra.datasets",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
@@ -104,7 +105,7 @@ if TYPE_CHECKING:
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
     from samudra.datasets import ModelBatch
-    from samudra.emulator import Emulator, RolloutState
+    from samudra.emulator import Emulator, ForecastStep, RolloutState
     from samudra.objective import TrainBatchOutput
     from samudra.registry import new_registry
     from samudra.train import Trainer

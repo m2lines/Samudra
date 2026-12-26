@@ -8,7 +8,9 @@ import torch.nn as nn
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from samudra.config import BlockConfig, UNetBackboneConfig
 from samudra.models.modules.blocks import ConvNeXtBlock, DropPath, PointwiseLinear
+from samudra.models.modules.padding import GlobePadding, Padding
 
 
 @given(
@@ -92,3 +94,86 @@ class TestDropPath:
         torch.testing.assert_close(trunk.grad, torch.ones_like(trunk))
         # Skip gradient should be all zeros (dropped)
         torch.testing.assert_close(skip.grad, torch.zeros_like(skip))
+
+
+def test_a_block_is_its_input_plus_its_branch():
+    block = ConvNeXtBlock(in_channels=8, out_channels=8, dilation=2).eval()
+    x = torch.randn(2, 8, 6, 10)
+    assert torch.equal(block(x), x + block.branch(x))
+
+
+@pytest.mark.parametrize("pointwise_linear", [True, False])
+def test_a_block_started_as_identity_returns_its_input(pointwise_linear: bool):
+    block = ConvNeXtBlock(
+        in_channels=8, out_channels=8, pointwise_linear=pointwise_linear
+    ).start_as_identity()
+    x = torch.randn(2, 8, 6, 10)
+    assert torch.equal(block(x), x)
+
+
+def test_only_a_block_of_one_width_can_start_as_identity():
+    with pytest.raises(ValueError, match="projects its input"):
+        ConvNeXtBlock(in_channels=8, out_channels=16).start_as_identity()
+
+
+class _RecordingPadding(Padding):
+    """Pads as the default does, and records the width of each call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.widths: list[int] = []
+        self.globe = GlobePadding("circular")
+
+    def forward(self, x: torch.Tensor, n: int) -> torch.Tensor:
+        self.widths.append(n)
+        return self.globe(x, n)
+
+
+def test_a_block_pads_each_spatial_convolution_through_its_padding():
+    by_name = ConvNeXtBlock(in_channels=8, out_channels=16, dilation=2).eval()
+    recording = _RecordingPadding()
+    by_object = ConvNeXtBlock(
+        in_channels=8, out_channels=16, dilation=2, pad=recording
+    ).eval()
+    by_object.load_state_dict(by_name.state_dict())
+    x = torch.randn(2, 8, 6, 10)
+    assert torch.equal(by_object(x), by_name(x))
+    assert recording.widths == [by_name.N_pad, by_name.N_pad]
+
+
+def test_a_padding_adds_no_state_to_a_model():
+    config = UNetBackboneConfig(ch_width=[8, 16], dilation=[1, 2], n_layers=[1, 1])
+    by_name = config.build(in_channels=3, pad="circular", checkpointing=None)
+    by_object = config.build(in_channels=3, pad=_RecordingPadding(), checkpointing=None)
+    assert by_object.state_dict().keys() == by_name.state_dict().keys()
+
+
+def test_a_norm_factory_builds_each_of_a_blocks_normalizations():
+    block = ConvNeXtBlock(
+        in_channels=8,
+        out_channels=8,
+        upscale_factor=2,
+        norm=lambda channels: nn.GroupNorm(4, channels),
+    )
+    norms = [m for m in block.modules() if isinstance(m, nn.GroupNorm)]
+    assert [norm.num_channels for norm in norms] == [16, 16]
+
+
+def test_a_unet_builds_more_blocks_like_its_own():
+    config = UNetBackboneConfig(
+        ch_width=[8, 16],
+        dilation=[1, 2],
+        n_layers=[1, 1],
+        core_block=BlockConfig(norm="instance"),
+    )
+    unet = config.build(in_channels=3, pad="circular", checkpointing=None)
+    block = unet.create_block(
+        in_channels=16,
+        out_channels=16,
+        dilation=2,
+        n_layers=1,
+        pad=unet.padding,
+        checkpoint_simple=False,
+    )
+    assert type(block) is type(unet.layers[0])
+    assert any(isinstance(m, nn.InstanceNorm2d) for m in block.modules())

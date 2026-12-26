@@ -15,6 +15,7 @@ from samudra.models.modules.blocks import (
     CoreBlock,
     CoreBlockBuilder,
     DropPath,
+    Upsample,
     UpsamplingBlockBuilder,
 )
 from samudra.models.modules.padding import Padding, as_padding
@@ -231,8 +232,8 @@ class UNetBackbone(nn.Module):
 
     @staticmethod
     def _upsampler(build: UpsamplingBlockBuilder, channels: int) -> Upsample:
-        # forward finds upsamplers by type, to add the skips after them: one
-        # that isn't an Upsample would silently leave them out.
+        # Each upward level's upsample is an Upsample, the type code that
+        # changes or walks the U-Net relies on.
         upsampler = build(in_channels=channels, out_channels=channels)
         if not isinstance(upsampler, Upsample):
             raise TypeError(

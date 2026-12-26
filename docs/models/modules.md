@@ -8,6 +8,52 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## U-Net Backbone
 
+A `UNetBackbone` is built from config, and changed in code through its stages:
+
+| Stage | Holds | Reports |
+| --- | --- | --- |
+| `unet.levels[i]`, finest first | `block`, `downsample` | `channels`, `dilation` |
+| `unet.middle` | `block` | `channels`, `dilation` |
+| `unet.up_levels[j]`, coarsest first | `upsample`, `merge`, `block` | `skip_channels`, `channels`, `dilation` |
+
+Assigning a stage's module replaces it in the U-Net. For example, axial attention
+after the two coarsest levels' blocks and in the middle:
+
+```python
+import samudra as sam
+from torch import nn
+
+network = sam.models.samudra2(data)  # data: a sam.OceanData
+unet = network.unet
+for level in unet.levels[-2:]:
+    level.block = nn.Sequential(level.block, AxialAttention(level.channels))
+unet.middle.block = nn.Sequential(unet.middle.block, AxialAttention(unet.middle.channels))
+```
+
+Each level's output, whatever its block is, is both its skip and the
+downsampler's input, so the attention's output reaches the decoder too. Replace an
+upward level's `merge` (a `SkipMerge`, which adds the skip) to drop or gate its
+skip.
+
+`unet.encode(x)` returns `UNetFeatures`: the skips, finest first, and the
+`bottleneck`, the middle block's input. `unet.decode(features)` runs the upward
+levels from the middle block's output, so
+
+```python
+features = unet.encode(x)
+features = dataclasses.replace(features, bottleneck=unet.middle.block(features.bottleneck))
+y = unet.decode(features)  # == unet(x)
+```
+
+`UNetFeatures` is a pytree, so a rollout can carry it, or a latent state built
+from it, as memory. `Samudra` splits the same way: `embed` (inputs, positional and
+coordinate channels), its `unet` under `network.autocast()`, and `head` (the output
+convolution).
+
+The stages are views of `unet.layers`, which keeps checkpoints' parameter names.
+Wrapping a block in `nn.Sequential` moves its parameters under `.0.`, so load a
+trained checkpoint before changing the network, not after.
+
 ::: samudra.models.modules.unet_backbone
 
 ## Encoder

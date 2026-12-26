@@ -94,6 +94,7 @@ metrics as `metrics.jsonl` (also sent to W&B). Checkpoints go in `saved_nets/`:
 
 - `ckpt.pt`: the latest state.
 - `best_validation_ckpt.pt`: the best validation score so far.
+- `best_<name>_validation_ckpt.pt`: for each entry of `selection_checkpoints` (name → metric key), the weights with the best value of that metric so far, e.g. one source's score when the run is selected on another's.
 - `main.pt` and `endpoint.pt`: the ends of the main phase and of post-training.
 
 Running the same command again resumes from the latest checkpoint. Before

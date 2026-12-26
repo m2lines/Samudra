@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Observation training config, composed from Samudra's existing config types."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -96,6 +97,10 @@ class ObservationTrainConfig(TopLevelConfig):
     # β₂ = 0.95 rather than PyTorch's 0.999. In practice, this prevents spikes
     # on losses without losing validation skill.
     adam_betas: tuple[float, float] = (0.9, 0.95)
+    # Extra best-so-far checkpoints, keyed by name: best_<name>_validation_ckpt.pt
+    # keeps the averaged weights with the lowest value of that validation metric,
+    # alongside the selection-metric best. It never changes training.
+    selection_checkpoints: dict[str, str] = Field(default_factory=dict)
     save_freq: int = Field(
         default=25, ge=1, description="Optimizer updates between saves"
     )
@@ -121,6 +126,9 @@ class ObservationTrainConfig(TopLevelConfig):
 
     @model_validator(mode="after")
     def validate_recipe(self) -> Self:
+        for name in self.selection_checkpoints:
+            if not re.fullmatch(r"[a-z0-9-]+", name):
+                raise ValueError(f"Selection checkpoint name {name!r} is not a slug")
         if (self.data.native_om4 is None) != (
             self.data.native_om4_proof_sha256 is None
         ):
@@ -222,6 +230,7 @@ class ObservationTrainConfig(TopLevelConfig):
                 "save_freq",
                 "measure_timing",
                 "prefetch_enabled",
+                "selection_checkpoints",
             },
         )
         values["seed"] = self.experiment.rand_seed

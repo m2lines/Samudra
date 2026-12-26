@@ -332,7 +332,7 @@ class Emulator(torch.nn.Module):
                 on_step(
                     ForecastStep(
                         index=step,
-                        time=target_time.values[step * n : (step + 1) * n],
+                        time=target_time.values[step * n : (step + 1) * n].copy(),
                         prediction=pred,
                         state=state,
                     )
@@ -383,7 +383,9 @@ class Emulator(torch.nn.Module):
         ``on_step``, if given, is called after each model step with a
         ``ForecastStep``: the step's prediction and the rollout state after
         it. Use it to watch a forecast as it runs, such as an emulator's
-        memory, without changing the emulator.
+        memory, without changing the emulator. It runs in eval mode, without
+        gradients, with tensors on the emulator's device; copy (or ``.item()``)
+        what you keep, as an emulator may update its memory in place.
         """
         dataset = data.rollout(split)
         if steps < 1 or steps % dataset.output_steps:

@@ -152,22 +152,27 @@ def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
     data = _validation_data(train_config)
 
     class Counts(Emulator):
-        """Persistence that counts its steps in its memory."""
+        """Counts its steps in its memory, and adds the count so far to its
+        newest state: step k predicts the previous prediction plus k.
+        """
 
         def start(self, history, ctx):
             return RolloutState(history, memory=torch.zeros(()))
 
         def predict(self, state, forcing, ctx, **inputs):
             output, _ = super().predict(state, forcing, ctx)
-            return output, state.memory + 1
+            return output + state.memory, state.memory + 1
 
     emulator = Counts.for_data(
         Persistence(len(data.layout.prognostic_var_names), data.output_steps), data
     )
     steps: list[ForecastStep] = []
 
+    # From the second window, so the steps' times aren't the split's first.
+    start = data.validation_source.time.values[data.input_steps]
+
     forecast = emulator.forecast(
-        data, steps=3 * data.output_steps, on_step=steps.append
+        data, steps=3 * data.output_steps, start=start, on_step=steps.append
     )
 
     assert [step.index for step in steps] == [0, 1, 2]
@@ -175,10 +180,10 @@ def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
     np.testing.assert_array_equal(
         np.concatenate([step.time for step in steps]), forecast.time.values
     )
-    # Persistence predicts its input: the history the forecast started from.
-    first = steps[0]
-    assert first.prediction.shape[0] == 1
-    torch.testing.assert_close(first.prediction, steps[-1].prediction)
+    # Over the ocean (land is masked), each prediction is the last plus k.
+    for k in (1, 2):
+        change = steps[k].prediction - steps[k - 1].prediction
+        assert change.amax().item() == pytest.approx(k)
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)

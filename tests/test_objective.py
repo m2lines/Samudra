@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 from torch import nn
 
@@ -210,3 +211,54 @@ def test_checkpointing_steps_counts_each_step_once_in_running_statistics():
     torch.testing.assert_close(
         recomputed.network.state_dict(), kept.network.state_dict(), rtol=0, atol=0
     )
+
+
+def test_checkpointing_steps_leaves_buffers_the_step_does_not_change():
+    class Weighted(Emulator):
+        """Weights its loss by a buffer, read outside the step."""
+
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.register_buffer("weight", torch.full((1, 1, 1, 1), 2.0))
+
+        def loss_coordinates(self, prognostic, prediction, label):
+            return prediction * self.weight, label * self.weight
+
+    initial = torch.randn(2, 1, 3, 3, requires_grad=True)
+    batch = ModelBatch(one_cell_grid())
+    for _ in range(3):
+        batch.append(initial, torch.zeros(2, 0, 3, 3), torch.randn(2, 1, 3, 3))
+    emulator = Weighted(Normalized(), out_channels=1, input_steps=1).train()
+
+    # Writing to `weight` would fail this backward pass, which saved it.
+    Rollout(squared_error, checkpoint_steps=True).loss(emulator, batch).loss.backward()
+
+
+@pytest.mark.cuda
+def test_checkpointing_steps_repeats_random_draws_on_the_gpu():
+    class Dropped(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.5))
+
+        def forward(self, prognostic, boundary, ctx):
+            return nn.functional.dropout(prognostic, p=0.5, training=True) * self.weight
+
+    def gradient(checkpoint_steps: bool) -> torch.Tensor:
+        torch.manual_seed(0)
+        initial = torch.randn(4, 1, 8, 8, device="cuda", requires_grad=True)
+        batch = ModelBatch(one_cell_grid())
+        for _ in range(3):
+            batch.append(
+                initial,
+                torch.zeros(4, 0, 8, 8, device="cuda"),
+                torch.randn(4, 1, 8, 8, device="cuda"),
+            )
+        emulator = Emulator(Dropped(), out_channels=1, input_steps=1).cuda()
+        Rollout(squared_error, checkpoint_steps=checkpoint_steps).loss(
+            emulator, batch
+        ).loss.backward()
+        assert initial.grad is not None
+        return initial.grad
+
+    torch.testing.assert_close(gradient(True), gradient(False))

@@ -13,7 +13,7 @@ import torch
 from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
-from samudra.utils.checkpointing import checkpoint
+from samudra.utils.activation_checkpoint import checkpoint
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 
 

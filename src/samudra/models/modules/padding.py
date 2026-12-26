@@ -36,8 +36,12 @@ class GlobePadding(Padding):
     default. Any of ``torch.nn.functional.pad``'s modes works in longitude.
     """
 
+    MODES = ("circular", "constant", "reflect", "replicate")
+
     def __init__(self, mode: str = "circular") -> None:
         super().__init__()
+        if mode not in self.MODES:
+            raise ValueError(f"mode must be one of {self.MODES}, got {mode!r}")
         self.mode = mode
 
     def forward(self, x: torch.Tensor, n: int) -> torch.Tensor:

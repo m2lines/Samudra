@@ -195,7 +195,6 @@ class CoreBlock(torch.nn.Module):
 
         self.N_in = in_channels
         self.N_pad = int((kernel_size + (kernel_size - 1) * (dilation - 1) - 1) / 2)
-        self.pad = pad
         self.padding = as_padding(pad)
         self.upscale_factor = upscale_factor
         self.norm = norm
@@ -273,7 +272,13 @@ def _norm_layer(
 ) -> nn.Module | None:
     """The normalization ``norm`` names, or builds, for ``channels``; None for none."""
     if callable(norm):
-        return norm(channels)
+        layer = norm(channels)
+        if not isinstance(layer, nn.Module):
+            raise TypeError(
+                f"norm must build an nn.Module for a number of channels; "
+                f"it returned {type(layer).__name__}"
+            )
+        return layer
     if norm == "batch":
         return torch.nn.BatchNorm2d(channels)
     if norm == "instance":

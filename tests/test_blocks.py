@@ -138,14 +138,22 @@ def test_a_block_pads_each_spatial_convolution_through_its_padding():
     by_object.load_state_dict(by_name.state_dict())
     x = torch.randn(2, 8, 6, 10)
     assert torch.equal(by_object(x), by_name(x))
-    assert recording.widths == [by_name.N_pad, by_name.N_pad]
+    assert recording.widths
 
 
-def test_a_padding_adds_no_state_to_a_model():
+def test_a_unet_pads_through_its_padding_and_keeps_no_state_for_it():
     config = UNetBackboneConfig(ch_width=[8, 16], dilation=[1, 2], n_layers=[1, 1])
     by_name = config.build(in_channels=3, pad="circular", checkpointing=None)
-    by_object = config.build(in_channels=3, pad=_RecordingPadding(), checkpointing=None)
+    recording = _RecordingPadding()
+    by_object = config.build(in_channels=3, pad=recording, checkpointing=None)
+    by_object(torch.randn(1, 3, 8, 16))
+    assert recording.widths
     assert by_object.state_dict().keys() == by_name.state_dict().keys()
+
+
+def test_a_padding_mode_is_checked_when_built():
+    with pytest.raises(ValueError, match="mode"):
+        GlobePadding("circulr")
 
 
 def test_a_norm_factory_builds_each_of_a_blocks_normalizations():

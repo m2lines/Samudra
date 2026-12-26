@@ -45,7 +45,7 @@ WetMask = Bool[Tensor, "channels height width"]
 PhysicalStates = Float[Tensor, "batch state_history channels height width"]
 Predictions = Float[Tensor, "batch time channels height width"]
 ForcingMode = Literal["per_source", "shared_era5"]
-Padding = Literal["circular", "constant", "reflect", "replicate"]
+PadMode = Literal["circular", "constant", "reflect", "replicate"]
 
 # Unit-sphere neighbor distances at one degree are approximately 0.017. Scaling
 # by 100 gives order-one spacing inputs alongside the other geometry features.
@@ -78,7 +78,7 @@ class SurfaceInitializedConfig(BaseConfig):
     """
 
     backbone: UNetBackboneConfig
-    pad: Padding = "circular"
+    pad: PadMode = "circular"
     initializer_backbone: UNetBackboneConfig | None = None
     evolution_backbone: UNetBackboneConfig | None = None
     forcing_mode: ForcingMode = "per_source"
@@ -117,7 +117,7 @@ class PhysicalReadout(nn.Module):
     """Samudra's zonal/meridional padding and float32 physical output head."""
 
     def __init__(
-        self, inputs: int, outputs: int, kernel_size: int, pad: Padding
+        self, inputs: int, outputs: int, kernel_size: int, pad: PadMode
     ) -> None:
         super().__init__()
         self.pad = pad
@@ -138,7 +138,7 @@ def make_unet(
     inputs: int,
     outputs: int,
     config: UNetBackboneConfig,
-    pad: Padding,
+    pad: PadMode,
     kernel_size: int = 1,
 ) -> nn.Sequential:
     """Build a shared U-Net followed by a physical-channel projection."""
@@ -211,7 +211,7 @@ class HistoryInitializer(nn.Module):
         self,
         names: Sequence[str],
         backbone: UNetBackboneConfig,
-        pad: Padding,
+        pad: PadMode,
         forcing_channels: int = MODEL_FORCING_CHANNELS,
         kernel_size: int = 1,
     ) -> None:
@@ -278,7 +278,7 @@ class Evolution(nn.Module):
         self,
         channels: int,
         backbone: UNetBackboneConfig,
-        pad: Padding,
+        pad: PadMode,
         forcing_channels: int = MODEL_FORCING_CHANNELS,
         kernel_size: int = 1,
     ) -> None:
@@ -316,7 +316,7 @@ class SurfaceInitializedModel(nn.Module):
         names: Sequence[str],
         *,
         backbone: UNetBackboneConfig,
-        pad: Padding = "circular",
+        pad: PadMode = "circular",
         activation_checkpointing: bool = True,
         initializer_backbone: UNetBackboneConfig | None = None,
         evolution_backbone: UNetBackboneConfig | None = None,

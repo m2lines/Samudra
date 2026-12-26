@@ -41,7 +41,6 @@ class Samudra(nn.Module):
         if last_kernel_size % 2 == 0:
             raise ValueError(f"last_kernel_size must be odd, got {last_kernel_size}")
         self.N_pad = (last_kernel_size - 1) // 2
-        self.pad = pad
         self.padding = as_padding(pad)
 
         if pos_channels > 0:

@@ -680,6 +680,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         loss_fn,
         detach_every=cfg.model.gradient_detach_interval,
         delayed_loss_estimate=cfg.delayed_loss_estimate,
+        checkpoint_steps=cfg.checkpoint_rollout_steps,
     )
 
     wandb_logger = WandBLogger.init_instance()

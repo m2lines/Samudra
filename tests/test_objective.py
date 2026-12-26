@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+from torch import nn
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
@@ -167,3 +168,45 @@ def test_rollout_passes_each_step_its_own_inputs():
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]
+
+
+class Normalized(nn.Module):
+    """A scale after a BatchNorm, whose running statistics a step updates."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.BatchNorm2d(1)
+        self.weight = nn.Parameter(torch.tensor(0.5))
+
+    def forward(self, prognostic, boundary, ctx):
+        return self.norm(prognostic) * self.weight
+
+
+def _trained_once(checkpoint_steps: bool) -> tuple[torch.Tensor, Emulator]:
+    torch.manual_seed(0)
+    initial = torch.randn(4, 1, 3, 3, requires_grad=True)
+    batch = ModelBatch(one_cell_grid())
+    for _ in range(3):
+        batch.append(initial, torch.zeros(4, 0, 3, 3), torch.randn(4, 1, 3, 3))
+    emulator = Emulator(Normalized(), out_channels=1, input_steps=1).train()
+    Rollout(squared_error, checkpoint_steps=checkpoint_steps).loss(
+        emulator, batch
+    ).loss.backward()
+    assert initial.grad is not None
+    return initial.grad, emulator
+
+
+def test_checkpointing_steps_keeps_the_gradients():
+    kept, kept_emulator = _trained_once(checkpoint_steps=False)
+    recomputed, recomputed_emulator = _trained_once(checkpoint_steps=True)
+    torch.testing.assert_close(recomputed, kept, rtol=0, atol=0)
+    weight = [e.network.weight.grad for e in (kept_emulator, recomputed_emulator)]
+    torch.testing.assert_close(weight[1], weight[0], rtol=0, atol=0)
+
+
+def test_checkpointing_steps_counts_each_step_once_in_running_statistics():
+    _, kept = _trained_once(checkpoint_steps=False)
+    _, recomputed = _trained_once(checkpoint_steps=True)
+    torch.testing.assert_close(
+        recomputed.network.state_dict(), kept.network.state_dict(), rtol=0, atol=0
+    )

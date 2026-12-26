@@ -13,6 +13,11 @@ import torch.utils.checkpoint
 from jaxtyping import Float
 
 from samudra.models.modules.activations import CappedGELU
+from samudra.models.modules.padding import Padding, as_padding
+
+#: Builds a normalization layer for a number of channels, e.g.
+#: ``lambda channels: nn.GroupNorm(8, channels)``.
+NormFactory = Callable[[int], nn.Module]
 
 
 class PointwiseLinear(torch.nn.Module):
@@ -37,7 +42,14 @@ class PointwiseLinear(torch.nn.Module):
         return self.linear(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
 
-class TransposedConvUpsample(torch.nn.Module):
+class Upsample(torch.nn.Module):
+    """A layer that upsamples the grid: the U-Net adds a skip after each one.
+
+    Subclass it for a new upsampler, so the U-Net recognizes it.
+    """
+
+
+class TransposedConvUpsample(Upsample):
     def __init__(
         self,
         in_channels: int = 3,
@@ -66,7 +78,7 @@ class TransposedConvUpsample(torch.nn.Module):
         return self.upsampler(x)
 
 
-class BilinearUpsample(torch.nn.Module):
+class BilinearUpsample(Upsample):
     def __init__(self, upsampling: int = 2, **kwargs):
         super().__init__()
         self.upsampler = torch.nn.Upsample(scale_factor=upsampling, mode="bilinear")
@@ -75,7 +87,7 @@ class BilinearUpsample(torch.nn.Module):
         return self.upsampler(x)
 
 
-class ZonallyPeriodicBilinearUpsample(torch.nn.Module):
+class ZonallyPeriodicBilinearUpsample(Upsample):
     """Bilinear upsampling that enforces periodicity along the x/longitude axis."""
 
     def __init__(self, upsampling: int | tuple[int, int] = 2):
@@ -172,9 +184,9 @@ class CoreBlock(torch.nn.Module):
         out_channels: int,
         kernel_size: int,
         dilation: int,
-        pad: str,
+        pad: str | Padding,
         upscale_factor: int = 1,
-        norm: str = "batch",
+        norm: "str | NormFactory" = "batch",
     ):
         super().__init__()
         assert kernel_size % 2 != 0, "Cannot use even kernel sizes!"
@@ -183,7 +195,7 @@ class CoreBlock(torch.nn.Module):
 
         self.N_in = in_channels
         self.N_pad = int((kernel_size + (kernel_size - 1) * (dilation - 1) - 1) / 2)
-        self.pad = pad
+        self.padding = as_padding(pad)
         self.upscale_factor = upscale_factor
         self.norm = norm
 
@@ -200,7 +212,7 @@ class ConvBlock(CoreBlock):
         dilation: int = 1,
         n_layers: int = 1,
         activation: Callable[[], torch.nn.Module] = CappedGELU,
-        pad="circular",
+        pad: str | Padding = "circular",
         checkpoint_simple: bool = False,
     ):
         super().__init__(in_channels, out_channels, kernel_size, dilation, pad)
@@ -226,12 +238,7 @@ class ConvBlock(CoreBlock):
     def forward(self, fts: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
             if isinstance(layer, nn.Conv2d):
-                fts = torch.nn.functional.pad(
-                    fts, (self.N_pad, self.N_pad, 0, 0), mode=self.pad
-                )
-                fts = torch.nn.functional.pad(
-                    fts, (0, 0, self.N_pad, self.N_pad), mode="constant"
-                )
+                fts = self.padding(fts, self.N_pad)
                 # conv2d layers are expensive so we save their activations,
                 # other (simple) layers are cheap, so we don't save their activations.
             if self.checkpoint_simple and not isinstance(layer, nn.Conv2d):
@@ -260,6 +267,27 @@ def _pointwise(use_linear: bool, in_ch: int, out_ch: int) -> torch.nn.Module:
     return torch.nn.Conv2d(in_ch, out_ch, kernel_size=1, padding="same")
 
 
+def _norm_layer(
+    norm: "str | NormFactory", channels: int, instance_norm_affine: bool
+) -> nn.Module | None:
+    """The normalization ``norm`` names, or builds, for ``channels``; None for none."""
+    if callable(norm):
+        layer = norm(channels)
+        if not isinstance(layer, nn.Module):
+            raise TypeError(
+                f"norm must build an nn.Module for a number of channels; "
+                f"it returned {type(layer).__name__}"
+            )
+        return layer
+    if norm == "batch":
+        return torch.nn.BatchNorm2d(channels)
+    if norm == "instance":
+        return torch.nn.InstanceNorm2d(channels, affine=instance_norm_affine)
+    if norm == "nonorm":
+        return None
+    raise NotImplementedError(f"No {norm!r} normalization in ConvNeXtBlock")
+
+
 class ConvNeXtBlock(CoreBlock):
     """
     A convolution block as reported in https://github.com/CognitiveModeling/dlwp-hpx/blob/main/src/dlwp-hpx/dlwp/model/modules/blocks.py.
@@ -267,6 +295,15 @@ class ConvNeXtBlock(CoreBlock):
     This is a modified version of the actual ConvNextblock which is used in the HealPix
     paper. Use of dilations here.
 
+    The block is residual: ``block(x) == skip(x) + block.branch(x)``, where
+    ``skip`` is the identity when the widths match and a learned 1x1 projection
+    otherwise. Code that adds the block's update to something else should add
+    ``branch(x)``, not ``block(x)``, which already includes ``x``.
+
+    ``pad`` is a ``Padding`` for the grid, or a string, ``GlobePadding``'s
+    longitude mode. ``norm`` names a normalization (``"batch"``,
+    ``"instance"``, ``"nonorm"``) or is a function that builds one for a number
+    of channels.
     """
 
     def __init__(
@@ -277,9 +314,9 @@ class ConvNeXtBlock(CoreBlock):
         dilation: int = 1,
         n_layers: int = 1,
         activation: Callable[[], torch.nn.Module] = CappedGELU,
-        pad="circular",
+        pad: str | Padding = "circular",
         upscale_factor: int = 4,
-        norm="batch",
+        norm: "str | NormFactory" = "batch",
         checkpoint_simple: bool = False,
         pointwise_linear: bool = False,
         instance_norm_affine: bool = False,
@@ -303,20 +340,11 @@ class ConvNeXtBlock(CoreBlock):
                 dilation=dilation,
             )
         )
-        # BatchNorm
-        if norm == "batch":
-            convblock.append(torch.nn.BatchNorm2d(in_channels * upscale_factor))
-        # Instance Norm
-        elif norm == "instance":
-            convblock.append(
-                torch.nn.InstanceNorm2d(
-                    in_channels * upscale_factor, affine=instance_norm_affine
-                )
-            )
-        elif norm == "nonorm":
-            pass
-        else:
-            raise NotImplementedError
+        norm_layer = _norm_layer(
+            norm, int(in_channels * upscale_factor), instance_norm_affine
+        )
+        if norm_layer is not None:
+            convblock.append(norm_layer)
         if activation is not None:
             convblock.append(activation())
         convblock.append(
@@ -327,20 +355,11 @@ class ConvNeXtBlock(CoreBlock):
                 dilation=dilation,
             )
         )
-        # BatchNorm
-        if norm == "batch":
-            convblock.append(torch.nn.BatchNorm2d(in_channels * upscale_factor))
-        # Instance Norm
-        elif norm == "instance":
-            convblock.append(
-                torch.nn.InstanceNorm2d(
-                    in_channels * upscale_factor, affine=instance_norm_affine
-                )
-            )
-        elif norm == "nonorm":
-            pass
-        else:
-            raise NotImplementedError
+        norm_layer = _norm_layer(
+            norm, int(in_channels * upscale_factor), instance_norm_affine
+        )
+        if norm_layer is not None:
+            convblock.append(norm_layer)
         if activation is not None:
             convblock.append(activation())
         # Linear postprocessing
@@ -353,21 +372,35 @@ class ConvNeXtBlock(CoreBlock):
         self.checkpoint_simple = checkpoint_simple
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # return self.skip_module(x) + self.convblock(x)
-        skip = self.skip_module(x)
+        return self.skip_module(x) + self.branch(x)
+
+    def branch(self, x: torch.Tensor) -> torch.Tensor:
+        """The block's residual update: its output without ``skip(x)``."""
         for layer in self.convblock:
             if isinstance(layer, nn.Conv2d) and layer.kernel_size[0] != 1:
-                x = torch.nn.functional.pad(
-                    x, (self.N_pad, self.N_pad, 0, 0), mode=self.pad
-                )
-                x = torch.nn.functional.pad(
-                    x, (0, 0, self.N_pad, self.N_pad), mode="constant"
-                )
+                x = self.padding(x, self.N_pad)
             if self.checkpoint_simple and not isinstance(layer, nn.Conv2d):
                 x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False)
             else:
                 x = layer(x)
-        return skip + x
+        return x
+
+    def start_as_identity(self) -> "ConvNeXtBlock":
+        """Zero the branch's last layer, so ``block(x) == x`` until it trains.
+
+        For a block inserted into a trained model, which then starts as the
+        model it was inserted into. Only a block whose widths match adds its
+        input back unchanged. Returns the block.
+        """
+        if self.in_channels != self.out_channels:
+            raise ValueError(
+                f"A block from {self.in_channels} to {self.out_channels} channels "
+                "projects its input, so it can't start as the identity"
+            )
+        with torch.no_grad():
+            for parameter in self.convblock[-1].parameters():
+                parameter.zero_()
+        return self
 
 
 class CoreBlockBuilder(Protocol):
@@ -377,12 +410,10 @@ class CoreBlockBuilder(Protocol):
         out_channels: int,
         dilation: int,
         n_layers: int,
-        pad: str,
+        pad: str | Padding,
         checkpoint_simple: bool,
     ) -> CoreBlock: ...
 
 
 class UpsamplingBlockBuilder(Protocol):
-    def __call__(
-        self, in_channels: int, out_channels: int
-    ) -> BilinearUpsample | TransposedConvUpsample: ...
+    def __call__(self, in_channels: int, out_channels: int) -> Upsample: ...

@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.utils.checkpoint
 
 from samudra.constants import Boundary, GridSize, Prognostic
+from samudra.models.modules.padding import Padding, as_padding
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.device import autocast
@@ -29,7 +30,7 @@ class Samudra(nn.Module):
         in_channels: int,
         out_channels: int,
         last_kernel_size: int,
-        pad: str,
+        pad: str | Padding,
         unet: UNetBackbone,
         pos_channels: int,
         add_3d_coordinates: nn.Module | None,
@@ -40,7 +41,7 @@ class Samudra(nn.Module):
         if last_kernel_size % 2 == 0:
             raise ValueError(f"last_kernel_size must be odd, got {last_kernel_size}")
         self.N_pad = (last_kernel_size - 1) // 2
-        self.pad = pad
+        self.padding = as_padding(pad)
 
         if pos_channels > 0:
             self.positional_params = nn.Parameter(torch.empty(pos_channels, *grid_size))
@@ -72,12 +73,7 @@ class Samudra(nn.Module):
                 fts = self.add_3d_coordinates(fts, ctx.input_resolution_cpu)
 
             fts = self.unet(fts)
-            fts = torch.nn.functional.pad(
-                fts, (self.N_pad, self.N_pad, 0, 0), mode=self.pad
-            )
-            fts = torch.nn.functional.pad(
-                fts, (0, 0, self.N_pad, self.N_pad), mode="constant"
-            )
+            fts = self.padding(fts, self.N_pad)
         # TODO(jder): would be nice to keep inputs in bfloat16 and
         # have the convolution use float32 internally & in output dtype.
         fts = fts.to(torch.float32)

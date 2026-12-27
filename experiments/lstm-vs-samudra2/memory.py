@@ -401,8 +401,11 @@ def run_forecast(
     from samudra.utils.multiton import MultitonScope
 
     cfg = TrainConfig.from_yaml_and_cli([str(config), *overrides])
-    # As samudra train reads the data.
+    # As samudra train reads the data and picks cuDNN's algorithms: every
+    # earlier forecast of this experiment ran inside a trainer, and in bfloat16
+    # another algorithm moves a forecast by a few hundredths of a std in 8 steps.
     dask.config.set(scheduler="synchronous")
+    torch.backends.cudnn.benchmark = True
     with MultitonScope():
         data = build_data(cfg, include_inference=True)
         model = load_emulator(cfg, data, weights, emulator=build, ema=ema)

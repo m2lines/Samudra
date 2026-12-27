@@ -40,20 +40,17 @@ Run inside the experiment branch's environment, from the repository root::
     python experiments/lstm-vs-samudra2/backbone.py forecast --arm latent \\
         --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
 
-The stages and forecast options are memory.py's (``--init-from``, ``--ema``,
-``--state-stats``); a latent forecast's ``--state-stats`` logs the LSTM's
-state at every call. Training checkpoints each rollout step
-(``checkpoint_rollout_steps``), so a rollout keeps each call's latent but not
-its activations.
+The stages and forecast options are memory.py's, all from common.py
+(``--init-from``, ``--ema``, ``--state-stats``); a latent forecast's
+``--state-stats`` logs the LSTM's state at every call. Training checkpoints
+each rollout step (``checkpoint_rollout_steps``), so a rollout keeps each
+call's latent but not its activations.
 """
 
-import argparse
 import dataclasses
 import functools
 import importlib.util
-import json
 import logging
-import os
 from pathlib import Path
 from typing import Any, cast
 
@@ -65,17 +62,19 @@ import samudra as sam
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
+from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.objective import Rollout, TrainBatchOutput
 from samudra.utils.activation_checkpoint import checkpoint
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("memory", HERE / "memory.py")
+_spec = importlib.util.spec_from_file_location(
+    "common", Path(__file__).with_name("common.py")
+)
 assert _spec is not None and _spec.loader is not None
-memory = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(memory)
+common = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(common)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,8 +120,7 @@ STATE_STATS = (
     "input_mean",
 )
 
-
-PAD = memory.PAD  # Periodic in longitude, zeros in latitude.
+PAD = common.PAD
 
 
 class Block(nn.Module):
@@ -193,22 +191,17 @@ class Decoder(nn.Module):
             nn.Conv2d(b, a, 1) for a, b in zip(widths[:-1], widths[1:])
         )
         self.inject = nn.ModuleList(nn.Conv2d(f, w, 1) for f, w in zip(forcing, widths))
+        self.upsample = ZonallyPeriodicBilinearUpsample()
         self.head = nn.Conv2d(widths[0], out_channels, 3)
 
     def forward(self, h: torch.Tensor, forcing: list[torch.Tensor]) -> torch.Tensor:
         x = self.levels[-1](h + self.inject[-1](forcing[-1]))
         for i in reversed(range(len(self.narrow))):
-            x = self.narrow[i](_upsample(x, forcing[i].shape[-2:]))
+            # Cropped to the finer level's grid, which pooling may have floored.
+            height, width = forcing[i].shape[-2:]
+            x = self.narrow[i](self.upsample(x)[..., :height, :width])
             x = self.levels[i](x + self.inject[i](forcing[i]))
         return self.head(PAD(x, 1))
-
-
-def _upsample(x: torch.Tensor, size: Any) -> torch.Tensor:
-    """Bilinear upsampling, periodic in longitude."""
-    padded = F.pad(x, (1, 1, 0, 0), mode="circular")
-    up = F.interpolate(padded, scale_factor=2, mode="bilinear", align_corners=False)
-    up = up[..., 2:-2]
-    return up[..., : size[0], : size[1]]
 
 
 class Processor(nn.Module):
@@ -347,7 +340,7 @@ def emulator_for(arm: str, init_from: str | None = None):
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
         emulator = LatentEmulator(configured, data, arm=ARMS[arm])
         if init_from is not None:
-            emulator.load_state_dict(memory.read_weights(init_from))
+            emulator.load_state_dict(common.read_weights(init_from))
         n = sum(p.numel() for p in emulator.parameters())
         logger.info("Q2 %s arm: %.1fM parameters", arm, n / 1e6)
         return emulator
@@ -414,11 +407,7 @@ def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -
     replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from)}
     if weight:
         replace["objective"] = lambda rollout: ConsistentRollout(rollout, weight)
-    trainer = sam.Trainer.from_yaml(config, overrides, **replace)
-    trainer.fit()
-    if torch.cuda.is_available():
-        peak = torch.cuda.max_memory_allocated() / 2**30
-        logger.info("Peak GPU memory on %s: %.1f GiB", trainer.device, peak)
+    common.fit(config, overrides, **replace)
 
 
 def forecast(
@@ -427,67 +416,36 @@ def forecast(
     out: Path,
     steps: int | None,
     overrides: list[str],
-    config: Path = memory.CONFIG,
+    config: Path = common.CONFIG,
     *,
     ema: bool = False,
     state_stats: Path | None = None,
 ) -> None:
-    rows: list[dict[str, float]] = []
-
-    def observe(model: Emulator) -> None:
+    def observe(model: Emulator, rows: list[dict[str, float]]) -> None:
         if not cast(LatentEmulator, model).rolls:
             raise ValueError("Only the latent arm carries a state to log")
         record_state_stats(model, rows)
 
-    memory.run_forecast(
+    common.run_forecast(
         emulator_for(arm),
+        arm,
         weights,
         out,
         steps,
         overrides,
         config,
         ema=ema,
-        attrs={"arm": arm, "weights": str(weights), "ema": int(ema)},
-        observe=observe if state_stats is not None else None,
+        state_stats=state_stats,
+        observe=observe,
+        fields=STATE_STATS,
     )
-    if state_stats is not None:
-        memory.write_records(state_stats, rows, STATE_STATS)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-    t = commands.add_parser("train")
-    t.add_argument("--stage", choices=memory.STAGES, required=True)
-    t.add_argument("--arm", choices=ARMS, required=True)
-    t.add_argument("--init-from", help="Checkpoint whose weights the arm starts from")
-    f = commands.add_parser("forecast")
-    f.add_argument("--arm", choices=ARMS, required=True)
-    f.add_argument("--weights", required=True, help="The arm's EMA checkpoint")
-    f.add_argument("--out", type=Path, required=True)
-    f.add_argument("--steps", type=int, help="Default: the whole inference window")
-    f.add_argument(
-        "--ema",
-        action="store_true",
-        help="Take the EMA's weights from a training checkpoint (ckpt_N.pt)",
-    )
-    f.add_argument(
-        "--state-stats", type=Path, help="CSV to log the LSTM's state to, at every call"
-    )
-    args, overrides = parser.parse_known_args()
-    overrides = [o for o in overrides if o != "--"]
-    record = {
-        "command": args.command,
-        "stage": getattr(args, "stage", None),
-        "arm": args.arm,
-        "commit": os.environ.get("CODE_COMMIT"),
-    }
-    logger.info("Experiment: %s", json.dumps(record))
+    parser, _ = common.parser(__doc__, list(ARMS), "the LSTM's state")
+    args, overrides = common.parse(parser)
     if args.command == "train":
-        if (args.stage == "finetune") != (args.init_from is not None):
-            parser.error("--init-from is required for --stage finetune, and only there")
-        train(args.arm, args.init_from, overrides, config=memory.STAGES[args.stage])
+        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
     else:
         forecast(
             args.arm,

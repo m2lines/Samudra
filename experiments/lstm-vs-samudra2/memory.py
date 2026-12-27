@@ -42,16 +42,16 @@ another arm: ``--arm reset`` with ``mem``'s weights runs its network with the
 state zeroed every call.
 
 Arguments after ``--`` override fields of the stage's config (the forecast
-reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training runs under ``torchrun`` for several GPUs.
+reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training
+runs under ``torchrun`` for several GPUs. The command line, training and
+forecast code that the experiment's scripts share is in common.py.
 """
 
-import argparse
-import csv
 import dataclasses
-import json
+import importlib.util
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -61,17 +61,18 @@ from torch import nn
 
 import samudra as sam
 from samudra.constants import Boundary, Prognostic
-from samudra.emulator import Emulator, RolloutState, migrate_checkpoint
+from samudra.emulator import Emulator, RolloutState
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-HERE = Path(__file__).resolve().parent
-STAGES = {
-    "base": HERE / "configs" / "train.yaml",
-    "finetune": HERE / "configs" / "finetune.yaml",
-}
-CONFIG = STAGES["finetune"]
+_spec = importlib.util.spec_from_file_location(
+    "common", Path(__file__).with_name("common.py")
+)
+assert _spec is not None and _spec.loader is not None
+common = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(common)
+PAD = common.PAD
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,12 +94,6 @@ LEVELS = 3
 # replaces about 5% of the old each call, a memory of roughly 20 calls (100
 # days). This is the role of the LSTM's initial forget bias in NeuralHydrology.
 GATE_BIAS = -3.0
-
-# Periodic in longitude, zeros in latitude, as the control pads.
-PAD = sam.models.GlobePadding("circular")
-
-# What a forecast calls after each step, if anything (``Emulator.forecast``).
-OnStep = Callable[[sam.ForecastStep], None]
 
 
 class MinConvGRU(nn.Module):
@@ -236,17 +231,10 @@ class RecurrentEmulator(Emulator):
         return self._shapes[grid]
 
 
-def read_weights(path: str | os.PathLike) -> dict[str, torch.Tensor]:
-    """The emulator weights in a checkpoint, in this code's layout."""
-    checkpoint = migrate_checkpoint(
-        torch.load(path, map_location="cpu", weights_only=False)
-    )
-    return dict(checkpoint["model"])
-
-
 def load_weights(emulator: Emulator, path: str | os.PathLike) -> None:
     """Start ``emulator`` from ``path``'s weights. The control's leave only new cells unset."""
-    missing, unexpected = emulator.load_state_dict(read_weights(path), strict=False)
+    weights = common.read_weights(path)
+    missing, unexpected = emulator.load_state_dict(weights, strict=False)
     stray = [k for k in missing if not k.startswith("cells.")]
     if unexpected or stray:
         raise ValueError(
@@ -256,11 +244,12 @@ def load_weights(emulator: Emulator, path: str | os.PathLike) -> None:
         logger.info("Loaded %s; %d new cell tensors start fresh", path, len(missing))
 
 
-def emulator_for(arm: Arm, init_from: str | None = None):
+def emulator_for(arm_name: str, init_from: str | None = None):
     """The function ``Trainer.from_config`` calls to build this arm's emulator.
 
     ``init_from`` names the weights a training run starts from.
     """
+    arm = ARMS[arm_name]
 
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
         emulator = (
@@ -331,16 +320,9 @@ def train(
     arm_name: str,
     init_from: str | None,
     overrides: list[str],
-    config: Path = CONFIG,
+    config: Path = common.CONFIG,
 ) -> None:
-    arm = ARMS[arm_name]
-    trainer = sam.Trainer.from_yaml(
-        config, overrides, emulator=emulator_for(arm, init_from)
-    )
-    trainer.fit()
-    if torch.cuda.is_available():
-        peak = torch.cuda.max_memory_allocated() / 2**30
-        logger.info("Peak GPU memory on %s: %.1f GiB", trainer.device, peak)
+    common.fit(config, overrides, emulator=emulator_for(arm_name, init_from))
 
 
 def forecast(
@@ -349,126 +331,32 @@ def forecast(
     out: Path,
     steps: int | None,
     overrides: list[str],
-    config: Path = CONFIG,
+    config: Path = common.CONFIG,
     *,
     ema: bool = False,
     state_stats: Path | None = None,
 ) -> None:
     """The free-running forecast through the config's inference window."""
-    rows: list[dict[str, float]] = []
-
-    def observe(model: Emulator) -> None:
-        record_state_stats(model, rows)
-
-    run_forecast(
-        emulator_for(ARMS[arm_name]),
+    common.run_forecast(
+        emulator_for(arm_name),
+        arm_name,
         weights,
         out,
         steps,
         overrides,
         config,
         ema=ema,
-        attrs={"arm": arm_name, "weights": str(weights), "ema": int(ema)},
-        observe=observe if state_stats is not None else None,
+        state_stats=state_stats,
+        observe=record_state_stats,
+        fields=STATE_STATS,
     )
-    if state_stats is not None:
-        write_records(state_stats, rows, STATE_STATS)
-
-
-def run_forecast(
-    build: Any,
-    weights: str,
-    out: Path,
-    steps: int | None,
-    overrides: list[str],
-    config: Path,
-    *,
-    ema: bool,
-    attrs: dict[str, Any],
-    observe: Callable[[Emulator], OnStep | None] | None = None,
-) -> None:
-    """Forecast through the config's inference window with the emulator
-    ``build`` makes, from ``weights``.
-
-    ``observe(model)``, if given, is called with the loaded emulator before
-    the forecast runs; it may return a function for the forecast to call
-    after each step (``Emulator.forecast``'s ``on_step``).
-    """
-    import dask
-
-    from samudra.config import TrainConfig
-    from samudra.train import build_data, load_emulator
-    from samudra.utils.multiton import MultitonScope
-
-    cfg = TrainConfig.from_yaml_and_cli([str(config), *overrides])
-    # As samudra train reads the data and picks cuDNN's algorithms: every
-    # earlier forecast of this experiment ran inside a trainer, and with
-    # PyTorch's default TF32 convolutions another algorithm moves a forecast by
-    # a few hundredths of a std in 8 steps.
-    dask.config.set(scheduler="synchronous")
-    torch.backends.cudnn.benchmark = True
-    with MultitonScope():
-        data = build_data(cfg, include_inference=True)
-        model = load_emulator(cfg, data, weights, emulator=build, ema=ema)
-        model.to("cuda" if torch.cuda.is_available() else "cpu")
-        on_step = observe(model) if observe else None
-        dataset = data.rollout("inference")
-        steps = steps or len(dataset) * dataset.output_steps
-        rollout = model.forecast(data, steps, split="inference", on_step=on_step)
-    rollout.attrs.update(attrs)
-    out.mkdir(parents=True, exist_ok=True)
-    rollout.to_zarr(out / "predictions.zarr", mode="w-")
-    logger.info("Wrote %d steps to %s", rollout.sizes["time"], out / "predictions.zarr")
-
-
-def write_records(
-    path: Path, rows: list[dict[str, float]], fields: Sequence[str]
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(fields))
-        writer.writeheader()
-        writer.writerows(rows)
-    logger.info("Wrote %d state records to %s", len(rows), path)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-    t = commands.add_parser("train")
-    t.add_argument("--stage", choices=STAGES, required=True)
-    t.add_argument("--arm", choices=ARMS, required=True)
-    t.add_argument("--init-from", help="Checkpoint whose weights the arm starts from")
-    f = commands.add_parser("forecast")
-    f.add_argument("--arm", choices=ARMS, required=True)
-    f.add_argument("--weights", required=True, help="The arm's EMA checkpoint")
-    f.add_argument("--out", type=Path, required=True)
-    f.add_argument("--steps", type=int, help="Default: the whole inference window")
-    f.add_argument(
-        "--ema",
-        action="store_true",
-        help="Take the EMA's weights from a training checkpoint (ckpt_N.pt)",
-    )
-    f.add_argument(
-        "--state-stats",
-        type=Path,
-        help="CSV to log each memory cell's state to, at every call",
-    )
-    args, overrides = parser.parse_known_args()
-    overrides = [o for o in overrides if o != "--"]
-    record = {
-        "command": args.command,
-        "stage": getattr(args, "stage", None),
-        "arm": args.arm,
-        "commit": os.environ.get("CODE_COMMIT"),
-    }
-    logger.info("Experiment: %s", json.dumps(record))
+    parser, _ = common.parser(__doc__, list(ARMS), "each memory cell's state")
+    args, overrides = common.parse(parser)
     if args.command == "train":
-        # A fine-tune starts from base weights; a base run starts fresh.
-        if (args.stage == "finetune") != (args.init_from is not None):
-            parser.error("--init-from is required for --stage finetune, and only there")
-        train(args.arm, args.init_from, overrides, config=STAGES[args.stage])
+        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
     else:
         forecast(
             args.arm,

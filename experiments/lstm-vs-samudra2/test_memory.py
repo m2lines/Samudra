@@ -66,7 +66,7 @@ def _inputs(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _arm(name: str, control: Emulator) -> Emulator:
-    return memory.emulator_for(memory.ARMS[name], None)(control, cast(Any, None))
+    return memory.emulator_for(name, None)(control, cast(Any, None))
 
 
 @pytest.mark.parametrize("arm", ["mem", "reset"])

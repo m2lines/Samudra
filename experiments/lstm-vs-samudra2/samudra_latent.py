@@ -51,12 +51,9 @@ Run inside the experiment branch's environment, from the repository root::
 weights and fails unless they agree.
 """
 
-import argparse
 import dataclasses
 import importlib.util
-import json
 import logging
-import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -75,11 +72,12 @@ from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("memory", HERE / "memory.py")
+_spec = importlib.util.spec_from_file_location(
+    "common", Path(__file__).with_name("common.py")
+)
 assert _spec is not None and _spec.loader is not None
-memory = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(memory)
+common = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(common)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,9 +91,6 @@ ARMS = {"rolled": Arm(rolls=True), "markov": Arm(rolls=False)}
 FORCING_WIDTH = 64
 
 STATE_STATS = ("call", "level", "rms", "absmax", "update_rms")
-
-# What a forecast calls after each step (``Emulator.forecast``'s ``on_step``).
-OnStep = Callable[[sam.ForecastStep], None]
 
 
 def _pad_to(x: torch.Tensor, shape: torch.Size) -> torch.Tensor:
@@ -146,12 +141,10 @@ class Processor(nn.Module):
         self, boundary: Boundary, latent: list[torch.Tensor]
     ) -> list[torch.Tensor]:
         g = F.gelu(self.forcing(self.padding(boundary, 1)))
-        features = []
-        for inject, z in zip(self.inject, latent):
-            features.append(
-                inject(F.adaptive_avg_pool2d(g, (z.shape[-2], z.shape[-1])))
-            )
-        return features
+        return [
+            inject(F.adaptive_avg_pool2d(g, (z.shape[-2], z.shape[-1])))
+            for inject, z in zip(self.inject, latent)
+        ]
 
     def forward(self, features: UNetFeatures, boundary: Boundary) -> UNetFeatures:
         latent = _latent(features)
@@ -237,7 +230,7 @@ def emulator_for(arm: str, init_from: str | None = None):
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
         emulator = SamudraLatent(configured, data, arm=ARMS[arm])
         if init_from is not None:
-            emulator.load_state_dict(memory.read_weights(init_from))
+            emulator.load_state_dict(common.read_weights(init_from))
         n = sum(p.numel() for p in emulator.parameters())
         logger.info("Samudra 2 latent, %s arm: %.1fM parameters", arm, n / 1e6)
         return emulator
@@ -245,12 +238,16 @@ def emulator_for(arm: str, init_from: str | None = None):
     return build
 
 
-def latent_stats(rows: list[dict[str, float]]) -> OnStep:
+def latent_stats(
+    model: Emulator, rows: list[dict[str, float]]
+) -> Callable[[sam.ForecastStep], None]:
     """A forecast's ``on_step`` that logs the rolled latent's size into ``rows``.
 
     Per roll and level: the new latent's RMS and largest magnitude, and the
     RMS of the roll's update. The first step encodes; each later one rolls.
     """
+    if not cast(SamudraLatent, model).rolls:
+        raise ValueError("Only the rolled arm carries a latent to log")
     previous: list[torch.Tensor] = []
 
     def on_step(step: sam.ForecastStep) -> None:
@@ -277,13 +274,7 @@ def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -
     # The latent carries across the rollout, so keep each step's latent and
     # recompute its activations in the backward pass.
     overrides = [*overrides, "--checkpoint_rollout_steps=true"]
-    trainer = sam.Trainer.from_yaml(
-        config, overrides, emulator=emulator_for(arm, init_from)
-    )
-    trainer.fit()
-    if torch.cuda.is_available():
-        peak = torch.cuda.max_memory_allocated() / 2**30
-        logger.info("Peak GPU memory on %s: %.1f GiB", trainer.device, peak)
+    common.fit(config, overrides, emulator=emulator_for(arm, init_from))
 
 
 def forecast(
@@ -292,31 +283,24 @@ def forecast(
     out: Path,
     steps: int | None,
     overrides: list[str],
-    config: Path = memory.CONFIG,
+    config: Path = common.CONFIG,
     *,
     ema: bool = False,
     state_stats: Path | None = None,
 ) -> None:
-    rows: list[dict[str, float]] = []
-
-    def observe(model: Emulator) -> OnStep:
-        if not cast(SamudraLatent, model).rolls:
-            raise ValueError("Only the rolled arm carries a latent to log")
-        return latent_stats(rows)
-
-    memory.run_forecast(
+    common.run_forecast(
         emulator_for(arm),
+        arm,
         weights,
         out,
         steps,
         overrides,
         config,
         ema=ema,
-        attrs={"arm": arm, "weights": str(weights), "ema": int(ema)},
-        observe=observe if state_stats is not None else None,
+        state_stats=state_stats,
+        observe=latent_stats,
+        fields=STATE_STATS,
     )
-    if state_stats is not None:
-        memory.write_records(state_stats, rows, STATE_STATS)
 
 
 def check(weights: str, out: Path, steps: int, overrides: list[str]) -> None:
@@ -325,7 +309,12 @@ def check(weights: str, out: Path, steps: int, overrides: list[str]) -> None:
     """
     import xarray as xr
 
-    memory.forecast("control", weights, out / "control", steps, overrides)
+    def control(configured: Emulator, data: sam.OceanData) -> Emulator:
+        return configured
+
+    common.run_forecast(
+        control, "control", weights, out / "control", steps, overrides, common.CONFIG
+    )
     forecast("markov", weights, out / "markov", steps, overrides)
     a = xr.open_zarr(out / "control" / "predictions.zarr")
     b = xr.open_zarr(out / "markov" / "predictions.zarr")
@@ -344,45 +333,14 @@ def check(weights: str, out: Path, steps: int, overrides: list[str]) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-    t = commands.add_parser("train")
-    t.add_argument("--stage", choices=memory.STAGES, required=True)
-    t.add_argument("--arm", choices=ARMS, required=True)
-    t.add_argument("--init-from", help="Checkpoint whose weights the arm starts from")
-    f = commands.add_parser("forecast")
-    f.add_argument("--arm", choices=ARMS, required=True)
-    f.add_argument("--weights", required=True, help="The arm's EMA checkpoint")
-    f.add_argument("--out", type=Path, required=True)
-    f.add_argument("--steps", type=int, help="Default: the whole inference window")
-    f.add_argument(
-        "--ema",
-        action="store_true",
-        help="Take the EMA's weights from a training checkpoint (ckpt_N.pt)",
-    )
-    f.add_argument(
-        "--state-stats",
-        type=Path,
-        help="CSV to log the latent's size to, at every call",
-    )
+    parser, commands = common.parser(__doc__, list(ARMS), "the latent's size")
     c = commands.add_parser("check")
     c.add_argument("--weights", required=True, help="The control's EMA checkpoint")
     c.add_argument("--out", type=Path, required=True)
     c.add_argument("--steps", type=int, default=8)
-    args, overrides = parser.parse_known_args()
-    overrides = [o for o in overrides if o != "--"]
-    record = {
-        "command": args.command,
-        "stage": getattr(args, "stage", None),
-        "arm": getattr(args, "arm", None),
-        "commit": os.environ.get("CODE_COMMIT"),
-    }
-    logger.info("Experiment: %s", json.dumps(record))
+    args, overrides = common.parse(parser)
     if args.command == "train":
-        if (args.stage == "finetune") != (args.init_from is not None):
-            parser.error("--init-from is required for --stage finetune, and only there")
-        train(args.arm, args.init_from, overrides, config=memory.STAGES[args.stage])
+        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
     elif args.command == "forecast":
         forecast(
             args.arm,

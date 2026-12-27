@@ -5,6 +5,7 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
+import functools
 from typing import Any, Protocol
 
 import torch
@@ -12,6 +13,7 @@ import torch
 from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
+from samudra.utils.activation_checkpoint import checkpoint
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 
 
@@ -74,7 +76,10 @@ class Rollout:
     Each step's prediction becomes the next step's input, and each step
     passes the batch's inputs for it (``RolloutStep.inputs``) to the emulator.
     ``detach_every`` cuts the gradient through the rollout state every that
-    many steps (0 never does).
+    many steps (0 never does). ``checkpoint_steps`` keeps only the state
+    between steps and recomputes each step's activations in the backward pass:
+    a long rollout then needs the memory of one step's activations rather than
+    all of them, for about one more forward pass of compute.
     Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
     target they compare increments.
 
@@ -89,12 +94,14 @@ class Rollout:
         *,
         detach_every: int = 0,
         delayed_loss_estimate: bool = False,
+        checkpoint_steps: bool = False,
     ) -> None:
         if detach_every < 0:
             raise ValueError(f"detach_every must be >= 0, got {detach_every}")
         self.loss_fn = loss_fn
         self.detach_every = detach_every
         self.delayed_loss_estimate = delayed_loss_estimate
+        self.checkpoint_steps = checkpoint_steps
 
     def window(self, stage: TrainStage) -> Window:
         """A rollout of the stage's length needs that many steps of forcing and labels."""
@@ -107,9 +114,13 @@ class Rollout:
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
                 state = state.detach()
 
-            pred, next_state = emulator.step(
-                state, step.forcing, batch.ctx, **step.inputs
+            call = functools.partial(
+                emulator.step, state, step.forcing, batch.ctx, **step.inputs
             )
+            if self.checkpoint_steps and torch.is_grad_enabled():
+                pred, next_state = checkpoint(emulator, call)
+            else:
+                pred, next_state = call()
 
             step_loss = self.loss_fn(
                 *emulator.loss_coordinates(state.history, pred, step.label),

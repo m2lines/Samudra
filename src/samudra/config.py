@@ -1835,6 +1835,15 @@ class TrainConfig(TopLevelConfig):
     ema_decay: float = 0.999
     faster_decay_at_start: bool = True
     delayed_loss_estimate: bool = False
+    checkpoint_rollout_steps: bool = Field(
+        default=False,
+        description=(
+            "Recompute each rollout step's activations in the backward pass "
+            "instead of keeping them all: memory for one step, not the whole "
+            "rollout, for about one more forward pass. Independent of "
+            "model.checkpointing, which checkpoints layers within a step."
+        ),
+    )
     backend: TrainBackendConfig = "auto"
 
     # Profiling parameters

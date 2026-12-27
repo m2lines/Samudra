@@ -830,6 +830,7 @@ def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
         loss_fn,
         detach_every=cfg.model.gradient_detach_interval,
         delayed_loss_estimate=cfg.delayed_loss_estimate,
+        checkpoint_steps=cfg.checkpoint_rollout_steps,
     )
     objective = replace.get("objective")
     trained_objective = (

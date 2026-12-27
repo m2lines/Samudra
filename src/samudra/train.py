@@ -71,22 +71,44 @@ logger = logging.getLogger(__name__)
 DEBUG_TRAIN_BATCHES = 4
 
 
+def _backward_and_sync(
+    module: nn.parallel.DistributedDataParallel, loss: torch.Tensor
+) -> None:
+    """Only step on accumulated gradients after DDP has reduced them."""
+
+    def trainable() -> Iterator[nn.Parameter]:
+        for name, parameter in module.module.named_parameters():
+            if parameter.requires_grad and name not in module.parameters_to_ignore:
+                yield parameter
+
+    # Default DDP requires every parameter, so watching one is enough. With
+    # unused-parameter detection any trainable subset may participate.
+    watched = (
+        tuple(trainable()) if module.find_unused_parameters else (next(trainable()),)
+    )
+    reached = False
+
+    def mark_reached(grad: torch.Tensor) -> None:
+        nonlocal reached
+        reached = True
+
+    with torch.autograd.graph.register_multi_grad_hook(
+        watched, mark_reached, mode="any"
+    ):
+        loss.backward()
+
+    # The reducer detects unfinished buckets, but a disconnected loss starts
+    # no reduction at all. Earlier microbatches can still have local gradients.
+    module._check_reducer_finalized()
+    if not reached and any(p.grad is not None for p in trainable()):
+        raise RuntimeError(
+            "The final backward did not reach any trained parameter. "
+            "DDP did not synchronize the accumulated gradients."
+        )
+
+
 @contextlib.contextmanager
-def _gradient_sync(
-    module: nn.Module, *, accumulation: int, should_step: bool
-) -> Iterator[None]:
-    """Defer DDP gradient reduction until the microbatch that steps the optimizer."""
-    if accumulation == 1 or not isinstance(module, nn.parallel.DistributedDataParallel):
-        yield
-        return
-
-    if should_step:
-        yield
-        # A parameter used only on earlier microbatches can leave a bucket
-        # unreduced. Fail before stepping, even if there is no next forward.
-        module._check_reducer_finalized()
-        return
-
+def _no_sync(module: nn.parallel.DistributedDataParallel) -> Iterator[None]:
     # no_sync also skips buffer broadcasts on the next forward. Keep those
     # broadcasts for models and objectives that update buffers between batches.
     forward_sync = module.require_forward_param_sync
@@ -378,6 +400,12 @@ class Trainer:
             else total_batches
         )
 
+        ddp = (
+            self._objective_loss
+            if accumulation > 1
+            and isinstance(self._objective_loss, nn.parallel.DistributedDataParallel)
+            else None
+        )
         for batch_index, batch in enumerate(
             metric_logger.log_every(self.train_loader, 1, header)
         ):
@@ -405,13 +433,17 @@ class Trainer:
                 is_last = batch_index + 1 == total_batches
                 should_step = (batch_index + 1) % accumulation == 0 or is_last
                 # DDP decides during forward whether to reduce gradients on backward.
-                with _gradient_sync(
-                    self._objective_loss,
-                    accumulation=accumulation,
-                    should_step=should_step,
+                with (
+                    _no_sync(ddp)
+                    if ddp is not None and not should_step
+                    else contextlib.nullcontext()
                 ):
                     batch_output: TrainBatchOutput = self._objective_loss(batch)
-                    (batch_output.loss / r).backward()
+                    scaled_loss = batch_output.loss / r
+                    if ddp is not None and should_step:
+                        _backward_and_sync(ddp, scaled_loss)
+                    else:
+                        scaled_loss.backward()
 
                 train_aggregator.record_batch(batch_output)
 

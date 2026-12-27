@@ -25,6 +25,7 @@ from samudra.objective import Rollout
 from samudra.train import Trainer
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import DataBundle, LoadStats
+from samudra.utils.ema import EMATracker
 from samudra.utils.multiton import MultitonScope
 
 
@@ -56,7 +57,7 @@ def _batch(rank, width):
     return batch
 
 
-def _train(rank, accumulation, conditional, *, cap=7, detect_unused=True):
+def _train(rank, accumulation, conditional, *, cap=7, detect_unused=True, loss_fn=mse):
     data = OceanData(
         DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
         CpuDataLoadingConfig(),
@@ -65,7 +66,7 @@ def _train(rank, accumulation, conditional, *, cap=7, detect_unused=True):
     )
     trainer = Trainer(
         Emulator(_Scale(conditional), out_channels=1, input_steps=1),
-        Rollout(mse),
+        Rollout(loss_fn),
         data,
         curriculum=Curriculum.constant(1, 1, accumulation),
         optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
@@ -143,6 +144,33 @@ def _worker(rank, rendezvous):
         ):
             _train(rank, 4, conditional=True, cap=4, detect_unused=False)
         step.assert_not_called()
+
+        # A disconnected loss starts no reduction at all. Backward still
+        # succeeds, leaving rank-local gradients from the first microbatch.
+        def disconnected(pred, target, ctx):
+            if pred.shape[-1] == 2:
+                return torch.zeros(1, requires_grad=True)
+            return mse(pred, target, ctx)
+
+        for conditional in (False, True):
+            with (
+                MultitonScope(),
+                patch.object(torch.optim.SGD, "step") as step,
+                patch.object(EMATracker, "__call__") as update_ema,
+                pytest.raises(RuntimeError, match="did not reach"),
+            ):
+                _train(rank, 2, conditional, cap=2, loss_fn=disconnected)
+            step.assert_not_called()
+            update_ema.assert_not_called()
+
+        # A zero gradient still triggers DDP and reduces the earlier gradients.
+        def connected(pred, target, ctx):
+            return mse(pred, target, ctx) * (pred.shape[-1] == 1)
+
+        with MultitonScope():
+            _, steps, _, reductions = _train(rank, 2, False, cap=2, loss_fn=connected)
+        assert steps == 1
+        assert reductions == [2]
     finally:
         dist.destroy_process_group()
 

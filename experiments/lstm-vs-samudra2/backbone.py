@@ -42,11 +42,14 @@ Run inside the experiment branch's environment, from the repository root::
 
 The stages and forecast options are memory.py's (``--init-from``, ``--ema``,
 ``--state-stats``); a latent forecast's ``--state-stats`` logs the LSTM's
-state at every call.
+state at every call. Training checkpoints each rollout step
+(``checkpoint_rollout_steps``), so a rollout keeps each call's latent but not
+its activations.
 """
 
 import argparse
 import dataclasses
+import functools
 import importlib.util
 import json
 import logging
@@ -56,7 +59,6 @@ from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
-import torch.utils.checkpoint
 from torch import nn
 
 import samudra as sam
@@ -64,6 +66,7 @@ from samudra.constants import Boundary, Prognostic
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
 from samudra.objective import Rollout, TrainBatchOutput
+from samudra.utils.activation_checkpoint import checkpoint
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
@@ -119,10 +122,7 @@ STATE_STATS = (
 )
 
 
-def _pad_globe(x: torch.Tensor, n: int) -> torch.Tensor:
-    """Pad periodically in longitude and with zeros in latitude."""
-    x = F.pad(x, (n, n, 0, 0), mode="circular")
-    return F.pad(x, (0, 0, n, n), mode="constant")
+PAD = memory.PAD  # Periodic in longitude, zeros in latitude.
 
 
 class Block(nn.Module):
@@ -146,7 +146,7 @@ class Block(nn.Module):
         self.scale = nn.Parameter(torch.full((channels,), 1e-2))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = self.depthwise(_pad_globe(x, 3 * self.dilation)).permute(0, 2, 3, 1)
+        y = self.depthwise(PAD(x, 3 * self.dilation)).permute(0, 2, 3, 1)
         y = self.down(F.gelu(self.up(self.norm(y))))
         return x + (self.scale * y).permute(0, 3, 1, 2)
 
@@ -169,7 +169,7 @@ class Encoder(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
-        x = self.levels[0](self.stem(_pad_globe(x, 1)))
+        x = self.levels[0](self.stem(PAD(x, 1)))
         features = [x]
         for widen, level in zip(self.widen, self.levels[1:]):
             x = level(widen(F.avg_pool2d(x, 2)))
@@ -200,7 +200,7 @@ class Decoder(nn.Module):
         for i in reversed(range(len(self.narrow))):
             x = self.narrow[i](_upsample(x, forcing[i].shape[-2:]))
             x = self.levels[i](x + self.inject[i](forcing[i]))
-        return self.head(_pad_globe(x, 1))
+        return self.head(PAD(x, 1))
 
 
 def _upsample(x: torch.Tensor, size: Any) -> torch.Tensor:
@@ -262,15 +262,6 @@ class LatentLSTM(nn.Module):
         self.decoder = Decoder(WIDTHS, FORCING_WIDTHS, LEVEL_BLOCKS, out_channels)
 
 
-class Log(list):
-    """State records that a copy of the emulator (a forecast deep-copies it)
-    still appends to.
-    """
-
-    def __deepcopy__(self, memo: Any) -> "Log":
-        return self
-
-
 class LatentEmulator(Emulator):
     """Steps an LSTM latent forward and decodes each step's increment."""
 
@@ -290,8 +281,6 @@ class LatentEmulator(Emulator):
             target=configured.target,
         )
         self.rolls = arm.rolls
-        self.records: list[dict[str, float]] | None = None  # Set to log the state.
-        self._calls = 0
 
     @property
     def net(self) -> LatentLSTM:
@@ -302,45 +291,40 @@ class LatentEmulator(Emulator):
         return c, torch.tanh(c)
 
     def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
-        self._calls = 0
         if not self.rolls:
             return RolloutState(history)
-        return RolloutState(history, self._run(self.encode, history))
+        if self.training and torch.is_grad_enabled():
+            # Outside the rollout's checkpointed steps, so checkpointed here.
+            return RolloutState(history, checkpoint(self, lambda: self.encode(history)))
+        return RolloutState(history, self.encode(history))
 
     def predict(
         self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
     ) -> tuple[torch.Tensor, Any]:
         if inputs:
             raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
-        c, h = state.memory if self.rolls else self._run(self.encode, state.history)
-        output, c, h = self._run(self._step, c, h, forcing)
+        c, h = state.memory if self.rolls else self.encode(state.history)
+        features = self.net.forcing(forcing)
+        c, h, _, _ = self.net.processor(c, h, features[-1])
+        output = self.net.decoder(h, features)
         return output, ((c, h) if self.rolls else None)
 
-    def _step(
-        self, c: torch.Tensor, h: torch.Tensor, forcing: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        features = self.net.forcing(forcing)
-        c, h, f, i = self.net.processor(c, h, features[-1])
-        if self.records is not None:
-            self._record(c, h, f, i)
-        return self.net.decoder(h, features), c, h
 
-    def _run(self, fn: Any, *args: torch.Tensor) -> Any:
-        """``fn(*args)``, recomputed in the backward pass when training: a
-        rollout then keeps only each call's inputs, not its activations.
-        """
-        if self.training and torch.is_grad_enabled():
-            return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False)
-        return fn(*args)
+def record_state_stats(model: Emulator, rows: list[dict[str, float]]) -> None:
+    """Log the LSTM's state at every call, into ``rows``.
 
-    @torch.no_grad()
-    def _record(
-        self, c: torch.Tensor, h: torch.Tensor, f: torch.Tensor, i: torch.Tensor
-    ) -> None:
-        assert self.records is not None
-        self.records.append(
+    Per call: the cell state's RMS and largest magnitude, the hidden state's
+    RMS and share beyond ±0.95, and the mean forget and input gates. The gates
+    are inside the processor, so a forward hook reads them.
+    """
+    calls = 0
+
+    def hook(module: nn.Module, args: Any, output: Any) -> None:
+        nonlocal calls
+        c, h, f, i = output
+        rows.append(
             {
-                "call": self._calls,
+                "call": calls,
                 "c_rms": c.float().pow(2).mean().sqrt().item(),
                 "c_absmax": c.float().abs().max().item(),
                 "h_rms": h.float().pow(2).mean().sqrt().item(),
@@ -349,17 +333,21 @@ class LatentEmulator(Emulator):
                 "input_mean": i.float().mean().item(),
             }
         )
-        self._calls += 1
+        calls += 1
+
+    cast(LatentEmulator, model).net.processor.register_forward_hook(hook)
 
 
-def emulator_for(arm: str, init_from: str | None, *, ema: bool = False):
-    """The function ``Trainer.from_config`` calls to build this arm's emulator."""
+def emulator_for(arm: str, init_from: str | None = None):
+    """The function ``Trainer.from_config`` calls to build this arm's emulator.
+
+    ``init_from`` names the weights a training run starts from.
+    """
 
     def build(configured: Emulator, data: sam.OceanData) -> Emulator:
         emulator = LatentEmulator(configured, data, arm=ARMS[arm])
         if init_from is not None:
-            weights = memory.read_weights(init_from, ema=ema)
-            emulator.load_state_dict(weights)
+            emulator.load_state_dict(memory.read_weights(init_from))
         n = sum(p.numel() for p in emulator.parameters())
         logger.info("Q2 %s arm: %.1fM parameters", arm, n / 1e6)
         return emulator
@@ -383,6 +371,7 @@ class ConsistentRollout(Rollout):
             configured.loss_fn,
             detach_every=configured.detach_every,
             delayed_loss_estimate=configured.delayed_loss_estimate,
+            checkpoint_steps=configured.checkpoint_steps,
         )
         self.weight = weight
 
@@ -395,9 +384,13 @@ class ConsistentRollout(Rollout):
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
                 state = state.detach()
-            pred, next_state = latent.step(
-                state, step.forcing, batch.ctx, **step.inputs
+            call = functools.partial(
+                latent.step, state, step.forcing, batch.ctx, **step.inputs
             )
+            if self.checkpoint_steps and torch.is_grad_enabled():
+                pred, next_state = checkpoint(latent, call)
+            else:
+                pred, next_state = call()
             step_loss = self.loss_fn(
                 *latent.loss_coordinates(state.history, pred, step.label), batch.ctx
             )
@@ -415,6 +408,9 @@ class ConsistentRollout(Rollout):
 
 def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
     weight = ARMS[arm].consistency
+    # The latent carries across the rollout, so keep each step's latent and
+    # recompute its activations in the backward pass.
+    overrides = [*overrides, "--checkpoint_rollout_steps=true"]
     replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from)}
     if weight:
         replace["objective"] = lambda rollout: ConsistentRollout(rollout, weight)
@@ -436,19 +432,21 @@ def forecast(
     ema: bool = False,
     state_stats: Path | None = None,
 ) -> None:
-    def observe(model: nn.Module) -> list[dict[str, float]]:
-        emulator = cast(LatentEmulator, model)
-        if not emulator.rolls:
-            raise ValueError("Only the latent arm carries a state to log")
-        emulator.records = Log()
-        return emulator.records
+    rows: list[dict[str, float]] = []
 
-    rows = memory.run_forecast(
-        emulator_for(arm, weights, ema=ema),
+    def observe(model: Emulator) -> None:
+        if not cast(LatentEmulator, model).rolls:
+            raise ValueError("Only the latent arm carries a state to log")
+        record_state_stats(model, rows)
+
+    memory.run_forecast(
+        emulator_for(arm),
+        weights,
         out,
         steps,
         overrides,
         config,
+        ema=ema,
         attrs={"arm": arm, "weights": str(weights), "ema": int(ema)},
         observe=observe if state_stats is not None else None,
     )

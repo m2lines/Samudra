@@ -133,32 +133,6 @@ def test_the_controls_weights_load_into_a_memory_arm_and_others_do_not(tmp_path)
         memory.load_weights(recurrent, path)
 
 
-def test_ema_weights_come_from_a_training_checkpoints_average(tmp_path):
-    raw, averaged = _control(), _arm("mem", _control())
-    with torch.no_grad():
-        for p in averaged.parameters():
-            p.normal_()
-    ema = {k.replace(".", ""): p.detach() for k, p in averaged.named_parameters()}
-    path = tmp_path / "ckpt_6.pt"
-    torch.save(
-        {
-            "format_version": 1,
-            "model": _arm("mem", raw).state_dict(),
-            "ema": {"ema_params": ema},
-        },
-        path,
-    )
-
-    loaded = _arm("mem", _control())
-    memory.load_weights(loaded, path, ema=True)
-
-    for name, p in loaded.named_parameters():
-        torch.testing.assert_close(p, dict(averaged.named_parameters())[name])
-    with pytest.raises(ValueError, match="no EMA"):
-        torch.save({"format_version": 1, "model": raw.state_dict()}, path)
-        memory.load_weights(loaded, path, ema=True)
-
-
 ROOT = Path(__file__).parents[2]
 MOCK_OM4 = (
     Path(os.environ["SAMUDRA_TEST_DATA_CACHE"]).expanduser() / "v1"

@@ -5,9 +5,8 @@
 #
 # Forecast trained runs over the inference window (2014-10-10 to 2022-12-24,
 # about 600 five-day steps) from each run's EMA weights, on one Beta GPU in the
-# test QOS. Each forecast writes RUN/forecast-8yr/predictions.zarr; the trainer
-# a forecast builds writes its config under $SCR/runs/forecasts/, never into the
-# training run. Run on a Beta login node from a clean checkout:
+# test QOS. Each forecast writes RUN/forecast-8yr/predictions.zarr. Run on a
+# Beta login node from a clean checkout:
 #
 #   bash experiments/lstm-vs-samudra2/launch_forecast.sh RUN:ARM[:CKPT[:LABEL]] ...
 #

@@ -13,7 +13,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 
 import dask
 import torch
@@ -41,7 +41,12 @@ from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
-from samudra.emulator import Emulator
+from samudra.emulator import (
+    Emulator,
+    emulator_kind,
+    migrate_checkpoint,
+    require_saved_by,
+)
 from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -49,7 +54,7 @@ from samudra.utils.distributed import (
     is_main_process,
     set_seed,
 )
-from samudra.utils.ema import EMA, EMATracker
+from samudra.utils.ema import EMA, EMATracker, ema_parameter_name
 from samudra.utils.logging import (
     MetricLogger,
     SmoothedValue,
@@ -107,9 +112,42 @@ def checkpoint_monitor(
 
 
 OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
+#: Builds the emulator to train from the one a config describes and the data;
+#: see ``build_trainer``.
+EmulatorFactory = Callable[[Emulator, OceanData], Emulator]
+#: Builds the objective to train from the one a config describes (a ``Rollout``
+#: of the config's loss); see ``build_trainer``.
+ObjectiveFactory = Callable[[Rollout], Objective]
+
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
+
+
+class Replacements(TypedDict, total=False):
+    """Functions that replace parts of a config-built trainer with code.
+
+    Each is called with the part the config describes and returns the part to
+    use instead; see ``build_trainer``. Leave a part out to keep the config's.
+    """
+
+    #: The data, before anything is built from it.
+    data: Callable[[OceanData], OceanData]
+    #: The emulator, from the configured one and the data.
+    emulator: EmulatorFactory
+    #: The objective, from the configured ``Rollout``.
+    objective: ObjectiveFactory
+    #: The callbacks, from the configured list (validation, checkpointing,
+    #: logging), in the order they run.
+    callbacks: Callable[[list[Callback]], Sequence[Callback]]
+    #: The function that builds the optimizer from the parameters.
+    optimizer: Callable[[OptimizerFactory], OptimizerFactory]
+    #: The function that builds the schedule from the optimizer, if any.
+    schedule: Callable[[ScheduleFactory | None], ScheduleFactory | None]
+    #: The curriculum of rollout stages.
+    curriculum: Callable[[Curriculum], Curriculum]
+    #: The exponential moving average of the weights.
+    ema: Callable[[EMA], EMA]
 
 
 class Trainer:
@@ -210,17 +248,23 @@ class Trainer:
         self.val_loader: TrainBatchLoader
 
     @staticmethod
-    def from_config(cfg: TrainConfig) -> "Trainer":
+    def from_config(cfg: TrainConfig, **replace: Unpack["Replacements"]) -> "Trainer":
         """The trainer a training config describes; see ``build_trainer``.
 
         It is set up to run as ``samudra train`` does, including resuming or
         fine-tuning from the config's checkpoint. ``trainer.fit()`` trains for
-        the config's ``epochs``.
+        the config's ``epochs``. Keyword arguments replace parts the config
+        describes with parts built in code, such as ``emulator=`` or
+        ``objective=``; see ``Replacements`` and ``build_trainer``.
         """
-        return build_trainer(cfg)
+        return build_trainer(cfg, **replace)
 
     @staticmethod
-    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+    def from_yaml(
+        path: str | os.PathLike,
+        overrides: Sequence[str] = (),
+        **replace: Unpack["Replacements"],
+    ) -> "Trainer":
         """The trainer a YAML training config describes; see ``from_config``.
 
         ``path`` is a YAML file or the name of a packaged preset, such as
@@ -230,9 +274,12 @@ class Trainer:
         Like ``samudra train``, building it writes the run's output directory
         and ``config.yaml``, sets the seeds, starts a W&B run if the config
         enables one, and resumes or fine-tunes from the config's checkpoint.
-        ``trainer.fit()`` trains for the config's ``epochs``.
+        ``trainer.fit()`` trains for the config's ``epochs``. Keyword
+        arguments replace parts, as in ``from_config``.
         """
-        return build_trainer(TrainConfig.from_yaml_and_cli([str(path), *overrides]))
+        return build_trainer(
+            TrainConfig.from_yaml_and_cli([str(path), *overrides]), **replace
+        )
 
     def fit(self, epochs: int | None = None) -> None:
         """Train through epoch ``epochs`` (1-based), from ``start_epoch``.
@@ -513,6 +560,7 @@ class Trainer:
         """
         state: dict[str, Any] = {
             "epoch": self.start_epoch - 1,
+            "emulator": emulator_kind(self.model),
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "ema": self._ema.get_state(include_ema_params=include_ema_params),
@@ -545,6 +593,7 @@ class Trainer:
             return new_state_dict
 
         # Load model state
+        require_saved_by(checkpoint, self.model)
         model_state_dict = checkpoint["model"]
         new_state_dict = remove_module_prefix(model_state_dict)
         self.model.load_state_dict(new_state_dict)
@@ -620,27 +669,18 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
-def build_trainer(cfg: TrainConfig) -> Trainer:
-    """The trainer a config describes, set up to run as ``samudra train`` does.
+def build_data(cfg: TrainConfig, *, include_inference: bool = False) -> OceanData:
+    """The data a training config describes.
 
-    Besides building the emulator, objective, data and callbacks, this does what
-    a run needs outside the training loop. It writes the output directories and
-    ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
-    latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
-    from ``resume_ckpt_path``. ``trainer.fit()`` trains for ``cfg.epochs``.
+    ``include_inference`` adds the primary source's held-out inference window
+    (``inference_time``), for ``Emulator.forecast(..., split="inference")``.
     """
-    cfg.prepare_output_dirs()
-    cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
-    device, distributed = init_train_backend(cfg.backend)
-    dask.config.set(scheduler="synchronous")
-    set_seed(cfg.experiment.rand_seed)
-
     bundle = cfg.data.build(
         data_root=cfg.experiment.resolved_data_root,
-        include_inference=False,
+        include_inference=include_inference,
     )
     assert isinstance(cfg.data_stride, list)
-    data = OceanData(
+    return OceanData(
         bundle,
         cfg.data.loading,
         input_steps=cfg.data.input_steps,
@@ -649,6 +689,15 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         normalize_before_mask=cfg.data.normalize_before_mask,
         masked_fill_value=cfg.data.masked_fill_value,
     )
+
+
+def build_emulator(
+    cfg: TrainConfig, data: OceanData, *, emulator: "EmulatorFactory | None" = None
+) -> Emulator:
+    """The emulator a config's ``model`` describes for ``data``, with fresh weights.
+
+    ``emulator``, when given, replaces it, as in ``build_trainer``.
+    """
     layout = data.layout
     input_steps, output_steps = cfg.data.input_steps, cfg.data.output_steps
     num_prog_in = input_steps * len(layout.prognostic_var_names)
@@ -662,7 +711,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     )
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
-    emulator = cfg.model.build(
+    configured = cfg.model.build(
         prog_channels=num_prog_in,
         boundary_channels=num_boundary_in,
         out_channels=num_out,
@@ -670,16 +719,122 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         grid_sizes=[source.grid_size for source in data.train_sources],
         statistics=data.primary_source.statistics(layout.prognostic_var_names),
     )
+    model = configured if emulator is None else emulator(configured, data)
+    if not isinstance(model, Emulator):
+        raise TypeError(
+            f"The emulator function {emulator!r} returned "
+            f"{type(model).__name__}, not an Emulator"
+        )
+    return model
+
+
+def load_emulator(
+    cfg: TrainConfig,
+    data: OceanData,
+    checkpoint: str | os.PathLike,
+    *,
+    emulator: "EmulatorFactory | None" = None,
+    ema: bool = False,
+) -> Emulator:
+    """The emulator a config describes, with a checkpoint's weights, on the CPU.
+
+    ``emulator`` is the function the checkpoint's run was trained with, if
+    any; a checkpoint saved from another kind of emulator is refused.
+    ``ema`` takes the trained parameters from the EMA that a training
+    checkpoint (``ckpt_N.pt``, ``ckpt.pt``) carries, as ``ema_ckpt.pt`` holds
+    them; buffers stay the model's. A forecast from the result::
+
+        data = build_data(cfg, include_inference=True)
+        model = load_emulator(cfg, data, "RUN/saved_nets/ema_ckpt.pt")
+        rollout = model.to("cuda").forecast(data, steps, split="inference")
+    """
+    model = build_emulator(cfg, data, emulator=emulator)
+    saved = migrate_checkpoint(torch.load(checkpoint, map_location="cpu"))
+    require_saved_by(saved, model)
+    weights = dict(saved["model"])
+    if ema:
+        averaged = (saved.get("ema") or {}).get("ema_params")
+        if not averaged:
+            raise ValueError(
+                f"{checkpoint} carries no EMA weights; only training checkpoints do"
+            )
+        names = {ema_parameter_name(key): key for key, _ in model.named_parameters()}
+        if missing := set(names) - set(averaged):
+            raise ValueError(f"{checkpoint}'s EMA lacks {sorted(missing)}")
+        for name, key in names.items():
+            weights[key] = averaged[name]
+    model.load_state_dict(weights)
+    return model
+
+
+def build_trainer(cfg: TrainConfig, **replace: Unpack[Replacements]) -> Trainer:
+    """The trainer a config describes, set up to run as ``samudra train`` does.
+
+    Besides building the emulator, objective, data and callbacks, this does what
+    a run needs outside the training loop. It writes the output directories and
+    ``config.yaml``, sets up the backend and seeds, picks up a preempted run's
+    latest checkpoint, starts or resumes the W&B run, and resumes or fine-tunes
+    from ``resume_ckpt_path``. ``trainer.fit()`` trains for ``cfg.epochs``.
+
+    Keyword arguments (``Replacements``) replace parts the config describes
+    with parts built in code. Each is a function called with the configured
+    part, which returns the part to use: the same part, changed, or a new one
+    that reuses what it needs of it. The rest still comes from the config.
+    ``data`` is replaced first, so everything else is built from its
+    replacement.
+
+    ``emulator`` is called with the emulator the config's
+    ``model`` describes and the data, and returns the emulator to train: a
+    network of your own, say, or a subclass that carries memory, which can
+    reuse the built emulator's network and target. Everything else still
+    comes from the config. Checkpoints save the returned emulator and record
+    its class, so they resume or fine-tune only into the same kind of
+    emulator, built by the same function; ``samudra eval`` and the
+    ``samudra train`` CLI refuse them. To start from another emulator's
+    weights (a stock Samudra checkpoint, say), load them in the function.
+
+    ``objective`` is called with the objective the config describes, a
+    ``Rollout`` of its loss, and returns the objective to train (see
+    ``samudra.objective.Objective``): a rollout with an extra loss term, say,
+    which can reuse the configured one's loss function. Checkpoints save the
+    returned objective's state, so a run resumes with the same function.
+    """
+    if unknown := set(replace) - set(Replacements.__annotations__):
+        raise TypeError(
+            f"build_trainer can't replace {sorted(unknown)}; it replaces "
+            f"{sorted(Replacements.__annotations__)}"
+        )
+    cfg.prepare_output_dirs()
+    cfg.save_yaml(cfg.experiment.output_dir / "config.yaml")
+    device, distributed = init_train_backend(cfg.backend)
+    dask.config.set(scheduler="synchronous")
+    set_seed(cfg.experiment.rand_seed)
+
+    data = build_data(cfg)
+    if (replace_data := replace.get("data")) is not None:
+        data = replace_data(data)
+        if not isinstance(data, OceanData):
+            raise TypeError(
+                f"The data function {replace_data!r} returned "
+                f"{type(data).__name__}, not OceanData"
+            )
+    layout = data.layout
+    model = build_emulator(cfg, data, emulator=replace.get("emulator"))
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,
         num_channels=len(layout.prognostic_var_names),
         pad_mode=cfg.model.pad,
     )
-    objective = Rollout(
+    configured_objective = Rollout(
         loss_fn,
         detach_every=cfg.model.gradient_detach_interval,
         delayed_loss_estimate=cfg.delayed_loss_estimate,
+        checkpoint_steps=cfg.checkpoint_rollout_steps,
+    )
+    objective = replace.get("objective")
+    trained_objective = (
+        configured_objective if objective is None else objective(configured_objective)
     )
 
     wandb_logger = WandBLogger.init_instance()
@@ -690,7 +845,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         if os.path.isfile(ckpt_paths.latest_checkpoint_path):
             cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
     wandb_id, wandb_name = wandb_logger.setup_run(
-        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=cfg.finetune
+        cfg.resume_ckpt_path, cfg, data_bundle=data.bundle, finetune=cfg.finetune
     )
     saved = (
         Checkpoint.read(cfg.resume_ckpt_path, device)
@@ -767,21 +922,29 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
 
+    def part(name: str, configured: Any) -> Any:
+        fn = cast(Any, replace).get(name)
+        return configured if fn is None else fn(configured)
+
     trainer = Trainer(
-        emulator,
-        objective,
+        model,
+        trained_objective,
         data,
-        curriculum=cfg.curriculum(),
-        optimizer=cfg.optimizer.build(cfg.learning_rate),
-        schedule=(
+        curriculum=part("curriculum", cfg.curriculum()),
+        optimizer=part("optimizer", cfg.optimizer.build(cfg.learning_rate)),
+        schedule=part(
+            "schedule",
             partial(cfg.scheduler.build, epochs=cfg.epochs)
             if cfg.scheduler is not None
-            else None
+            else None,
         ),
-        ema=EMA(decay=cfg.ema_decay, faster_decay_at_start=cfg.faster_decay_at_start),
+        ema=part(
+            "ema",
+            EMA(decay=cfg.ema_decay, faster_decay_at_start=cfg.faster_decay_at_start),
+        ),
         eval_with_ema=cfg.test_using_ema,
         grad_clip=cfg.grad_clip,
-        callbacks=callbacks,
+        callbacks=part("callbacks", callbacks),
         val_batch_size=cfg.batch_size,
         device=device,
         distributed=distributed,

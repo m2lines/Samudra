@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q1's training: the late + long fine-tune of the residual 2→1 control
+# (#1065's onedeg_2to1_late_long_ft), the same for every arm. memory.py loads
+# the control's EMA weights itself (--init-from), because the memory arms add
+# weights the control's checkpoint doesn't have; so finetune is off here and
+# the optimizer and EMA start fresh, as #1020 does for a fine-tune.
+#
+# The training rollout lengthens in six 6-epoch stages, so memory can learn
+# timescales up to 320 days:
+#
+#   epochs  1- 6   12 calls  ( 60 days)
+#   epochs  7-12   16 calls  ( 80 days)
+#   epochs 13-18   24 calls  (120 days)
+#   epochs 19-24   32 calls  (160 days)
+#   epochs 25-30   48 calls  (240 days)
+#   epochs 31-36   64 calls  (320 days)
+#
+# One Beta node (4 B200) at batch 2 x accumulation 4: effective batch 32.
+# save_freq 6 writes a checkpoint, with its EMA weights, at each stage end.
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 2
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5
+scheduler: { type: cosine_with_tail, tail_lr: 1.0e-5, tail_epochs: 30 }
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: legacy_mse
+finetune: false
+resume_ckpt_path: null
+data_stride: [1]
+steps:
+  - { length: 12 }
+  - { length: 16, from_epoch: 7 }
+  - { length: 24, from_epoch: 13 }
+  - { length: 32, from_epoch: 19 }
+  - { length: 48, from_epoch: 25 }
+  - { length: 64, from_epoch: 31 }
+preemptible: true
+
+backend: auto
+
+experiment:
+  name: lstm-vs-samudra2-q1
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

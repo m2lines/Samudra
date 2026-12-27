@@ -18,6 +18,7 @@ from samudra.datasets import encode_times
 from samudra.emulator import (
     CHECKPOINT_FORMAT,
     Emulator,
+    ForecastStep,
     RolloutState,
     _start_window,
     migrate_checkpoint,
@@ -144,6 +145,45 @@ def test_forecast_gives_each_step_the_times_it_predicts(train_config):
     torch.testing.assert_close(
         torch.cat(seen).flatten(), encode_times(forecast.time.values)
     )
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
+    data = _validation_data(train_config)
+
+    class Counts(Emulator):
+        """Counts its steps in its memory, and adds the count so far to its
+        newest state: step k predicts the previous prediction plus k.
+        """
+
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
+
+        def predict(self, state, forcing, ctx, **inputs):
+            output, _ = super().predict(state, forcing, ctx)
+            return output + state.memory, state.memory + 1
+
+    emulator = Counts.for_data(
+        Persistence(len(data.layout.prognostic_var_names), data.output_steps), data
+    )
+    steps: list[ForecastStep] = []
+
+    # From the second window, so the steps' times aren't the split's first.
+    start = data.validation_source.time.values[data.input_steps]
+
+    forecast = emulator.forecast(
+        data, steps=3 * data.output_steps, start=start, on_step=steps.append
+    )
+
+    assert [step.index for step in steps] == [0, 1, 2]
+    assert [step.state.memory.item() for step in steps] == [1, 2, 3]
+    np.testing.assert_array_equal(
+        np.concatenate([step.time for step in steps]), forecast.time.values
+    )
+    # Over the ocean (land is masked), each prediction is the last plus k.
+    for k in (1, 2):
+        change = steps[k].prediction - steps[k - 1].prediction
+        assert change.amax().item() == pytest.approx(k)
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)

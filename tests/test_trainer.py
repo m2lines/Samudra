@@ -2,11 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import dataclasses
 import json
 import logging
 import tempfile
 import weakref
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -39,10 +42,17 @@ from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
-from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
+from samudra.train import (
+    Trainer,
+    build_data,
+    build_trainer,
+    checkpoint_monitor,
+    load_emulator,
+    run_training,
+)
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
-from samudra.utils.ema import EMATracker
+from samudra.utils.ema import EMA, EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
@@ -1397,3 +1407,196 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
     # The optimizer-step probe a search runs ends a batch without an epoch.
     end = SimpleNamespace(logs={"train/batch/loss": 1.0})
     ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))
+
+
+class _ScaledEmulator(Emulator):
+    """An emulator built in code around a configured one, with its own weight."""
+
+    def __init__(self, configured: Emulator) -> None:
+        super().__init__(
+            configured.network,
+            out_channels=configured.out_channels,
+            input_steps=configured.input_steps,
+            target=configured.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(1.0))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_an_emulator_built_in_code_trains_and_resumes_from_its_checkpoint(
+    train_config,
+):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    with MultitonScope():
+        trained = build_trainer(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+        trained.fit()
+    trained_gain = cast(_ScaledEmulator, trained.model).gain.item()
+    assert trained_gain != 1.0
+
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(trained).paths.latest_checkpoint_path
+    )
+    with MultitonScope():
+        resumed = Trainer.from_config(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+    assert isinstance(resumed.model, _ScaledEmulator)
+    assert resumed.model.gain.item() == trained_gain
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_trained_emulator_loads_from_its_config_and_forecasts_the_inference_window(
+    train_config,
+):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    scaled = lambda configured, data: _ScaledEmulator(configured)  # noqa: E731
+    with MultitonScope():
+        trained = build_trainer(train_config, emulator=scaled)
+        trained.fit()
+        paths = checkpoint_of(trained).paths
+        data = build_data(train_config, include_inference=True)
+        loaded = load_emulator(
+            train_config, data, paths.ema_checkpoint_path, emulator=scaled
+        )
+        from_training = load_emulator(
+            train_config, data, paths.latest_checkpoint_path, emulator=scaled, ema=True
+        )
+        rollout = loaded.forecast(data, 2, split="inference")
+    with trained.eval_weights():
+        gain = cast(_ScaledEmulator, trained.model).gain.item()
+    # The EMA weights, from either checkpoint.
+    assert cast(_ScaledEmulator, loaded).gain.item() == pytest.approx(gain)
+    assert cast(_ScaledEmulator, from_training).gain.item() == pytest.approx(gain)
+    window = data.inference_source.time.values
+    assert window[0] < rollout.time.values[0] <= window[-1]
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_config_built_trainer_refuses_a_checkpoint_of_an_emulator_built_in_code(
+    train_config,
+):
+    train_config.epochs = 1
+    with MultitonScope():
+        trained = build_trainer(
+            train_config, emulator=lambda configured, data: _ScaledEmulator(configured)
+        )
+        trained.fit()
+
+    # As relaunching the run with `samudra train` would.
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(trained).paths.latest_checkpoint_path
+    )
+    with (
+        MultitonScope(),
+        pytest.raises(ValueError, match="saved from a .*_ScaledEmulator"),
+    ):
+        build_trainer(train_config)
+
+
+def _replacing(name: str) -> tuple[Callable[[Any], Any], Callable[[Trainer], bool]]:
+    """A replacement for the part ``name``, and a check that the trainer uses it."""
+    out: list[Any] = []
+    if name == "data":
+
+        def data(configured: OceanData) -> OceanData:
+            out.append(copy.copy(configured))
+            return out[0]
+
+        return data, lambda t: t.data is out[0]
+    if name == "objective":
+
+        def objective(configured: Rollout) -> Rollout:
+            assert isinstance(configured, Rollout)
+            out.append(Rollout(configured.loss_fn))
+            return out[0]
+
+        return objective, lambda t: t.objective is out[0]
+    if name == "callbacks":
+        marker = Callback()
+
+        def callbacks(configured: list[Callback]) -> list[Callback]:
+            assert any(isinstance(c, Checkpoint) for c in configured)
+            return [*configured, marker]
+
+        return callbacks, lambda t: t.callbacks[-1] is marker
+    if name == "optimizer":
+        return (
+            lambda configured: partial(torch.optim.SGD, lr=0.1),
+            lambda t: type(t.optimizer) is torch.optim.SGD,
+        )
+    if name == "schedule":
+        return (
+            lambda configured: partial(torch.optim.lr_scheduler.ConstantLR, factor=1.0),
+            lambda t: type(t.scheduler) is torch.optim.lr_scheduler.ConstantLR,
+        )
+    if name == "curriculum":
+
+        def curriculum(configured: Curriculum) -> Curriculum:
+            out.append(copy.copy(configured))
+            return out[0]
+
+        return curriculum, lambda t: t.curriculum is out[0]
+    if name == "ema":
+        replacement = EMA(decay=0.5)
+        return lambda configured: replacement, lambda t: t.ema is replacement
+    raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "part",
+    ["data", "objective", "callbacks", "optimizer", "schedule", "curriculum", "ema"],
+)
+def test_a_part_built_in_code_replaces_the_configured_one(train_config, part):
+    replacement, used = _replacing(part)
+    with MultitonScope():
+        trainer = build_trainer(train_config, **cast(Any, {part: replacement}))
+    assert used(trainer)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_trainer_refuses_to_replace_a_part_it_does_not_build(train_config):
+    with MultitonScope(), pytest.raises(TypeError, match="can't replace"):
+        build_trainer(train_config, **cast(Any, {"loss": lambda configured: None}))
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_an_emulator_function_must_return_an_emulator(train_config):
+    with MultitonScope(), pytest.raises(TypeError, match="not an Emulator"):
+        build_trainer(
+            train_config,
+            # Not an Emulator, on purpose.
+            emulator=cast(Any, lambda configured, data: configured.network),
+        )

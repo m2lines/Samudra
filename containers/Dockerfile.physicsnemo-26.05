@@ -14,6 +14,7 @@ COPY LICENSE README.md pyproject.toml rust-toolchain.toml uv.lock /ctx/
 COPY .cargo /ctx/.cargo
 COPY src /ctx/src
 COPY tests /ctx/tests
+COPY docs/getting-started/python-quickstart.md /ctx/docs/getting-started/python-quickstart.md
 COPY data/prepare_observation_normalization.py /ctx/data/prepare_observation_normalization.py
 COPY rust/loader /ctx/rust/loader
 COPY verification /ctx/verification

@@ -71,6 +71,32 @@ logger = logging.getLogger(__name__)
 DEBUG_TRAIN_BATCHES = 4
 
 
+@contextlib.contextmanager
+def _gradient_sync(
+    module: nn.Module, *, accumulation: int, should_step: bool
+) -> Iterator[None]:
+    """Defer DDP gradient reduction until the microbatch that steps the optimizer."""
+    if accumulation == 1 or not isinstance(module, nn.parallel.DistributedDataParallel):
+        yield
+        return
+
+    if should_step:
+        yield
+        # A parameter used only on earlier microbatches can leave a bucket
+        # unreduced. Fail before stepping, even if there is no next forward.
+        module._check_reducer_finalized()
+        return
+
+    # no_sync also skips buffer broadcasts on the next forward. Keep those
+    # broadcasts for models and objectives that update buffers between batches.
+    forward_sync = module.require_forward_param_sync
+    with module.no_sync():
+        try:
+            yield
+        finally:
+            module.require_forward_param_sync = forward_sync
+
+
 def checkpoint_monitor(
     validation_score: str, rollout_validation: RolloutValidationConfig | None
 ) -> tuple[str, int, dict[str, Any]]:
@@ -110,32 +136,6 @@ OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
-
-
-@contextlib.contextmanager
-def _gradient_sync(
-    module: nn.Module, *, accumulation: int, should_step: bool
-) -> Iterator[None]:
-    """Defer DDP gradient reduction until the microbatch that steps the optimizer."""
-    if accumulation == 1 or not isinstance(module, nn.parallel.DistributedDataParallel):
-        yield
-        return
-
-    if should_step:
-        yield
-        # A parameter used only on earlier microbatches can leave a bucket
-        # unreduced. Fail before stepping, even if there is no next forward.
-        module._check_reducer_finalized()
-        return
-
-    # no_sync also skips buffer broadcasts on the next forward. Keep those
-    # broadcasts for models and objectives that update buffers between batches.
-    forward_sync = module.require_forward_param_sync
-    with module.no_sync():
-        try:
-            yield
-        finally:
-            module.require_forward_param_sync = forward_sync
 
 
 class Trainer:

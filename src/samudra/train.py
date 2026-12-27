@@ -11,7 +11,7 @@ import os
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -110,6 +110,32 @@ OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
+
+
+@contextlib.contextmanager
+def _gradient_sync(
+    module: nn.Module, *, accumulation: int, should_step: bool
+) -> Iterator[None]:
+    """Defer DDP gradient reduction until the microbatch that steps the optimizer."""
+    if accumulation == 1 or not isinstance(module, nn.parallel.DistributedDataParallel):
+        yield
+        return
+
+    if should_step:
+        yield
+        # A parameter used only on earlier microbatches can leave a bucket
+        # unreduced. Fail before stepping, even if there is no next forward.
+        module._check_reducer_finalized()
+        return
+
+    # no_sync also skips buffer broadcasts on the next forward. Keep those
+    # broadcasts for models and objectives that update buffers between batches.
+    forward_sync = module.require_forward_param_sync
+    with module.no_sync():
+        try:
+            yield
+        finally:
+            module.require_forward_param_sync = forward_sync
 
 
 class Trainer:
@@ -376,22 +402,23 @@ class Trainer:
             with self.train_progress.batch(
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
-                batch_output: TrainBatchOutput = self._objective_loss(batch)
-
-                # Scale loss by this accumulation cycle's actual microbatch count.
-                scaled_loss = batch_output.loss / r
-                scaled_loss.backward()
+                is_last = batch_index + 1 == total_batches
+                should_step = (batch_index + 1) % accumulation == 0 or is_last
+                # DDP decides during forward whether to reduce gradients on backward.
+                with _gradient_sync(
+                    self._objective_loss,
+                    accumulation=accumulation,
+                    should_step=should_step,
+                ):
+                    batch_output: TrainBatchOutput = self._objective_loss(batch)
+                    (batch_output.loss / r).backward()
 
                 train_aggregator.record_batch(batch_output)
 
                 self.num_batches_seen += 1
 
-                is_last = batch_index + 1 == total_batches
-                should_step = (batch_index + 1) % accumulation == 0
-                optimizer_stepped = should_step or is_last
-                batch_progress.optimizer_stepped = optimizer_stepped
-                # Step optimizer after accumulating enough batches or at the end
-                if optimizer_stepped:
+                batch_progress.optimizer_stepped = should_step
+                if should_step:
                     torch.nn.utils.clip_grad_norm_(
                         self._trained.parameters(),
                         self.grad_clip,

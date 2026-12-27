@@ -14,8 +14,8 @@ reads, a ``UNetFeatures``: the skip features at each of the four levels and
 the bottleneck, ``z = (s_0, s_1, s_2, s_3, m)``.
 
 - ``markov`` re-encodes every call: ``z_k = E(x_k, forcing_k)``. It is the
-  control exactly, weight for weight, so the control's checkpoints load into
-  it. It isn't trained; ``check`` uses it to show the split is faithful.
+  control exactly (``test_samudra_latent.py`` checks this). It isn't trained,
+  but it can run ``rolled``'s weights without the roll.
 - ``rolled`` encodes only the true starting states and then rolls the latent
   forward: ``z_0 = E(x_0, forcing_0)``, ``z_k = P(z_{k-1}, forcing_k)``. The
   forecast is never re-encoded from its own predictions, as in WeatherMesh-3.
@@ -35,6 +35,8 @@ BatchNorm, capped GELU) at level l's width and dilation: the block computes
 ``x + B_l(x)``, and P adds only ``B_l(x)``, its last layer zeroed so P starts
 as the identity. F_l is the forcing at level l, from one shared convolution, pooled.
 U_l upsamples as the U-Net does. P is new; everything else is the control's.
+The network, ``RolledUNet``, holds the control's ``Samudra`` and P; the arms
+are that one network, with memory carried or not (common.py's ``Recurrent``).
 Training checkpoints each rollout step (``checkpoint_rollout_steps``), so a
 rollout keeps each call's latent but not its activations.
 
@@ -44,20 +46,15 @@ Run inside the experiment branch's environment, from the repository root::
         --arm rolled -- --experiment.name=NAME ...
     python experiments/lstm-vs-samudra2/samudra_latent.py forecast --arm rolled \\
         --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
-    python experiments/lstm-vs-samudra2/samudra_latent.py check \\
-        --weights CONTROL/saved_nets/ema_ckpt.pt --steps 8 -- ...
-
-``check`` forecasts with the control and with ``markov`` from the control's
-weights and fails unless they agree.
 """
 
 import dataclasses
-import importlib.util
 import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+import common
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -65,27 +62,20 @@ from torch import nn
 
 import samudra as sam
 from samudra.constants import Boundary, Prognostic
-from samudra.emulator import Emulator, RolloutState
+from samudra.emulator import Emulator
 from samudra.models import DownLevel, MiddleStage, UNetFeatures
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-_spec = importlib.util.spec_from_file_location(
-    "common", Path(__file__).with_name("common.py")
-)
-assert _spec is not None and _spec.loader is not None
-common = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(common)
-
 
 @dataclasses.dataclass(frozen=True)
 class Arm:
-    rolls: bool  # Whether the latent rolls forward, or is re-encoded every call.
+    carry: bool  # Whether the latent rolls forward, or is re-encoded every call.
 
 
-ARMS = {"rolled": Arm(rolls=True), "markov": Arm(rolls=False)}
+ARMS = {"rolled": Arm(carry=True), "markov": Arm(carry=False)}
 
 # Channels of the shared forcing convolution, before each level's projection.
 FORCING_WIDTH = 64
@@ -161,64 +151,60 @@ class Processor(nn.Module):
         return UNetFeatures(skips=tuple(new[:-1]), bottleneck=new[-1])
 
 
-class SamudraLatent(Emulator):
-    """The control's emulator, with its latent rolled forward instead of re-encoded.
+class RolledUNet(nn.Module):
+    """The control's network split into E and D, with P to roll the latent.
 
-    It holds the control's network as ``network``, so the control's weights load
-    into it by the same names; the rolled arm adds ``processor``.
+    Called with ``memory=None``, it encodes the call's inputs; with a latent,
+    it rolls that one forward instead and ignores the history. It returns the
+    decoded output and the latent. ``samudra`` keeps its own weights.
     """
 
-    def __init__(self, configured: Emulator, data: Any, *, arm: Arm):
-        network = configured.network
-        if not isinstance(network, sam.models.Samudra):
-            raise TypeError(
-                f"Expected the Samudra network, got {type(network).__name__}"
-            )
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
-        self.rolls = arm.rolls
-        if arm.rolls:
-            forcing_in = configured.input_steps * len(data.layout.boundary_var_names)
-            self.processor = Processor(forcing_in, network.unet)
-
-    @property
-    def net(self) -> sam.models.Samudra:
-        return cast(sam.models.Samudra, self.network)
+    def __init__(self, samudra: sam.models.Samudra, processor: Processor) -> None:
+        super().__init__()
+        self.samudra = samudra
+        self.processor = processor
 
     def encode(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> UNetFeatures:
         """E: the downward path, then the middle block, so D reads the result."""
-        unet = self.net.unet
-        fts = self.net.embed(prognostic, boundary, ctx)
-        with self.net.autocast():
+        net, unet = self.samudra, self.samudra.unet
+        fts = net.embed(prognostic, boundary, ctx)
+        with net.autocast():
             features = unet.encode(fts)
             middle = unet.middle.block(features.bottleneck)
         return dataclasses.replace(features, bottleneck=middle)
 
     def decode(self, latent: UNetFeatures) -> torch.Tensor:
         """D: the upward path and the output convolution."""
-        with self.net.autocast():
-            fts = self.net.unet.decode(latent)
-        return self.net.head(fts)
+        with self.samudra.autocast():
+            fts = self.samudra.unet.decode(latent)
+        return self.samudra.head(fts)
 
-    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
-        return RolloutState(history)
-
-    def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
-    ) -> tuple[torch.Tensor, Any]:
-        if inputs:
-            raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
-        if not self.rolls or state.memory is None:
-            latent = self.encode(state.history, forcing, ctx)
+    def forward(
+        self,
+        prognostic: Prognostic,
+        boundary: Boundary,
+        ctx: BatchGrid,
+        memory: UNetFeatures | None = None,
+    ) -> tuple[torch.Tensor, UNetFeatures]:
+        if memory is None:
+            latent = self.encode(prognostic, boundary, ctx)
         else:
-            latent = self.processor(state.memory, forcing)
-        return self.decode(latent), (latent if self.rolls else None)
+            latent = self.processor(memory, boundary)
+        return self.decode(latent), latent
+
+
+def build(arm: Arm, configured: Emulator, data: Any) -> Emulator:
+    """The arm's emulator, composed from the configured one's network and a
+    processor sized from its U-Net.
+    """
+    samudra = configured.network
+    if not isinstance(samudra, sam.models.Samudra):
+        raise TypeError(f"Expected the Samudra network, got {type(samudra).__name__}")
+    forcing_in = configured.input_steps * len(data.layout.boundary_var_names)
+    network = RolledUNet(samudra, Processor(forcing_in, samudra.unet))
+    return common.Recurrent(network, configured, carry=arm.carry)
 
 
 def emulator_for(arm: str, init_from: str | None = None):
@@ -227,15 +213,15 @@ def emulator_for(arm: str, init_from: str | None = None):
     ``init_from`` names the weights a training run starts from.
     """
 
-    def build(configured: Emulator, data: sam.OceanData) -> Emulator:
-        emulator = SamudraLatent(configured, data, arm=ARMS[arm])
+    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
+        built = build(ARMS[arm], configured, data)
         if init_from is not None:
-            emulator.load_state_dict(common.read_weights(init_from))
-        n = sum(p.numel() for p in emulator.parameters())
+            built.load_state_dict(common.read_weights(init_from))
+        n = sum(p.numel() for p in built.parameters())
         logger.info("Samudra 2 latent, %s arm: %.1fM parameters", arm, n / 1e6)
-        return emulator
+        return built
 
-    return build
+    return emulator
 
 
 def latent_stats(
@@ -246,7 +232,7 @@ def latent_stats(
     Per roll and level: the new latent's RMS and largest magnitude, and the
     RMS of the roll's update. The first step encodes; each later one rolls.
     """
-    if not cast(SamudraLatent, model).rolls:
+    if not (isinstance(model, common.Recurrent) and model.carry):
         raise ValueError("Only the rolled arm carries a latent to log")
     previous: list[torch.Tensor] = []
 
@@ -269,7 +255,7 @@ def latent_stats(
 
 
 def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
-    if not ARMS[arm].rolls:
+    if not ARMS[arm].carry:
         raise ValueError("markov is the control; train the control instead")
     # The latent carries across the rollout, so keep each step's latent and
     # recompute its activations in the backward pass.
@@ -303,45 +289,12 @@ def forecast(
     )
 
 
-def check(weights: str, out: Path, steps: int, overrides: list[str]) -> None:
-    """Forecast with the control and with markov from the same weights; fail
-    unless they agree.
-    """
-    import xarray as xr
-
-    def control(configured: Emulator, data: sam.OceanData) -> Emulator:
-        return configured
-
-    common.run_forecast(
-        control, "control", weights, out / "control", steps, overrides, common.CONFIG
-    )
-    forecast("markov", weights, out / "markov", steps, overrides)
-    a = xr.open_zarr(out / "control" / "predictions.zarr")
-    b = xr.open_zarr(out / "markov" / "predictions.zarr")
-    worst = 0.0
-    for name in a.data_vars:
-        x, y = a[name].values, b[name].values
-        if not np.array_equal(np.isnan(x), np.isnan(y)):
-            raise AssertionError(f"{name}: the forecasts' land masks differ")
-        scale = float(np.nanstd(x)) or 1.0
-        error = float(np.nanmax(np.abs(x - y))) / scale
-        logger.info("check %s: max |control - markov| = %.3g of its std", name, error)
-        worst = max(worst, error)
-    if worst > 1e-3:
-        raise AssertionError(f"markov differs from the control by {worst:.3g} of a std")
-    logger.info("check passed: markov reproduces the control (worst %.3g)", worst)
-
-
 def main() -> None:
-    parser, commands = common.parser(__doc__, list(ARMS), "the latent's size")
-    c = commands.add_parser("check")
-    c.add_argument("--weights", required=True, help="The control's EMA checkpoint")
-    c.add_argument("--out", type=Path, required=True)
-    c.add_argument("--steps", type=int, default=8)
+    parser, _ = common.parser(__doc__, list(ARMS), "the latent's size")
     args, overrides = common.parse(parser)
     if args.command == "train":
         train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
-    elif args.command == "forecast":
+    else:
         forecast(
             args.arm,
             args.weights,
@@ -351,8 +304,6 @@ def main() -> None:
             ema=args.ema,
             state_stats=args.state_stats,
         )
-    else:
-        check(args.weights, args.out, args.steps, overrides)
 
 
 if __name__ == "__main__":

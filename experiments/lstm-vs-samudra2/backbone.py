@@ -20,7 +20,9 @@ finer features for the decoder, since forcing is known at every step), P is a
 stack of dilated ConvNeXt blocks on the latent grid that ends in the LSTM's
 gates, and D decodes to the full grid.
 
-Three arms share every module:
+Three arms share one network, ``LatentLSTM``, and differ in whether its
+latent carries from call to call (common.py's ``Recurrent``), and in the
+anchored arm's guards:
 
 - ``latent``: the latent rolls forward; the encoder sees only the two true
   starting states, as Samudra 2 does. Its memory is ``(c, h)``.
@@ -49,11 +51,11 @@ call's latent but not its activations.
 
 import dataclasses
 import functools
-import importlib.util
 import logging
 from pathlib import Path
 from typing import Any, cast
 
+import common
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -61,7 +63,7 @@ from torch import nn
 import samudra as sam
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator, RolloutState
+from samudra.emulator import Emulator
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.objective import Rollout, TrainBatchOutput
 from samudra.utils.activation_checkpoint import checkpoint
@@ -69,17 +71,10 @@ from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-_spec = importlib.util.spec_from_file_location(
-    "common", Path(__file__).with_name("common.py")
-)
-assert _spec is not None and _spec.loader is not None
-common = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(common)
-
 
 @dataclasses.dataclass(frozen=True)
 class Arm:
-    rolls: bool  # Whether the latent rolls forward, or is re-encoded every call.
+    carry: bool  # Whether the latent rolls forward, or is re-encoded every call.
     forget_max: float | None = None  # A cap on the forget gate, if any.
     consistency: float = 0.0  # The consistency loss's weight.
 
@@ -92,21 +87,30 @@ FORGET_MAX = 1 - 1 / 64
 # encoder extracts from two states.
 CONSISTENCY = 0.1
 ARMS = {
-    "latent": Arm(rolls=True),
-    "markov": Arm(rolls=False),
-    "anchored": Arm(rolls=True, forget_max=FORGET_MAX, consistency=CONSISTENCY),
+    "latent": Arm(carry=True),
+    "markov": Arm(carry=False),
+    "anchored": Arm(carry=True, forget_max=FORGET_MAX, consistency=CONSISTENCY),
 }
 
-# Widths of the encoder's and decoder's three levels (full, 1/2, 1/4
-# resolution); the last is the latent's. About 84M parameters in all, like the
-# control's U-Net.
-WIDTHS = (192, 384, 768)
-FORCING_WIDTHS = (64, 128, 256)
-# The processor's blocks and their dilations on the 45 x 90 latent grid: with
-# 7x7 kernels, one cycle spans the whole latitude range.
-DILATIONS = (1, 2, 4, 8) * 3
-# Blocks at each encoder and decoder level, coarsest last.
-LEVEL_BLOCKS = (1, 1, 2)
+
+@dataclasses.dataclass(frozen=True)
+class Sizes:
+    """The network's widths and depths. The defaults are the experiment's,
+    about 84M parameters in all, like the control's U-Net; tests pass tiny ones.
+    """
+
+    # Widths of the encoder's and decoder's three levels (full, 1/2, 1/4
+    # resolution); the last is the latent's.
+    widths: tuple[int, ...] = (192, 384, 768)
+    forcing_widths: tuple[int, ...] = (64, 128, 256)
+    # The processor's blocks and their dilations on the 45 x 90 latent grid:
+    # with 7x7 kernels, one cycle spans the whole latitude range.
+    dilations: tuple[int, ...] = (1, 2, 4, 8) * 3
+    # Blocks at each encoder and decoder level, coarsest last.
+    level_blocks: tuple[int, ...] = (1, 1, 2)
+
+
+SIZES = Sizes()
 # The forget gate's starting bias: sigmoid(1) ≈ 0.73, the usual LSTM start.
 FORGET_BIAS = 1.0
 
@@ -237,70 +241,60 @@ class Processor(nn.Module):
 
 
 class LatentLSTM(nn.Module):
-    """The encoder, forcing encoder, processor and decoder."""
+    """The encoder E, forcing encoder F, processor P and decoder D, as one call.
+
+    Called with ``memory=None``, it encodes the history to start the latent;
+    with a latent ``(c, h)``, it steps that one and ignores the history. It
+    returns the decoded increment and the new latent.
+    """
 
     def __init__(
-        self,
-        prognostic_in: int,
-        forcing_in: int,
-        out_channels: int,
-        forget_max: float | None = None,
-    ):
+        self, encoder: Encoder, forcing: Encoder, processor: Processor, decoder: Decoder
+    ) -> None:
         super().__init__()
-        self.encoder = Encoder(prognostic_in, WIDTHS, LEVEL_BLOCKS)
-        self.forcing = Encoder(forcing_in, FORCING_WIDTHS, (1, 1, 1))
-        self.processor = Processor(
-            WIDTHS[-1], FORCING_WIDTHS[-1], DILATIONS, forget_max
-        )
-        self.decoder = Decoder(WIDTHS, FORCING_WIDTHS, LEVEL_BLOCKS, out_channels)
-
-
-class LatentEmulator(Emulator):
-    """Steps an LSTM latent forward and decodes each step's increment."""
-
-    def __init__(self, configured: Emulator, data: Any, *, arm: Arm) -> None:
-        layout = data.layout
-        steps = configured.input_steps
-        network = LatentLSTM(
-            steps * len(layout.prognostic_var_names),
-            steps * len(layout.boundary_var_names),
-            configured.out_channels,
-            arm.forget_max,
-        )
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=steps,
-            target=configured.target,
-        )
-        self.rolls = arm.rolls
-
-    @property
-    def net(self) -> LatentLSTM:
-        return cast(LatentLSTM, self.network)
+        self.encoder = encoder
+        self.forcing = forcing
+        self.processor = processor
+        self.decoder = decoder
 
     def encode(self, history: Prognostic) -> tuple[torch.Tensor, torch.Tensor]:
-        c = self.net.encoder(history)[-1]
+        c = self.encoder(history)[-1]
         return c, torch.tanh(c)
 
-    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
-        if not self.rolls:
-            return RolloutState(history)
-        if self.training and torch.is_grad_enabled():
-            # Outside the rollout's checkpointed steps, so checkpointed here.
-            return RolloutState(history, checkpoint(self, lambda: self.encode(history)))
-        return RolloutState(history, self.encode(history))
+    def forward(
+        self,
+        prognostic: Prognostic,
+        boundary: Boundary,
+        ctx: BatchGrid,
+        memory: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        c, h = self.encode(prognostic) if memory is None else memory
+        features = self.forcing(boundary)
+        c, h, _, _ = self.processor(c, h, features[-1])
+        return self.decoder(h, features), (c, h)
 
-    def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
-    ) -> tuple[torch.Tensor, Any]:
-        if inputs:
-            raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
-        c, h = state.memory if self.rolls else self.encode(state.history)
-        features = self.net.forcing(forcing)
-        c, h, _, _ = self.net.processor(c, h, features[-1])
-        output = self.net.decoder(h, features)
-        return output, ((c, h) if self.rolls else None)
+
+def build(arm: Arm, configured: Emulator, data: Any, sizes: Sizes = SIZES) -> Emulator:
+    """The arm's emulator: a new network, sized for the data's variables, in
+    the configured emulator's place.
+    """
+    steps = configured.input_steps
+    prognostic_in = steps * len(data.layout.prognostic_var_names)
+    forcing_in = steps * len(data.layout.boundary_var_names)
+    network = LatentLSTM(
+        encoder=Encoder(prognostic_in, sizes.widths, sizes.level_blocks),
+        forcing=Encoder(forcing_in, sizes.forcing_widths, (1, 1, 1)),
+        processor=Processor(
+            sizes.widths[-1], sizes.forcing_widths[-1], sizes.dilations, arm.forget_max
+        ),
+        decoder=Decoder(
+            sizes.widths,
+            sizes.forcing_widths,
+            sizes.level_blocks,
+            configured.out_channels,
+        ),
+    )
+    return common.Recurrent(network, configured, carry=arm.carry)
 
 
 def record_state_stats(model: Emulator, rows: list[dict[str, float]]) -> None:
@@ -328,24 +322,24 @@ def record_state_stats(model: Emulator, rows: list[dict[str, float]]) -> None:
         )
         calls += 1
 
-    cast(LatentEmulator, model).net.processor.register_forward_hook(hook)
+    cast(LatentLSTM, model.network).processor.register_forward_hook(hook)
 
 
-def emulator_for(arm: str, init_from: str | None = None):
+def emulator_for(arm: str, init_from: str | None = None, sizes: Sizes = SIZES):
     """The function ``Trainer.from_config`` calls to build this arm's emulator.
 
     ``init_from`` names the weights a training run starts from.
     """
 
-    def build(configured: Emulator, data: sam.OceanData) -> Emulator:
-        emulator = LatentEmulator(configured, data, arm=ARMS[arm])
+    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
+        built = build(ARMS[arm], configured, data, sizes)
         if init_from is not None:
-            emulator.load_state_dict(common.read_weights(init_from))
-        n = sum(p.numel() for p in emulator.parameters())
+            built.load_state_dict(common.read_weights(init_from))
+        n = sum(p.numel() for p in built.parameters())
         logger.info("Q2 %s arm: %.1fM parameters", arm, n / 1e6)
-        return emulator
+        return built
 
-    return build
+    return emulator
 
 
 class ConsistentRollout(Rollout):
@@ -369,28 +363,28 @@ class ConsistentRollout(Rollout):
         self.weight = weight
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        latent = cast(LatentEmulator, emulator)
+        network = cast(LatentLSTM, emulator.network)
         loss_per_channel = torch.tensor(torch.nan)
         consistency = torch.zeros(())
-        state = latent.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx)
         truth = batch[0].prognostic
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
                 state = state.detach()
             call = functools.partial(
-                latent.step, state, step.forcing, batch.ctx, **step.inputs
+                emulator.step, state, step.forcing, batch.ctx, **step.inputs
             )
             if self.checkpoint_steps and torch.is_grad_enabled():
-                pred, next_state = checkpoint(latent, call)
+                pred, next_state = checkpoint(emulator, call)
             else:
                 pred, next_state = call()
             step_loss = self.loss_fn(
-                *latent.loss_coordinates(state.history, pred, step.label), batch.ctx
+                *emulator.loss_coordinates(state.history, pred, step.label), batch.ctx
             )
             loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
-            truth = latent._advance_history(truth, step.label)
+            truth = emulator._advance_history(truth, step.label)
             with torch.no_grad():
-                target, _ = latent.encode(truth)
+                target, _ = network.encode(truth)
             c = next_state.memory[0]
             error = (c - target).float().pow(2).mean() / target.float().pow(2).mean()
             consistency = consistency.to(error.device) + error
@@ -399,12 +393,18 @@ class ConsistentRollout(Rollout):
         return TrainBatchOutput(total, loss_per_channel)
 
 
-def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
+def train(
+    arm: str,
+    init_from: str | None,
+    overrides: list[str],
+    config: Path,
+    sizes: Sizes = SIZES,
+) -> None:
     weight = ARMS[arm].consistency
     # The latent carries across the rollout, so keep each step's latent and
     # recompute its activations in the backward pass.
     overrides = [*overrides, "--checkpoint_rollout_steps=true"]
-    replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from)}
+    replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from, sizes)}
     if weight:
         replace["objective"] = lambda rollout: ConsistentRollout(rollout, weight)
     common.fit(config, overrides, **replace)
@@ -420,14 +420,15 @@ def forecast(
     *,
     ema: bool = False,
     state_stats: Path | None = None,
+    sizes: Sizes = SIZES,
 ) -> None:
     def observe(model: Emulator, rows: list[dict[str, float]]) -> None:
-        if not cast(LatentEmulator, model).rolls:
-            raise ValueError("Only the latent arm carries a state to log")
+        if not (isinstance(model, common.Recurrent) and model.carry):
+            raise ValueError("Only an arm whose latent carries has a state to log")
         record_state_stats(model, rows)
 
     common.run_forecast(
-        emulator_for(arm),
+        emulator_for(arm, sizes=sizes),
         arm,
         weights,
         out,

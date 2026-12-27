@@ -2,158 +2,94 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checks of memory.py's contract, on a tiny network.
+"""Checks of memory.py's network and weights, on a tiny U-Net.
 
 uv run pytest experiments/lstm-vs-samudra2/test_memory.py
 
+Whether memory carries is the emulator's contract, checked in test_common.py.
 The end-to-end check uses the mock OM4 data the root test suite caches; it is
 skipped until a root test (e.g. tests/test_trainer.py) has built that cache.
 """
 
 import csv
-import importlib.util
-import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import memory
 import pytest
 import torch
 import xarray as xr
 
-from samudra.config import JulianDate, SamudraConfig, TrainConfig
-from samudra.emulator import Emulator, RolloutState
+from samudra.config import JulianDate, TrainConfig
 from samudra.utils.multiton import MultitonScope
 
-_spec = importlib.util.spec_from_file_location(
-    "memory", Path(__file__).with_name("memory.py")
-)
-assert _spec is not None and _spec.loader is not None
-memory = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(memory)
-
-CHANNELS, FORCING, GRID = 3, 2, (24, 48)
 CTX = cast(Any, None)  # The tiny network uses no grid context.
-
-
-def _control() -> Emulator:
-    torch.manual_seed(0)
-    config = SamudraConfig.model_validate(
-        {
-            "checkpointing": None,
-            "unet": {
-                "ch_width": [8, 12, 16, 16],
-                "dilation": [1, 1, 1, 1],  # The tiny grid is too narrow for 8.
-                "core_block": {"block_type": "conv_next_block", "norm": "batch"},
-            },
-        }
-    )
-    network = config.build_network(
-        prog_channels=2 * CHANNELS,
-        boundary_channels=2 * FORCING,
-        out_channels=CHANNELS,
-        input_steps=2,
-        grid_sizes=[GRID],
-    )
-    return Emulator(network, out_channels=CHANNELS, input_steps=2)
-
-
-def _inputs(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    generator = torch.Generator().manual_seed(seed)
-    history = torch.randn(2, 2 * CHANNELS, *GRID, generator=generator)
-    forcing = torch.randn(2, 2 * FORCING, *GRID, generator=generator)
-    return history, forcing
-
-
-def _arm(name: str, control: Emulator) -> Emulator:
-    return memory.emulator_for(name, None)(control, cast(Any, None))
-
-
-@pytest.mark.parametrize("arm", ["mem", "reset"])
-def test_a_memory_arm_starts_as_the_control(arm):
-    control = _control().eval()
-    recurrent = _arm(arm, control).eval()
-    history, forcing = _inputs(0)
-    state = recurrent.start(history, CTX)
-    with torch.no_grad():
-        for _ in range(3):
-            expected, _ = control.predict(RolloutState(state.history), forcing, CTX)
-            got, memory_out = recurrent.predict(state, forcing, CTX)
-            torch.testing.assert_close(got, expected, rtol=0, atol=0)
-            state = RolloutState(state.history, memory_out)
-
-
-def _with_live_readouts(emulator: Emulator) -> Emulator:
-    with torch.no_grad():
-        for cell in cast(Any, emulator).cells:
-            cell.readout.weight.normal_(std=0.5)
-    return emulator.eval()
-
-
-def test_mem_carries_its_state_and_reset_does_not():
-    history, forcing = _inputs(0)
-    other, _ = _inputs(1)
-    for arm, carries in (("mem", True), ("reset", False)):
-        recurrent = _with_live_readouts(_arm(arm, _control()))
-        with torch.no_grad():
-            # Two rollouts that differ only in their first call's input.
-            a = recurrent.predict(recurrent.start(history, CTX), forcing, CTX)[1]
-            b = recurrent.predict(recurrent.start(other, CTX), forcing, CTX)[1]
-            second_a, _ = recurrent.predict(RolloutState(history, a), forcing, CTX)
-            second_b, _ = recurrent.predict(RolloutState(history, b), forcing, CTX)
-        assert (not torch.equal(second_a, second_b)) == carries, arm
-
-
-def test_memory_stays_within_one_over_a_long_rollout():
-    recurrent = _with_live_readouts(_arm("mem", _control()))
-    history, forcing = _inputs(0)
-    state = recurrent.start(100 * history, CTX)
-    with torch.no_grad():
-        for step in range(200):
-            _, mem = recurrent.predict(state, 100 * forcing, CTX)
-            state = RolloutState(100 * _inputs(step + 2)[0], mem)
-    # Within [-1, 1]: in float32, tanh of a large input is exactly ±1.
-    assert all(bool((h.abs() <= 1).all()) for h in state.memory)
-
-
-def test_the_controls_weights_load_into_a_memory_arm_and_others_do_not(tmp_path):
-    control = _control()
-    path = tmp_path / "control.pt"
-    torch.save({"format_version": 1, "model": control.state_dict()}, path)
-    recurrent = _arm("mem", _control())
-    memory.load_weights(recurrent, path)
-    loaded = recurrent.state_dict()
-    for name, value in control.state_dict().items():
-        if isinstance(value, torch.Tensor):
-            torch.testing.assert_close(loaded[name], value)
-
-    stray = {**control.state_dict(), "extra.weight": torch.zeros(1)}
-    torch.save({"format_version": 1, "model": stray}, path)
-    with pytest.raises(ValueError, match="doesn't fit"):
-        memory.load_weights(recurrent, path)
-
-
 ROOT = Path(__file__).parents[2]
-MOCK_OM4 = (
-    Path(os.environ["SAMUDRA_TEST_DATA_CACHE"]).expanduser() / "v1"
-    if "SAMUDRA_TEST_DATA_CACHE" in os.environ
-    else ROOT / ".data_cache"
-) / "mock-om4"
 
 
-@pytest.mark.skipif(not MOCK_OM4.exists(), reason="mock OM4 data not cached")
-def test_a_trained_memory_arm_forecasts_through_the_inference_window(tmp_path):
+def _with_memory(control) -> memory.UNetWithMemory:
+    samudra = control.network
+    return memory.UNetWithMemory(samudra, memory.memory_cells(samudra.unet)).eval()
+
+
+def test_the_cells_start_as_the_identity_whatever_their_state(
+    make_control, make_inputs
+):
+    control = make_control().eval()
+    network = _with_memory(control)
+    history, forcing = make_inputs(0)
+    with torch.no_grad():
+        expected = control.network(history, forcing, CTX)
+        fresh, states = network(history, forcing, CTX, None)
+        noisy = tuple(2 * torch.rand_like(h) - 1 for h in states)
+        carried, _ = network(history, forcing, CTX, noisy)
+    torch.testing.assert_close(fresh, expected, rtol=0, atol=0)
+    torch.testing.assert_close(carried, expected, rtol=0, atol=0)
+
+
+def test_the_state_stays_within_one_over_a_long_rollout(make_control, make_inputs):
+    network = _with_memory(make_control())
+    with torch.no_grad():
+        for cell in network.cells:
+            cast(memory.MinConvGRU, cell).readout.weight.normal_(std=0.5)
+        states: tuple[torch.Tensor, ...] | None = None
+        for step in range(200):
+            history, forcing = make_inputs(step)
+            _, states = network(100 * history, 100 * forcing, CTX, states)
+    # Within [-1, 1]: in float32, tanh of a large input is exactly ±1.
+    assert states is not None
+    assert all(bool((h.abs() <= 1).all()) for h in states)
+
+
+def test_the_controls_weights_start_a_memory_arm_and_others_do_not(
+    make_control, tmp_path
+):
+    trained = make_control()
+    path = tmp_path / "control.pt"
+    torch.save({"format_version": 1, "model": trained.state_dict()}, path)
+    configured = make_control()
+    mem = memory.build(memory.ARMS["mem"], configured)
+    memory.load_weights(mem, configured, path)
+    loaded = cast(memory.UNetWithMemory, mem.network).samudra.state_dict()
+    for name, value in trained.network.state_dict().items():
+        torch.testing.assert_close(loaded[name], value)
+
+    stray = {**trained.state_dict(), "extra.weight": torch.zeros(1)}
+    torch.save({"format_version": 1, "model": stray}, path)
+    with pytest.raises(RuntimeError, match="state_dict"):
+        memory.load_weights(mem, configured, path)
+
+
+def test_a_trained_memory_arm_forecasts_through_the_inference_window(
+    mock_overrides, tmp_path
+):
     config = ROOT / "tests" / "configs" / "train_default.yaml"
     overrides = [
-        f"--experiment.data_root={MOCK_OM4}",
-        f"--experiment.base_output_dir={tmp_path}",
-        "--backend=cpu",
+        *mock_overrides,
         "--model.unet.ch_width=[4,4,4,4]",
         "--model.unet.dilation=[1,1,1,1]",
         "--model.unet.n_layers=[1,1,1,1]",
-        "--data.loading.num_workers=0",
-        "--data.inference_loading.num_workers=0",
-        "--data.inference_loading.persistent_workers=false",
     ]
     with MultitonScope():
         memory.train("mem", None, [*overrides, "--experiment.name=mem"], config=config)

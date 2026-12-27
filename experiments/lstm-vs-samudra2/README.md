@@ -57,6 +57,30 @@ points that shaped it:
   about 20 days of memory at most. To learn seasonal or longer memory, training needs long rollouts, such as the
   12→64-step fine-tune ladder from #1007, or stored states with a burn-in period (as in R2D2).
 
+## Code
+
+Each question has one script, which defines networks and the build step that
+composes them:
+
+| Script | Network | Arms |
+| --- | --- | --- |
+| `memory.py` (Q1) | `UNetWithMemory`: the control's U-Net with memory cells at its skip merges | `control`, `mem`, `reset` |
+| `backbone.py` (Q2) | `LatentLSTM`: an encoder, a forcing encoder, an LSTM processor and a decoder | `latent`, `markov`, `anchored` |
+| `samudra_latent.py` (Q2b) | `RolledUNet`: the control's U-Net split into encoder and decoder, with a processor | `rolled`, `markov` |
+
+A network is a plain module that computes one call. It takes the memory the
+last call returned, or `None` to start fresh, and returns its output and new
+memory. No script defines an emulator. Every arm runs the same one,
+`common.Recurrent`, whose `carry` flag says whether memory carries from call to
+call. So the arms of a question are one network and one flag, put together in
+the script's `build` and passed to the trainer as `emulator=`. `common.py` also
+holds the stages, the command line, training and the forecast.
+
+Tests follow the same line. `test_common.py` checks the carry contract once,
+with a stub network; each script's tests check only its network's properties.
+Checkpoints saved before this layout (every run above) load only at the
+commits that trained them, which each result records.
+
 ## Baselines
 
 All at 1°, on OM4 v2026-09, scored the same way. Retraining is noted where needed.

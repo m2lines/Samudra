@@ -22,6 +22,13 @@ and ``finetune`` (``configs/finetune.yaml``, from base weights given by
 one that fine-tunes from the control's base weights takes only the second. The
 arms differ only in the cells and in whether their state carries.
 
+The code separates what a call computes from how memory lives. The network,
+``UNetWithMemory``, is the configured U-Net with the cells inserted: it takes
+the cells' state and returns their new state. The emulator, common.py's
+``Recurrent``, decides whether that state carries to the next call. ``build``
+composes the two, so ``mem`` and ``reset`` are the same network with one flag
+changed.
+
 A cell's state is a gated running average of values in [-1, 1], so it stays in
 [-1, 1] however long the rollout runs. DLWP-HPX's ConvGRU state, by contrast,
 had to be reset every day to keep it from exploding.
@@ -43,35 +50,28 @@ state zeroed every call.
 
 Arguments after ``--`` override fields of the stage's config (the forecast
 reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training
-runs under ``torchrun`` for several GPUs. The command line, training and
-forecast code that the experiment's scripts share is in common.py.
+runs under ``torchrun`` for several GPUs.
 """
 
 import dataclasses
-import importlib.util
 import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import common
 import torch
 import torch.utils.checkpoint
 from torch import nn
 
 import samudra as sam
 from samudra.constants import Boundary, Prognostic
-from samudra.emulator import Emulator, RolloutState
+from samudra.emulator import Emulator
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-_spec = importlib.util.spec_from_file_location(
-    "common", Path(__file__).with_name("common.py")
-)
-assert _spec is not None and _spec.loader is not None
-common = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(common)
 PAD = common.PAD
 
 
@@ -105,8 +105,8 @@ class MinConvGRU(nn.Module):
         z = sigmoid(conv(x)),  h' = (1 - z) h + z tanh(conv(x)),  x' = x + W h'
 
     ``h'`` is a convex combination of ``h`` and a value in [-1, 1], so a state
-    that starts at zero stays in [-1, 1]. ``W``, a 1x1 convolution, starts at
-    zero, so the cell starts as the identity on ``x``.
+    that starts at zero (``h=None``) stays in [-1, 1]. ``W``, a 1x1
+    convolution, starts at zero, so the cell starts as the identity on ``x``.
     """
 
     def __init__(self, channels: int, hidden: int) -> None:
@@ -122,79 +122,47 @@ class MinConvGRU(nn.Module):
         nn.init.zeros_(self.readout.bias)
 
     def forward(
-        self, x: torch.Tensor, h: torch.Tensor
+        self, x: torch.Tensor, h: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if h is None:
+            h = x.new_zeros(len(x), self.hidden, *x.shape[-2:])
         gate, candidate = self.gates(PAD(x, 1)).chunk(2, dim=1)
         z = torch.sigmoid(gate)
         h = (1 - z) * h + z * torch.tanh(candidate)
         return x + self.readout(h), h
 
 
-class RecurrentEmulator(Emulator):
-    """A configured Samudra emulator, with memory cells at its decoder's merges.
+class UNetWithMemory(nn.Module):
+    """A Samudra network with a memory cell right after each of its decoder's
+    coarsest skip merges.
 
-    The configured network keeps its own weights and names, so a checkpoint of
-    the control loads into it; only ``cells.*`` are new. ``predict`` runs the
-    network's own stages, as ``Samudra.forward`` does, and passes the features
-    through a cell right after each of the first ``LEVELS`` skip merges.
+    It is called as ``Samudra`` is, plus the cells' state: ``memory`` holds a
+    state per cell, coarsest first, or is ``None`` to start them at zero. It
+    returns the output and the cells' new state. It runs the U-Net's own stages
+    (``UNetBackbone.encode``, ``middle``, ``up_levels``) and adds only the
+    cells, so ``samudra`` keeps its weights and their names.
     """
 
-    def __init__(self, configured: Emulator, *, carry: bool) -> None:
-        network = configured.network
-        if not isinstance(network, sam.models.Samudra):
-            raise TypeError(
-                f"Memory cells go in a Samudra U-Net, not {type(network).__name__}"
-            )
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
-        up_levels = network.unet.up_levels
-        if len(up_levels) < LEVELS:
+    def __init__(self, samudra: sam.models.Samudra, cells: Sequence[nn.Module]):
+        super().__init__()
+        if len(cells) > len(samudra.unet.up_levels):
             raise ValueError(
-                f"The U-Net has {len(up_levels)} levels, fewer than {LEVELS}"
+                f"{len(cells)} cells for {len(samudra.unet.up_levels)} skip merges"
             )
-        # The upward levels run coarsest first; each cell is as wide as its skip.
-        self.cells = nn.ModuleList(
-            MinConvGRU(level.skip_channels, HIDDEN) for level in up_levels[:LEVELS]
-        )
-        self.carry = carry
-        self._shapes: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        self.samudra = samudra
+        self.cells = nn.ModuleList(cells)
 
-    def initial_memory(self, history: Prognostic) -> tuple[torch.Tensor, ...]:
-        """Zero state for each cell, at its merge's resolution."""
-        height, width = history.shape[-2:]
-        shapes = self._merge_shapes((height, width))
-        return tuple(
-            history.new_zeros(len(history), HIDDEN, *shape) for shape in shapes
-        )
-
-    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
-        return RolloutState(history, self.initial_memory(history))
-
-    def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
-    ) -> tuple[torch.Tensor, Any]:
-        if inputs:
-            raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
-        memory = state.memory if self.carry else self.initial_memory(state.history)
-        output, updated = self._forward(state.history, forcing, ctx, memory)
-        return output, (updated if self.carry else state.memory)
-
-    def _forward(
+    def forward(
         self,
         prognostic: Prognostic,
         boundary: Boundary,
         ctx: BatchGrid,
-        memory: Sequence[torch.Tensor],
+        memory: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-        """``Samudra.forward``, with a cell after each of the first skip merges."""
-        net = cast(sam.models.Samudra, self.network)
-        unet = net.unet
+        net, unet = self.samudra, self.samudra.unet
+        states = (None,) * len(self.cells) if memory is None else memory
 
-        def run(module: nn.Module, *args: torch.Tensor) -> Any:
+        def run(module: nn.Module, *args: Any) -> Any:
             # Each stage checkpointed, as the U-Net's own are under
             # ``checkpointing: all``.
             if unet.checkpoint_all:
@@ -213,35 +181,48 @@ class RecurrentEmulator(Emulator):
             ):
                 fts = level.merge(run(level.upsample, fts), skip)
                 if j < len(self.cells):
-                    fts, h = run(self.cells[j], fts, memory[j])
+                    fts, h = run(self.cells[j], fts, states[j])
                     updated.append(h)
                 fts = run(level.block, fts)
         return net.head(fts), tuple(updated)
 
-    def _merge_shapes(self, grid: tuple[int, int]) -> list[tuple[int, int]]:
-        """Each cell's spatial shape: its skip's, after that many downsamplings."""
-        if grid not in self._shapes:
-            unet = cast(sam.models.Samudra, self.network).unet
-            probe = torch.zeros(1, 1, *grid)
-            sizes = []  # Each level's skip's grid, finest first.
-            for level in unet.levels:
-                sizes.append(cast(tuple[int, int], tuple(probe.shape[-2:])))
-                probe = level.downsample(probe)
-            self._shapes[grid] = list(reversed(sizes))[: len(self.cells)]
-        return self._shapes[grid]
+
+def memory_cells(unet: sam.models.UNetBackbone) -> list[MinConvGRU]:
+    """A cell for each of the ``LEVELS`` coarsest skip merges, as wide as its skip."""
+    if len(unet.up_levels) < LEVELS:
+        raise ValueError(f"The U-Net has {len(unet.up_levels)} levels, not {LEVELS}")
+    return [
+        MinConvGRU(level.skip_channels, HIDDEN) for level in unet.up_levels[:LEVELS]
+    ]
 
 
-def load_weights(emulator: Emulator, path: str | os.PathLike) -> None:
-    """Start ``emulator`` from ``path``'s weights. The control's leave only new cells unset."""
-    weights = common.read_weights(path)
-    missing, unexpected = emulator.load_state_dict(weights, strict=False)
-    stray = [k for k in missing if not k.startswith("cells.")]
-    if unexpected or stray:
-        raise ValueError(
-            f"{path} doesn't fit this emulator: unexpected {unexpected}, missing {stray}"
+def build(arm: Arm, configured: Emulator) -> Emulator:
+    """The arm's emulator, composed from the configured one's network."""
+    if not arm.cells:
+        return configured
+    samudra = configured.network
+    if not isinstance(samudra, sam.models.Samudra):
+        raise TypeError(
+            f"Memory cells go in a Samudra U-Net, not {type(samudra).__name__}"
         )
-    if missing:
-        logger.info("Loaded %s; %d new cell tensors start fresh", path, len(missing))
+    network = UNetWithMemory(samudra, memory_cells(samudra.unet))
+    return common.Recurrent(network, configured, carry=arm.carry)
+
+
+def load_weights(
+    emulator: Emulator, configured: Emulator, path: str | os.PathLike
+) -> None:
+    """Start ``emulator`` from ``path``'s weights: a memory arm's, or the
+    control's, which start only the U-Net it shares with ``configured``.
+
+    Either must fit exactly.
+    """
+    weights = common.read_weights(path)
+    if emulator is not configured and weights.keys() == configured.state_dict().keys():
+        configured.load_state_dict(weights)
+        logger.info("Loaded the control's %s; the memory cells start fresh", path)
+    else:
+        emulator.load_state_dict(weights)
 
 
 def emulator_for(arm_name: str, init_from: str | None = None):
@@ -251,15 +232,13 @@ def emulator_for(arm_name: str, init_from: str | None = None):
     """
     arm = ARMS[arm_name]
 
-    def build(configured: Emulator, data: sam.OceanData) -> Emulator:
-        emulator = (
-            RecurrentEmulator(configured, carry=arm.carry) if arm.cells else configured
-        )
+    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
+        built = build(arm, configured)
         if init_from is not None:
-            load_weights(emulator, init_from)
-        return emulator
+            load_weights(built, configured, init_from)
+        return built
 
-    return build
+    return emulator
 
 
 STATE_STATS = (
@@ -296,6 +275,7 @@ def record_state_stats(model: nn.Module, rows: list[dict[str, float]]) -> None:
         def hook(module: nn.Module, args: Any, output: Any, i: int = i) -> None:
             x, h_in = args
             x_out, h = output
+            h_in = torch.zeros_like(h) if h_in is None else h_in
             with torch.no_grad():
                 gate, _ = cast(MinConvGRU, module).gates(PAD(x, 1)).chunk(2, dim=1)
                 rows.append(

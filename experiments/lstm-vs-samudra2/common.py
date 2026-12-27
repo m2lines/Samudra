@@ -2,13 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the experiment's scripts share: stages, the command line, training,
-and the forecast.
+"""What the experiment's scripts share: the emulator every arm runs, the
+stages, the command line, training, and the forecast.
 
-Each script (memory.py, backbone.py, samudra_latent.py) loads this file by
-path. The scripts stay scripts, not a package: a checkpoint records its
-emulator's class by module, and a script's classes are ``__main__``'s, so
-moving them would leave every checkpoint so far unloadable.
+Each script (memory.py, backbone.py, samudra_latent.py) defines networks:
+plain modules that compute one call. None defines an emulator. Every arm is a
+``Recurrent`` emulator around one of those networks, composed in the script's
+``build``; the arms of a question differ only in the network's parts and in
+whether memory carries from call to call. Python puts a script's directory on
+its import path, so the scripts ``import common``.
 """
 
 import argparse
@@ -21,9 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 
 import samudra as sam
-from samudra.emulator import Emulator, migrate_checkpoint
+from samudra.constants import Boundary
+from samudra.emulator import Emulator, RolloutState, migrate_checkpoint
+from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,40 @@ OnStep = Callable[[sam.ForecastStep], None]
 # CSV; it may hook the emulator to fill the rows, return an ``OnStep`` that
 # does, or both.
 Observe = Callable[[Emulator, list[dict[str, float]]], OnStep | None]
+
+
+class Recurrent(Emulator):
+    """An emulator whose network carries memory from one call to the next.
+
+    The network is any module called as ``network(prognostic, boundary, ctx,
+    memory)`` that returns ``(output, memory)``. With ``memory=None`` it starts
+    fresh from the call's inputs. What memory holds is the network's business:
+    a tensor or a tuple of them, so a rollout can detach it.
+
+    The emulator owns memory's lifetime. A rollout starts with none, and
+    ``carry`` says whether each call's memory goes on to the next. Without it,
+    every call starts fresh, so the network computes from the newest history
+    alone, as a Markovian emulator does. The target and the land mask are
+    ``configured``'s, the emulator the config built.
+    """
+
+    def __init__(self, network: nn.Module, configured: Emulator, *, carry: bool):
+        super().__init__(
+            network,
+            out_channels=configured.out_channels,
+            input_steps=configured.input_steps,
+            target=configured.target,
+        )
+        self.carry = carry
+
+    def predict(
+        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
+    ) -> tuple[torch.Tensor, Any]:
+        if inputs:
+            raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
+        memory = state.memory if self.carry else None
+        output, memory = self.network(state.history, forcing, ctx, memory)
+        return output, (memory if self.carry else None)
 
 
 def read_weights(path: str | os.PathLike) -> dict[str, torch.Tensor]:

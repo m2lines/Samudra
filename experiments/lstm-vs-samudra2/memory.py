@@ -402,8 +402,9 @@ def run_forecast(
 
     cfg = TrainConfig.from_yaml_and_cli([str(config), *overrides])
     # As samudra train reads the data and picks cuDNN's algorithms: every
-    # earlier forecast of this experiment ran inside a trainer, and in bfloat16
-    # another algorithm moves a forecast by a few hundredths of a std in 8 steps.
+    # earlier forecast of this experiment ran inside a trainer, and with
+    # PyTorch's default TF32 convolutions another algorithm moves a forecast by
+    # a few hundredths of a std in 8 steps.
     dask.config.set(scheduler="synchronous")
     torch.backends.cudnn.benchmark = True
     with MultitonScope():

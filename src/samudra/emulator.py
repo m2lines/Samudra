@@ -7,6 +7,7 @@
 import dataclasses
 import itertools
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final
 
 import cftime
@@ -24,7 +25,7 @@ from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
 if TYPE_CHECKING:
-    from samudra.data import OceanData
+    from samudra.data import OceanData, Split
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,23 @@ class RolloutState:
             self.history.detach(),
             pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
         )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ForecastStep:
+    """One step of a forecast, as ``Emulator.forecast``'s ``on_step`` sees it.
+
+    ``index`` counts model steps from 0. ``time`` holds the times of the
+    states the step predicts (``output_steps`` of them). ``prediction`` is what
+    ``Emulator.step`` returned: normalized, depth-stacked channels, for a batch
+    of one. ``state`` is the rollout state after the step, memory included.
+    Read them; changing them in place changes the forecast.
+    """
+
+    index: int
+    time: np.ndarray
+    prediction: Prognostic
+    state: RolloutState
 
 
 class Emulator(torch.nn.Module):
@@ -271,6 +289,7 @@ class Emulator(torch.nn.Module):
         steps_completed=0,
         num_steps=None,
         epoch=None,
+        on_step: Callable[[ForecastStep], None] | None = None,
     ) -> ModelInferenceOutput:
         """A free-running rollout of ``num_steps`` model steps through ``dataset``,
         for its first sample.
@@ -308,6 +327,16 @@ class Emulator(torch.nn.Module):
             pred, state = self.step(state, boundary_tensor, dataset.ctx, **inputs)
 
             pred_tensor[step] = pred[0]
+            if on_step is not None:
+                n = dataset.output_steps
+                on_step(
+                    ForecastStep(
+                        index=step,
+                        time=target_time.values[step * n : (step + 1) * n].copy(),
+                        prediction=pred,
+                        state=state,
+                    )
+                )
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)
@@ -323,9 +352,18 @@ class Emulator(torch.nn.Module):
 
     @torch.no_grad()
     def forecast(
-        self, data: "OceanData", steps: int, *, start: Any = None
+        self,
+        data: "OceanData",
+        steps: int,
+        *,
+        start: Any = None,
+        split: "Split" = "validation",
+        on_step: Callable[[ForecastStep], None] | None = None,
     ) -> xr.Dataset:
-        """A free-running forecast through ``data``'s validation split.
+        """A free-running forecast through one of ``data``'s splits.
+
+        ``split`` is ``"validation"`` (the default) or ``"inference"``, the
+        held-out window, which data built with ``include_inference=True`` has.
 
         The forecast starts from the data's state at time ``start``, a time in
         the split: a string naming a period that holds exactly one time (such
@@ -341,19 +379,26 @@ class Emulator(torch.nn.Module):
         with the truth. It is held in memory. The emulator runs in eval mode
         with its current weights; for a trainer's EMA weights, call it inside
         ``trainer.eval_weights()``.
+
+        ``on_step``, if given, is called after each model step with a
+        ``ForecastStep``: the step's prediction and the rollout state after
+        it. Use it to watch a forecast as it runs, such as an emulator's
+        memory, without changing the emulator. It runs in eval mode, without
+        gradients, with tensors on the emulator's device; copy (or ``.item()``)
+        what you keep, as an emulator may update its memory in place.
         """
-        dataset = data.validation_rollout()
+        dataset = data.rollout(split)
         if steps < 1 or steps % dataset.output_steps:
             raise ValueError(
                 f"steps must be a positive multiple of output_steps "
                 f"({dataset.output_steps}), got {steps}"
             )
-        window = _start_window(dataset, data.validation_source.time, start)
+        window = _start_window(dataset, data.split_source(split).time, start)
         model_steps = steps // dataset.output_steps
         available = len(dataset) - window
         if model_steps > available:
             raise ValueError(
-                f"the validation split has {available * dataset.output_steps} "
+                f"the {split} split has {available * dataset.output_steps} "
                 f"steps after the start, fewer than the {steps} asked for"
             )
 
@@ -367,6 +412,7 @@ class Emulator(torch.nn.Module):
                 dataset[window][0],
                 steps_completed=window,
                 num_steps=model_steps,
+                on_step=on_step,
             )
         finally:
             for module, training in modes:

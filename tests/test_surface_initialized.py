@@ -328,7 +328,7 @@ def test_regional_padding_is_forwarded_to_both_backbones():
     model = config.build(NAMES).eval()
     for layer in model.modules():
         if isinstance(layer, (CoreBlock, UNetBackbone)):
-            assert layer.pad == "constant"
+            assert layer.padding.mode == "constant"
     with torch.no_grad():
         output = model.forecast(*example(steps=1), domain="observation")
     assert output.predictions.shape[1] == 1

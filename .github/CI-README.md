@@ -118,9 +118,8 @@ Every pull request needs one approval from a code owner: the `main-permit-prs`
 ruleset requires an approval of the last push and code-owner review. Who
 counts depends on the files a pull request changes:
 - **Ordinary files:** a maintainer (@alxmrs, @jder, @LaureZanna) or fomo-bot.
-  `workflows/approve-maintainer-prs.yml` approves, as fomo-bot, any pull
-  request that a maintainer opened and last pushed, so maintainers can queue
-  their own work. Anyone else's pull request needs a maintainer's review.
+  A maintainer can merge their own pull request once they have asked fomo-bot
+  to review it and it approves. Approvals from other writers don't count.
 - **Sensitive files:** a maintainer other than the author, always. fomo-bot
   doesn't count. These files guard what reverting a commit can't undo: the
   AWS GPU account, cloud accounts, and our HPC accounts. They fall into three
@@ -136,16 +135,10 @@ counts depends on the files a pull request changes:
     `data/AGENTS.md`, `.agents/` and `.claude/`. Coding agents follow these
     while working with their user's SSH connections to HPC systems.
 
-The approver workflow runs on `pull_request_target`, so it always uses the
-copy on `main`, and it runs no pull request code. It approves only when both
-the pull request's author and the account that made the latest push are
-maintainers. A push by anyone else dismisses the approval, and the next
-approval waits for a maintainer's own push; pushing on top of someone else's
-commits counts as accepting them. Its token, a fine-grained token for fomo-bot
-with only **Pull requests: Read and write** on this repository, is
-`FOMO_BOT_APPROVAL_TOKEN` in the `pr-approver` Environment, which admits only
-`main`. Any other fomo-bot credential can approve ordinary files too, so keep
-fomo-bot's credentials where only maintainers can use them.
+A push after an approval dismisses it, so fomo-bot reviews the final version.
+Because fomo-bot's approval counts for ordinary files on anyone's pull request,
+keep fomo-bot's credentials, and the ability to ask it for a review, with the
+maintainers.
 
 Ordinary code can't reach CI credentials:
 - The jobs that hold `GH_SA_TOKEN` and assume the AWS role run only workflow

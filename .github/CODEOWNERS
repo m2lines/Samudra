@@ -5,10 +5,9 @@
 # Every pull request needs a code owner's approval (the `main-permit-prs`
 # ruleset requires code-owner review). The last matching line wins.
 #
-# Everything not listed below: a maintainer, or fomo-bot. The
-# approve-maintainer-prs workflow approves, as fomo-bot, pull requests that a
-# maintainer opened and last pushed, so maintainers can queue their own. Anyone
-# else's pull request needs a maintainer's approval.
+# Everything not listed below: a maintainer, or fomo-bot. fomo-bot reviews
+# when asked, and its approval lets a maintainer merge their own pull request.
+# Approvals from other writers don't count.
 *                                       @alxmrs @jder @LaureZanna @fomo-bot
 
 # The lines below have no fomo-bot, so they always need a maintainer other than

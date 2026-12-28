@@ -40,6 +40,15 @@ import torch
 from torch import nn
 
 
+def ema_parameter_name(name: str) -> str:
+    """The name the EMA keeps parameter ``name``'s average under.
+
+    Dots, which buffer names can't hold, are removed, and a DDP wrapper's
+    ``module.`` prefix is dropped, so the name is the same with or without it.
+    """
+    return name.removeprefix("module.").replace(".", "")
+
+
 class EMATracker:
     """
     Exponential Moving Average (EMA) tracker.
@@ -83,9 +92,7 @@ class EMATracker:
         self._stored_params: list[torch.Tensor] = []
 
     def _get_ema_name(self, name: str) -> str:
-        # remove as '.'-character is not allowed in buffers
-        # And make ourselves agnostic to module vs not
-        return name.removeprefix("module.").replace(".", "")
+        return ema_parameter_name(name)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, EMATracker):

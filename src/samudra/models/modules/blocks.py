@@ -388,9 +388,11 @@ class ConvNeXtBlock(CoreBlock):
     def start_as_identity(self) -> "ConvNeXtBlock":
         """Zero the branch's last layer, so ``block(x) == x`` until it trains.
 
-        For a block inserted into a trained model, which then starts as the
-        model it was inserted into. Only a block whose widths match adds its
-        input back unchanged. Returns the block.
+        Adding a block to a trained model changes the model's output, and its
+        forecasts with it. A block started as the identity leaves them exactly
+        as they were, so fine-tuning starts from the trained model's skill and
+        the block learns only what improves on it. Only a block whose widths
+        match adds its input back unchanged. Returns the block.
         """
         if self.in_channels != self.out_channels:
             raise ValueError(

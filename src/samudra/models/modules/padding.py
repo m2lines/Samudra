@@ -11,13 +11,14 @@ boundaries. Blocks take a ``Padding`` for this, so a model can run on another
 grid by passing its own, without changing any block.
 """
 
-import torch
 import torch.nn.functional as F
-from torch import nn
+from jaxtyping import Float
+from torch import Tensor, nn
 
 
 class Padding(nn.Module):
-    """Pads a ``(batch, channels, y, x)`` tensor by ``n`` cells on every side.
+    """Pads a tensor by ``n`` cells on every side: ``padded_y == y + 2 * n``,
+    and likewise in x.
 
     Subclass it for a grid's topology and pass an instance wherever a block
     takes ``pad``. It holds no parameters, so models that use it keep their
@@ -25,7 +26,9 @@ class Padding(nn.Module):
     registers them as non-persistent buffers for the same reason.
     """
 
-    def forward(self, x: torch.Tensor, n: int) -> torch.Tensor:
+    def forward(
+        self, x: Float[Tensor, "batch channels y x"], n: int
+    ) -> Float[Tensor, "batch channels padded_y padded_x"]:
         raise NotImplementedError
 
 
@@ -44,7 +47,9 @@ class GlobePadding(Padding):
             raise ValueError(f"mode must be one of {self.MODES}, got {mode!r}")
         self.mode = mode
 
-    def forward(self, x: torch.Tensor, n: int) -> torch.Tensor:
+    def forward(
+        self, x: Float[Tensor, "batch channels y x"], n: int
+    ) -> Float[Tensor, "batch channels padded_y padded_x"]:
         if n == 0:
             return x
         x = F.pad(x, (n, n, 0, 0), mode=self.mode)

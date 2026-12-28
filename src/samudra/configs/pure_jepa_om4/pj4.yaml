@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/PureJEPATrainConfig.json
+
+# PJ4: PJ1 + one-year replay buffer of its own free-run latent states.
+name: PJ4
+replay:
+  buffer_size: 16
+  windows_per_rank: 1
+  advance_steps: 4
+  lead_cap_steps: 73
+data: !include data.yaml

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../schemas/PureJEPAEvalConfig.json
+
+# Held-out 1990s scorecard. Short-lead starts are the 28 quarterly cases
+# (1990-01 .. 1996-10) used for held-out Samudra; each entry is the first of
+# the two initial frames. The checkpoints to score are given on the command
+# line: --checkpoints '{"NAME": "path/to/best.pt"}'.
+data: !include data.yaml
+output: .LOCAL/pure_jepa/scorecard.json
+holdout_start: "1990-01-13"
+holdout_end: "1997-12-29"
+short_lead_days: [40, 90, 180, 360]
+short_lead_starts: [
+  "1990-01-03", "1990-04-03", "1990-07-02", "1990-10-10",
+  "1991-01-08", "1991-04-08", "1991-07-07", "1991-10-05",
+  "1992-01-03", "1992-04-02", "1992-07-01", "1992-10-09",
+  "1993-01-08", "1993-04-08", "1993-07-07", "1993-10-05",
+  "1994-01-03", "1994-04-03", "1994-07-02", "1994-10-10",
+  "1995-01-08", "1995-04-08", "1995-07-07", "1995-10-05",
+  "1996-01-03", "1996-04-02", "1996-07-01", "1996-10-09",
+]
+# +1 W/m2 heat-response test on 2014-10-20 .. 2022-12-24 (two extra free runs).
+response:
+  start: "2014-10-20"
+  end: "2022-12-24"
+  w_m2: 1.0

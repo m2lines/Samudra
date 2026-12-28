@@ -18,12 +18,23 @@ class ScheduleConfig(BaseModel, abc.ABC):
     """
 
     type: str = Field(default="", description="The schedule type.")
+    target_epochs: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "The epochs the schedule spans; the run's epochs when unset. An "
+            "architecture search sets it to its longest rung, so every rung "
+            "follows one schedule."
+        ),
+    )
 
     @abc.abstractmethod
     def build(
         self, optimizer: torch.optim.Optimizer, epochs: int
     ) -> torch.optim.lr_scheduler.LRScheduler:
-        """The schedule for ``optimizer`` over a run of ``epochs`` epochs."""
+        """The schedule for ``optimizer`` over ``target_epochs``, or over a run
+        of ``epochs`` epochs when that is unset.
+        """
 
 
 SCHEDULES = new_registry("schedule", ScheduleConfig)  # type: ignore[type-abstract]
@@ -44,8 +55,6 @@ def register_schedule(
 class CosineSchedulerConfig(ScheduleConfig):
     """Cosine scheduler; see pytorch CosineAnnealingLR."""
 
-    target_epochs: int | None = None
-
     def build(
         self, optimizer: torch.optim.Optimizer, epochs: int
     ) -> torch.optim.lr_scheduler.LRScheduler:
@@ -56,8 +65,6 @@ class CosineSchedulerConfig(ScheduleConfig):
 @register_schedule("cosine_with_tail")
 class CosineWithTailSchedulerConfig(ScheduleConfig):
     """Cosine scheduler which goes to tail_lr for the last tail_epochs."""
-
-    target_epochs: int | None = None
 
     tail_lr: float
     tail_epochs: int = 10
@@ -84,8 +91,6 @@ class CosineWithTailSchedulerConfig(ScheduleConfig):
 @register_schedule("cosine_with_warmup")
 class CosineWithWarmupConfig(ScheduleConfig):
     """Cosine scheduler which goes from warmup_lr to the default lr for the first warmup_epochs."""
-
-    target_epochs: int | None = None
 
     warmup_lr: float = 1e-6
     warmup_epochs: int = 5
@@ -129,7 +134,6 @@ class LinearCooldownSchedulerConfig(ScheduleConfig):
     """
 
     final_lr: float = Field(gt=0)
-    target_epochs: int | None = Field(default=None, ge=1)
 
     def build(
         self, optimizer: torch.optim.Optimizer, epochs: int

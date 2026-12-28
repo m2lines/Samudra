@@ -2070,12 +2070,12 @@ OPTIMIZERS = new_registry(
     OptimizerConfig,  # type: ignore[type-abstract]
     infer_type=lambda optimizer: "adam",
 )
-O = TypeVar("O", bound=OptimizerConfig)
+OC = TypeVar("OC", bound=OptimizerConfig)
 
 
 def register_optimizer(
     name: str, *, replace: bool = False
-) -> Callable[[type[O]], type[O]]:
+) -> Callable[[type[OC]], type[OC]]:
     """Register an optimizer config under ``name``, which ``optimizer.type``
     then picks. The class subclasses ``OptimizerConfig`` and returns, from
     ``build(learning_rate)``, a function from parameters to the optimizer. See

@@ -56,6 +56,13 @@ import pydantic
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
+from samudra.config_base import (
+    TopLevelConfig,
+    config_classes,
+    configs_in,
+    configs_in_annotation,
+)
+
 logger = logging.getLogger(__name__)
 
 ENTRY_POINT_GROUP = "samudra.plugins"
@@ -279,7 +286,7 @@ def plugin_sources(config: BaseModel) -> dict[str, str]:
     Samudra's own types are left out.
     """
     sources = {}
-    for value in _registered_values(config):
+    for value in configs_in(config):
         for registry in _REGISTRIES:
             name = getattr(value, "type", None)
             if (
@@ -328,39 +335,26 @@ def _distributions() -> Mapping[str, list[str]]:
     return importlib.metadata.packages_distributions()
 
 
-def _registered_values(value: Any) -> Iterator[BaseModel]:
-    """Every config inside ``value``, at any depth."""
-    if isinstance(value, BaseModel):
-        yield value
-        for name in type(value).model_fields:
-            yield from _registered_values(getattr(value, name))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _registered_values(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _registered_values(item)
-
-
 # Rebuilding the configs that hold slots.
 
 
 def _rebuild_configs() -> None:
     """Point every slot at its registry's current classes, then rebuild each
-    config that holds one, innermost first, so outer configs see the change.
+    config that holds one at any depth, innermost first, so outer configs see
+    the change.
     """
     if not _open:
         return
-    from samudra.config_base import TopLevelConfig
-
-    roots: list[type[BaseModel]] = list(_subclasses(TopLevelConfig))
-    for registry in _REGISTRIES:
-        roots += [cls for cls, _ in registry._entries.values()]
-    order: list[type[BaseModel]] = []
+    roots = [cls for r in _REGISTRIES for cls, _ in r._entries.values()]
+    roots += _subclasses(TopLevelConfig)
     holds: dict[type[BaseModel], bool] = {}
-    for root in roots:
-        _visit(root, order, holds)
-    for cls in order:
+    for cls in config_classes(*roots):
+        fields = cls.model_fields.values()
+        holds[cls] = any(_has_slot(field) for field in fields) or any(
+            holds.get(inner, False)  # Absent: a config that holds itself.
+            for field in fields
+            for inner in configs_in_annotation(field.annotation)
+        )
         if not holds[cls]:
             continue
         for name, field in list(cls.model_fields.items()):
@@ -369,52 +363,8 @@ def _rebuild_configs() -> None:
         cls.model_rebuild(force=True)
 
 
-def _subclasses(cls: type) -> Iterator[type]:
-    for subclass in cls.__subclasses__():
-        yield subclass
-        yield from _subclasses(subclass)
-
-
-def _visit(
-    cls: type[BaseModel],
-    order: list[type[BaseModel]],
-    holds: dict[type[BaseModel], bool],
-) -> bool:
-    """Whether ``cls`` holds a slot, at any depth; appends it to ``order`` after
-    every config it holds.
-    """
-    if cls in holds:
-        return holds[cls]
-    holds[cls] = False  # Guards against a config that holds itself.
-    found = False
-    for field in cls.model_fields.values():
-        for annotation in [field.annotation, *field.metadata]:
-            for inner in _configs_in(annotation):
-                found |= _visit(inner, order, holds)
-        found |= _has_slot(field)
-    holds[cls] = found
-    order.append(cls)
-    return found
-
-
-def _configs_in(annotation: Any) -> Iterator[type[BaseModel]]:
-    """The configs a type annotation refers to, including every class that a
-    slot inside it takes.
-    """
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        yield annotation
-        return
-    if isinstance(annotation, Slot):
-        for cls, _ in annotation.registry._entries.values():
-            yield cls
-        return
-    if typing.get_origin(annotation) is Annotated:
-        yield from _configs_in(annotation.__origin__)
-        for item in annotation.__metadata__:
-            yield from _configs_in(item)
-        return
-    for arg in typing.get_args(annotation):
-        yield from _configs_in(arg)
+def _subclasses(cls: type) -> list[type]:
+    return [s for sub in cls.__subclasses__() for s in [sub, *_subclasses(sub)]]
 
 
 def _has_slot(field: FieldInfo) -> bool:

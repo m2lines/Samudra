@@ -7,6 +7,8 @@ import importlib.resources
 import os
 import sys
 import textwrap
+import typing
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Self
 
@@ -200,6 +202,53 @@ class TopLevelConfig(BaseSettings):
         values["plugin_sources"] = plugin_sources(self)
         with open(save_path, "w") as f:
             yaml.safe_dump(values, f)
+
+
+def config_classes(*roots: type[BaseModel]) -> list[type[BaseModel]]:
+    """Every config class reachable from ``roots`` through field types, each
+    after the configs its fields hold, so a rebuild in this order sees its
+    inner configs rebuilt first.
+    """
+    order: list[type[BaseModel]] = []
+    seen: set[type[BaseModel]] = set()
+
+    def visit(cls: type[BaseModel]) -> None:
+        if cls in seen:
+            return
+        seen.add(cls)
+        for field in cls.model_fields.values():
+            for inner in configs_in_annotation(field.annotation):
+                visit(inner)
+        order.append(cls)
+
+    for root in roots:
+        visit(root)
+    return order
+
+
+def configs_in_annotation(annotation: Any) -> Iterator[type[BaseModel]]:
+    """The config classes a type annotation names, through unions, Annotated,
+    and containers such as ``list[...]``, but not inside their fields.
+    """
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        yield annotation
+        return
+    for arg in typing.get_args(annotation):
+        yield from configs_in_annotation(arg)
+
+
+def configs_in(value: Any) -> Iterator[BaseModel]:
+    """Every config inside a config instance, itself included, at any depth."""
+    if isinstance(value, BaseModel):
+        yield value
+        for name in type(value).model_fields:
+            yield from configs_in(getattr(value, name))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from configs_in(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from configs_in(item)
 
 
 def _config_argument(args: list[str]) -> str | None:

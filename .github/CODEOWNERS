@@ -16,3 +16,6 @@
 /containers/         @alxmrs @jder @LaureZanna
 /scripts/container/  @alxmrs @jder @LaureZanna
 /.dockerignore       @alxmrs @jder @LaureZanna
+
+# Builds the wheel and sdist that the Release workflow publishes to PyPI.
+/scripts/package.py  @alxmrs @jder @LaureZanna

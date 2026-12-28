@@ -29,16 +29,19 @@ jobs:
     secrets:
       GH_SA_TOKEN: ${{ secrets.GH_SA_TOKEN }}
 
+  # Runs repository code (the tests), so its token is read-only. The publish
+  # job below holds the write token and runs no repository code.
   benchmark:
     needs: ec2
     runs-on: ${{ needs.ec2.outputs.id }}
     permissions:
-      contents: write # Allow updating content on GitHub pages
-      deployments: write # Allow to deploy to GitHub pages
+      contents: read
 
     steps:
       - name: Check out code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
 
         # Invalidate the data cache every time the data source changes.
         # If an exact cache isn't found, fall back to previous cache.
@@ -62,9 +65,40 @@ jobs:
       - name: Run GPU benchmarks
         run: uv run --locked pytest -m "cuda" --benchmark-only --benchmark-json output-gpu.json --durations=20 --durations-min=1.0
 
-      # Avoid issues checking out the gh-pages branch (eg uv.lock updated)
-      - name: Stash
-        run: git stash
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: benchmark-results
+          path: |
+            output-cpu.json
+            output-gpu.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Pushes results to the gh-pages branch, which the docs workflow serves at
+  # /dev/bench/. Only for main: a manual run on another branch benchmarks
+  # without publishing.
+  publish:
+    needs: benchmark
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Push to the gh-pages branch and comment on regressions
+      deployments: write # Allow to deploy to GitHub pages
+
+    steps:
+      # The benchmark action switches to gh-pages in this checkout and pushes
+      # with the token it is given, so the checkout itself keeps no credential.
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Download benchmark results
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: benchmark-results
+          path: ${{ runner.temp }}/benchmark-results
 
       # gh-pages branch is automatically updated with extracted benchmark data.
       - name: Store benchmark result (CPU)
@@ -72,7 +106,7 @@ jobs:
         with:
           name: Python Benchmark with pytest-benchmark
           tool: "pytest"
-          output-file-path: output-cpu.json
+          output-file-path: ${{ runner.temp }}/benchmark-results/output-cpu.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           # Show alert with commit comment on detecting possible performance regression
@@ -87,7 +121,7 @@ jobs:
         with:
           name: Python Benchmark with pytest-benchmark (GPU)
           tool: "pytest"
-          output-file-path: output-gpu.json
+          output-file-path: ${{ runner.temp }}/benchmark-results/output-gpu.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           # Show alert with commit comment on detecting possible performance regression

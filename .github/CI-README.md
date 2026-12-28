@@ -119,12 +119,20 @@ an author can queue their own. It does require a code owner's approval for a
 pull request that changes a file listed in [`CODEOWNERS`](CODEOWNERS): the
 files that decide what runs with CI secrets, AWS access or the GHCR publishing
 token. Those are `.github/` (workflows, the W&B archive config, and
-`CODEOWNERS` itself), the container build files, and `.dockerignore`. Ordinary
-code can't reach those credentials:
+`CODEOWNERS` itself), the container build files, `.dockerignore`, and
+`scripts/package.py`, which builds what Release publishes. Ordinary code can't
+reach those credentials:
 - The jobs that hold `GH_SA_TOKEN` and assume the AWS role run only workflow
   steps and ec2-gha at a pinned commit, never Samudra code.
 - The W&B archive job checks out only `.github/wandb-archive.yaml`.
+- Benchmarks run with a read-only token. A separate job, which runs no
+  repository code, pushes their results to `gh-pages`.
 - Tests run on EC2 runners whose instance role can only write CloudWatch logs.
+
+Unreviewed code does still ship: merged changes go out in the weekly
+`.devN` pre-release to PyPI, which `pip install samudra` skips unless asked
+for pre-releases. Stable releases need a `v*` tag, which the `release-tags` ruleset lets only
+its bypass actors create, so review the commits since the last tag before cutting one.
 
 A push after an approval dismisses it. Keep at least two owners on each
 `CODEOWNERS` line, since an author can't approve their own pull request. If

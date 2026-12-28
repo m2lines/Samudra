@@ -47,7 +47,6 @@ import dataclasses
 import functools
 import importlib
 import importlib.metadata
-import itertools
 import logging
 import sys
 import types
@@ -128,8 +127,6 @@ class Registry(Generic[C]):
         self.slot = Slot(self)
         self._infer_type = infer_type
         self._entries: dict[str, tuple[type[C], Source]] = {}
-        # When each name was last registered, across every registry.
-        self._order: dict[str, int] = {}
 
     def register(
         self, name: str, *, replace: bool = False
@@ -163,7 +160,7 @@ class Registry(Generic[C]):
             )
             cls.model_rebuild(force=True)
             self._entries[name] = (cast(type[C], cls), _source_of(registered_in))
-            self._order[name] = next(_registrations)
+            _first_registration.setdefault(registered_in, len(_first_registration))
             _rebuild_configs()
             return cast(type[T], cls)
 
@@ -226,7 +223,10 @@ _open = False
 # Set while a plugin module loads, so its registrations know their package.
 _loading: Source | None = None
 _entry_points_loaded = False
-_registrations = itertools.count()
+# Each module that has registered a type, by when it first did: the order a
+# fresh process must import them in. A module keeps its place after another
+# replaces its types, because it may import that module partway through.
+_first_registration: dict[str, int] = {}
 
 
 def new_registry(
@@ -288,17 +288,14 @@ def plugin_modules() -> list[str]:
     so a module that replaces another's type comes after it. A script's own
     types are left out: a process the script spawns runs it again.
     """
-    first: dict[str, int] = {}
-    for registry in _REGISTRIES:
-        for name, (_, source) in registry._entries.items():
-            if source.distribution == "samudra" or source.module in (
-                "__main__",
-                "__mp_main__",
-            ):
-                continue
-            order = registry._order[name]
-            first[source.module] = min(first.get(source.module, order), order)
-    return sorted(first, key=first.__getitem__)
+    modules = {
+        source.module
+        for registry in _REGISTRIES
+        for _, source in registry._entries.values()
+        if source.distribution != "samudra"
+        and source.module not in ("__main__", "__mp_main__")
+    }
+    return sorted(modules, key=_first_registration.__getitem__)
 
 
 def plugin_sources(config: BaseModel) -> dict[str, str]:
@@ -329,15 +326,21 @@ def _loading_from(source: Source) -> Iterator[None]:
     """
     global _loading
     previous, _loading = _loading, source
-    before = [
-        (registry, dict(registry._entries), dict(registry._order))
-        for registry in _REGISTRIES
-    ]
+    before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
+    first_registration = dict(_first_registration)
     try:
         yield
     except BaseException:
-        for registry, entries, order in before:
-            registry._entries, registry._order = entries, order
+        # Python forgets the module that raised, but not the modules it
+        # imported: forget those that registered types too, so a retry runs
+        # their registrations again.
+        for module in set(_first_registration) - set(first_registration):
+            if module.partition(".")[0] != "samudra":
+                sys.modules.pop(module, None)
+        for registry, entries in before:
+            registry._entries = entries
+        _first_registration.clear()
+        _first_registration.update(first_registration)
         _rebuild_configs()
         raise
     finally:
@@ -433,9 +436,14 @@ def _widen_field(field: FieldInfo) -> FieldInfo | None:
         widened = copy.copy(field)
         widened.annotation = union.annotation
         widened.discriminator = union.discriminator
+        # Pydantic runs before-validators last-declared first: the registry's
+        # go first in the list, so the field's own validators see the input
+        # before the registry checks its type.
         widened.metadata = [
-            item for item in field.metadata if not _from_registry(item)
-        ] + [*union.metadata, slot]
+            *union.metadata,
+            *(item for item in field.metadata if not _from_registry(item)),
+            slot,
+        ]
         return widened
     if _slot_in(field.annotation) is None:
         return None

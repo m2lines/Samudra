@@ -5,6 +5,7 @@
 import argparse
 import importlib.resources
 import os
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any, Self
@@ -15,6 +16,7 @@ from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
     CliSettingsSource,
+    CliSuppress,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     YamlConfigSettingsSource,
@@ -74,7 +76,9 @@ class TopLevelConfig(BaseSettings):
 
     model_config = SettingsConfigDict(nested_model_default_partial_update=True)
 
-    plugins: list[str] = Field(
+    # Plugins load before the command line is parsed, so it can't set them
+    # (from_yaml_and_cli rejects them); CliSuppress keeps them out of --help.
+    plugins: CliSuppress[list[str]] = Field(
         default=[],
         description=(
             "Modules to import before the rest of the config is validated, so the "
@@ -83,7 +87,7 @@ class TopLevelConfig(BaseSettings):
             "``samudra.plugins`` entry-point group instead."
         ),
     )
-    plugin_sources: dict[str, str] = Field(
+    plugin_sources: CliSuppress[dict[str, str]] = Field(
         default={},
         description=(
             "Written when a run saves its config: the package and version each "
@@ -161,9 +165,14 @@ class TopLevelConfig(BaseSettings):
 
         # Plugins register types, and the parser offers each type's fields as
         # options, so plugins load before the parser is built.
-        config_arg = argparse.ArgumentParser(add_help=False)
-        config_arg.add_argument("config", nargs="?")
-        config_path = config_arg.parse_known_args(args_to_parse)[0].config
+        argv = sys.argv[1:] if args_to_parse is None else args_to_parse
+        for name in ("--plugins", "--plugin_sources"):
+            if any(arg.partition("=")[0] == name for arg in argv):
+                raise ValueError(
+                    f"{name} can't be set on the command line: plugins load "
+                    "before it is parsed. List them under `plugins:` in the config."
+                )
+        config_path = _config_argument(argv)
         if config_path is not None:
             cls._load_plugins(cls._load_yaml(config_path))
 
@@ -191,6 +200,23 @@ class TopLevelConfig(BaseSettings):
         values["plugin_sources"] = plugin_sources(self)
         with open(save_path, "w") as f:
             yaml.safe_dump(values, f)
+
+
+def _config_argument(args: list[str]) -> str | None:
+    """The config path among command-line arguments: the first that is
+    neither an option nor an option's value. Every option but help takes a
+    value, as ``--key value`` or ``--key=value``.
+    """
+    tokens = iter(args)
+    for token in tokens:
+        if token in ("-h", "--help"):
+            continue
+        if token.startswith("-"):
+            if "=" not in token:
+                next(tokens, None)
+            continue
+        return token
+    return None
 
 
 class IncludeYamlCliSettingsSource(CliSettingsSource):

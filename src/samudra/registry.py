@@ -243,7 +243,6 @@ def load_entry_points() -> None:
     global _entry_points_loaded
     if _entry_points_loaded:
         return
-    _entry_points_loaded = True
     for entry_point in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP):
         distribution = entry_point.dist
         source = Source(
@@ -254,6 +253,24 @@ def load_entry_points() -> None:
         logger.info("Loading Samudra plugin %s", source)
         with _loading_from(source):
             entry_point.load()
+    # Only once every plugin has loaded: one that fails raises again next time.
+    _entry_points_loaded = True
+
+
+def plugin_modules() -> list[str]:
+    """The modules that registered types other than Samudra's, which a fresh
+    process imports to know the same types. A script's own types are left out:
+    a process the script spawns runs it again.
+    """
+    return sorted(
+        {
+            source.module
+            for registry in _REGISTRIES
+            for source in (registry.source(name) for name in registry.names())
+            if source.distribution != "samudra"
+            and source.module not in ("__main__", "__mp_main__")
+        }
+    )
 
 
 def plugin_sources(config: BaseModel) -> dict[str, str]:

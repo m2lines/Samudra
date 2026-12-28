@@ -1530,28 +1530,23 @@ class SamudraMiniConfig(BaseModelConfig):
 def _model_type(model: dict[str, Any]) -> str:
     """The type of a model config written before models had ``type:``.
 
-    It's the built-in model with a field no other built-in has among the
-    config's keys, or Samudra if there is none, as validation chose before.
+    It's the first built-in, in the order validation tried them before, with
+    a field for each of the config's keys that names a built-in's field. Keys
+    that name none, such as retired settings, are left to validation.
     """
     builtins = {
         "samudra": SamudraConfig,
         "samudra_multi": SamudraMultiConfig,
         "samudra_mini": SamudraMiniConfig,
     }
-    shared = set(BaseModelConfig.model_fields)
-    own = {name: set(cls.model_fields) - shared for name, cls in builtins.items()}
-    matches = [
-        name
-        for name, fields in own.items()
-        if model.keys()
-        & fields.difference(*(other for n, other in own.items() if n != name))
-    ]
-    if len(matches) > 1:
-        raise ValueError(
-            f"Set model.type: the model has fields of {matches}, so its type is "
-            "ambiguous"
-        )
-    return matches[0] if matches else "samudra"
+    known = set().union(*(cls.model_fields for cls in builtins.values()))
+    keys = model.keys() & known
+    for name, cls in builtins.items():
+        if keys <= cls.model_fields.keys():
+            return name
+    raise ValueError(
+        f"Set model.type: no built-in model has all of the fields {sorted(keys)}"
+    )
 
 
 ModelSlot = Annotated[BaseModelConfig, MODELS.slot]

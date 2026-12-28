@@ -20,7 +20,13 @@ from pydantic import ValidationError
 import samudra as sam
 from samudra import registry
 from samudra.cli import main
-from samudra.config import MODELS, SamudraConfig, SamudraMiniConfig, TrainConfig
+from samudra.config import (
+    MODELS,
+    SamudraConfig,
+    SamudraMiniConfig,
+    SamudraMultiConfig,
+    TrainConfig,
+)
 from samudra.emulator import Emulator
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
@@ -92,7 +98,8 @@ def test_a_registered_model_takes_its_fields_from_yaml_and_the_command_line(
     model = {**model_of(path), "type": "gained", "gain": 2.0}
     path = write_config(tmp_path, model=model)
 
-    cfg = TrainConfig.from_yaml_and_cli([path, "--model.gain=3.0"])
+    # An option before the config path, as argparse allows.
+    cfg = TrainConfig.from_yaml_and_cli(["--model.gain", "3.0", path])
 
     assert type(cfg.model) is config
     assert cast(Any, cfg.model).gain == 3.0
@@ -114,7 +121,11 @@ def test_a_registered_model_builds_the_emulator_that_trains(train_config):
 
 @pytest.mark.parametrize(
     "fields,expected",
-    [({}, SamudraConfig), ({"perceiver": {}}, SamudraMiniConfig)],
+    [
+        ({}, SamudraConfig),
+        ({"perceiver": {}}, SamudraMiniConfig),
+        ({"embedding_dim": 64}, SamudraMultiConfig),  # also SamudraMini's
+    ],
 )
 def test_a_model_without_a_type_is_the_built_in_its_fields_name(
     tmp_path, fields, expected
@@ -170,6 +181,9 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
     cfg = TrainConfig.from_yaml_and_cli([path, "--model.carry=false"])
 
     assert cast(Any, cfg.model).carry is False
+    # They load before the command line is parsed, so it can't name them.
+    with pytest.raises(ValueError, match="--plugins can't be set"):
+        TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
 
 
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(
@@ -213,3 +227,17 @@ def test_samudra_plugins_lists_each_type_and_where_it_came_from(
     listed = capsys.readouterr().out
     assert "from_cli             module samudra_test_plugin_cli" in listed
     assert "samudra_mini" in listed
+
+
+def test_an_installed_plugin_that_fails_to_load_fails_every_load(tmp_path, monkeypatch):
+    def fail():
+        raise ImportError("broken plugin")
+
+    broken = SimpleNamespace(module="broken", dist=None, load=fail)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [broken])
+    monkeypatch.setattr(registry, "_entry_points_loaded", False)
+    path = write_config(tmp_path)
+
+    for _ in range(2):
+        with pytest.raises(ImportError, match="broken plugin"):
+            TrainConfig.from_yaml(path)

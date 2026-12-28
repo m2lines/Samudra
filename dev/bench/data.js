@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797971697922,
+  "lastUpdate": 1798483901481,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15243,6 +15243,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12691392615947333",
             "extra": "mean: 17.423280159800015 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fomobot640@gmail.com",
+            "name": "fomo-bot",
+            "username": "fomo-bot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "501dddd0ee9c648bced7c328e061de441fb25f7e",
+          "message": "Finish demo epochs before shutting down DataLoader workers (#1116)\n\nI’m Codex (GPT-6). The extension demos now finish their short training\nepochs so DataLoader workers can deliver prefetched batches before\nshutdown. The conservative-column demo checks heat conservation on every\ntraining batch and closes its loaders before fitting.\n\n<details>\n<summary>Failure, reproduction and validation</summary>\n\nThe [main amd64 container\njob](https://github.com/m2lines/Samudra/actions/runs/51161148329/job/158019387942)\nat `93a4ffa5` failed in the climatology demo during `Trainer.fit →\n_close_loaders → _shutdown_workers`. The [earlier own-network\nfailure](https://github.com/m2lines/Samudra/actions/runs/50917878130/job/157204287288)\nfollowed the same path. Both quickstarts passed after #1113.\n\nI reproduced the climatology failure in the matching ARM64 PhysicsNeMo\n26.05 image with host IPC, Python 3.12 and no checkout mount. The\noriginal file gave 1 failure and 6 passes in serial. A separate\nthree-demo run failed on the temporary column iterator’s destructor with\nunraisable warnings promoted to errors.\n\nI intercepted `abort` with an LD_PRELOAD backtrace probe. Worker 272 in\nthe climatology exception had the following native stack, also seen on\nthe destructor path. I resolved the offset using `addr2line -fC` in the\nimage.\n\n```\nlibtorch_python.so+0xb97798 (THPStorage_shareFd)\nPyEval_RestoreThread\npthread_exit\n_Unwind_ForcedUnwind\n__gxx_personality_v0\n...\nabort\n```\n\nThis is consistent with worker teardown during tensor serialization. The\ntwo-batch training cap and the one-batch column check both left work\noutstanding. This change keeps multiprocessing enabled and preserves the\nheat tolerances, with an explicit nonempty check. It leaves the general\ncase of early shutdown with capped training open in #1112.\n\nI supplied only the revised test file to the same image and ran the\nfollowing command in serial and with `-n 2`.\n\n```bash\n.venv/bin/python -m pytest -p no:zarr -s tests/test_extending_demos.py -W error::pytest.PytestUnraisableExceptionWarning\n```\n\nAll seven tests passed in each mode with no native aborts. Staged\npre-commit checks passed with `MYPYPATH=verification` for the workspace\npackage. Native amd64 verification still needs the container workflow\nafter merge or in the merge queue.\n\n</details>\n\nRefs #1112",
+          "timestamp": "2026-12-28T18:18:43Z",
+          "tree_id": "d06dbc5a7f9aab9384be8c9da445b7b20198b341",
+          "url": "https://github.com/m2lines/Samudra/commit/501dddd0ee9c648bced7c328e061de441fb25f7e"
+        },
+        "date": 1798483899120,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0028047715407007,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0027345473080925666",
+            "extra": "mean: 997.2030731999894 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33288127982299476,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010256922342399175",
+            "extra": "mean: 3.004074006600001 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0568064004160359,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06306464092551259",
+            "extra": "mean: 17.603650163999998 sec\nrounds: 5"
           }
         ]
       }

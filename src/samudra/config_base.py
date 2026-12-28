@@ -175,8 +175,11 @@ class TopLevelConfig(BaseSettings):
                     "before it is parsed. List them under `plugins:` in the config."
                 )
         config_path = _config_argument(argv)
-        if config_path is not None:
-            cls._load_plugins(cls._load_yaml(config_path))
+        # Installed plugins load even without a config, so --help lists their
+        # fields; a config's own plugins load with it.
+        cls._load_plugins(
+            cls._load_yaml(config_path) if config_path is not None else {}
+        )
 
         cli_source = IncludeYamlCliSettingsSource(
             cls,
@@ -254,10 +257,13 @@ def configs_in(value: Any) -> Iterator[BaseModel]:
 def _config_argument(args: list[str]) -> str | None:
     """The config path among command-line arguments: the first that is
     neither an option nor an option's value. Every option but help takes a
-    value, as ``--key value`` or ``--key=value``.
+    value, as ``--key value`` or ``--key=value``; after ``--``, every
+    argument is positional.
     """
     tokens = iter(args)
     for token in tokens:
+        if token == "--":
+            return next(tokens, None)
         if token in ("-h", "--help"):
             continue
         if token.startswith("-"):

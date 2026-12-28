@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Registered models: picked by ``type:``, from a script, ``plugins:`` or an
-installed package's entry point."""
+"""Registered types (models, losses, optimizers, schedules): picked by
+``type:``, from a script, ``plugins:`` or an installed package's entry point."""
 
 import importlib
 import importlib.metadata
 import sys
 import textwrap
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -19,9 +20,15 @@ from pydantic import ValidationError
 
 import samudra as sam
 from samudra import registry
+from samudra.callbacks import Callback
 from samudra.cli import main
 from samudra.config import (
     MODELS,
+    AdamConfig,
+    AdamWConfig,
+    MAELossConfig,
+    MSELossConfig,
+    OptimizerConfig,
     SamudraConfig,
     SamudraMiniConfig,
     SamudraMultiConfig,
@@ -30,6 +37,11 @@ from samudra.config import (
 from samudra.emulator import Emulator
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.schedule import (
+    CosineSchedulerConfig,
+    LinearCooldownSchedulerConfig,
+    ScheduleConfig,
+)
 from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 
 
@@ -111,12 +123,70 @@ def test_a_registered_model_takes_its_fields_from_yaml_and_the_command_line(
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
-def test_a_registered_model_builds_the_emulator_that_trains(train_config):
-    config = register_gained()
-    train_config.model = config(**train_config.model.model_dump(exclude={"type"}))
+def test_registered_types_build_the_trainer_s_parts(train_config):
+    class Marker(Callback):
+        pass
+
+    @sam.register_loss("marked_mse")
+    class MarkedLossConfig(MSELossConfig):
+        def callbacks(self, loss):
+            return [Marker()]
+
+    @sam.register_optimizer("sgd")
+    class SGDConfig(OptimizerConfig):
+        momentum: float = 0.5
+
+        def build(self, learning_rate):
+            return partial(torch.optim.SGD, lr=learning_rate, momentum=self.momentum)
+
+    @sam.register_schedule("constant")
+    class ConstantConfig(ScheduleConfig):
+        def build(self, optimizer, epochs):
+            return torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+
+    gained = register_gained()
+    cfg = TrainConfig.model_validate(
+        {
+            **train_config.model_dump(),
+            "model": {**train_config.model.model_dump(), "type": "gained"},
+            "loss": "marked_mse",
+            "optimizer": {"type": "sgd", "momentum": 0.25},
+            "scheduler": "constant",
+        }
+    )
+    assert type(cfg.model) is gained
+
     with MultitonScope():
-        trainer = build_trainer(train_config)
+        trainer = build_trainer(cfg)
+
     assert isinstance(trainer.model, Gained)
+    assert any(isinstance(callback, Marker) for callback in trainer.callbacks)
+    assert type(trainer.optimizer) is torch.optim.SGD
+    assert trainer.optimizer.defaults["momentum"] == 0.25
+    assert type(trainer.scheduler) is torch.optim.lr_scheduler.ConstantLR
+
+
+@pytest.mark.parametrize(
+    "args,field,expected",
+    [
+        (["--loss", "mae"], "loss", MAELossConfig),  # a name alone
+        ([], "loss", MSELossConfig),
+        (["--optimizer", '{"betas": [0.9, 0.95]}'], "optimizer", AdamConfig),
+        (["--optimizer", "adamw"], "optimizer", AdamWConfig),
+        (["--scheduler", "cosine"], "scheduler", CosineSchedulerConfig),
+        # JSON for an optional field, which the command line must decode.
+        (
+            ["--scheduler", '{"type": "linear_cooldown", "final_lr": 1e-6}'],
+            "scheduler",
+            LinearCooldownSchedulerConfig,
+        ),
+    ],
+)
+def test_loss_optimizer_and_schedule_load_as_configs_spelled_them(
+    args, field, expected
+):
+    cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), *args])
+    assert type(getattr(cfg, field)) is expected
 
 
 @pytest.mark.parametrize(

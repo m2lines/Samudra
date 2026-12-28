@@ -38,7 +38,10 @@ _OBJECTS = {
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
     "Trainer": "samudra.train",
+    "register_loss": "samudra.config",
     "register_model": "samudra.config",
+    "register_optimizer": "samudra.config",
+    "register_schedule": "samudra.utils.schedule",
 }
 _MODULES = (
     "callbacks",
@@ -78,7 +81,7 @@ if TYPE_CHECKING:
         targets,
     )
     from samudra.callbacks import Callback
-    from samudra.config import register_model
+    from samudra.config import register_loss, register_model, register_optimizer
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
@@ -86,3 +89,4 @@ if TYPE_CHECKING:
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA
+    from samudra.utils.schedule import register_schedule

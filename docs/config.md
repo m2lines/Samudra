@@ -10,7 +10,7 @@ SPDX-License-Identifier: CC-BY-4.0
 
 Configuration is defined by `config.py` and values are stored in YAML files within the `src/samudra/configs/`
 directory. Configuration files can include other configuration files using the `!include` directive. A config can
-also use model types that code outside Samudra registers: see [Your own model types](#your-own-model-types).
+also use types that code outside Samudra registers, such as models and losses: see [Your own types](#your-own-types).
 
 Each configuration file is associated with a Pydantic model — you can generate JSON schemas
 for them with `uv run src/samudra/config_schema.py` (which is run automatically in pre-commit).
@@ -34,7 +34,49 @@ like `--data '{"key": "value"}'` or a YAML file with a leading `@` symbol: `--da
 Training runs create a YAML file in the checkpoint directory with the final configuration used which
 you can use to reproduce the run by passing to train e.g. `uv run -m samudra.train path/to/config.yaml`.
 
-## Your own model types
+## Your own types
+
+Code outside Samudra can add a type of model, loss, optimizer or learning-rate schedule, and a config picks it by name
+with `type:`:
+
+| Config field | Register with | Subclass | `build` takes | and returns |
+| --- | --- | --- | --- | --- |
+| `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
+| `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
+| `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
+| `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the number of epochs | the schedule |
+
+A name alone is short for that type with its default fields: `loss: mae` means `loss: {type: mae}`, and
+`optimizer: adamw` means `optimizer: {type: adamw}`. Samudra's own types register the same way; `samudra plugins`
+lists them. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
+does to log its weights.
+
+For example, an optimizer:
+
+```python
+from functools import partial
+
+import torch
+
+import samudra as sam
+from samudra.config import OptimizerConfig
+
+
+@sam.register_optimizer("sgd")
+class SGDConfig(OptimizerConfig):
+    momentum: float = 0.9
+
+    def build(self, learning_rate):
+        return partial(torch.optim.SGD, lr=learning_rate, momentum=self.momentum)
+```
+
+```yaml
+optimizer:
+  type: sgd
+  momentum: 0.5
+```
+
+The rest of this section uses models as the example; every kind of type works the same way.
 
 `model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
 model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config

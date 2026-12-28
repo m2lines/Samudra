@@ -7,7 +7,9 @@
 Each kind of component a run can swap has a registry: a base config class, and
 the subclasses registered under a name. A config field marked with the
 registry's ``slot`` accepts any registered class, chosen by the YAML's ``type:``.
-Samudra's own classes register the same way a plugin's do::
+A bare name is short for a type with its default fields: ``loss: mse`` means
+``loss: {type: mse}``. Samudra's own classes register the same way a plugin's
+do::
 
     import samudra as sam
 
@@ -51,6 +53,7 @@ import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from functools import partial
 from typing import Annotated, Any, Generic, Literal, TypeVar, Union, cast
 
 import pydantic
@@ -175,23 +178,26 @@ class Registry(Generic[C]):
     def source(self, name: str) -> Source:
         return self._entries[name][1]
 
-    def annotation(self) -> Any:
+    def annotation(self, *, optional: bool = False) -> Any:
         """The type a slot takes: the union of the registered classes, picked
-        by ``type``, with the type inferred where a config predates it.
+        by ``type``, with the type inferred where a config predates it, and
+        ``None`` too if ``optional``.
+
+        The union is flat, with ``None`` among the classes, because the
+        command line decodes a JSON value only for a union of configs it sees.
         """
-        classes = [cls for cls, _ in self._entries.values()]
+        classes: list[Any] = [cls for cls, _ in self._entries.values()]
         if not classes:
             raise RuntimeError(f"No {self.category} types are registered")
         check = pydantic.BeforeValidator(self._check)
+        choices: Any = Union[tuple(classes + [type(None)] * optional)]  # noqa: UP007
         if len(classes) == 1:
-            return Annotated[classes[0], check]
-        return Annotated[
-            Union[tuple(classes)],  # noqa: UP007 - a union built at run time
-            pydantic.Field(discriminator="type"),
-            check,
-        ]
+            return Annotated[choices, check]
+        return Annotated[choices, pydantic.Field(discriminator="type"), check]
 
     def _check(self, value: Any) -> Any:
+        if isinstance(value, str):
+            value = {"type": value}  # A type with its default fields.
         if not isinstance(value, dict):
             return value
         if "type" not in value:
@@ -398,15 +404,30 @@ def _slot_in(annotation: Any) -> Slot | None:
 def _widen_field(field: FieldInfo) -> FieldInfo | None:
     """``field`` with each slot in it taking its registry's current classes."""
     slots = [item for item in field.metadata if isinstance(item, Slot)]
+    optional = type(None) in typing.get_args(field.annotation)
+    if not slots and optional:
+        # ``Annotated[Base, slot] | None``: the slot, or None.
+        slots = [
+            item
+            for arg in typing.get_args(field.annotation)
+            if typing.get_origin(arg) is Annotated
+            for item in arg.__metadata__
+            if isinstance(item, Slot)
+        ]
     if slots:
         (slot,) = slots
         # The slot is the field's own annotation: rebuild it from the registry,
-        # keeping the field's default and description.
+        # keeping the field's default and description. A config default becomes
+        # a factory: a top-level config merges a default config's fields into
+        # the config it's given, so another type would get the default's fields.
+        factory = field.default_factory
+        if factory is None and isinstance(field.default, BaseModel):
+            factory = partial(field.default.model_copy, deep=True)
         widened = FieldInfo.from_annotated_attribute(
-            Annotated[slot.registry.annotation(), slot],  # type: ignore[arg-type]
+            Annotated[slot.registry.annotation(optional=optional), slot],  # type: ignore[arg-type]
             field.default
-            if field.default_factory is None
-            else pydantic.Field(default_factory=field.default_factory),
+            if factory is None
+            else pydantic.Field(default_factory=factory),
         )
         widened.description = field.description
         widened.title = field.title

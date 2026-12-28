@@ -142,6 +142,9 @@ def test_a_taken_name_raises_unless_replaced():
         register_gained()
     replacement = register_gained(replace=True)
     assert MODELS["gained"] is replacement
+    with pytest.raises(ValueError, match="already registered as 'gained'"):
+        sam.register_model("alias")(replacement)
+    assert MODELS["gained"] is replacement
 
 
 def test_an_unknown_type_names_the_registered_types_and_how_to_add_one(tmp_path):
@@ -241,3 +244,22 @@ def test_an_installed_plugin_that_fails_to_load_fails_every_load(tmp_path, monke
     for _ in range(2):
         with pytest.raises(ImportError, match="broken plugin"):
             TrainConfig.from_yaml(path)
+
+
+def test_a_plugin_s_modules_are_those_that_register_its_types(tmp_path, monkeypatch):
+    # A fresh process imports these to know the plugin's types, so they must be
+    # the modules that register them, not only those that define them.
+    (tmp_path / "samudra_test_plugin_defs.py").write_text(
+        "from samudra.config import SamudraConfig\n\n\n"
+        "class DefinedConfig(SamudraConfig):\n    pass\n"
+    )
+    (tmp_path / "samudra_test_plugin_regs.py").write_text(
+        "import samudra as sam\n"
+        "from samudra_test_plugin_defs import DefinedConfig\n\n"
+        'sam.register_model("defined")(DefinedConfig)\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    registry.import_plugins(["samudra_test_plugin_regs"])
+
+    assert registry.plugin_modules() == ["samudra_test_plugin_regs"]

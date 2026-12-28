@@ -47,6 +47,7 @@ import functools
 import importlib
 import importlib.metadata
 import logging
+import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -74,8 +75,8 @@ T = TypeVar("T", bound=BaseModel)
 
 @dataclasses.dataclass(frozen=True)
 class Source:
-    """Where a registered class came from: its module, and the package that
-    installed it, if any.
+    """Where a registered class came from: the module whose import registered
+    it, and the package that installed that module, if any.
     """
 
     module: str
@@ -135,6 +136,13 @@ class Registry(Generic[C]):
                 raise TypeError(
                     f"A {self.category} must subclass {self.base.__name__}; got {cls!r}"
                 )
+            taken = [n for n, (c, _) in self._entries.items() if c is cls and n != name]
+            if taken:
+                # A class has one `type`: a second name would take the first's.
+                raise ValueError(
+                    f"{cls.__name__} is already registered as {taken[0]!r}. To "
+                    f"register it as {name!r} too, register a subclass of it."
+                )
             if name in self._entries and not replace:
                 raise ValueError(
                     f"The {self.category} type {name!r} is already registered by "
@@ -146,7 +154,10 @@ class Registry(Generic[C]):
                 description=f"The {self.category} type.",
             )
             cls.model_rebuild(force=True)
-            self._entries[name] = (cast(type[C], cls), _source_of(cls))
+            # Where the decorator ran, which may not be where the class is
+            # defined: importing it registers the class again in a new process.
+            registered_in = sys._getframe(1).f_globals.get("__name__", cls.__module__)
+            self._entries[name] = (cast(type[C], cls), _source_of(registered_in))
             _rebuild_configs()
             return cast(type[T], cls)
 
@@ -310,10 +321,10 @@ def _loading_from(source: Source) -> Iterator[None]:
         _loading = previous
 
 
-def _source_of(cls: type) -> Source:
-    if _loading is not None and cls.__module__.startswith(_loading.module):
-        return dataclasses.replace(_loading, module=cls.__module__)
-    return _module_source(cls.__module__)
+def _source_of(module: str) -> Source:
+    if _loading is not None and module.startswith(_loading.module):
+        return dataclasses.replace(_loading, module=module)
+    return _module_source(module)
 
 
 def _module_source(module: str) -> Source:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -74,6 +74,23 @@ class TopLevelConfig(BaseSettings):
 
     model_config = SettingsConfigDict(nested_model_default_partial_update=True)
 
+    plugins: list[str] = Field(
+        default=[],
+        description=(
+            "Modules to import before the rest of the config is validated, so the "
+            "types they register (``samudra.register_model`` and the like) can be "
+            "used. Installed packages can provide types through the "
+            "``samudra.plugins`` entry-point group instead."
+        ),
+    )
+    plugin_sources: dict[str, str] = Field(
+        default={},
+        description=(
+            "Written when a run saves its config: the package and version each "
+            "plugin type it uses came from, by ``category/type``. Not read."
+        ),
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -91,8 +108,21 @@ class TopLevelConfig(BaseSettings):
 
     @classmethod
     def from_yaml(cls, config_path: Path | str) -> Self:
-        """Load and validate a YAML config without CLI overrides."""
-        return cls(**cls._load_yaml(config_path))
+        """Load and validate a YAML config without CLI overrides.
+
+        It first loads the plugins installed packages provide and those the
+        config lists under ``plugins:``, so their types validate.
+        """
+        values = cls._load_yaml(config_path)
+        cls._load_plugins(values)
+        return cls(**values)
+
+    @classmethod
+    def _load_plugins(cls, values: dict[str, Any]) -> None:
+        from samudra.registry import import_plugins, load_entry_points
+
+        load_entry_points()
+        import_plugins(values.get("plugins", []))
 
     @classmethod
     def _load_yaml(cls, config_path: Path | str) -> dict[str, Any]:
@@ -129,6 +159,14 @@ class TopLevelConfig(BaseSettings):
             help="Path to a config YAML file, or a bundled preset name",
         )
 
+        # Plugins register types, and the parser offers each type's fields as
+        # options, so plugins load before the parser is built.
+        config_arg = argparse.ArgumentParser(add_help=False)
+        config_arg.add_argument("config", nargs="?")
+        config_path = config_arg.parse_known_args(args_to_parse)[0].config
+        if config_path is not None:
+            cls._load_plugins(cls._load_yaml(config_path))
+
         cli_source = IncludeYamlCliSettingsSource(
             cls,
             root_parser=parser,
@@ -147,8 +185,12 @@ class TopLevelConfig(BaseSettings):
 
     def save_yaml(self, save_path: Path) -> None:
         """Save config to YAML file."""
+        from samudra.registry import plugin_sources
+
+        values = self.model_dump(mode="json")
+        values["plugin_sources"] = plugin_sources(self)
         with open(save_path, "w") as f:
-            yaml.safe_dump(self.model_dump(mode="json"), f)
+            yaml.safe_dump(values, f)
 
 
 class IncludeYamlCliSettingsSource(CliSettingsSource):

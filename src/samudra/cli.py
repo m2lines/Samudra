@@ -13,7 +13,7 @@ subcommand forwards to the same ``main`` the module entry points use
 
 import sys
 
-_COMMANDS = ("train", "train-obs", "eval", "metrics", "viz")
+_COMMANDS = ("train", "train-obs", "eval", "metrics", "viz", "plugins")
 
 _HELP = """\
 samudra — train and evaluate emulators of ocean physics
@@ -32,6 +32,7 @@ Commands:
   eval    Roll a trained model out autoregressively and collect metrics.
   metrics Score saved predictions against observations without a GPU.
   viz     Render maps, time series, and PDFs from evaluation outputs.
+  plugins List the registered types: Samudra's and installed packages'.
 
 CONFIG is a path to a YAML file or the name of a bundled preset such as
 `samudra_om4/train.yaml`. Any config key can be overridden inline (e.g.
@@ -56,6 +57,9 @@ def main() -> None:
         raise SystemExit(2)
 
     command, rest = argv[0], argv[1:]
+    if command == "plugins":
+        sys.stdout.write(_plugins(rest))
+        return
     # The config loaders parse sys.argv directly, so strip the subcommand token
     # and leave them an argv of `CONFIG [OVERRIDES...]`.
     sys.argv = [f"samudra {command}", *rest]
@@ -81,6 +85,23 @@ def main() -> None:
         from samudra.viz.config import main as viz_main
 
         viz_main(VizConfig.from_yaml_and_cli())
+
+
+def _plugins(modules: list[str]) -> str:
+    """The registered types and where each came from, after loading installed
+    packages' plugins and the modules named on the command line.
+    """
+    import samudra.config  # noqa: F401 - registers the built-in types
+    from samudra.registry import import_plugins, load_entry_points, registries
+
+    load_entry_points()
+    import_plugins(modules)
+    lines = []
+    for registry in registries():
+        lines.append(f"{registry.category}:")
+        for name in registry.names():
+            lines.append(f"  {name:<20} {registry.source(name)}")
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":

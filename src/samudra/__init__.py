@@ -38,8 +38,18 @@ _OBJECTS = {
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
     "Trainer": "samudra.train",
+    "register_model": "samudra.config",
 }
-_MODULES = ("callbacks", "data", "losses", "models", "objective", "targets")
+_MODULES = (
+    "callbacks",
+    "config",
+    "data",
+    "losses",
+    "models",
+    "objective",
+    "registry",
+    "targets",
+)
 
 __all__ = ["__version__", *_OBJECTS, *_MODULES]
 
@@ -57,8 +67,18 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from samudra import callbacks, data, losses, models, objective, targets
+    from samudra import (
+        callbacks,
+        config,
+        data,
+        losses,
+        models,
+        objective,
+        registry,
+        targets,
+    )
     from samudra.callbacks import Callback
+    from samudra.config import register_model
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData

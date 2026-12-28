@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeVar, assert_never
 
 import cftime
 import numpy as np
@@ -61,6 +61,7 @@ from samudra.models.modules.augment_input import (
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
 from samudra.post_train_eval import CheckpointSweep
+from samudra.registry import new_registry, open_registries
 from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
@@ -98,6 +99,7 @@ from samudra.utils.schedule import SchedulerConfig
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
+    from samudra.data import OceanData
     from samudra.data_backend import TrainingSourceBackend
     from samudra.datasets import TrainBatchLoader, TrainingWindows
     from samudra.utils.profiler import Profiler
@@ -1201,6 +1203,13 @@ ResidualSetting = Annotated[
 
 
 class BaseModelConfig(BaseConfig, abc.ABC):
+    """A model: the network and how the emulator wraps it.
+
+    Each model registers under a name (``samudra.register_model``), which a
+    config's ``model.type`` picks. ``build`` makes the emulator for the data.
+    """
+
+    type: str = Field(default="", description="The model type.")
     residual: ResidualSetting = Field(
         default=None,
         description=(
@@ -1263,29 +1272,31 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
     )
 
-    def build(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
-    ) -> Emulator:
-        """The network this config describes, wrapped in an emulator."""
+    def build(self, data: "OceanData") -> Emulator:
+        """The emulator this config describes, sized for ``data``.
+
+        A registered model overrides it to build an emulator of its own. The
+        stock one wraps ``build_network``'s network, predicting states or, with
+        ``residual``, increments.
+        """
+        layout = data.layout
+        prog_channels = data.input_steps * len(layout.prognostic_var_names)
         network = self.build_network(
             prog_channels=prog_channels,
-            boundary_channels=boundary_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            grid_sizes=grid_sizes,
+            boundary_channels=data.input_steps * len(layout.boundary_var_names),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            grid_sizes=[source.grid_size for source in data.train_sources],
         )
         return Emulator(
             network,
-            out_channels=out_channels,
-            input_steps=input_steps,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
             target=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
+                prog_channels,
+                data.out_channels,
+                data.input_steps,
+                data.primary_source.statistics(layout.prognostic_var_names),
             ),
         )
 
@@ -1301,6 +1312,26 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         """The network alone: stacked state and forcing to the next state."""
 
 
+MODELS = new_registry(
+    "model",
+    BaseModelConfig,  # type: ignore[type-abstract]
+    infer_type=lambda model: _model_type(model),
+)
+M = TypeVar("M", bound=BaseModelConfig)
+
+
+def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], type[M]]:
+    """Register a model config under ``name``, which ``model.type`` then picks.
+
+    The class subclasses ``BaseModelConfig``, or a registered model such as
+    ``SamudraConfig`` to reuse its fields, and overrides ``build(data)`` to
+    return its emulator. A name that's taken raises; ``replace=True`` replaces
+    it, a built-in too. See ``samudra.registry`` for how plugins load.
+    """
+    return MODELS.register(name, replace=replace)
+
+
+@register_model("samudra")
 class SamudraConfig(BaseModelConfig):
     unet: UNetBackboneConfig = UNetBackboneConfig()
     pos_channels: int = Field(
@@ -1346,6 +1377,7 @@ class SamudraConfig(BaseModelConfig):
         )
 
 
+@register_model("samudra_multi")
 class SamudraMultiConfig(BaseModelConfig):
     encoder: EncoderConfig = EncoderConfig()
     processor: UNetBackboneConfig = UNetBackboneConfig()
@@ -1424,6 +1456,7 @@ class SamudraMultiConfig(BaseModelConfig):
         )
 
 
+@register_model("samudra_mini")
 class SamudraMiniConfig(BaseModelConfig):
     perceiver: PerceiverConfig = PerceiverConfig()
     perceiver_implementation: PerceiverImpl = Field(
@@ -1494,7 +1527,34 @@ class SamudraMiniConfig(BaseModelConfig):
         )
 
 
-AnyModelConfig = SamudraConfig | SamudraMultiConfig | SamudraMiniConfig
+def _model_type(model: dict[str, Any]) -> str:
+    """The type of a model config written before models had ``type:``.
+
+    It's the built-in model with a field no other built-in has among the
+    config's keys, or Samudra if there is none, as validation chose before.
+    """
+    builtins = {
+        "samudra": SamudraConfig,
+        "samudra_multi": SamudraMultiConfig,
+        "samudra_mini": SamudraMiniConfig,
+    }
+    shared = set(BaseModelConfig.model_fields)
+    own = {name: set(cls.model_fields) - shared for name, cls in builtins.items()}
+    matches = [
+        name
+        for name, fields in own.items()
+        if model.keys()
+        & fields.difference(*(other for n, other in own.items() if n != name))
+    ]
+    if len(matches) > 1:
+        raise ValueError(
+            f"Set model.type: the model has fields of {matches}, so its type is "
+            "ambiguous"
+        )
+    return matches[0] if matches else "samudra"
+
+
+ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
 
 
 class DistributedConfig(BaseConfig):
@@ -1854,7 +1914,7 @@ class TrainConfig(TopLevelConfig):
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
-    model: AnyModelConfig
+    model: ModelSlot
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -2120,7 +2180,7 @@ class EvalConfig(TopLevelConfig):
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
-    model: AnyModelConfig
+    model: ModelSlot
     observations: ObsMetricsConfig | None = Field(
         default=None,
         description=(
@@ -2152,3 +2212,5 @@ class EvalConfig(TopLevelConfig):
 
 
 AnyTopLevelConfig = TrainConfig | EvalConfig
+
+open_registries()

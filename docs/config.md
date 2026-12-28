@@ -133,8 +133,73 @@ with `pred_residuals: true` and one output step per call load with `residual: tr
 can't check that choice. With several output steps, `pred_residuals: true` added each output to the input in the same
 slot rather than to the step before, so those checkpoints don't load with `model.residual`.
 
+## Your own model types
+
+`model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
+model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config
+class. Its `build` method gets the run's data and returns the emulator:
+
+```python
+import samudra as sam
+from samudra.config import SamudraConfig
+
+
+@sam.register_model("gained")
+class GainedConfig(SamudraConfig):
+    gain: float = 1.0
+
+    def build(self, data: sam.OceanData) -> sam.Emulator:
+        return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
+```
+
+Subclassing `SamudraConfig` keeps its fields (`unet`, `residual`, …). The decorator adds the `type` field, so the
+YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
+
+```yaml
+model:
+  type: gained
+  gain: 2.0
+  unet: ...
+```
+
+```bash
+samudra train my_train.yaml --model.gain 3.0
+```
+
+The decorator runs when its module is imported, in one of three ways:
+
+- A script imports the module before it loads a config. This works for any code that builds a config in Python.
+- The config lists the module under `plugins:`. `from_yaml`, `from_yaml_and_cli` and the `samudra` commands import
+  each module there before they read the rest of the config.
+
+  ```yaml
+  plugins: [my_project.models]
+  model:
+    type: gained
+  ```
+
+- An installed package names the module as an entry point in the `samudra.plugins` group. The `samudra` commands,
+  `from_yaml` and `from_yaml_and_cli` load every such module; `import samudra` loads none. In the package's
+  `pyproject.toml`:
+
+  ```toml
+  [project.entry-points."samudra.plugins"]
+  my_project = "my_project.models"
+  ```
+
+`samudra plugins` lists the registered types and where each came from. Name modules after it to load them as well.
+
+Registering a name that's taken raises an error naming the module that took it. Pass `replace=True` to replace it on
+purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
+registered names.
+
+A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
+Samudra's. To rerun it, install those packages.
+
 ## API Reference
 
 ::: samudra.config
 
 ::: samudra.config_base
+
+::: samudra.registry

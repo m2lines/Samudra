@@ -1225,7 +1225,7 @@ class IncrementsConfig(TargetConfig):
 TargetSlot = Annotated[TargetConfig, TARGETS.slot]
 
 
-def _target_from_residual(residual: Any) -> Any:
+def _migrate_residual(residual: Any) -> Any:
     """The target an old ``model.residual`` setting means: ``true`` or a
     mapping of its options for increments, and ``false`` or none for states.
     """
@@ -1260,7 +1260,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
     @pydantic.model_validator(mode="before")
     @classmethod
-    def _read_old_settings(cls, data: Any) -> Any:
+    def _migrate_old_settings(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
         data = dict(data)
@@ -1276,7 +1276,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
                 raise ValueError(
                     "Set model.target or its old spelling, model.residual, not both"
                 )
-            data["target"] = _target_from_residual(data.pop("residual"))
+            data["target"] = _migrate_residual(data.pop("residual"))
         # A training setting the training config reads as objective.detach_every
         # before the model validates; a config that doesn't train ignores it.
         data.pop("gradient_detach_interval", None)
@@ -1321,7 +1321,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             target=self.target.build(data),
         )
 
-    @abc.abstractmethod
     def build_network(
         self,
         prog_channels: int,
@@ -1330,7 +1329,15 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         input_steps: int,
         grid_sizes: list[GridSize],
     ) -> torch.nn.Module:
-        """The network alone: stacked state and forcing to the next state."""
+        """The network alone: stacked state and forcing to the next state.
+
+        The stock ``build`` wraps it in an emulator. A model that overrides
+        ``build`` needn't implement it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must override build_network, which the "
+            "stock build calls, or build itself"
+        )
 
 
 MODELS = new_registry(
@@ -1943,7 +1950,7 @@ def register_callback(
 CallbackSlot = Annotated[CallbackConfig, CALLBACKS.slot]
 
 
-def _objective_from_old_settings(data: dict[str, Any]) -> dict[str, Any]:
+def _migrate_objective_config(data: dict[str, Any]) -> dict[str, Any]:
     """``data`` with the rollout settings training configs once spelled
     elsewhere (a top-level ``delayed_loss_estimate``, and
     ``model.gradient_detach_interval``) moved into ``objective``.
@@ -2205,10 +2212,10 @@ class TrainConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="before")
     @classmethod
-    def _read_old_objective_settings(cls, data: Any) -> Any:
+    def _migrate_objective(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        return _objective_from_old_settings(data)
+        return _migrate_objective_config(data)
 
     @pydantic.model_validator(mode="before")
     @classmethod

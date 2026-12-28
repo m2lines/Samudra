@@ -10,7 +10,7 @@ SPDX-License-Identifier: CC-BY-4.0
 
 Configuration is defined by `config.py` and values are stored in YAML files within the `src/samudra/configs/`
 directory. Configuration files can include other configuration files using the `!include` directive. A config can
-also use types that code outside Samudra registers, such as models and losses: see [Your own types](#your-own-types).
+also use types that code outside Samudra registers, such as models and losses: see [Extending Samudra](#extending-samudra).
 
 Each configuration file is associated with a Pydantic model — you can generate JSON schemas
 for them with `uv run src/samudra/config_schema.py` (which is run automatically in pre-commit).
@@ -34,7 +34,7 @@ like `--data '{"key": "value"}'` or a YAML file with a leading `@` symbol: `--da
 Training runs create a YAML file in the checkpoint directory with the final configuration used which
 you can use to reproduce the run by passing to train e.g. `uv run -m samudra.train path/to/config.yaml`.
 
-## Your own types
+## Extending Samudra
 
 Code outside Samudra can add a type of model, target, loss, objective, optimizer, learning-rate schedule or callback,
 and a config picks it by name with `type:`:
@@ -87,8 +87,28 @@ model's fields say which one it is, and Samudra if none do. Code outside Samudra
 class. Its `build` method gets the run's data and returns the emulator:
 
 ```python
+import torch
+
 import samudra as sam
 from samudra.config import SamudraConfig
+
+
+class Gained(sam.Emulator):
+    """Another emulator's network and target, with its output scaled by a
+    trained gain."""
+
+    def __init__(self, inner: sam.Emulator, gain: float) -> None:
+        super().__init__(
+            inner.network,
+            out_channels=inner.out_channels,
+            input_steps=inner.input_steps,
+            target=inner.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(gain))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
 
 
 @sam.register_model("gained")
@@ -235,7 +255,10 @@ increments the loss equals the loss on states, since the error is the same.
 A checkpoint records its target. Loading it into a model with a different target fails with the `model.target` setting
 it was trained with. So an eval config must set `model.target` as training did and read the same increment RMS store.
 
-The old spelling, `model.residual`, still loads: `residual: true` means `target: increments`, `residual: false` or no
+<details markdown>
+<summary>Migrating from old residual configurations</summary>
+
+The old version, `model.residual`, still loads: `residual: true` means `target: increments`, `residual: false` or no
 setting means `target: states`, and a mapping such as `residual: {scale: increment_rms}` means increments with those
 options. A config sets one of the two, not both.
 
@@ -246,6 +269,8 @@ configs spell out, still loads and means states. Checkpoints trained before targ
 output step per call load with `target: increments`. They record no target, so loading can't check that choice. With
 several output steps, `pred_residuals: true` added each output to the input in the same slot rather than to the step
 before, so those checkpoints don't load with increments.
+
+</details>
 
 ## Objective
 
@@ -259,7 +284,7 @@ objective:
   delayed_loss_estimate: false
 ```
 
-The old spellings still load: `model.gradient_detach_interval` sets `detach_every`, and a top-level
+The old config settings still load: `model.gradient_detach_interval` sets `detach_every`, and a top-level
 `delayed_loss_estimate` sets `delayed_loss_estimate`. A config that sets one both ways, to different values, fails.
 
 ## API Reference

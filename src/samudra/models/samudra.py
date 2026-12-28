@@ -118,9 +118,9 @@ def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
     from samudra.config import SamudraConfig
 
     config = SamudraConfig.model_validate({**SAMUDRA2, **overrides})
-    if config.residual is not None:
+    if config.target.type != "states":
         raise ValueError(
-            "residual prediction belongs to the emulator: pass "
+            "the target belongs to the emulator: for increments, pass "
             "target=sam.targets.Increments.for_data(data) to Emulator.for_data"
         )
     layout = data.layout

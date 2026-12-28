@@ -36,19 +36,23 @@ you can use to reproduce the run by passing to train e.g. `uv run -m samudra.tra
 
 ## Your own types
 
-Code outside Samudra can add a type of model, loss, optimizer or learning-rate schedule, and a config picks it by name
-with `type:`:
+Code outside Samudra can add a type of model, target, loss, objective, optimizer, learning-rate schedule or callback,
+and a config picks it by name with `type:`:
 
 | Config field | Register with | Subclass | `build` takes | and returns |
 | --- | --- | --- | --- | --- |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
+| `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
+| `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
 | `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the number of epochs | the schedule |
+| `callbacks`, a list | `sam.register_callback` | `CallbackConfig` | the data and the run's output directory | the callback |
 
 A name alone is short for that type with its default fields: `loss: mae` means `loss: {type: mae}`, and
 `optimizer: adamw` means `optimizer: {type: adamw}`. Samudra's own types register the same way; `samudra plugins`
-lists them. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
+lists them. Callbacks listed under `callbacks` run after Samudra's own; Samudra registers none, since its own are set
+by other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
 does to log its weights.
 
 For example, an optimizer:
@@ -95,7 +99,7 @@ class GainedConfig(SamudraConfig):
         return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
 ```
 
-Subclassing `SamudraConfig` keeps its fields (`unet`, `residual`, …). The decorator adds the `type` field, so the
+Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, …). The decorator adds the `type` field, so the
 YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
 
 ```yaml
@@ -160,7 +164,7 @@ sources:
     data_stds_location: stds.nc
 ```
 
-The scaled residual head (`model.residual.scale: increment_rms`, below) needs one more statistic: the *increment
+Scaled increments (`model.target: {type: increments, scale: increment_rms}`, below) need one more statistic: the *increment
 RMS*, each channel's root-mean-square one-step change over wet cells, written by `ocean_preprocessing.make_norm_datasets`
 beside the means and stds. A source reads it from `data_increment_rms_location` when that is set. Otherwise it reads
 `<stem>_increment_rms.zarr` only when the training or eval config needs it. LLC sources don't support it. To add
@@ -208,36 +212,55 @@ samudra eval  samudra_om4/eval.yaml  --data @data/om4_demo.yaml
 samudra viz   samudra_om4/viz.yaml   --data @data/om4_demo.yaml
 ```
 
-## Residual prediction
+## Targets: states or increments
 
-By default a model predicts each next state directly. With `model.residual`, it instead predicts one-step increments:
-the first output step is added to the newest input, and each later one to the step before it. `residual: true` adds
-the network output unscaled. `scale: increment_rms` multiplies it by each channel's typical one-step change, q, so the
-network emits unit-scale increments:
+`model.target` says what the network predicts. By default, `states`, it predicts each next state directly. With
+`increments`, it predicts one-step increments instead: the first output step is added to the newest input, and each
+later one to the step before it. Unscaled, it adds the network output as it is. `scale: increment_rms` multiplies it by
+each channel's typical one-step change, q, so the network emits unit-scale increments:
 
 ```yaml
 model:
-  residual:                # or true for an unscaled head; omit or false to predict full states
+  target:
+    type: increments
     scale: increment_rms   # default none: add the network output unscaled
 ```
 
 The loss compares the network's outputs with the label in the same units: the increment from the step before, divided
 by q. So with `scale: increment_rms`, every channel's error counts in units of its own typical change, and slowly
 changing fields such as deep temperature are not drowned out by fast ones such as velocities. This is the Δ-norm
-recipe, and it works with any loss (`mse`, `mae`, `dynamic`, …). Validation loss uses the same units. For an unscaled
-head the loss equals the loss on states, since the error is the same.
+recipe, and it works with any loss (`mse`, `mae`, `dynamic`, …). Validation loss uses the same units. For unscaled
+increments the loss equals the loss on states, since the error is the same.
 
-A checkpoint records its residual head, or that it has none. Loading it into a model with a different head, or with a
-head when it was trained without one, fails with the `model.residual` setting it was trained with. So an eval config
-must set `model.residual` as training did and read the same increment RMS store.
+A checkpoint records its target. Loading it into a model with a different target fails with the `model.target` setting
+it was trained with. So an eval config must set `model.target` as training did and read the same increment RMS store.
 
-`model.residual` replaced `model.pred_residuals`: write `residual: true` for `pred_residuals: true`. A config that still
+The old spelling, `model.residual`, still loads: `residual: true` means `target: increments`, `residual: false` or no
+setting means `target: states`, and a mapping such as `residual: {scale: increment_rms}` means increments with those
+options. A config sets one of the two, not both.
+
+`model.pred_residuals` came before both: write `target: increments` for `pred_residuals: true`. A config that still
 sets `pred_residuals: true` fails validation with that message. `pred_residuals: false`, the old default that saved run
-configs spell out, still loads and means no head. Checkpoints
-trained before this change load without `model.residual` if they were trained without `pred_residuals`. Those trained
-with `pred_residuals: true` and one output step per call load with `residual: true`. They record no head, so loading
-can't check that choice. With several output steps, `pred_residuals: true` added each output to the input in the same
-slot rather than to the step before, so those checkpoints don't load with `model.residual`.
+configs spell out, still loads and means states. Checkpoints trained before targets were recorded load with
+`target: states` if they were trained without `pred_residuals`. Those trained with `pred_residuals: true` and one
+output step per call load with `target: increments`. They record no target, so loading can't check that choice. With
+several output steps, `pred_residuals: true` added each output to the input in the same slot rather than to the step
+before, so those checkpoints don't load with increments.
+
+## Objective
+
+`objective` says what training minimizes, from the loss. The default, `rollout`, sums the loss over each autoregressive
+rollout's steps:
+
+```yaml
+objective:
+  type: rollout
+  detach_every: 0                # detach the gradient every this many steps; 0 never does
+  delayed_loss_estimate: false
+```
+
+The old spellings still load: `model.gradient_detach_interval` sets `detach_every`, and a top-level
+`delayed_loss_estimate` sets `delayed_loss_estimate`. A config that sets one both ways, to different values, fails.
 
 ## API Reference
 

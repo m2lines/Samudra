@@ -41,7 +41,7 @@ from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
+from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -662,11 +662,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
 
     emulator = cfg.model.build(data)
     loss_fn = cfg.loss.build(data, cfg.model, device)
-    objective = Rollout(
-        loss_fn,
-        detach_every=cfg.model.gradient_detach_interval,
-        delayed_loss_estimate=cfg.delayed_loss_estimate,
-    )
+    objective = cfg.objective.build(loss_fn, data)
 
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
@@ -750,6 +746,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         WandBLogging(wandb_logger),
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
+    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
 
     trainer = Trainer(
         emulator,

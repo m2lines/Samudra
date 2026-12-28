@@ -224,11 +224,11 @@ class Emulator(torch.nn.Module):
                 target.scale_kind != "none" or target.output_steps != 1
             ):
                 raise ValueError(
-                    "This checkpoint records no residual head: it was trained "
-                    "without model.residual, or with pred_residuals: true "
-                    "before heads were recorded. Load it without "
-                    "model.residual, or with `model.residual: true` and one "
-                    "output step for pred_residuals: true, not with "
+                    "This checkpoint records no target: it was trained with "
+                    "states, or with pred_residuals: true, before targets were "
+                    "recorded. Load it with `model.target: states`, or with "
+                    "`model.target: increments` and one output step for "
+                    "pred_residuals: true, not with "
                     f"{target.describe()} and {target.output_steps} output steps"
                 )
             # load_state_dict passes a copy, so the caller's dict is unchanged.
@@ -236,12 +236,6 @@ class Emulator(torch.nn.Module):
         saved = state_dict[key]
         if saved["target"] != self.target.get_extra_state()["target"]:
             trained_with = describe_saved(saved)
-            if saved["target"] == States.kind:
-                raise ValueError(
-                    f"This checkpoint was trained with {trained_with}, but this "
-                    f"model was configured with {self.target.describe()}: remove "
-                    "model.residual"
-                )
             raise ValueError(
                 f"This checkpoint was trained with {trained_with}, but this model "
                 f"was configured with {self.target.describe()}: set {trained_with}"

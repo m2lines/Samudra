@@ -114,22 +114,38 @@ image is pulled from NGC. Jobs that do not pull ECR images do not need AWS acces
 
 ## Review
 
-The `main-permit-prs` ruleset requires no approval for most pull requests, so
-an author can queue their own. It does require a code owner's approval for a
-pull request that changes a file listed in [`CODEOWNERS`](CODEOWNERS). Those
-files guard the resources whose misuse can't be undone by reverting a commit:
-the AWS GPU account, cloud accounts, and our HPC accounts. They fall into
-three groups:
-- **CI credentials:** `.github/` (workflows, the W&B archive config, and
-  `CODEOWNERS` itself), the container build files, `.dockerignore`, and
-  `scripts/package.py`, which builds what Release publishes.
-- **Launchers:** SkyPilot task files and `.sky.yaml`, Slurm batch scripts, the
-  Apptainer code-layer build, and the search package's Slurm executor and
-  configs. These decide what runs on Torch, Empire AI and cloud machines, with
-  the credentials of whoever launches them.
-- **Agent instructions:** `AGENTS.md` (and `CLAUDE.md`, which links to it),
-  `data/AGENTS.md`, `.agents/` and `.claude/`. Coding agents follow these while
-  working with their user's SSH connections to HPC systems.
+Every pull request needs one approval from a code owner: the `main-permit-prs`
+ruleset requires an approval of the last push and code-owner review. Who
+counts depends on the files a pull request changes:
+- **Ordinary files:** a maintainer (@alxmrs, @jder, @LaureZanna) or fomo-bot.
+  `workflows/approve-maintainer-prs.yml` approves, as fomo-bot, any pull
+  request that a maintainer opened and last pushed, so maintainers can queue
+  their own work. Anyone else's pull request needs a maintainer's review.
+- **Sensitive files:** a maintainer other than the author, always. fomo-bot
+  doesn't count. These files guard what reverting a commit can't undo: the
+  AWS GPU account, cloud accounts, and our HPC accounts. They fall into three
+  groups:
+  - **CI credentials:** `.github/` (workflows, the W&B archive config, and
+    `CODEOWNERS` itself), the container build files, `.dockerignore`, and
+    `scripts/package.py`, which builds what Release publishes.
+  - **Launchers:** SkyPilot task files and `.sky.yaml`, Slurm batch scripts,
+    the Apptainer code-layer build, and the search package's Slurm executor
+    and configs. These decide what runs on Torch, Empire AI and cloud
+    machines, with the credentials of whoever launches them.
+  - **Agent instructions:** `AGENTS.md` (and `CLAUDE.md`, which links to it),
+    `data/AGENTS.md`, `.agents/` and `.claude/`. Coding agents follow these
+    while working with their user's SSH connections to HPC systems.
+
+The approver workflow runs on `pull_request_target`, so it always uses the
+copy on `main`, and it runs no pull request code. It approves only when both
+the pull request's author and the account that made the latest push are
+maintainers. A push by anyone else dismisses the approval, and the next
+approval waits for a maintainer's own push; pushing on top of someone else's
+commits counts as accepting them. Its token, a fine-grained token for fomo-bot
+with only **Pull requests: Read and write** on this repository, is
+`FOMO_BOT_APPROVAL_TOKEN` in the `pr-approver` Environment, which admits only
+`main`. Any other fomo-bot credential can approve ordinary files too, so keep
+fomo-bot's credentials where only maintainers can use them.
 
 Ordinary code can't reach CI credentials:
 - The jobs that hold `GH_SA_TOKEN` and assume the AWS role run only workflow
@@ -139,17 +155,15 @@ Ordinary code can't reach CI credentials:
   repository code, pushes their results to `gh-pages`.
 - Tests run on EC2 runners whose instance role can only write CloudWatch logs.
 
-Unreviewed code does still run and ship. Library code under `src/` runs
-inside every Slurm and SkyPilot job, so run HPC jobs from commits you have
-read. Merged changes go out in the weekly `.devN` pre-release to PyPI, which
-`pip install samudra` skips unless asked for pre-releases. Stable releases
-need a `v*` tag, which the `release-tags` ruleset lets only its bypass actors
-create, so review the commits since the last tag before cutting one.
+Library code under `src/` does run inside every Slurm and SkyPilot job, so
+run HPC jobs from commits you have read. Merged changes go out in the weekly
+`.devN` pre-release to PyPI, which `pip install samudra` skips unless asked
+for pre-releases. Stable releases need a `v*` tag, which the `release-tags`
+ruleset lets only its bypass actors create, so review the commits since the
+last tag before cutting one.
 
-A push after an approval dismisses it. Keep at least two owners on each
-`CODEOWNERS` line, since an author can't approve their own pull request. If
-you add a step that runs repository code while holding a secret, add that code
-to `CODEOWNERS` too.
+If you add a step that runs repository code while holding a secret, add that
+code to a `CODEOWNERS` line without fomo-bot.
 
 # Fresh-install smoke test
 

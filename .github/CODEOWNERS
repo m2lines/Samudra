@@ -2,13 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Files that decide what runs with CI secrets, AWS access or the GHCR publish
-# token, what runs on HPC and cloud machines under a person's identity, and
-# what coding agents are told to do. The `main-permit-prs` ruleset requires a
-# code owner's approval for any pull request that changes them; other pull
-# requests need no approval. The
-# author can't approve their own pull request, so keep at least two owners on
-# each line. See "Review" in .github/CI-README.md before changing this file.
+# Every pull request needs a code owner's approval (the `main-permit-prs`
+# ruleset requires code-owner review). The last matching line wins.
+#
+# Everything not listed below: a maintainer, or fomo-bot. The
+# approve-maintainer-prs workflow approves, as fomo-bot, pull requests that a
+# maintainer opened and last pushed, so maintainers can queue their own. Anyone
+# else's pull request needs a maintainer's approval.
+*                                       @alxmrs @jder @LaureZanna @fomo-bot
+
+# The lines below have no fomo-bot, so they always need a maintainer other than
+# the author. They guard what a revert can't undo: CI secrets and AWS access,
+# jobs launched on HPC and cloud machines under a person's identity, and what
+# coding agents are told to do. See "Review" in .github/CI-README.md before
+# changing this file, and keep at least two maintainers on each line.
 
 # Workflows, their Environments' secrets, the W&B archive config, and this file.
 /.github/            @alxmrs @jder @LaureZanna

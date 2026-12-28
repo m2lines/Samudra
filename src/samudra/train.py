@@ -742,7 +742,8 @@ def load_emulator(
     any; a checkpoint saved from another kind of emulator is refused.
     ``ema`` takes the trained parameters from the EMA that a training
     checkpoint (``ckpt_N.pt``, ``ckpt.pt``) carries, as ``ema_ckpt.pt`` holds
-    them; buffers stay the model's. A forecast from the result::
+    them; buffers and parameters the emulator function freezes stay the
+    model's. A forecast from the result::
 
         data = build_data(cfg, include_inference=True)
         model = load_emulator(cfg, data, "RUN/saved_nets/ema_ckpt.pt")
@@ -758,7 +759,13 @@ def load_emulator(
             raise ValueError(
                 f"{checkpoint} carries no EMA weights; only training checkpoints do"
             )
-        names = {ema_parameter_name(key): key for key, _ in model.named_parameters()}
+        # The EMA averages only trained parameters, so frozen ones keep the
+        # checkpoint's values, as EMATracker.copy_to leaves them.
+        names = {
+            ema_parameter_name(key): key
+            for key, parameter in model.named_parameters()
+            if parameter.requires_grad
+        }
         if missing := set(names) - set(averaged):
             raise ValueError(f"{checkpoint}'s EMA lacks {sorted(missing)}")
         for name, key in names.items():

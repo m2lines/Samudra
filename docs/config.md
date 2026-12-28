@@ -41,8 +41,28 @@ model's fields say which one it is, and Samudra if none do. Code outside Samudra
 class. Its `build` method gets the run's data and returns the emulator:
 
 ```python
+import torch
+
 import samudra as sam
 from samudra.config import SamudraConfig
+
+
+class Gained(sam.Emulator):
+    """Another emulator's network and target, with its output scaled by a
+    trained gain."""
+
+    def __init__(self, inner: sam.Emulator, gain: float) -> None:
+        super().__init__(
+            inner.network,
+            out_channels=inner.out_channels,
+            input_steps=inner.input_steps,
+            target=inner.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(gain))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
 
 
 @sam.register_model("gained")

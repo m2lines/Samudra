@@ -10,23 +10,25 @@ import importlib.metadata
 import sys
 import textwrap
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
 import torch
 import yaml
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 import samudra as sam
 from samudra import registry
 from samudra.cli import main
 from samudra.config import (
     MODELS,
+    BaseModelConfig,
     SamudraConfig,
     SamudraMiniConfig,
     SamudraMultiConfig,
     TrainConfig,
 )
+from samudra.config_base import TopLevelConfig
 from samudra.emulator import Emulator
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
@@ -36,11 +38,11 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 @pytest.fixture(autouse=True)
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
-    saved = [dict(r._entries) for r in registry._REGISTRIES]
+    saved = [(dict(r._entries), dict(r._order)) for r in registry._REGISTRIES]
     modules = set(sys.modules)
     yield
-    for r, entries in zip(registry._REGISTRIES, saved, strict=True):
-        r._entries = entries
+    for r, (entries, order) in zip(registry._REGISTRIES, saved, strict=True):
+        r._entries, r._order = entries, order
     registry._rebuild_configs()
     for module in set(sys.modules) - modules:
         if module.startswith("samudra_test_plugin"):
@@ -184,6 +186,9 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
     cfg = TrainConfig.from_yaml_and_cli([path, "--model.carry=false"])
 
     assert cast(Any, cfg.model).carry is False
+    assert TrainConfig.from_yaml_and_cli(["--", path]).model == cfg.model.model_copy(
+        update={"carry": True}
+    )
     # They load before the command line is parsed, so it can't name them.
     with pytest.raises(ValueError, match="--plugins can't be set"):
         TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
@@ -231,6 +236,12 @@ def test_samudra_plugins_lists_each_type_and_where_it_came_from(
     assert "from_cli             module samudra_test_plugin_cli" in listed
     assert "samudra_mini" in listed
 
+    monkeypatch.setattr(sys, "argv", ["samudra", "plugins", "--help"])
+    with pytest.raises(SystemExit) as exit_:
+        main()
+    assert exit_.value.code == 0
+    assert "usage: samudra plugins" in capsys.readouterr().out
+
 
 def test_an_installed_plugin_that_fails_to_load_fails_every_load(tmp_path, monkeypatch):
     def fail():
@@ -257,9 +268,59 @@ def test_a_plugin_s_modules_are_those_that_register_its_types(tmp_path, monkeypa
         "import samudra as sam\n"
         "from samudra_test_plugin_defs import DefinedConfig\n\n"
         'sam.register_model("defined")(DefinedConfig)\n'
+        'sam.register_model("kept")(type("KeptConfig", (DefinedConfig,), {}))\n'
+    )
+    # A module that replaces one of them, which a fresh process must import
+    # after the module it replaces, or registering that one again collides.
+    (tmp_path / "samudra_test_plugin_a_override.py").write_text(
+        "import samudra as sam\n"
+        "from samudra_test_plugin_defs import DefinedConfig\n\n"
+        'sam.register_model("defined", replace=True)(\n'
+        '    type("OverrideConfig", (DefinedConfig,), {})\n'
+        ")\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
     registry.import_plugins(["samudra_test_plugin_regs"])
-
     assert registry.plugin_modules() == ["samudra_test_plugin_regs"]
+    registry.import_plugins(["samudra_test_plugin_a_override"])
+    assert registry.plugin_modules() == [
+        "samudra_test_plugin_regs",
+        "samudra_test_plugin_a_override",
+    ]
+
+
+def test_a_plugin_that_fails_partway_registers_nothing(tmp_path, monkeypatch):
+    # So a fixed copy loads in the same process without colliding with itself.
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
+    module = tmp_path / "samudra_test_plugin_partway.py"
+    module.write_text(module.read_text() + "\nraise RuntimeError('typo')\n")
+
+    with pytest.raises(RuntimeError, match="typo"):
+        registry.import_plugins(["samudra_test_plugin_partway"])
+    assert "partway" not in MODELS
+
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
+    registry.import_plugins(["samudra_test_plugin_partway"])
+    assert "partway" in MODELS
+
+
+def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):
+    @sam.register_model("own_build")
+    class OwnBuildConfig(BaseModelConfig):
+        def build(self, data):
+            return "built"
+
+    cfg = TrainConfig.from_yaml(write_config(tmp_path, model={"type": "own_build"}))
+    assert cfg.model.build(cast(Any, None)) == "built"
+
+
+def test_a_slot_keeps_its_field_settings_when_types_are_added():
+    class Run(TopLevelConfig):
+        architecture: Annotated[BaseModelConfig, MODELS.slot] = Field(alias="arch")
+
+    registry._rebuild_configs()
+    register_gained()
+
+    run = Run.model_validate({"arch": {"type": "gained"}})
+    assert type(run.architecture).__name__ == "GainedConfig"

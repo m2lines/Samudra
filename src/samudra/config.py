@@ -1300,7 +1300,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             ),
         )
 
-    @abc.abstractmethod
     def build_network(
         self,
         prog_channels: int,
@@ -1309,7 +1308,15 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         input_steps: int,
         grid_sizes: list[GridSize],
     ) -> torch.nn.Module:
-        """The network alone: stacked state and forcing to the next state."""
+        """The network alone: stacked state and forcing to the next state.
+
+        The stock ``build`` wraps it in an emulator. A model that overrides
+        ``build`` needn't implement it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must override build_network, which the "
+            "stock build calls, or build itself"
+        )
 
 
 MODELS = new_registry(

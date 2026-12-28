@@ -11,6 +11,7 @@ subcommand forwards to the same ``main`` the module entry points use
 (``python -m samudra.train`` etc.), so behaviour is identical.
 """
 
+import argparse
 import sys
 
 _COMMANDS = ("train", "train-obs", "eval", "metrics", "viz", "plugins")
@@ -58,7 +59,15 @@ def main() -> None:
 
     command, rest = argv[0], argv[1:]
     if command == "plugins":
-        sys.stdout.write(_plugins(rest))
+        parser = argparse.ArgumentParser(
+            prog="samudra plugins",
+            description=(
+                "List the registered types and where each came from, after "
+                "loading installed packages' plugins and the modules named."
+            ),
+        )
+        parser.add_argument("modules", nargs="*", help="Plugin modules to load too")
+        sys.stdout.write(_plugins(parser.parse_args(rest).modules))
         return
     # The config loaders parse sys.argv directly, so strip the subcommand token
     # and leave them an argv of `CONFIG [OVERRIDES...]`.

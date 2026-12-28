@@ -42,10 +42,12 @@ each plugin type came from.
 """
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import importlib
 import importlib.metadata
+import itertools
 import logging
 import sys
 import types
@@ -56,6 +58,7 @@ from typing import Annotated, Any, Generic, Literal, TypeVar, Union, cast
 import pydantic
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from samudra.config_base import (
     TopLevelConfig,
@@ -125,6 +128,8 @@ class Registry(Generic[C]):
         self.slot = Slot(self)
         self._infer_type = infer_type
         self._entries: dict[str, tuple[type[C], Source]] = {}
+        # When each name was last registered, across every registry.
+        self._order: dict[str, int] = {}
 
     def register(
         self, name: str, *, replace: bool = False
@@ -132,6 +137,9 @@ class Registry(Generic[C]):
         """A class decorator that registers the class under ``name``."""
 
         def decorate(cls: type[T]) -> type[T]:
+            # Where the decorator ran, which may not be where the class is
+            # defined: importing it registers the class again in a new process.
+            registered_in = sys._getframe(1).f_globals.get("__name__", cls.__module__)
             if not (isinstance(cls, type) and issubclass(cls, self.base)):
                 raise TypeError(
                     f"A {self.category} must subclass {self.base.__name__}; got {cls!r}"
@@ -154,10 +162,8 @@ class Registry(Generic[C]):
                 description=f"The {self.category} type.",
             )
             cls.model_rebuild(force=True)
-            # Where the decorator ran, which may not be where the class is
-            # defined: importing it registers the class again in a new process.
-            registered_in = sys._getframe(1).f_globals.get("__name__", cls.__module__)
             self._entries[name] = (cast(type[C], cls), _source_of(registered_in))
+            self._order[name] = next(_registrations)
             _rebuild_configs()
             return cast(type[T], cls)
 
@@ -220,6 +226,7 @@ _open = False
 # Set while a plugin module loads, so its registrations know their package.
 _loading: Source | None = None
 _entry_points_loaded = False
+_registrations = itertools.count()
 
 
 def new_registry(
@@ -277,18 +284,21 @@ def load_entry_points() -> None:
 
 def plugin_modules() -> list[str]:
     """The modules that registered types other than Samudra's, which a fresh
-    process imports to know the same types. A script's own types are left out:
-    a process the script spawns runs it again.
+    process imports to know the same types, in the order they registered them,
+    so a module that replaces another's type comes after it. A script's own
+    types are left out: a process the script spawns runs it again.
     """
-    return sorted(
-        {
-            source.module
-            for registry in _REGISTRIES
-            for source in (registry.source(name) for name in registry.names())
-            if source.distribution != "samudra"
-            and source.module not in ("__main__", "__mp_main__")
-        }
-    )
+    first: dict[str, int] = {}
+    for registry in _REGISTRIES:
+        for name, (_, source) in registry._entries.items():
+            if source.distribution == "samudra" or source.module in (
+                "__main__",
+                "__mp_main__",
+            ):
+                continue
+            order = registry._order[name]
+            first[source.module] = min(first.get(source.module, order), order)
+    return sorted(first, key=first.__getitem__)
 
 
 def plugin_sources(config: BaseModel) -> dict[str, str]:
@@ -313,10 +323,23 @@ def plugin_sources(config: BaseModel) -> dict[str, str]:
 
 @contextlib.contextmanager
 def _loading_from(source: Source) -> Iterator[None]:
+    """Attribute registrations to ``source`` while a plugin loads. If it fails
+    to load, take back what it registered, so a fixed copy can load in the same
+    process (a notebook, say) without colliding with its own names.
+    """
     global _loading
     previous, _loading = _loading, source
+    before = [
+        (registry, dict(registry._entries), dict(registry._order))
+        for registry in _REGISTRIES
+    ]
     try:
         yield
+    except BaseException:
+        for registry, entries, order in before:
+            registry._entries, registry._order = entries, order
+        _rebuild_configs()
+        raise
     finally:
         _loading = previous
 
@@ -400,22 +423,33 @@ def _widen_field(field: FieldInfo) -> FieldInfo | None:
     slots = [item for item in field.metadata if isinstance(item, Slot)]
     if slots:
         (slot,) = slots
-        # The slot is the field's own annotation: rebuild it from the registry,
-        # keeping the field's default and description.
-        widened = FieldInfo.from_annotated_attribute(
-            Annotated[slot.registry.annotation(), slot],  # type: ignore[arg-type]
-            field.default
-            if field.default_factory is None
-            else pydantic.Field(default_factory=field.default_factory),
+        # The slot is the field's own annotation: take the registry's current
+        # union, and keep the rest of the field (default, alias, description,
+        # other metadata) as it was declared.
+        union = FieldInfo.from_annotated_attribute(
+            slot.registry.annotation(),  # type: ignore[arg-type]
+            PydanticUndefined,
         )
-        widened.description = field.description
-        widened.title = field.title
+        widened = copy.copy(field)
+        widened.annotation = union.annotation
+        widened.discriminator = union.discriminator
+        widened.metadata = [
+            item for item in field.metadata if not _from_registry(item)
+        ] + [*union.metadata, slot]
         return widened
     if _slot_in(field.annotation) is None:
         return None
     widened = FieldInfo.merge_field_infos(field)
     widened.annotation = _widen_annotation(field.annotation)
     return widened
+
+
+def _from_registry(item: Any) -> bool:
+    """Whether a field's metadata item is one a registry put there."""
+    if isinstance(item, Slot):
+        return True
+    owner = getattr(getattr(item, "func", None), "__self__", None)
+    return isinstance(item, pydantic.BeforeValidator) and isinstance(owner, Registry)
 
 
 def _widen_annotation(annotation: Any) -> Any:

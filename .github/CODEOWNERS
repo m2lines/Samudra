@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Files that decide what runs with CI secrets, AWS access or the GHCR publish
-# token. The `main-permit-prs` ruleset requires a code owner's approval for any
-# pull request that changes them; other pull requests need no approval. The
+# token, what runs on HPC and cloud machines under a person's identity, and
+# what coding agents are told to do. The `main-permit-prs` ruleset requires a
+# code owner's approval for any pull request that changes them; other pull
+# requests need no approval. The
 # author can't approve their own pull request, so keep at least two owners on
 # each line. See "Review" in .github/CI-README.md before changing this file.
 
@@ -19,3 +21,21 @@
 
 # Builds the wheel and sdist that the Release workflow publishes to PyPI.
 /scripts/package.py  @alxmrs @jder @LaureZanna
+
+# Launch jobs on HPC (Slurm on Torch and Empire AI) and cloud machines
+# (SkyPilot), under the identity and credentials of whoever runs them.
+/.sky.yaml                              @alxmrs @jder @LaureZanna
+/skypilot/                              @alxmrs @jder @LaureZanna
+/scripts/*.sbatch                       @alxmrs @jder @LaureZanna
+/scripts/.slurm-*                       @alxmrs @jder @LaureZanna
+/scripts/build_apptainer_code_layer.sh  @alxmrs @jder @LaureZanna
+/src/samudra/search/executors/          @alxmrs @jder @LaureZanna
+/src/samudra/configs/search/            @alxmrs @jder @LaureZanna
+
+# Instructions coding agents follow. Agents work with their user's SSH
+# connections to HPC systems, so these are as sensitive as the launchers.
+/AGENTS.md                              @alxmrs @jder @LaureZanna
+/CLAUDE.md                              @alxmrs @jder @LaureZanna
+/data/AGENTS.md                         @alxmrs @jder @LaureZanna
+/.agents/                               @alxmrs @jder @LaureZanna
+/.claude/                               @alxmrs @jder @LaureZanna

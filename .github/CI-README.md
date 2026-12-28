@@ -116,12 +116,22 @@ image is pulled from NGC. Jobs that do not pull ECR images do not need AWS acces
 
 The `main-permit-prs` ruleset requires no approval for most pull requests, so
 an author can queue their own. It does require a code owner's approval for a
-pull request that changes a file listed in [`CODEOWNERS`](CODEOWNERS): the
-files that decide what runs with CI secrets, AWS access or the GHCR publishing
-token. Those are `.github/` (workflows, the W&B archive config, and
-`CODEOWNERS` itself), the container build files, `.dockerignore`, and
-`scripts/package.py`, which builds what Release publishes. Ordinary code can't
-reach those credentials:
+pull request that changes a file listed in [`CODEOWNERS`](CODEOWNERS). Those
+files guard the resources whose misuse can't be undone by reverting a commit:
+the AWS GPU account, cloud accounts, and our HPC accounts. They fall into
+three groups:
+- **CI credentials:** `.github/` (workflows, the W&B archive config, and
+  `CODEOWNERS` itself), the container build files, `.dockerignore`, and
+  `scripts/package.py`, which builds what Release publishes.
+- **Launchers:** SkyPilot task files and `.sky.yaml`, Slurm batch scripts, the
+  Apptainer code-layer build, and the search package's Slurm executor and
+  configs. These decide what runs on Torch, Empire AI and cloud machines, with
+  the credentials of whoever launches them.
+- **Agent instructions:** `AGENTS.md` (and `CLAUDE.md`, which links to it),
+  `data/AGENTS.md`, `.agents/` and `.claude/`. Coding agents follow these while
+  working with their user's SSH connections to HPC systems.
+
+Ordinary code can't reach CI credentials:
 - The jobs that hold `GH_SA_TOKEN` and assume the AWS role run only workflow
   steps and ec2-gha at a pinned commit, never Samudra code.
 - The W&B archive job checks out only `.github/wandb-archive.yaml`.
@@ -129,10 +139,12 @@ reach those credentials:
   repository code, pushes their results to `gh-pages`.
 - Tests run on EC2 runners whose instance role can only write CloudWatch logs.
 
-Unreviewed code does still ship: merged changes go out in the weekly
-`.devN` pre-release to PyPI, which `pip install samudra` skips unless asked
-for pre-releases. Stable releases need a `v*` tag, which the `release-tags` ruleset lets only
-its bypass actors create, so review the commits since the last tag before cutting one.
+Unreviewed code does still run and ship. Library code under `src/` runs
+inside every Slurm and SkyPilot job, so run HPC jobs from commits you have
+read. Merged changes go out in the weekly `.devN` pre-release to PyPI, which
+`pip install samudra` skips unless asked for pre-releases. Stable releases
+need a `v*` tag, which the `release-tags` ruleset lets only its bypass actors
+create, so review the commits since the last tag before cutting one.
 
 A push after an approval dismisses it. Keep at least two owners on each
 `CODEOWNERS` line, since an author can't approve their own pull request. If

@@ -50,11 +50,8 @@ SETUP_MD = """\
 
 ### 1. Install Samudra 2
 
-First choose **Runtime → Change runtime type** and set:
-
-- **Hardware accelerator:** T4 GPU.
-- **Runtime version:** keep the default. Samudra supports Python 3.12 and 3.13,
-  which Colab's current runtimes use.
+First choose **Runtime → Change runtime type** and set the hardware accelerator
+to **T4 GPU**.
 
 Then run the cell below. It installs the latest stable `samudra` release from
 PyPI; the `cuda` extra adds torchvision, and PyTorch supplies the GPU attention

@@ -1455,17 +1455,29 @@ def test_an_emulator_built_in_code_trains_and_resumes_from_its_checkpoint(
     assert resumed.model.gain.item() == trained_gain
 
 
+def _scaled_with_frozen_network(configured: Emulator, data: Any) -> Emulator:
+    """Trains only the gain: the EMA averages no network parameter."""
+    emulator = _ScaledEmulator(configured)
+    emulator.network.requires_grad_(False)
+    return emulator
+
+
 @pytest.mark.parametrize(
     "data_source,config_name",
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
+@pytest.mark.parametrize("frozen_network", [False, True])
 def test_a_trained_emulator_loads_from_its_config_and_forecasts_the_inference_window(
-    train_config,
+    train_config, frozen_network
 ):
     train_config.epochs = 1
     train_config.save_freq = 1
-    scaled = lambda configured, data: _ScaledEmulator(configured)  # noqa: E731
+    scaled = (
+        _scaled_with_frozen_network
+        if frozen_network
+        else lambda configured, data: _ScaledEmulator(configured)
+    )
     with MultitonScope():
         trained = build_trainer(train_config, emulator=scaled)
         trained.fit()
@@ -1483,6 +1495,11 @@ def test_a_trained_emulator_loads_from_its_config_and_forecasts_the_inference_wi
     # The EMA weights, from either checkpoint.
     assert cast(_ScaledEmulator, loaded).gain.item() == pytest.approx(gain)
     assert cast(_ScaledEmulator, from_training).gain.item() == pytest.approx(gain)
+    if frozen_network:
+        # Frozen parameters keep the checkpoint's values.
+        expected = trained.model.network.state_dict()
+        for key, value in from_training.network.state_dict().items():
+            torch.testing.assert_close(value, expected[key])
     window = data.inference_source.time.values
     assert window[0] < rollout.time.values[0] <= window[-1]
 

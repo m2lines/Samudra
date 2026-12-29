@@ -376,7 +376,7 @@ def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
         loss_from("cubic")
     assert "penalty registry's `register` decorator" in str(error.value)
     with pytest.raises(TypeError):
-        sam.new_registry("not_a_config", lambda: None)
+        sam.new_registry("not_a_config", cast(Any, lambda: None))  # mypy rejects it too
 
 
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(

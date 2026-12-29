@@ -31,18 +31,17 @@ from samudra.callbacks import (
     Callback,
     Checkpoint,
     EpochEnd,
-    LossScales,
     RolloutValidation,
     SearchStatus,
     Validation,
     WandBLogging,
 )
-from samudra.config import RolloutValidationConfig, TrainConfig, build_loss_fn
+from samudra.config import RolloutValidationConfig, TrainConfig
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, Rollout, TrainBatchOutput
+from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -57,7 +56,6 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from samudra.utils.loss import DynamicLoss
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
 from samudra.utils.wandb import WandBLogger
@@ -722,17 +720,8 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
     emulator = cfg.model.build(data)
-    loss_fn = build_loss_fn(
-        cfg.loss,
-        device=device,
-        num_channels=len(layout.prognostic_var_names),
-        pad_mode=cfg.model.pad,
-    )
-    objective = Rollout(
-        loss_fn,
-        detach_every=cfg.model.gradient_detach_interval,
-        delayed_loss_estimate=cfg.delayed_loss_estimate,
-    )
+    loss_fn = cfg.loss.build(data, cfg.model, device)
+    objective = cfg.objective.build(loss_fn, data)
 
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
@@ -780,9 +769,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         save_every=cfg.save_freq,
         extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
     )
-    callbacks: list[Callback] = []
-    if isinstance(loss_fn, DynamicLoss):
-        callbacks.append(LossScales(loss_fn))
+    callbacks: list[Callback] = cfg.loss.callbacks(loss_fn)
     callbacks.append(
         Validation(
             data,
@@ -818,6 +805,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         WandBLogging(wandb_logger),
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
+    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
 
     trainer = Trainer(
         emulator,

@@ -18,7 +18,7 @@ to `Emulator.step`, such as a noise vector, pass through to the network.
 
 The target says what the network predicts. `States`, the default, has it
 predict the next states. `Increments` has it predict increments on the newest
-input, which is what `model.residual` builds. A new parameterization of the
+input, which is what `model.target: increments` builds. A new parameterization of the
 prediction is a new subclass of `Target`. Samudra, samudra-multi and
 SamudraMini are networks; their configs build them wrapped in an `Emulator`.
 

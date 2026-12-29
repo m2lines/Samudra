@@ -79,13 +79,15 @@ class Target(torch.nn.Module, abc.ABC):
         pass
 
 
-def residual_config_yaml(scale_kind: ResidualScale | None) -> str:
-    """The ``model.residual`` setting that builds a target, for error messages."""
+def target_config_yaml(scale_kind: ResidualScale | None) -> str:
+    """The ``model.target`` setting that builds a target, for error messages:
+    states for ``None``, and increments with ``scale_kind`` otherwise.
+    """
     if scale_kind is None:
-        return "no model.residual"
+        return "`model.target: states`"
     if scale_kind == "none":
-        return "`model.residual: true`"
-    return f"`model.residual: {{scale: {scale_kind}}}`"
+        return "`model.target: increments`"
+    return f"`model.target: {{type: increments, scale: {scale_kind}}}`"
 
 
 class States(Target):
@@ -94,7 +96,7 @@ class States(Target):
     kind = "states"
 
     def describe(self) -> str:
-        return residual_config_yaml(None)
+        return target_config_yaml(None)
 
     def decode(self, prognostic: Prognostic, output: Prognostic) -> Prognostic:
         return output
@@ -126,7 +128,7 @@ class Increments(Target):
 
     The target saves its scale kind and scale with the model's state, and
     loading a state saved with a different scale raises, naming the
-    ``model.residual`` setting the checkpoint was trained with.
+    ``model.target`` setting the checkpoint was trained with.
     """
 
     kind = "increments"
@@ -155,7 +157,7 @@ class Increments(Target):
         return cls(scale=torch.ones(channels), output_steps=data.output_steps)
 
     def describe(self) -> str:
-        return residual_config_yaml(self.scale_kind)
+        return target_config_yaml(self.scale_kind)
 
     def get_extra_state(self) -> dict[str, Any]:
         return {
@@ -224,7 +226,7 @@ class Increments(Target):
 def describe_saved(state: dict[str, Any]) -> str:
     """The setting a saved target's record was trained with."""
     if state["target"] == States.kind:
-        return residual_config_yaml(None)
+        return target_config_yaml(None)
     if state["target"] == Increments.kind:
-        return residual_config_yaml(state["scale_kind"])
+        return target_config_yaml(state["scale_kind"])
     return f"a {state['target']} target"

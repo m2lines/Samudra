@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798526038733,
+  "lastUpdate": 1798526315218,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15513,6 +15513,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.16250625733386304",
             "extra": "mean: 17.381777518399996 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "d859ba825de466525d21281291d285625f66e3b4",
+          "message": "Register data sources, picked by type (#1132)\n\nData sources now register like every other configurable part: OM4, CM4\nand LLC register under their names, and code outside Samudra can add its\nown with `sam.register_data_source`, picked by a source's `type:`. With\nthis, every part a training config builds is registered: data sources,\nmodel, target, loss, objective, optimizer, schedule and callbacks.\nWritten by Claude Opus 5.5 (Claude Code). Stacked on #1131.\n\n<details>\n<summary>What changed, and what to look at</summary>\n\n**Registry.** `BaseDataSourceConfig` is the registry's base (`type:\nstr`, injected per class as for the other kinds). `DataConfig.sources`\nis `list[Annotated[BaseDataSourceConfig, SOURCES.slot]]`. Built-ins:\n`@register_data_source(\"om4\" | \"cm4\" | \"llc\")`. Sources have always\nneeded `type:`, so there is no legacy inference.\n\n**The loader contract.** The Python loaders (`loading.type: cpu` or\n`gpu`) read any source. The Rust loader reads only OM4-family stores.\nThat used to be a check of the type name inside\n`NativeOm4SourceBackend`, which would have refused a plugin source on\nthe OM4 layout under a new name. Now:\n\n- `BaseDataSourceConfig.native_readable: ClassVar[bool] = False`;\n`Om4FamilyDataSourceConfig` sets it `True`.\n- The backend checks `native_readable` (its `validate_source` takes it\nalongside `source_type`, which stays for the message).\n- `DataConfig` checks the same at validation, so `loading.type: rust`\nwith an unreadable source fails when the config loads, not when data\nopens.\n\n**Small follow-ons.** `viz` read `grid_type` off the source config,\nwhich only the built-ins have as an attribute; it now reads it from\n`build_layout()`, which every source implements. One test narrows a\nsource to `Om4DataSourceConfig` before reading its OM4-only field.\n\n**Docs.** \"Extending Samudra\" lists `data.sources` and says which\nloaders read a registered source.\n\n**Tests.** The end-to-end registry test now also trains from a\nregistered source (`om4_mirror`);\n`test_rust_loading_rejects_a_source_it_cannot_read_when_the_config_loads`\ncovers the contract. 226 targeted tests pass on CPU (registry, config,\ncm4, quickstart, rust_data, llc, viz); all-files pre-commit is clean.\n\nObservation data configs are unchanged.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n</details>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-29T06:09:51Z",
+          "tree_id": "5a34b61552c0e2d8341e97f6cac7feacd0ea405f",
+          "url": "https://github.com/m2lines/Samudra/commit/d859ba825de466525d21281291d285625f66e3b4"
+        },
+        "date": 1798526312712,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0578442971334618,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005090659013540528",
+            "extra": "mean: 945.3187040000046 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3347684736164729,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0072707908211999414",
+            "extra": "mean: 2.9871391089999975 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05508914317550731,
+            "unit": "iter/sec",
+            "range": "stddev: 1.2818667041508591",
+            "extra": "mean: 18.152397048800008 sec\nrounds: 5"
           }
         ]
       }

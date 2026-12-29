@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# #1047's PJ1 network at 1°, spelled out (these are pure_jepa's defaults):
+# a 48-channel latent; a 96-wide encoder with one block; a U-Net predictor at
+# 1° and 2° with six dilated blocks at 4°; a 192-wide readout with four blocks.
+type: pure_jepa
+pad: circular
+latent_channels: 48
+encoder_width: 96
+encoder_blocks: 1
+predictor:
+  ch_width: [96, 192]
+  dilation: [1, 2]
+  n_layers: [1, 1]
+  core_block:
+    block_type: conv_next_block
+    upscale_factor: 2
+    norm: instance
+  down_sampling_block: avg_pool
+  up_sampling_block: zonally_periodic_upsample
+middle_dilations: [1, 2, 4, 8, 4, 2]
+latent_step_scale: 0.25
+decoder_width: 192
+decoder_blocks: 4
+use_bfloat16: true

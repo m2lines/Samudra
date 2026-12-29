@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# PJ3: the pure JEPA trained on one-year (72-step) free latent rollouts,
+# backpropagated through every step. In #1047's record it is the simplest
+# recipe that fixed PJ1's multi-year drift (yearly SST map error 0.16 -> 0.23
+# over seven years, against PJ1's 0.16 -> 0.46).
+#
+# Matched to #1047 where the library allows it:
+# - global batch 4: batch_size is per GPU, so launch on 2 GPUs;
+# - about 20,000 training windows: #1047 ran 20 epochs of 1,000 windows, and an
+#   epoch here is every window of the split (~2,750), so 7 epochs;
+# - AdamW 3e-4, weight decay 1e-4, cosine to 1e-5, gradient clip 1;
+# - no EMA of the weights for evaluation (the teacher is a separate EMA);
+# - checkpoint selection on a free run over the validation year, the same
+#   year #1047 selected on, scored at 360 days.
+plugins: [jepa]
+debug: false
+disk_mode: true
+save_freq: 1
+preemptible: false
+rollout_validation:
+  days: [40, 90, 180, 360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 7
+batch_size: 2
+gradient_accumulation_steps: 1
+learning_rate: 0.0003
+optimizer: { type: adamw, weight_decay: 0.0001 }
+scheduler: { type: cosine_with_tail, tail_lr: 0.00001, tail_epochs: 1 }
+grad_clip: 1.0
+test_using_ema: false
+# The readout's field loss, and the one-step validation loss of the decoded
+# prediction.
+loss: mse
+objective:
+  type: pure_jepa
+  latent: 1.0
+  readout: 1.0
+  vicreg_variance: 1.0
+  vicreg_covariance: 0.1
+  vicreg_std_target: 0.3
+  sample_every: 6
+  teacher_decay: 0.995
+  checkpoint_steps: true
+steps: 72
+finetune: false
+resume_ckpt_path: null
+backend: auto
+
+experiment:
+  name: pure_jepa_pj3
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

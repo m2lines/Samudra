@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The eight-year free run from 2014-10 (the data's inference split), decoded
+# from the latent, scored by `samudra eval` as for any emulator. Pass the
+# checkpoint with --ckpt_path and name the run with --experiment.name.
+plugins: [jepa]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+backend: auto
+
+experiment:
+  name: pure_jepa_eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

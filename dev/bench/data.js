@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798483908413,
+  "lastUpdate": 1798504324082,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15288,6 +15288,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.06306464092551259",
             "extra": "mean: 17.603650163999998 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "634c0e224d7bf9e3d86d5025fd13aad89a5ba176",
+          "message": "Colab quickstart: keep the default runtime, now that Samudra supports Python 3.13 (#1111)\n\nThe Colab quickstart told users to switch to runtime 2026.07 (Python\n3.12), because no Samudra release supported Python 3.13. Samudra 0.4.0,\nnow on PyPI, supports 3.12 and 3.13, so the notebook now says to keep\nColab's default runtime. Written by Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n- `scripts/build_quickstart_notebook.py`: the setup cell says to keep\nthe default runtime. The notebook's `language_info` now says 3.13.\n- `notebooks/samudra-quickstart.ipynb`: regenerated from the script.\n- `tests/test_quickstart_config.py`: asserts the new setup text instead\nof the pinned runtime.\n\nThe notebook installs the latest stable release (`pip install\n\"samudra[cuda]\"`), so this only works once a release with Python 3.13\nsupport is on PyPI, which 0.4.0 is.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-28T23:59:57Z",
+          "tree_id": "930e48acb1cf27f39999cddd390b67e0205b8cb0",
+          "url": "https://github.com/m2lines/Samudra/commit/634c0e224d7bf9e3d86d5025fd13aad89a5ba176"
+        },
+        "date": 1798504321730,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0000493826385297,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003668395432041977",
+            "extra": "mean: 999.9506197999949 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3342080745975425,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005377562507640096",
+            "extra": "mean: 2.9921479342000112 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05765914272445987,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1206739864291223",
+            "extra": "mean: 17.343303295 sec\nrounds: 5"
           }
         ]
       }

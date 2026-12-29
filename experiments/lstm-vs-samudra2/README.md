@@ -94,7 +94,7 @@ PYTHONPATH=experiments/lstm-vs-samudra2 samudra train \
 
 Arms whose latent carries across the rollout also take an objective file,
 `configs/objectives/checkpointed.yaml` (or `anchored.yaml` for the anchored arm).
-`arms.sh` holds that table for the launchers (`launch.sh`, `smoke.sh`).
+`arms.sh` holds that table for the launchers: `launch.sh` (Q1 fine-tunes from the control), `launch_scratch.sh` (Q1 base and fine-tune), `launch_q2.sh` (Q2 and, with `SCRIPT=samudra_latent.py`, Q2b) and `smoke.sh`.
 
 A memory arm starts from the control's weights through `model.init_from`,
 because they lack its cells. The control fine-tunes the stock way

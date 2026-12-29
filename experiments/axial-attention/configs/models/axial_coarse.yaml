@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Axial attention after the middle block and after the coarsest downward and
+# upward levels' blocks (22x45 at 1°, 520 and 480 channels), as #611's
+# attention in the coarsest encoder level, mirrored in the decoder.
+type: samudra_axial
+attention_in_middle: true
+attention_levels: 1
+attention_heads: 8
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include ../unet.yaml

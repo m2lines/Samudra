@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Control: the stock Samudra U-Net, fp32, predicting increments scaled by each
+# channel's increment RMS: x[t+1] = x[t] + q * network(x).
+type: samudra
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include ../unet.yaml

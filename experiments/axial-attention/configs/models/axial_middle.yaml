@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Axial attention after the middle block (11x22 at 1°), as #611's bottleneck
+# attention. Everything else is the control's.
+type: samudra_axial
+attention_in_middle: true
+attention_levels: 0
+attention_heads: 8
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include ../unet.yaml

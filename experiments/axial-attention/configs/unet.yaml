@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The 1° Samudra 2 ConvNeXt U-Net with BatchNorm, which every arm shares. At
+# 180 x 360 its levels run at 180x360, 90x180, 45x90 and 22x45, and the middle
+# block at 11x22.
+ch_width: [280, 380, 480, 520]
+dilation: [1, 2, 4, 8]
+n_layers: [1, 1, 1, 1]
+
+core_block:
+  block_type: "conv_next_block"
+  kernel_size: 3
+  activation: "capped_gelu"
+  upscale_factor: 2
+  norm: "batch"
+
+down_sampling_block: "avg_pool"
+up_sampling_block: "zonally_periodic_upsample"

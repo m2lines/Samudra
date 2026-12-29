@@ -848,7 +848,7 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
     )
     config.data.inference_loading = InferenceDataLoadingConfig(num_workers=3)
     config.batch_size = 2
-    config.data_stride = [1, 2]
+    config.data.strides = [1, 2]
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():
@@ -907,7 +907,7 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
         prefetch_batches=2, max_concurrent_reads=2
     )
     config.batch_size = 2
-    config.data_stride = [1, 2]
+    config.data.strides = [1, 2]
     config.steps = RolloutCurriculum.model_validate(1)
 
     with MultitonScope():

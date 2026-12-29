@@ -5,7 +5,7 @@
 import abc
 import datetime
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -31,6 +31,7 @@ from pydantic import (
     WithJsonSchema,
     model_validator,
 )
+from pydantic_settings import CliSuppress
 from torch import nn
 from torch.nn import GELU
 
@@ -759,6 +760,15 @@ class DataConfig(BaseConfig):
         ge=1,
         description="Number of future raw timesteps emitted by each model call.",
     )
+    strides: list[int] = Field(
+        default=[1],
+        min_length=1,
+        description=(
+            "Spacings, in stored time steps, between the states of a window. "
+            "Training and one-step validation sample windows at every stride; "
+            "validation and inference rollouts use the stored spacing."
+        ),
+    )
     normalize_before_mask: bool = True
     masked_fill_value: float = 0.0
 
@@ -793,6 +803,25 @@ class DataConfig(BaseConfig):
         data_root: ResolvedLocation,
         *,
         include_inference: bool,
+    ) -> "OceanData":
+        """The data: its sources, read from ``data_root``, and how to load
+        windows of them. ``include_inference`` also reads the primary source's
+        held-out inference window.
+        """
+        from samudra.data import OceanData
+
+        return OceanData(
+            self._bundle(data_root, include_inference=include_inference),
+            self.loading,
+            input_steps=self.input_steps,
+            output_steps=self.output_steps,
+            strides=self.strides,
+            normalize_before_mask=self.normalize_before_mask,
+            masked_fill_value=self.masked_fill_value,
+        )
+
+    def _bundle(
+        self, data_root: ResolvedLocation, *, include_inference: bool
     ) -> DataBundle:
         source_backend = self.loading.build_source_backend()
         source_splits = [
@@ -1129,7 +1158,7 @@ class TargetConfig(BaseConfig, abc.ABC):
     def build(self, data: "OceanData") -> Target:
         """The target for ``data``'s variables and steps."""
 
-    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
+    def configure_data(self, data: DataConfig) -> None:
         """Check the data suits this target, and request the statistics it
         needs; the training and eval configs call it when they validate.
         """
@@ -1188,17 +1217,17 @@ class IncrementsConfig(TargetConfig):
     def needs_increment_rms(self) -> bool:
         return self.scale == "increment_rms"
 
-    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
+    def configure_data(self, data: DataConfig) -> None:
         """Q is the RMS of one stored step, so with ``increment_rms`` every
         model step must be one stored step: no stride.
         """
         if not self.needs_increment_rms:
             return
-        if any(stride != 1 for stride in data_stride):
+        if any(stride != 1 for stride in data.strides):
             # A stride of s makes each model step span s stored steps.
             raise ValueError(
-                "target.scale='increment_rms' needs data_stride == [1]; q is the "
-                f"RMS of a single step, got data_stride={list(data_stride)}"
+                "target.scale='increment_rms' needs data.strides == [1]; q is the "
+                f"RMS of a single step, got data.strides={data.strides}"
             )
         if len(data.sources) != 1:
             raise ValueError(
@@ -1997,6 +2026,16 @@ def _migrate_objective_config(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "objective": objective}
 
 
+def _as_ints(values: Any) -> Any:
+    """``values`` as a list of ints, as validation will read them; as given if
+    they don't read as ints, for validation to reject.
+    """
+    try:
+        return pydantic.TypeAdapter(list[int]).validate_python(values)
+    except pydantic.ValidationError:
+        return values
+
+
 class RolloutStage(BaseConfig):
     """One stage of the training rollout curriculum."""
 
@@ -2190,8 +2229,24 @@ class TrainConfig(TopLevelConfig):
     # Profiling parameters
     profiler: ProfilerConfig = ProfilerConfig()
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        data = kwargs.get("data")
+        if isinstance(data, DataConfig):
+            # The settings base dumps a config built in code with every field
+            # spelled out, defaults included; pass on only the fields it set,
+            # so the old data_stride can tell a set data.strides from a default.
+            kwargs["data"] = {
+                name: getattr(data, name) for name in data.model_fields_set
+            }
+        super().__init__(*args, **kwargs)
+
+    data_stride: CliSuppress[list[int] | None] = Field(
+        default=None,
+        exclude=True,
+        description="The way to configure data.strides, which has now moved.",
+    )
+
     # Data parameters at root level
-    data_stride: list[int] = [1]
     steps: RolloutCurriculum = Field(
         default=RolloutCurriculum.model_validate(4),
         description=(
@@ -2220,6 +2275,37 @@ class TrainConfig(TopLevelConfig):
         if not isinstance(data, dict):
             return data
         return _migrate_objective_config(data)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _migrate_data_stride(cls, data: Any) -> Any:
+        """Move the old top-level ``data_stride`` to ``data.strides``.
+
+        Both set to different strides is a conflict.
+        """
+        if not isinstance(data, dict) or "data_stride" not in data:
+            return data
+        data = dict(data)
+        strides = data.pop("data_stride")
+        if strides is None:
+            return data
+        given = data.get("data")
+        if isinstance(given, DataConfig):
+            # A built config keeps its sources as built.
+            set_strides = given.strides if "strides" in given.model_fields_set else None
+            moved: Any = given.model_copy(update={"strides": list(strides)})
+        else:
+            given = dict(given or {})
+            set_strides = given.get("strides")
+            moved = {**given, "strides": strides}
+        if set_strides is not None and _as_ints(set_strides) != _as_ints(strides):
+            raise ValueError(
+                f"data.strides is {list(set_strides)} but its old spelling, "
+                f"data_stride, says {list(strides)}: set one. To override a "
+                "config that spells it the old way, pass --data_stride"
+            )
+        data["data"] = moved
+        return data
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -2307,7 +2393,7 @@ class TrainConfig(TopLevelConfig):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
-        self.model.target.configure_data(self.data, self.data_stride)
+        self.model.target.configure_data(self.data)
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:
                 raise ValueError(
@@ -2495,7 +2581,7 @@ class EvalConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="after")
     def _target_fits_the_data(self) -> Self:
-        self.model.target.configure_data(self.data, data_stride=(1,))
+        self.model.target.configure_data(self.data)
         return self
 
     @pydantic.model_validator(mode="after")

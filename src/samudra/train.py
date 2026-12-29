@@ -692,20 +692,8 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     dask.config.set(scheduler="synchronous")
     set_seed(cfg.experiment.rand_seed)
 
-    bundle = cfg.data.build(
-        data_root=cfg.experiment.resolved_data_root,
-        include_inference=False,
-    )
-    assert isinstance(cfg.data_stride, list)
-    data = OceanData(
-        bundle,
-        cfg.data.loading,
-        input_steps=cfg.data.input_steps,
-        output_steps=cfg.data.output_steps,
-        strides=cfg.data_stride,
-        normalize_before_mask=cfg.data.normalize_before_mask,
-        masked_fill_value=cfg.data.masked_fill_value,
-    )
+    data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=False)
+    bundle = data.bundle
     layout = data.layout
     input_steps, output_steps = cfg.data.input_steps, cfg.data.output_steps
     num_prog_in = input_steps * len(layout.prognostic_var_names)

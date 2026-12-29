@@ -35,7 +35,8 @@ repos:
         entry: uv run --dev mypy
         types_or: [python, pyi]
         args: ["--config", "pyproject.toml"]
-        exclude: ^(notebooks/|data/|tests/reference/)
+        # An experiment's conftest.py clashes with verification/tests' as a module.
+        exclude: ^(notebooks/|data/|tests/reference/|experiments/[^/]+/conftest\.py$)
   - repo: https://github.com/tox-dev/pyproject-fmt
     rev: "v2.5.0"
     hooks:

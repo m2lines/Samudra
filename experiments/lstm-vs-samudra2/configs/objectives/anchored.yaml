@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The anchored arm's objective: the checkpointed rollout plus a pull of the
+# rolled latent toward the encoding of the true state (backbone.py).
+type: consistent_rollout
+weight: 0.1
+checkpoint_steps: true

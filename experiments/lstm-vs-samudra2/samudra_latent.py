@@ -13,10 +13,10 @@ Samudra 2's call is then ``D(E(x, forcing))``. The latent is everything D
 reads, a ``UNetFeatures``: the skip features at each of the four levels and
 the bottleneck, ``z = (s_0, s_1, s_2, s_3, m)``.
 
-- ``markov`` re-encodes every call: ``z_k = E(x_k, forcing_k)``. It is the
+- ``markov`` (``carry: false``) re-encodes every call: ``z_k = E(x_k, forcing_k)``. It is the
   control exactly (``test_samudra_latent.py`` checks this). It isn't trained,
   but it can run ``rolled``'s weights without the roll.
-- ``rolled`` encodes only the true starting states and then rolls the latent
+- ``rolled`` (``type: rolled_unet``) encodes only the true starting states and then rolls the latent
   forward: ``z_0 = E(x_0, forcing_0)``, ``z_k = P(z_{k-1}, forcing_k)``. The
   forecast is never re-encoded from its own predictions, as in WeatherMesh-3.
   Each call still adds the decoded increment to the physical state,
@@ -37,22 +37,16 @@ as the identity. F_l is the forcing at level l, from one shared convolution, poo
 U_l upsamples as the U-Net does. P is new; everything else is the control's.
 The network, ``RolledUNet``, holds the control's ``Samudra`` and P; the arms
 are that one network, with memory carried or not (common.py's ``Recurrent``).
-Training checkpoints each rollout step (``checkpoint_rollout_steps``), so a
-rollout keeps each call's latent but not its activations.
 
-Run inside the experiment branch's environment, from the repository root::
-
-    python experiments/lstm-vs-samudra2/samudra_latent.py train --stage base \\
-        --arm rolled -- --experiment.name=NAME ...
-    python experiments/lstm-vs-samudra2/samudra_latent.py forecast --arm rolled \\
-        --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
+This module is a plugin: importing it registers ``rolled_unet``. Training
+checkpoints each rollout step (``objective.checkpoint_steps``), so a rollout
+keeps each call's latent but not its activations.
 """
 
 import dataclasses
 import logging
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import common
 import numpy as np
@@ -61,6 +55,7 @@ import torch.nn.functional as F
 from torch import nn
 
 import samudra as sam
+from samudra.config import SamudraConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.emulator import Emulator
 from samudra.models import DownLevel, MiddleStage, UNetFeatures
@@ -68,14 +63,6 @@ from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
-
-
-@dataclasses.dataclass(frozen=True)
-class Arm:
-    carry: bool  # Whether the latent rolls forward, or is re-encoded every call.
-
-
-ARMS = {"rolled": Arm(carry=True), "markov": Arm(carry=False)}
 
 # Channels of the shared forcing convolution, before each level's projection.
 FORCING_WIDTH = 64
@@ -195,35 +182,6 @@ class RolledUNet(nn.Module):
         return self.decode(latent), latent
 
 
-def build(arm: Arm, configured: Emulator, data: Any) -> Emulator:
-    """The arm's emulator, composed from the configured one's network and a
-    processor sized from its U-Net.
-    """
-    samudra = configured.network
-    if not isinstance(samudra, sam.models.Samudra):
-        raise TypeError(f"Expected the Samudra network, got {type(samudra).__name__}")
-    forcing_in = configured.input_steps * len(data.layout.boundary_var_names)
-    network = RolledUNet(samudra, Processor(forcing_in, samudra.unet))
-    return common.Recurrent(network, configured, carry=arm.carry)
-
-
-def emulator_for(arm: str, init_from: str | None = None):
-    """The function ``Trainer.from_config`` calls to build this arm's emulator.
-
-    ``init_from`` names the weights a training run starts from.
-    """
-
-    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
-        built = build(ARMS[arm], configured, data)
-        if init_from is not None:
-            built.load_state_dict(common.read_weights(init_from))
-        n = sum(p.numel() for p in built.parameters())
-        logger.info("Samudra 2 latent, %s arm: %.1fM parameters", arm, n / 1e6)
-        return built
-
-    return emulator
-
-
 def latent_stats(
     model: Emulator, rows: list[dict[str, float]]
 ) -> Callable[[sam.ForecastStep], None]:
@@ -254,57 +212,29 @@ def latent_stats(
     return on_step
 
 
-def train(arm: str, init_from: str | None, overrides: list[str], config: Path) -> None:
-    if not ARMS[arm].carry:
-        raise ValueError("markov is the control; train the control instead")
-    # The latent carries across the rollout, so keep each step's latent and
-    # recompute its activations in the backward pass.
-    overrides = [*overrides, "--checkpoint_rollout_steps=true"]
-    common.fit(config, overrides, emulator=emulator_for(arm, init_from))
+@sam.register_model("rolled_unet")
+class RolledUNetConfig(common.RecurrentConfig, SamudraConfig):
+    """The control's U-Net split into encoder and decoder, with a processor,
+    sized from its U-Net, that rolls the latent forward.
+    """
 
+    STATE_FIELDS: ClassVar[tuple[str, ...]] = STATE_STATS
 
-def forecast(
-    arm: str,
-    weights: str,
-    out: Path,
-    steps: int | None,
-    overrides: list[str],
-    config: Path = common.CONFIG,
-    *,
-    ema: bool = False,
-    state_stats: Path | None = None,
-) -> None:
-    common.run_forecast(
-        emulator_for(arm),
-        arm,
-        weights,
-        out,
-        steps,
-        overrides,
-        config,
-        ema=ema,
-        state_stats=state_stats,
-        observe=latent_stats,
-        fields=STATE_STATS,
-    )
-
-
-def main() -> None:
-    parser, _ = common.parser(__doc__, list(ARMS), "the latent's size")
-    args, overrides = common.parse(parser)
-    if args.command == "train":
-        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
-    else:
-        forecast(
-            args.arm,
-            args.weights,
-            args.out,
-            args.steps,
-            overrides,
-            ema=args.ema,
-            state_stats=args.state_stats,
+    # SamudraConfig narrows build_network's return to Samudra (see memory.py).
+    def build_network(  # type: ignore[override]
+        self,
+        prog_channels: int,
+        boundary_channels: int,
+        out_channels: int,
+        input_steps: int,
+        grid_sizes: Any,
+    ) -> RolledUNet:
+        samudra = super().build_network(
+            prog_channels, boundary_channels, out_channels, input_steps, grid_sizes
         )
+        return RolledUNet(samudra, Processor(boundary_channels, samudra.unet))
 
-
-if __name__ == "__main__":
-    main()
+    def observe(
+        self, emulator: Emulator, rows: list[dict[str, float]]
+    ) -> Callable[[sam.ForecastStep], None]:
+        return latent_stats(emulator, rows)

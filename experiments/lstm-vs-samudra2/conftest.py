@@ -12,43 +12,9 @@ from pathlib import Path
 
 import pytest
 import torch
+from fixtures import ROOT, _inputs, _tiny_control
 
-from samudra.config import SamudraConfig
 from samudra.emulator import Emulator
-
-CHANNELS, FORCING, GRID = 3, 2, (24, 48)
-ROOT = Path(__file__).parents[2]
-
-
-def _tiny_control() -> Emulator:
-    """The control's kind of emulator, a residual Samudra U-Net, at toy size."""
-    torch.manual_seed(0)
-    config = SamudraConfig.model_validate(
-        {
-            "checkpointing": None,
-            "unet": {
-                "ch_width": [8, 12, 16, 16],
-                "dilation": [1, 1, 1, 1],  # The tiny grid is too narrow for 8.
-                "core_block": {"block_type": "conv_next_block", "norm": "batch"},
-            },
-        }
-    )
-    network = config.build_network(
-        prog_channels=2 * CHANNELS,
-        boundary_channels=2 * FORCING,
-        out_channels=CHANNELS,
-        input_steps=2,
-        grid_sizes=[GRID],
-    )
-    return Emulator(network, out_channels=CHANNELS, input_steps=2)
-
-
-def _inputs(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """A batch of two histories and forcings, two steps each."""
-    generator = torch.Generator().manual_seed(seed)
-    history = torch.randn(2, 2 * CHANNELS, *GRID, generator=generator)
-    forcing = torch.randn(2, 2 * FORCING, *GRID, generator=generator)
-    return history, forcing
 
 
 @pytest.fixture

@@ -20,6 +20,10 @@
 #
 # One Beta node (4 B200) at batch 2 x accumulation 4: effective batch 32.
 # save_freq 6 writes a checkpoint, with its EMA weights, at each stage end.
+# The arm's model comes from the command line: --model=@configs/models/ARM.yaml
+# (see README.md). The experiment's model and objective types are plugins: run
+# with its directory on the import path (PYTHONPATH=experiments/lstm-vs-samudra2).
+plugins: [memory, backbone, samudra_latent]
 debug: false
 disk_mode: true
 save_freq: 6
@@ -59,4 +63,3 @@ experiment:
     mode: disabled
     project: default
 data: !include data.yaml
-model: !include model.yaml

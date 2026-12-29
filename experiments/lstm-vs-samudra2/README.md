@@ -8,7 +8,8 @@ SPDX-License-Identifier: CC-BY-4.0
 
 *Draft for review, 2026-12-22. Written by Claude Code (Claude Opus 5.5). This is an experiment record on
 `experiment/lstm-vs-samudra2`, not intended to merge. It stacks on the unmerged scorecard (#991, #997), so every arm
-is scored by the same code.*
+is scored by the same code. This copy, on `experiment/lstm-registries`, runs the same arms through Samudra's type
+registries (#1126, #1127, #1128): each question's code is a plugin, and every arm is a config (see Code).*
 
 ## The question
 
@@ -59,27 +60,58 @@ points that shaped it:
 
 ## Code
 
-Each question has one script, which defines networks and the build step that
-composes them:
+Each question has one module, a *plugin*: it defines networks and registers the
+model type that composes them, so the stock `samudra train` runs every arm.
 
-| Script | Network | Arms |
-| --- | --- | --- |
-| `memory.py` (Q1) | `UNetWithMemory`: the control's U-Net with memory cells at its skip merges | `control`, `mem`, `reset` |
-| `backbone.py` (Q2) | `LatentLSTM`: an encoder, a forcing encoder, an LSTM processor and a decoder | `latent`, `markov`, `anchored` |
-| `samudra_latent.py` (Q2b) | `RolledUNet`: the control's U-Net split into encoder and decoder, with a processor | `rolled`, `markov` |
+| Plugin | Network | Model type | Arms |
+| --- | --- | --- | --- |
+| (none) | the control's U-Net | `samudra` | `control` |
+| `memory.py` (Q1) | `UNetWithMemory`: the control's U-Net with memory cells at its skip merges | `unet_memory` | `mem`, `reset` |
+| `backbone.py` (Q2) | `LatentLSTM`: an encoder, a forcing encoder, an LSTM processor and a decoder | `latent_lstm` | `latent`, `markov`, `anchored` |
+| `samudra_latent.py` (Q2b) | `RolledUNet`: the control's U-Net split into encoder and decoder, with a processor | `rolled_unet` | `rolled` (and `markov` at forecast) |
+
+`backbone.py` also registers the anchored arm's objective, `consistent_rollout`.
 
 A network is a plain module that computes one call. It takes the memory the
 last call returned, or `None` to start fresh, and returns its output and new
-memory. No script defines an emulator. Every arm runs the same one,
-`common.Recurrent`, whose `carry` flag says whether memory carries from call to
-call. So the arms of a question are one network and one flag, put together in
-the script's `build` and passed to the trainer as `emulator=`. `common.py` also
-holds the stages, the command line, training and the forecast.
+memory. No plugin defines an emulator. Every arm runs the same one,
+`common.Recurrent`, which `common.RecurrentConfig` builds around the model's
+network: each model type only overrides `build_network`. The arms of a question
+differ only in their model's fields, such as `carry`, whether memory carries
+from call to call.
+
+An arm is a config: a stage file (`configs/train.yaml` for base training,
+`configs/finetune.yaml` for the fine-tune) and a model file,
+`configs/models/ARM.yaml`. The stage files list the plugins, so the
+experiment's directory goes on the import path:
+
+```bash
+PYTHONPATH=experiments/lstm-vs-samudra2 samudra train \
+    experiments/lstm-vs-samudra2/configs/finetune.yaml \
+    --model=@experiments/lstm-vs-samudra2/configs/models/mem.yaml \
+    --model.init_from=CONTROL/saved_nets/ema_ckpt.pt --experiment.name=NAME ...
+```
+
+Arms whose latent carries across the rollout also take an objective file,
+`configs/objectives/checkpointed.yaml` (or `anchored.yaml` for the anchored arm).
+`arms.sh` holds that table for the launchers (`launch.sh`, `smoke.sh`).
+
+A memory arm starts from the control's weights through `model.init_from`,
+because they lack its cells. The control fine-tunes the stock way
+(`resume_ckpt_path` with `finetune: true`).
+
+`forecast.py` runs any trained arm from its run's saved `config.yaml`, which
+records the model type, its fields and the plugin that registered it
+(`plugin_sources`). With `--state-stats`, the model's `observe` logs its state.
+`launch_forecast.sh` submits forecasts on Beta.
 
 Tests follow the same line. `test_common.py` checks the carry contract once,
-with a stub network; each script's tests check only its network's properties.
-Checkpoints saved before this layout (every run above) load only at the
-commits that trained them, which each result records.
+with a stub network, and that each plugin's model builds its network inside
+`common.Recurrent`; each plugin's tests check only its network's properties,
+and train and forecast one arm end to end on the mock data. Checkpoints keep
+the layout they had before the plugins (`network.samudra.*`, `network.cells.*`
+and so on), but every run above was trained at the commits its result records,
+on `experiment/lstm-vs-samudra2`; that branch remains their record.
 
 ## Baselines
 

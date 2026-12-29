@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The rollout, keeping each call's latent but recomputing its activations
+# in the backward pass: for arms whose latent carries across the rollout.
+type: rollout
+checkpoint_steps: true

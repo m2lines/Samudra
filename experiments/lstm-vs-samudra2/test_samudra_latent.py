@@ -9,7 +9,6 @@ uv run pytest experiments/lstm-vs-samudra2/test_samudra_latent.py
 Whether the latent carries is the emulator's contract, checked in test_common.py.
 """
 
-from types import SimpleNamespace
 from typing import Any, cast
 
 import samudra_latent
@@ -20,11 +19,9 @@ CTX = cast(Any, None)
 
 def _rolled(control, forcing: torch.Tensor) -> samudra_latent.RolledUNet:
     """The rolled arm's network around ``control``'s, for two steps of ``forcing``."""
-    names = ["f"] * (forcing.shape[1] // 2)
-    data = SimpleNamespace(layout=SimpleNamespace(boundary_var_names=names))
-    arm = samudra_latent.ARMS["rolled"]
-    emulator = samudra_latent.build(arm, control, data)
-    return cast(samudra_latent.RolledUNet, emulator.network).eval()
+    samudra = control.network
+    processor = samudra_latent.Processor(forcing.shape[1], samudra.unet)
+    return samudra_latent.RolledUNet(samudra, processor).eval()
 
 
 def test_decoding_the_encoding_is_the_controls_call(make_control, make_inputs):

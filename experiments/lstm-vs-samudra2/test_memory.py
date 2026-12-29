@@ -13,24 +13,26 @@ skipped until a root test (e.g. tests/test_trainer.py) has built that cache.
 
 import csv
 from datetime import timedelta
-from pathlib import Path
 from typing import Any, cast
 
+import common
 import memory
 import pytest
 import torch
 import xarray as xr
+from fixtures import DATA, TINY_UNET, train_and_save
 
 from samudra.config import JulianDate, TrainConfig
 from samudra.utils.multiton import MultitonScope
 
 CTX = cast(Any, None)  # The tiny network uses no grid context.
-ROOT = Path(__file__).parents[2]
+LEVELS, HIDDEN = 3, 128
 
 
 def _with_memory(control) -> memory.UNetWithMemory:
     samudra = control.network
-    return memory.UNetWithMemory(samudra, memory.memory_cells(samudra.unet)).eval()
+    cells = memory.memory_cells(samudra.unet, LEVELS, HIDDEN)
+    return memory.UNetWithMemory(samudra, cells).eval()
 
 
 def test_the_cells_start_as_the_identity_whatever_their_state(
@@ -68,9 +70,11 @@ def test_the_controls_weights_start_a_memory_arm_and_others_do_not(
     trained = make_control()
     path = tmp_path / "control.pt"
     torch.save({"format_version": 1, "model": trained.state_dict()}, path)
-    configured = make_control()
-    mem = memory.build(memory.ARMS["mem"], configured)
-    memory.load_weights(mem, configured, path)
+    config = memory.UNetMemoryConfig.model_validate(
+        {"checkpointing": None, "unet": TINY_UNET, "init_from": str(path)}
+    )
+    mem = config.build(cast(Any, DATA))
+    assert isinstance(mem, common.Recurrent) and mem.carry
     loaded = cast(memory.UNetWithMemory, mem.network).samudra.state_dict()
     for name, value in trained.network.state_dict().items():
         torch.testing.assert_close(loaded[name], value)
@@ -78,36 +82,32 @@ def test_the_controls_weights_start_a_memory_arm_and_others_do_not(
     stray = {**trained.state_dict(), "extra.weight": torch.zeros(1)}
     torch.save({"format_version": 1, "model": stray}, path)
     with pytest.raises(RuntimeError, match="state_dict"):
-        memory.load_weights(mem, configured, path)
+        config.build(cast(Any, DATA))
 
 
 def test_a_trained_memory_arm_forecasts_through_the_inference_window(
     mock_overrides, tmp_path
 ):
-    config = ROOT / "tests" / "configs" / "train_default.yaml"
-    overrides = [
-        *mock_overrides,
-        "--model.unet.ch_width=[4,4,4,4]",
-        "--model.unet.dilation=[1,1,1,1]",
-        "--model.unet.n_layers=[1,1,1,1]",
-    ]
+    model = {
+        "type": "unet_memory",
+        "unet": {"ch_width": [4, 4, 4, 4], "dilation": [1] * 4, "n_layers": [1] * 4},
+    }
     with MultitonScope():
-        memory.train("mem", None, [*overrides, "--experiment.name=mem"], config=config)
-    weights = tmp_path / "mem" / "saved_nets" / "ema_ckpt.pt"
-
+        run = train_and_save(
+            tmp_path, [*mock_overrides, "--experiment.name=mem"], "memory", model
+        )
     stats = tmp_path / "fc" / "state.csv"
-    memory.forecast(
-        "mem",
-        str(weights),
+    common.run_forecast(
+        run / "config.yaml",
+        str(run / "saved_nets" / "ema_ckpt.pt"),
         tmp_path / "fc",
         None,
-        overrides,
-        config=config,
+        mock_overrides,
         state_stats=stats,
     )
 
     rollout = xr.open_zarr(tmp_path / "fc" / "predictions.zarr", decode_timedelta=False)
-    source = TrainConfig.from_yaml_and_cli([str(config)]).data.sources[0]
+    source = TrainConfig.from_yaml_and_cli([str(run / "config.yaml")]).data.sources[0]
     window = source.inference_time
     assert window is not None
     assert isinstance(window.start, JulianDate) and isinstance(window.end, JulianDate)
@@ -115,9 +115,9 @@ def test_a_trained_memory_arm_forecasts_through_the_inference_window(
     times = rollout.indexes["time"]
     # The whole window, to within one five-day step of its end.
     assert start <= times[0] and end - timedelta(days=5) <= times[-1] <= end
-    assert rollout.attrs["arm"] == "mem"
+    assert rollout.attrs["model"] == "unet_memory"
     assert rollout["thetao"].dims == ("time", "lev", "y", "x")
     # One state record per cell per call: a call per forecast step.
     records = list(csv.DictReader(stats.open()))
-    assert len(records) == memory.LEVELS * rollout.sizes["time"]
+    assert len(records) == LEVELS * rollout.sizes["time"]
     assert all(0 <= float(r["h_saturated"]) <= 1 for r in records)

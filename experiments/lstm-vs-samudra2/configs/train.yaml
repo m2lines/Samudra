@@ -9,6 +9,10 @@
 # The control ran on 4 GPUs at batch 4 x accumulation 2 (submit.sh's defaults),
 # an effective batch of 32 with a BatchNorm batch of 4; this file sets the same.
 # Each arm then takes finetune.yaml from its own base weights.
+# The arm's model comes from the command line: --model=@configs/models/ARM.yaml
+# (see README.md). The experiment's model and objective types are plugins: run
+# with its directory on the import path (PYTHONPATH=experiments/lstm-vs-samudra2).
+plugins: [memory, backbone, samudra_latent]
 debug: false
 disk_mode: true
 save_freq: 5
@@ -42,4 +46,3 @@ experiment:
     mode: disabled
     project: default
 data: !include data.yaml
-model: !include model.yaml

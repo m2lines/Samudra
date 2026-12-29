@@ -6,66 +6,52 @@ r"""Q1 of the LSTM experiment: does recurrent memory help the residual 2→1 rec
 
 Three arms share one network and one training run's settings (see README.md):
 
-- ``control``: the residual 2→1 Samudra U-Net, as configured.
-- ``mem``: the same network with a min-gated ConvGRU cell at each of the
-  decoder's three coarsest skip merges (1/8, 1/4 and 1/2 resolution). The cells'
-  hidden state rides in the rollout state from one call to the next, for the
-  whole rollout.
-- ``reset``: ``mem``'s network with its hidden state reset every call, so the
-  cells add parameters but no memory.
+- ``control``: the residual 2→1 Samudra U-Net, as configured (``type: samudra``).
+- ``mem``: ``type: unet_memory``, the same network with a min-gated ConvGRU cell
+  at each of the decoder's three coarsest skip merges (1/8, 1/4 and 1/2
+  resolution). The cells' hidden state rides in the rollout state from one call
+  to the next, for the whole rollout.
+- ``reset``: ``unet_memory`` with ``carry: false``, so its hidden state resets
+  every call and the cells add parameters but no memory.
 
 Every cell's readout starts at zero, so at initialization all three arms compute
 exactly what the control does. Training comes in two stages, the same for every
-arm: ``base`` (``configs/train.yaml``, the control's recipe, from fresh weights)
-and ``finetune`` (``configs/finetune.yaml``, from base weights given by
-``--init-from``). An arm trained with memory from the start takes both stages;
-one that fine-tunes from the control's base weights takes only the second. The
-arms differ only in the cells and in whether their state carries.
+arm: ``configs/train.yaml`` (the control's recipe, from fresh weights) and
+``configs/finetune.yaml`` (from base weights). The control fine-tunes from its
+base checkpoint the stock way (``resume_ckpt_path`` with ``finetune: true``). A
+memory arm can start from the control's weights, which lack the cells, so it
+takes them through ``model.init_from`` instead, and the cells start fresh.
 
-The code separates what a call computes from how memory lives. The network,
+This module is a plugin: importing it registers ``unet_memory``. The network,
 ``UNetWithMemory``, is the configured U-Net with the cells inserted: it takes
 the cells' state and returns their new state. The emulator, common.py's
-``Recurrent``, decides whether that state carries to the next call. ``build``
-composes the two, so ``mem`` and ``reset`` are the same network with one flag
-changed.
+``Recurrent``, decides whether that state carries to the next call.
 
 A cell's state is a gated running average of values in [-1, 1], so it stays in
 [-1, 1] however long the rollout runs. DLWP-HPX's ConvGRU state, by contrast,
 had to be reset every day to keep it from exploding.
 
-Run inside the experiment branch's environment, from the repository root::
+Train an arm with ``samudra train``, the experiment's directory on the import
+path, and the arm's model as overrides (see README.md)::
 
-    python experiments/lstm-vs-samudra2/memory.py train --stage base --arm mem \\
-        -- --experiment.name=NAME ...
-    python experiments/lstm-vs-samudra2/memory.py train --stage finetune --arm mem \\
-        --init-from BASE/saved_nets/ema_ckpt.pt -- --experiment.name=NAME ...
-    python experiments/lstm-vs-samudra2/memory.py forecast --arm mem \\
-        --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
-
-A forecast can take the EMA's weights from a periodic training checkpoint
-(``--ema``, e.g. with ``ckpt_12.pt``), and can log each memory cell's state at
-every call (``--state-stats FILE.csv``). A memory arm's weights can be run as
-another arm: ``--arm reset`` with ``mem``'s weights runs its network with the
-state zeroed every call.
-
-Arguments after ``--`` override fields of the stage's config (the forecast
-reads ``configs/finetune.yaml``), in the ``samudra train`` syntax. Training
-runs under ``torchrun`` for several GPUs.
+    PYTHONPATH=experiments/lstm-vs-samudra2 samudra train \
+        experiments/lstm-vs-samudra2/configs/finetune.yaml \
+        --model.type=unet_memory --model.init_from=CONTROL/saved_nets/ema_ckpt.pt \
+        --experiment.name=NAME ...
 """
 
-import dataclasses
 import logging
-import os
 from collections.abc import Sequence
-from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import common
 import torch
 import torch.utils.checkpoint
+from pydantic import Field
 from torch import nn
 
 import samudra as sam
+from samudra.config import SamudraConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.emulator import Emulator
 from samudra.utils.ctx import BatchGrid
@@ -75,21 +61,6 @@ logger = logging.getLogger(__name__)
 PAD = common.PAD
 
 
-@dataclasses.dataclass(frozen=True)
-class Arm:
-    cells: bool  # Whether the network has memory cells.
-    carry: bool  # Whether their state carries from one call to the next.
-
-
-ARMS = {
-    "control": Arm(cells=False, carry=False),
-    "mem": Arm(cells=True, carry=True),
-    "reset": Arm(cells=True, carry=False),
-}
-
-# Hidden channels per cell, and how many decoder merges get one, coarsest first.
-HIDDEN = 128
-LEVELS = 3
 # The update gate's starting bias: sigmoid(-3) ≈ 0.05, so a new state at first
 # replaces about 5% of the old each call, a memory of roughly 20 calls (100
 # days). This is the role of the LSTM's initial forget bias in NeuralHydrology.
@@ -187,58 +158,15 @@ class UNetWithMemory(nn.Module):
         return net.head(fts), tuple(updated)
 
 
-def memory_cells(unet: sam.models.UNetBackbone) -> list[MinConvGRU]:
-    """A cell for each of the ``LEVELS`` coarsest skip merges, as wide as its skip."""
-    if len(unet.up_levels) < LEVELS:
-        raise ValueError(f"The U-Net has {len(unet.up_levels)} levels, not {LEVELS}")
+def memory_cells(
+    unet: sam.models.UNetBackbone, levels: int, hidden: int
+) -> list[MinConvGRU]:
+    """A cell for each of the ``levels`` coarsest skip merges, as wide as its skip."""
+    if len(unet.up_levels) < levels:
+        raise ValueError(f"The U-Net has {len(unet.up_levels)} levels, not {levels}")
     return [
-        MinConvGRU(level.skip_channels, HIDDEN) for level in unet.up_levels[:LEVELS]
+        MinConvGRU(level.skip_channels, hidden) for level in unet.up_levels[:levels]
     ]
-
-
-def build(arm: Arm, configured: Emulator) -> Emulator:
-    """The arm's emulator, composed from the configured one's network."""
-    if not arm.cells:
-        return configured
-    samudra = configured.network
-    if not isinstance(samudra, sam.models.Samudra):
-        raise TypeError(
-            f"Memory cells go in a Samudra U-Net, not {type(samudra).__name__}"
-        )
-    network = UNetWithMemory(samudra, memory_cells(samudra.unet))
-    return common.Recurrent(network, configured, carry=arm.carry)
-
-
-def load_weights(
-    emulator: Emulator, configured: Emulator, path: str | os.PathLike
-) -> None:
-    """Start ``emulator`` from ``path``'s weights: a memory arm's, or the
-    control's, which start only the U-Net it shares with ``configured``.
-
-    Either must fit exactly.
-    """
-    weights = common.read_weights(path)
-    if emulator is not configured and weights.keys() == configured.state_dict().keys():
-        configured.load_state_dict(weights)
-        logger.info("Loaded the control's %s; the memory cells start fresh", path)
-    else:
-        emulator.load_state_dict(weights)
-
-
-def emulator_for(arm_name: str, init_from: str | None = None):
-    """The function ``Trainer.from_config`` calls to build this arm's emulator.
-
-    ``init_from`` names the weights a training run starts from.
-    """
-    arm = ARMS[arm_name]
-
-    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
-        built = build(arm, configured)
-        if init_from is not None:
-            load_weights(built, configured, init_from)
-        return built
-
-    return emulator
 
 
 STATE_STATS = (
@@ -296,58 +224,50 @@ def record_state_stats(model: nn.Module, rows: list[dict[str, float]]) -> None:
         cell.register_forward_hook(hook)
 
 
-def train(
-    arm_name: str,
-    init_from: str | None,
-    overrides: list[str],
-    config: Path = common.CONFIG,
-) -> None:
-    common.fit(config, overrides, emulator=emulator_for(arm_name, init_from))
+@sam.register_model("unet_memory")
+class UNetMemoryConfig(common.RecurrentConfig, SamudraConfig):
+    """The control's U-Net with a memory cell at each of its decoder's
+    ``levels`` coarsest skip merges.
+    """
 
+    levels: int = Field(default=3, ge=1, description="How many merges get a cell.")
+    hidden: int = Field(default=128, ge=1, description="Hidden channels per cell.")
+    STATE_FIELDS: ClassVar[tuple[str, ...]] = STATE_STATS
 
-def forecast(
-    arm_name: str,
-    weights: str,
-    out: Path,
-    steps: int | None,
-    overrides: list[str],
-    config: Path = common.CONFIG,
-    *,
-    ema: bool = False,
-    state_stats: Path | None = None,
-) -> None:
-    """The free-running forecast through the config's inference window."""
-    common.run_forecast(
-        emulator_for(arm_name),
-        arm_name,
-        weights,
-        out,
-        steps,
-        overrides,
-        config,
-        ema=ema,
-        state_stats=state_stats,
-        observe=record_state_stats,
-        fields=STATE_STATS,
-    )
-
-
-def main() -> None:
-    parser, _ = common.parser(__doc__, list(ARMS), "each memory cell's state")
-    args, overrides = common.parse(parser)
-    if args.command == "train":
-        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
-    else:
-        forecast(
-            args.arm,
-            args.weights,
-            args.out,
-            args.steps,
-            overrides,
-            ema=args.ema,
-            state_stats=args.state_stats,
+    # SamudraConfig narrows build_network's return to Samudra, which a model
+    # that extends the U-Net's network can't keep.
+    def build_network(  # type: ignore[override]
+        self,
+        prog_channels: int,
+        boundary_channels: int,
+        out_channels: int,
+        input_steps: int,
+        grid_sizes: Any,
+    ) -> UNetWithMemory:
+        samudra = super().build_network(
+            prog_channels, boundary_channels, out_channels, input_steps, grid_sizes
         )
+        cells = memory_cells(samudra.unet, self.levels, self.hidden)
+        return UNetWithMemory(samudra, cells)
 
+    def warm_start(self, emulator: Emulator, weights: dict[str, torch.Tensor]) -> None:
+        """A memory arm's weights load as they are. The control's start only
+        the U-Net they share, and the cells start fresh.
+        """
+        if any(key.startswith("network.cells.") for key in weights):
+            emulator.load_state_dict(weights)
+            return
+        shared = {
+            "network.samudra." + key.removeprefix("network.")
+            if key.startswith("network.")
+            else key: value
+            for key, value in weights.items()
+        }
+        missing, unexpected = emulator.load_state_dict(shared, strict=False)
+        stray = unexpected + [k for k in missing if not k.startswith("network.cells.")]
+        if stray:
+            raise RuntimeError(f"Error loading the control's state_dict: {stray}")
+        logger.info("Loaded the control's weights; the memory cells start fresh")
 
-if __name__ == "__main__":
-    main()
+    def observe(self, emulator: Emulator, rows: list[dict[str, float]]) -> None:
+        record_state_stats(emulator, rows)

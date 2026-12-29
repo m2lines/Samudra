@@ -3,18 +3,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Checks of the emulator every arm runs (common.py's ``Recurrent``), with a stub
-network, so the scripts' tests check only their networks.
+network, and that each plugin's model builds one, so the plugins' own tests
+check only their networks.
 
 uv run pytest experiments/lstm-vs-samudra2/test_common.py
 """
 
+import importlib
 from typing import Any, cast
 
 import common
 import pytest
 import torch
+from fixtures import DATA, TINY_UNET
+from pydantic import TypeAdapter
 from torch import nn
 
+from samudra.config import MODELS
 from samudra.emulator import Emulator, RolloutState
 
 CTX = cast(Any, None)
@@ -41,3 +46,22 @@ def test_memory_carries_from_call_to_call_only_with_carry(carry, counts):
         state = RolloutState(history, memory)
     assert seen == counts
     assert (memory is None) == (not carry)  # Nothing is carried without carry.
+
+
+@pytest.mark.parametrize("carry", [True, False])
+@pytest.mark.parametrize(
+    "module, model",
+    [
+        ("memory", {"type": "unet_memory", "checkpointing": None, "unet": TINY_UNET}),
+        ("samudra_latent", {"type": "rolled_unet", "unet": TINY_UNET}),
+        ("backbone", {"type": "latent_lstm", "widths": (8, 12, 16), "dilations": (1,)}),
+    ],
+)
+def test_each_plugin_s_model_builds_its_network_in_a_recurrent_emulator(
+    module, model, carry
+):
+    importlib.import_module(module)  # Registers its model type.
+    config = TypeAdapter(MODELS.annotation()).validate_python({**model, "carry": carry})
+    emulator = config.build(cast(Any, DATA))
+    assert isinstance(emulator, common.Recurrent) and emulator.carry is carry
+    assert emulator.out_channels == DATA.out_channels

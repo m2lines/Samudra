@@ -20,97 +20,51 @@ finer features for the decoder, since forcing is known at every step), P is a
 stack of dilated ConvNeXt blocks on the latent grid that ends in the LSTM's
 gates, and D decodes to the full grid.
 
-Three arms share one network, ``LatentLSTM``, and differ in whether its
-latent carries from call to call (common.py's ``Recurrent``), and in the
+Three arms share one network, ``LatentLSTM`` (``type: latent_lstm``), and
+differ in whether its latent carries from call to call (``carry``), and in the
 anchored arm's guards:
 
 - ``latent``: the latent rolls forward; the encoder sees only the two true
   starting states, as Samudra 2 does. Its memory is ``(c, h)``.
-- ``markov``: the latent is re-encoded from the newest two states at every
-  call, so the network is Markovian, like the control.
+- ``markov``: ``carry: false``, so the latent is re-encoded from the newest two
+  states at every call and the network is Markovian, like the control.
 - ``anchored``: ``latent``, kept near the states training saw. Its forget gate
-  is capped, so every channel's memory settles within the longest training
-  rollout, and training adds a consistency loss that pulls the rolled latent
-  toward the encoding of the true state (``ConsistentRollout``). Q1's memory
-  arm drifted because its state, over years, left the range training showed
-  it; these are two cheap guards against that.
+  is capped (``forget_max``), so every channel's memory settles within the
+  longest training rollout, and training adds a consistency loss that pulls the
+  rolled latent toward the encoding of the true state (``objective: {type:
+  consistent_rollout, weight: 0.1}``). Q1's memory arm drifted because its
+  state, over years, left the range training showed it; these are two cheap
+  guards against that.
 
-Run inside the experiment branch's environment, from the repository root::
-
-    python experiments/lstm-vs-samudra2/backbone.py train --stage base --arm latent \\
-        -- --experiment.name=NAME ...
-    python experiments/lstm-vs-samudra2/backbone.py forecast --arm latent \\
-        --weights RUN/saved_nets/ema_ckpt.pt --out DIR -- --experiment.name=NAME ...
-
-The stages and forecast options are memory.py's, all from common.py
-(``--init-from``, ``--ema``, ``--state-stats``); a latent forecast's
-``--state-stats`` logs the LSTM's state at every call. Training checkpoints
-each rollout step (``checkpoint_rollout_steps``), so a rollout keeps each
-call's latent but not its activations.
+This module is a plugin: importing it registers the ``latent_lstm`` model and
+the ``consistent_rollout`` objective. Training checkpoints each rollout step
+(``objective.checkpoint_steps``), so a rollout keeps each call's latent but not
+its activations. The Q2 stage configs (``configs/q2-*.yaml``) set all three.
 """
 
-import dataclasses
 import functools
 import logging
-from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import common
 import torch
 import torch.nn.functional as F
+from pydantic import Field
 from torch import nn
 
 import samudra as sam
+from samudra.config import BaseModelConfig, RolloutObjectiveConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
-from samudra.objective import Rollout, TrainBatchOutput
+from samudra.objective import Objective, Rollout, TrainBatchOutput
 from samudra.utils.activation_checkpoint import checkpoint
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass(frozen=True)
-class Arm:
-    carry: bool  # Whether the latent rolls forward, or is re-encoded every call.
-    forget_max: float | None = None  # A cap on the forget gate, if any.
-    consistency: float = 0.0  # The consistency loss's weight.
-
-
-# The anchored arm's cap: every channel forgets at least 1/64 of its state a
-# call, so its memory settles within the longest training rollout (64 calls).
-FORGET_MAX = 1 - 1 / 64
-# The anchored arm's consistency weight, on a scale-free error (see
-# ConsistentRollout): small, so the latent can still hold more than the
-# encoder extracts from two states.
-CONSISTENCY = 0.1
-ARMS = {
-    "latent": Arm(carry=True),
-    "markov": Arm(carry=False),
-    "anchored": Arm(carry=True, forget_max=FORGET_MAX, consistency=CONSISTENCY),
-}
-
-
-@dataclasses.dataclass(frozen=True)
-class Sizes:
-    """The network's widths and depths. The defaults are the experiment's,
-    about 84M parameters in all, like the control's U-Net; tests pass tiny ones.
-    """
-
-    # Widths of the encoder's and decoder's three levels (full, 1/2, 1/4
-    # resolution); the last is the latent's.
-    widths: tuple[int, ...] = (192, 384, 768)
-    forcing_widths: tuple[int, ...] = (64, 128, 256)
-    # The processor's blocks and their dilations on the 45 x 90 latent grid:
-    # with 7x7 kernels, one cycle spans the whole latitude range.
-    dilations: tuple[int, ...] = (1, 2, 4, 8) * 3
-    # Blocks at each encoder and decoder level, coarsest last.
-    level_blocks: tuple[int, ...] = (1, 1, 2)
-
-
-SIZES = Sizes()
 # The forget gate's starting bias: sigmoid(1) ≈ 0.73, the usual LSTM start.
 FORGET_BIAS = 1.0
 
@@ -274,29 +228,6 @@ class LatentLSTM(nn.Module):
         return self.decoder(h, features), (c, h)
 
 
-def build(arm: Arm, configured: Emulator, data: Any, sizes: Sizes = SIZES) -> Emulator:
-    """The arm's emulator: a new network, sized for the data's variables, in
-    the configured emulator's place.
-    """
-    steps = configured.input_steps
-    prognostic_in = steps * len(data.layout.prognostic_var_names)
-    forcing_in = steps * len(data.layout.boundary_var_names)
-    network = LatentLSTM(
-        encoder=Encoder(prognostic_in, sizes.widths, sizes.level_blocks),
-        forcing=Encoder(forcing_in, sizes.forcing_widths, (1, 1, 1)),
-        processor=Processor(
-            sizes.widths[-1], sizes.forcing_widths[-1], sizes.dilations, arm.forget_max
-        ),
-        decoder=Decoder(
-            sizes.widths,
-            sizes.forcing_widths,
-            sizes.level_blocks,
-            configured.out_channels,
-        ),
-    )
-    return common.Recurrent(network, configured, carry=arm.carry)
-
-
 def record_state_stats(model: Emulator, rows: list[dict[str, float]]) -> None:
     """Log the LSTM's state at every call, into ``rows``.
 
@@ -323,23 +254,6 @@ def record_state_stats(model: Emulator, rows: list[dict[str, float]]) -> None:
         calls += 1
 
     cast(LatentLSTM, model.network).processor.register_forward_hook(hook)
-
-
-def emulator_for(arm: str, init_from: str | None = None, sizes: Sizes = SIZES):
-    """The function ``Trainer.from_config`` calls to build this arm's emulator.
-
-    ``init_from`` names the weights a training run starts from.
-    """
-
-    def emulator(configured: Emulator, data: sam.OceanData) -> Emulator:
-        built = build(ARMS[arm], configured, data, sizes)
-        if init_from is not None:
-            built.load_state_dict(common.read_weights(init_from))
-        n = sum(p.numel() for p in built.parameters())
-        logger.info("Q2 %s arm: %.1fM parameters", arm, n / 1e6)
-        return built
-
-    return emulator
 
 
 class ConsistentRollout(Rollout):
@@ -393,71 +307,86 @@ class ConsistentRollout(Rollout):
         return TrainBatchOutput(total, loss_per_channel)
 
 
-def train(
-    arm: str,
-    init_from: str | None,
-    overrides: list[str],
-    config: Path,
-    sizes: Sizes = SIZES,
-) -> None:
-    weight = ARMS[arm].consistency
-    # The latent carries across the rollout, so keep each step's latent and
-    # recompute its activations in the backward pass.
-    overrides = [*overrides, "--checkpoint_rollout_steps=true"]
-    replace: dict[str, Any] = {"emulator": emulator_for(arm, init_from, sizes)}
-    if weight:
-        replace["objective"] = lambda rollout: ConsistentRollout(rollout, weight)
-    common.fit(config, overrides, **replace)
+@sam.register_model("latent_lstm")
+class LatentLSTMConfig(common.RecurrentConfig, BaseModelConfig):
+    """``LatentLSTM``'s widths and depths. The defaults are the experiment's,
+    about 84M parameters in all, like the control's U-Net; tests set tiny ones.
+    """
 
-
-def forecast(
-    arm: str,
-    weights: str,
-    out: Path,
-    steps: int | None,
-    overrides: list[str],
-    config: Path = common.CONFIG,
-    *,
-    ema: bool = False,
-    state_stats: Path | None = None,
-    sizes: Sizes = SIZES,
-) -> None:
-    def observe(model: Emulator, rows: list[dict[str, float]]) -> None:
-        if not (isinstance(model, common.Recurrent) and model.carry):
-            raise ValueError("Only an arm whose latent carries has a state to log")
-        record_state_stats(model, rows)
-
-    common.run_forecast(
-        emulator_for(arm, sizes=sizes),
-        arm,
-        weights,
-        out,
-        steps,
-        overrides,
-        config,
-        ema=ema,
-        state_stats=state_stats,
-        observe=observe,
-        fields=STATE_STATS,
+    widths: tuple[int, ...] = Field(
+        default=(192, 384, 768),
+        description=(
+            "Widths of the encoder's and decoder's levels (full, 1/2, 1/4 "
+            "resolution); the last is the latent's."
+        ),
     )
+    forcing_widths: tuple[int, ...] = (64, 128, 256)
+    dilations: tuple[int, ...] = Field(
+        default=(1, 2, 4, 8) * 3,
+        description=(
+            "The processor's blocks and their dilations on the 45 x 90 latent "
+            "grid: with 7x7 kernels, one cycle spans the whole latitude range."
+        ),
+    )
+    level_blocks: tuple[int, ...] = Field(
+        default=(1, 1, 2), description="Blocks at each level, coarsest last."
+    )
+    forget_max: float | None = Field(
+        default=None,
+        gt=0,
+        le=1,
+        description=(
+            "A cap on the forget gate. The anchored arm's, 1 - 1/64, makes every "
+            "channel forget at least 1/64 of its state a call, so its memory "
+            "settles within the longest training rollout (64 calls)."
+        ),
+    )
+    STATE_FIELDS: ClassVar[tuple[str, ...]] = STATE_STATS
 
-
-def main() -> None:
-    parser, _ = common.parser(__doc__, list(ARMS), "the LSTM's state")
-    args, overrides = common.parse(parser)
-    if args.command == "train":
-        train(args.arm, args.init_from, overrides, config=common.STAGES[args.stage])
-    else:
-        forecast(
-            args.arm,
-            args.weights,
-            args.out,
-            args.steps,
-            overrides,
-            ema=args.ema,
-            state_stats=args.state_stats,
+    def build_network(
+        self,
+        prog_channels: int,
+        boundary_channels: int,
+        out_channels: int,
+        input_steps: int,
+        grid_sizes: Any,
+    ) -> LatentLSTM:
+        return LatentLSTM(
+            encoder=Encoder(prog_channels, self.widths, self.level_blocks),
+            forcing=Encoder(boundary_channels, self.forcing_widths, (1, 1, 1)),
+            processor=Processor(
+                self.widths[-1],
+                self.forcing_widths[-1],
+                self.dilations,
+                self.forget_max,
+            ),
+            decoder=Decoder(
+                self.widths, self.forcing_widths, self.level_blocks, out_channels
+            ),
         )
 
+    def observe(self, emulator: Emulator, rows: list[dict[str, float]]) -> None:
+        if not (isinstance(emulator, common.Recurrent) and emulator.carry):
+            raise ValueError("Only an arm whose latent carries has a state to log")
+        record_state_stats(emulator, rows)
 
-if __name__ == "__main__":
-    main()
+
+@sam.register_objective("consistent_rollout")
+class ConsistentRolloutConfig(RolloutObjectiveConfig):
+    """The rollout, plus a pull of the rolled latent toward the encoding of
+    the true state (``ConsistentRollout``).
+    """
+
+    weight: float = Field(
+        default=0.1,
+        ge=0,
+        description=(
+            "The consistency loss's weight, on a scale-free error: small, so the "
+            "latent can still hold more than the encoder extracts from two states."
+        ),
+    )
+
+    def build(self, loss: Any, data: Any) -> Objective:
+        rollout = super().build(loss, data)
+        assert isinstance(rollout, Rollout)
+        return ConsistentRollout(rollout, self.weight)

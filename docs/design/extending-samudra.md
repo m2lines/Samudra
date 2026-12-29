@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Samudra Authors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Extension seams: what ten experiment ports found
+# Extending Samudra: what ten experiment ports asked of the library
 
 **Status:** proposal, for review. It builds on the [library RFC](library-rfc.md) and the type
 registries (#1126, #1127, #1128, #1132).

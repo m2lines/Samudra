@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798513538173,
+  "lastUpdate": 1798513545267,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -30945,6 +30945,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.05461065363580062",
             "extra": "mean: 12.120723641399968 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "ba652719ce0279c0ac8e7f3f7d9a62a44dad55f5",
+          "message": "Register targets, objectives and callbacks, picked by type (#1128)\n\nTargets, training objectives and callbacks can now be added from outside\nSamudra, the last three of the pre-freeze categories. `model.target`\npicks what the network predicts (`states`, the default, or `increments`,\noptionally scaled). `objective` picks what training minimizes (by\ndefault the rollout loss). `callbacks` lists extra callbacks to run. Old\nconfigs keep loading: `residual: true`, `false` and `{scale:\nincrement_rms}` still work, as do `model.gradient_detach_interval` and a\ntop-level `delayed_loss_estimate`. Stacked on #1127. Written by Claude\nOpus 5.5 (Claude Code).\n\n<details>\n<summary>What changed, and what to look at</summary>\n\n### Categories\n\n| Config field | Decorator | Base class | `build` takes | Built-in types\n|\n| --- | --- | --- | --- | --- |\n| `model.target` | `sam.register_target` | `TargetConfig` | data |\n`states`, `increments` (`scale: none \\| increment_rms`) |\n| `objective` | `sam.register_objective` | `ObjectiveConfig` | loss,\ndata | `rollout` (`detach_every`, `delayed_loss_estimate`) |\n| `callbacks` (a list) | `sam.register_callback` | `CallbackConfig` |\ndata, output directory | none |\n\n### Targets\n\n- **Replacing `ResidualConfig`.** `IncrementsConfig` replaces\n`ResidualConfig`, keeping its options and its data check\n(`configure_data`), which is now a hook on `TargetConfig`. A target's\n`build(data)` reads the variables, output steps and statistics from the\ndata, so the separate channel arithmetic is gone.\n- **The old `residual` spelling.** It still loads, as you asked. `true`\nmeans increments; `false` or no setting means states; a mapping means\nincrements with those options. Setting both `residual` and `target`\nfails.\n- **Checkpoint errors.** Errors for a mismatched checkpoint now name the\n`model.target` setting to use, such as \"set `model.target: {type:\nincrements, scale: increment_rms}`\". `residual_config_yaml` is now\n`target_config_yaml`.\n\n### Objective\n\n- **Where its settings live now.** `RolloutObjectiveConfig` holds\n`detach_every` and `delayed_loss_estimate`. They used to be\n`model.gradient_detach_interval` and a top-level\n`delayed_loss_estimate`. The RFC already said the detach interval\nbelongs to the objective and should stay readable under `model:`.\n- **The old spellings.** A training config moves both old settings into\n`objective` before it validates. Two cases fail:\n  - an old and a new spelling that disagree;\n- a non-default value with a non-rollout objective, which would\notherwise be lost.\n- **Configs that don't train.** A model config outside training, such as\neval's, ignores `gradient_detach_interval`. Saved run configs spell it\nout, and eval has no objective to apply it to.\n\n### Callbacks\n\n- **Running after Samudra's own.** Listed callbacks run after Samudra's\nown callbacks. Each is built from `(data, output_dir)`; its hooks\nreceive the trainer as it runs.\n- **No built-in types.** Samudra registers no callback type, because its\nown callbacks are set by other fields. So a registry may now be empty:\nany value in such a slot fails validation, naming the registered types\n(none) and how to register one.\n\n### Tests\n\n- **End-to-end test, extended.** The test from #1127 now also registers\na target, an objective and a callback that records its output directory.\nIt checks that `build_trainer` uses all seven plugin types.\n- **New test.** It checks that the old objective settings become the\nrollout's settings, and that a conflict fails.\n- **Existing tests, updated.** The residual tests now check that the old\nspelling means the right target. The checkpoint-message tests match the\nnew wording.\n- **Results.** Registry, config, Δ-norm, objective, emulator, trainer,\neval, post-train eval, search, schedule, loss, quickstart, extension\ndemos, observation config and pipeline, LLC and positional-channel tests\npass on CPU (349). `pre-commit run --all-files` is clean.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-29T02:39:53Z",
+          "tree_id": "7548eb154430357daa89523f6bd91cea90da6865",
+          "url": "https://github.com/m2lines/Samudra/commit/ba652719ce0279c0ac8e7f3f7d9a62a44dad55f5"
+        },
+        "date": 1798513544872,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9963336533624199,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005365399780516943",
+            "extra": "mean: 1.0036798381999916 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3368668264032947,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0031518368546411936",
+            "extra": "mean: 2.968532136799979 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08287459674782773,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0300701809425473",
+            "extra": "mean: 12.06642372020002 sec\nrounds: 5"
           }
         ]
       }

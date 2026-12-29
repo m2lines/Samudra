@@ -1,0 +1,336 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Registered models: picked by ``type:``, from a script, ``plugins:`` or an
+installed package's entry point."""
+
+import importlib
+import importlib.metadata
+import sys
+import textwrap
+from types import SimpleNamespace
+from typing import Annotated, Any, cast
+
+import pytest
+import torch
+import yaml
+from pydantic import BeforeValidator, Field, ValidationError
+
+import samudra as sam
+from samudra import registry
+from samudra.cli import main
+from samudra.config import (
+    MODELS,
+    BaseModelConfig,
+    SamudraConfig,
+    SamudraMiniConfig,
+    SamudraMultiConfig,
+    TrainConfig,
+)
+from samudra.config_base import TopLevelConfig
+from samudra.emulator import Emulator
+from samudra.train import build_trainer
+from samudra.utils.multiton import MultitonScope
+from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
+
+
+@pytest.fixture(autouse=True)
+def registrations():
+    """Undo the registrations a test makes, and the plugins it loads."""
+    saved = [dict(r._entries) for r in registry._REGISTRIES]
+    first_registration = dict(registry._first_registration)
+    modules = set(sys.modules)
+    yield
+    for r, entries in zip(registry._REGISTRIES, saved, strict=True):
+        r._entries = entries
+    registry._first_registration.clear()
+    registry._first_registration.update(first_registration)
+    registry._rebuild_configs()
+    for module in set(sys.modules) - modules:
+        if module.startswith("samudra_test_plugin"):
+            del sys.modules[module]
+
+
+class Gained(Emulator):
+    """An emulator built in code: the stock one, its output scaled by a weight."""
+
+    def __init__(self, configured: Emulator, gain: float) -> None:
+        super().__init__(
+            configured.network,
+            out_channels=configured.out_channels,
+            input_steps=configured.input_steps,
+            target=configured.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(gain))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
+
+
+def register_gained(name: str = "gained", **kwargs: Any) -> type[SamudraConfig]:
+    @sam.register_model(name, **kwargs)
+    class GainedConfig(SamudraConfig):
+        gain: float = 1.0
+
+        def build(self, data: sam.OceanData) -> Emulator:
+            return Gained(super().build(data), self.gain)
+
+    return GainedConfig
+
+
+def write_config(tmp_path, **changes: Any) -> str:
+    """The default test config, with top-level keys changed."""
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    values.update(changes)
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(values))
+    return str(path)
+
+
+def model_of(path: str) -> dict[str, Any]:
+    with open(path) as f:
+        return yaml.safe_load(f)["model"]
+
+
+def test_a_registered_model_takes_its_fields_from_yaml_and_the_command_line(
+    tmp_path,
+):
+    config = register_gained()
+    path = write_config(tmp_path)
+    model = {**model_of(path), "type": "gained", "gain": 2.0}
+    path = write_config(tmp_path, model=model)
+
+    # An option before the config path, as argparse allows.
+    cfg = TrainConfig.from_yaml_and_cli(["--model.gain", "3.0", path])
+
+    assert type(cfg.model) is config
+    assert cast(Any, cfg.model).gain == 3.0
+    assert cast(Any, cfg.model).unet.ch_width == [2, 2]  # Samudra's own fields
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_registered_model_builds_the_emulator_that_trains(train_config):
+    config = register_gained()
+    train_config.model = config(**train_config.model.model_dump(exclude={"type"}))
+    with MultitonScope():
+        trainer = build_trainer(train_config)
+    assert isinstance(trainer.model, Gained)
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({}, SamudraConfig),
+        ({"perceiver": {}}, SamudraMiniConfig),
+        ({"embedding_dim": 64}, SamudraMultiConfig),  # also SamudraMini's
+    ],
+)
+def test_a_model_without_a_type_is_the_built_in_its_fields_name(
+    tmp_path, fields, expected
+):
+    path = write_config(tmp_path)
+    model = {k: v for k, v in model_of(path).items() if k == "residual"}
+    cfg = TrainConfig.from_yaml_and_cli([write_config(tmp_path, model=model | fields)])
+    assert type(cfg.model) is expected
+
+
+def test_a_taken_name_raises_unless_replaced():
+    register_gained()
+    with pytest.raises(ValueError, match="already registered by module tests"):
+        register_gained()
+    replacement = register_gained(replace=True)
+    assert MODELS["gained"] is replacement
+    with pytest.raises(ValueError, match="already registered as 'gained'"):
+        sam.register_model("alias")(replacement)
+    assert MODELS["gained"] is replacement
+
+
+def test_an_unknown_type_names_the_registered_types_and_how_to_add_one(tmp_path):
+    path = write_config(tmp_path)
+    path = write_config(tmp_path, model={**model_of(path), "type": "missing"})
+    with pytest.raises(ValidationError, match="Unknown model type 'missing'") as error:
+        TrainConfig.from_yaml_and_cli([path])
+    assert "'samudra'" in str(error.value)
+    assert "plugins:" in str(error.value)
+
+
+PLUGIN = """
+import samudra as sam
+from samudra.config import SamudraConfig
+
+
+@sam.register_model("{name}")
+class PluginConfig(SamudraConfig):
+    carry: bool = True
+"""
+
+
+def write_plugin(tmp_path, monkeypatch, module: str, name: str) -> None:
+    (tmp_path / f"{module}.py").write_text(textwrap.dedent(PLUGIN.format(name=name)))
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_listed", "listed")
+    path = write_config(tmp_path)
+    path = write_config(
+        tmp_path,
+        plugins=["samudra_test_plugin_listed"],
+        model={**model_of(path), "type": "listed"},
+    )
+
+    # After `--`, the path is still the config, and its plugins load.
+    assert "listed" in TrainConfig.from_yaml_and_cli(["--", path]).model.type
+    cfg = TrainConfig.from_yaml_and_cli([path, "--model.carry=false"])
+    assert cast(Any, cfg.model).carry is False
+    # They load before the command line is parsed, so it can't name them.
+    with pytest.raises(ValueError, match="--plugins can't be set"):
+        TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
+
+
+def test_an_installed_package_s_entry_point_registers_and_is_recorded(
+    tmp_path, monkeypatch
+):
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_installed", "installed")
+    # An installed package's entry point, as importlib.metadata lists it.
+    entry_point = SimpleNamespace(
+        module="samudra_test_plugin_installed",
+        dist=SimpleNamespace(name="ocean-memory", version="0.1.0"),
+        load=lambda: importlib.import_module("samudra_test_plugin_installed"),
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group: [entry_point] if group == registry.ENTRY_POINT_GROUP else [],
+    )
+    monkeypatch.setattr(registry, "_entry_points_loaded", False)
+    path = write_config(tmp_path)
+    path = write_config(tmp_path, model={**model_of(path), "type": "installed"})
+
+    cfg = TrainConfig.from_yaml_and_cli([path])
+    cfg.save_yaml(tmp_path / "saved.yaml")
+
+    with open(tmp_path / "saved.yaml") as f:
+        saved = yaml.safe_load(f)
+    assert saved["plugin_sources"] == {
+        "model/installed": "ocean-memory 0.1.0 (module samudra_test_plugin_installed)"
+    }
+    assert TrainConfig.from_yaml(tmp_path / "saved.yaml").model == cfg.model
+
+
+def test_samudra_plugins_lists_each_type_and_where_it_came_from(
+    tmp_path, monkeypatch, capsys
+):
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_cli", "from_cli")
+    monkeypatch.setattr(sys, "argv", ["samudra", "plugins", "samudra_test_plugin_cli"])
+
+    main()
+
+    listed = capsys.readouterr().out
+    assert "from_cli             module samudra_test_plugin_cli" in listed
+    assert "samudra_mini" in listed
+
+    monkeypatch.setattr(sys, "argv", ["samudra", "plugins", "--help"])
+    with pytest.raises(SystemExit) as exit_:
+        main()
+    assert exit_.value.code == 0
+    assert "usage: samudra plugins" in capsys.readouterr().out
+
+
+def test_an_installed_plugin_that_fails_to_load_fails_every_load(tmp_path, monkeypatch):
+    def fail():
+        raise ImportError("broken plugin")
+
+    broken = SimpleNamespace(module="broken", dist=None, load=fail)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [broken])
+    monkeypatch.setattr(registry, "_entry_points_loaded", False)
+    path = write_config(tmp_path)
+
+    for _ in range(2):
+        with pytest.raises(ImportError, match="broken plugin"):
+            TrainConfig.from_yaml(path)
+
+
+def test_a_plugin_s_modules_are_those_that_register_its_types(tmp_path, monkeypatch):
+    # A fresh process imports these to know the plugin's types, so they must be
+    # the modules that register them, not only those that define them.
+    (tmp_path / "samudra_test_plugin_defs.py").write_text(
+        "from samudra.config import SamudraConfig\n\n\n"
+        "class DefinedConfig(SamudraConfig):\n    pass\n"
+    )
+    # A module that replaces one of them partway through the module that
+    # registers them: a fresh process must import the registering module first.
+    (tmp_path / "samudra_test_plugin_a_override.py").write_text(
+        "import samudra as sam\n"
+        "from samudra_test_plugin_defs import DefinedConfig\n\n"
+        'sam.register_model("defined", replace=True)(\n'
+        '    type("OverrideConfig", (DefinedConfig,), {})\n'
+        ")\n"
+    )
+    (tmp_path / "samudra_test_plugin_regs.py").write_text(
+        "import samudra as sam\n"
+        "from samudra_test_plugin_defs import DefinedConfig\n\n"
+        'sam.register_model("defined")(DefinedConfig)\n'
+        "import samudra_test_plugin_a_override\n"
+        'sam.register_model("kept")(type("KeptConfig", (DefinedConfig,), {}))\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    registry.import_plugins(["samudra_test_plugin_regs"])
+
+    assert registry.plugin_modules() == [
+        "samudra_test_plugin_regs",
+        "samudra_test_plugin_a_override",
+    ]
+
+
+def test_a_plugin_that_fails_partway_registers_nothing(tmp_path, monkeypatch):
+    # So a fixed copy loads in the same process without colliding with itself.
+    # Its helper module, which registers a type too, is taken back with it.
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_helper", "helper")
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
+    module = tmp_path / "samudra_test_plugin_partway.py"
+    fixed = "import samudra_test_plugin_helper\n" + module.read_text()
+    module.write_text(fixed + "\nraise RuntimeError('typo')\n")
+
+    with pytest.raises(RuntimeError, match="typo"):
+        registry.import_plugins(["samudra_test_plugin_partway"])
+    assert "partway" not in MODELS and "helper" not in MODELS
+
+    module.write_text(fixed)
+    registry.import_plugins(["samudra_test_plugin_partway"])
+    assert "partway" in MODELS and "helper" in MODELS
+
+
+def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):
+    @sam.register_model("own_build")
+    class OwnBuildConfig(BaseModelConfig):
+        def build(self, data):
+            return "built"
+
+    cfg = TrainConfig.from_yaml(write_config(tmp_path, model={"type": "own_build"}))
+    assert cfg.model.build(cast(Any, None)) == "built"
+
+
+def test_a_slot_keeps_its_field_settings_when_types_are_added():
+    def gained_by_default(value: Any) -> Any:
+        return {"type": "gained", **value} if isinstance(value, dict) else value
+
+    class Run(TopLevelConfig):
+        architecture: Annotated[
+            BaseModelConfig, MODELS.slot, BeforeValidator(gained_by_default)
+        ] = Field(alias="arch")
+
+    registry._rebuild_configs()
+    register_gained()
+
+    # The alias stays, and the field's validator still sees the input first.
+    run = Run.model_validate({"arch": {}})
+    assert type(run.architecture).__name__ == "GainedConfig"

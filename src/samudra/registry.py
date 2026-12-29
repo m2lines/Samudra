@@ -1,0 +1,474 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Registries: config classes under a name, which a YAML config picks by ``type:``.
+
+Each kind of component a run can swap has a registry: a base config class, and
+the subclasses registered under a name. A config field marked with the
+registry's ``slot`` accepts any registered class, chosen by the YAML's ``type:``.
+Samudra's own classes register the same way a plugin's do::
+
+    import samudra as sam
+
+    @sam.register_model("unet_with_memory")
+    class UNetWithMemoryConfig(sam.config.SamudraConfig):
+        carry: bool = True
+
+        def build(self, data: sam.OceanData) -> sam.Emulator: ...
+
+.. code-block:: yaml
+
+    model:
+      type: unet_with_memory
+      carry: false
+
+The decorator gives the class its ``type`` field, so a subclass of a registered
+class doesn't redeclare it. A name that's already registered raises, naming
+where it came from; ``replace=True`` replaces it on purpose, a built-in too.
+
+A registration runs when its module is imported, which happens in one of three
+ways:
+
+- a script imports the module before it builds a config;
+- a config lists the module under ``plugins:``, and ``from_yaml`` and the
+  ``samudra`` commands import it before validating the rest;
+- an installed package names a module as an entry point in the
+  ``samudra.plugins`` group, which ``from_yaml`` and the ``samudra`` commands
+  load. ``import samudra`` loads none.
+
+A run's saved config records, under ``plugin_sources``, the package and version
+each plugin type came from.
+"""
+
+import contextlib
+import copy
+import dataclasses
+import functools
+import importlib
+import importlib.metadata
+import logging
+import sys
+import types
+import typing
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from typing import Annotated, Any, Generic, Literal, TypeVar, Union, cast
+
+import pydantic
+from pydantic import BaseModel
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
+
+from samudra.config_base import (
+    TopLevelConfig,
+    config_classes,
+    configs_in,
+    configs_in_annotation,
+)
+
+logger = logging.getLogger(__name__)
+
+ENTRY_POINT_GROUP = "samudra.plugins"
+
+C = TypeVar("C", bound=BaseModel)
+# A registered class keeps its own type for type checkers.
+T = TypeVar("T", bound=BaseModel)
+
+
+@dataclasses.dataclass(frozen=True)
+class Source:
+    """Where a registered class came from: the module whose import registered
+    it, and the package that installed that module, if any.
+    """
+
+    module: str
+    distribution: str | None = None
+    version: str | None = None
+
+    def __str__(self) -> str:
+        if self.distribution is None:
+            return f"module {self.module}"
+        return f"{self.distribution} {self.version} (module {self.module})"
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Slot:
+    """Marks a config field that takes any class a registry holds.
+
+    Put it in the field's annotation, around the registry's base class, for
+    example ``Annotated[BaseModelConfig, MODELS.slot]``, or
+    ``Annotated[ScheduleConfig, SCHEDULES.slot] | None``. Type checkers see the
+    base class; validation accepts every registered class.
+    """
+
+    registry: "Registry[Any]"
+
+
+class Registry(Generic[C]):
+    """A category's registered config classes, by name.
+
+    ``base`` is the category's config base class; it declares ``type: str``,
+    which each registered class narrows to its own name. ``infer_type`` names
+    the type of a mapping that has no ``type:``, so configs written before the
+    category had a registry still load.
+    """
+
+    def __init__(
+        self,
+        category: str,
+        base: type[C],
+        *,
+        infer_type: Callable[[dict[str, Any]], str] | None = None,
+    ) -> None:
+        if "type" not in base.model_fields:
+            raise TypeError(f"{base.__name__} must declare `type: str` to register")
+        self.category = category
+        self.base = base
+        self.slot = Slot(self)
+        self._infer_type = infer_type
+        self._entries: dict[str, tuple[type[C], Source]] = {}
+
+    def register(
+        self, name: str, *, replace: bool = False
+    ) -> Callable[[type[T]], type[T]]:
+        """A class decorator that registers the class under ``name``."""
+
+        def decorate(cls: type[T]) -> type[T]:
+            # Where the decorator ran, which may not be where the class is
+            # defined: importing it registers the class again in a new process.
+            registered_in = sys._getframe(1).f_globals.get("__name__", cls.__module__)
+            if not (isinstance(cls, type) and issubclass(cls, self.base)):
+                raise TypeError(
+                    f"A {self.category} must subclass {self.base.__name__}; got {cls!r}"
+                )
+            taken = [n for n, (c, _) in self._entries.items() if c is cls and n != name]
+            if taken:
+                # A class has one `type`: a second name would take the first's.
+                raise ValueError(
+                    f"{cls.__name__} is already registered as {taken[0]!r}. To "
+                    f"register it as {name!r} too, register a subclass of it."
+                )
+            if name in self._entries and not replace:
+                raise ValueError(
+                    f"The {self.category} type {name!r} is already registered by "
+                    f"{self._entries[name][1]}. Pass replace=True to replace it."
+                )
+            cls.model_fields["type"] = FieldInfo(
+                annotation=Literal[name],  # type: ignore[arg-type]
+                default=name,
+                description=f"The {self.category} type.",
+            )
+            cls.model_rebuild(force=True)
+            self._entries[name] = (cast(type[C], cls), _source_of(registered_in))
+            _first_registration.setdefault(registered_in, len(_first_registration))
+            _rebuild_configs()
+            return cast(type[T], cls)
+
+        return decorate
+
+    def names(self) -> list[str]:
+        return sorted(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._entries
+
+    def __getitem__(self, name: str) -> type[C]:
+        return self._entries[name][0]
+
+    def source(self, name: str) -> Source:
+        return self._entries[name][1]
+
+    def annotation(self) -> Any:
+        """The type a slot takes: the union of the registered classes, picked
+        by ``type``, with the type inferred where a config predates it.
+        """
+        classes = [cls for cls, _ in self._entries.values()]
+        if not classes:
+            raise RuntimeError(f"No {self.category} types are registered")
+        check = pydantic.BeforeValidator(self._check)
+        if len(classes) == 1:
+            return Annotated[classes[0], check]
+        return Annotated[
+            Union[tuple(classes)],  # noqa: UP007 - a union built at run time
+            pydantic.Field(discriminator="type"),
+            check,
+        ]
+
+    def _check(self, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        if "type" not in value:
+            if self._infer_type is None:
+                raise ValueError(
+                    f"A {self.category} needs a `type:`, one of {self.names()}"
+                )
+            value = {"type": self._infer_type(value), **value}
+        if value["type"] not in self._entries:
+            raise ValueError(
+                f"Unknown {self.category} type {value['type']!r}; registered "
+                f"types are {self.names()}. A {self.category} from other code "
+                f"registers with @samudra.register_{self.category} when its module "
+                "is imported: import it in your script, list it under `plugins:` "
+                f"in the config, or install a package that names it as a "
+                f"{ENTRY_POINT_GROUP!r} entry point. A saved run's config lists "
+                "where its plugin types came from under `plugin_sources`."
+            )
+        return value
+
+
+# The registries, so a late registration can rebuild every config that uses one.
+_REGISTRIES: list[Registry[Any]] = []
+# Configs build only once their module has defined every registry's built-ins.
+_open = False
+# Set while a plugin module loads, so its registrations know their package.
+_loading: Source | None = None
+_entry_points_loaded = False
+# Each module that has registered a type, by when it first did: the order a
+# fresh process must import them in. A module keeps its place after another
+# replaces its types, because it may import that module partway through.
+_first_registration: dict[str, int] = {}
+
+
+def new_registry(
+    category: str,
+    base: type[C],
+    *,
+    infer_type: Callable[[dict[str, Any]], str] | None = None,
+) -> Registry[C]:
+    registry = Registry(category, base, infer_type=infer_type)
+    _REGISTRIES.append(registry)
+    return registry
+
+
+def registries() -> list[Registry[Any]]:
+    """Every category's registry."""
+    return list(_REGISTRIES)
+
+
+def open_registries() -> None:
+    """Let registrations rebuild configs; ``samudra.config`` calls this once
+    its built-in classes are registered and its configs are defined.
+    """
+    global _open
+    _open = True
+    _rebuild_configs()
+
+
+def import_plugins(modules: Iterable[str]) -> None:
+    """Import each module, so its registrations run (a config's ``plugins:``)."""
+    for module in modules:
+        with _loading_from(_module_source(module)):
+            importlib.import_module(module)
+
+
+def load_entry_points() -> None:
+    """Import the modules installed packages name in the ``samudra.plugins``
+    entry-point group, once per process.
+    """
+    global _entry_points_loaded
+    if _entry_points_loaded:
+        return
+    for entry_point in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP):
+        distribution = entry_point.dist
+        source = Source(
+            entry_point.module,
+            distribution.name if distribution is not None else None,
+            distribution.version if distribution is not None else None,
+        )
+        logger.info("Loading Samudra plugin %s", source)
+        with _loading_from(source):
+            entry_point.load()
+    # Only once every plugin has loaded: one that fails raises again next time.
+    _entry_points_loaded = True
+
+
+def plugin_modules() -> list[str]:
+    """The modules that registered types other than Samudra's, which a fresh
+    process imports to know the same types, in the order they registered them,
+    so a module that replaces another's type comes after it. A script's own
+    types are left out: a process the script spawns runs it again.
+    """
+    modules = {
+        source.module
+        for registry in _REGISTRIES
+        for _, source in registry._entries.values()
+        if source.distribution != "samudra"
+        and source.module not in ("__main__", "__mp_main__")
+    }
+    return sorted(modules, key=_first_registration.__getitem__)
+
+
+def plugin_sources(config: BaseModel) -> dict[str, str]:
+    """Where each plugin type ``config`` uses came from, by ``category/name``.
+
+    Samudra's own types are left out.
+    """
+    sources = {}
+    for value in configs_in(config):
+        for registry in _REGISTRIES:
+            name = getattr(value, "type", None)
+            if (
+                isinstance(name, str)
+                and name in registry
+                and registry[name] is type(value)
+            ):
+                source = registry.source(name)
+                if source.distribution != "samudra":
+                    sources[f"{registry.category}/{name}"] = str(source)
+    return dict(sorted(sources.items()))
+
+
+@contextlib.contextmanager
+def _loading_from(source: Source) -> Iterator[None]:
+    """Attribute registrations to ``source`` while a plugin loads. If it fails
+    to load, take back what it registered, so a fixed copy can load in the same
+    process (a notebook, say) without colliding with its own names.
+    """
+    global _loading
+    previous, _loading = _loading, source
+    before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
+    first_registration = dict(_first_registration)
+    try:
+        yield
+    except BaseException:
+        # Python forgets the module that raised, but not the modules it
+        # imported: forget those that registered types too, so a retry runs
+        # their registrations again.
+        for module in set(_first_registration) - set(first_registration):
+            if module.partition(".")[0] != "samudra":
+                sys.modules.pop(module, None)
+        for registry, entries in before:
+            registry._entries = entries
+        _first_registration.clear()
+        _first_registration.update(first_registration)
+        _rebuild_configs()
+        raise
+    finally:
+        _loading = previous
+
+
+def _source_of(module: str) -> Source:
+    if _loading is not None and module.startswith(_loading.module):
+        return dataclasses.replace(_loading, module=module)
+    return _module_source(module)
+
+
+def _module_source(module: str) -> Source:
+    top = module.partition(".")[0]
+    if top == "samudra":
+        import samudra
+
+        return Source(module, "samudra", samudra.__version__)
+    distributions = _distributions().get(top, [])
+    if len(distributions) != 1:
+        return Source(module)
+    (distribution,) = distributions
+    return Source(module, distribution, importlib.metadata.version(distribution))
+
+
+@functools.cache
+def _distributions() -> Mapping[str, list[str]]:
+    """Installed packages by the top-level modules they provide (slow: cached)."""
+    return importlib.metadata.packages_distributions()
+
+
+# Rebuilding the configs that hold slots.
+
+
+def _rebuild_configs() -> None:
+    """Point every slot at its registry's current classes, then rebuild each
+    config that holds one at any depth, innermost first, so outer configs see
+    the change.
+    """
+    if not _open:
+        return
+    roots = [cls for r in _REGISTRIES for cls, _ in r._entries.values()]
+    roots += _subclasses(TopLevelConfig)
+    holds: dict[type[BaseModel], bool] = {}
+    for cls in config_classes(*roots):
+        fields = cls.model_fields.values()
+        holds[cls] = any(_has_slot(field) for field in fields) or any(
+            holds.get(inner, False)  # Absent: a config that holds itself.
+            for field in fields
+            for inner in configs_in_annotation(field.annotation)
+        )
+        if not holds[cls]:
+            continue
+        for name, field in list(cls.model_fields.items()):
+            if (widened := _widen_field(field)) is not None:
+                cls.model_fields[name] = widened
+        cls.model_rebuild(force=True)
+
+
+def _subclasses(cls: type) -> list[type]:
+    return [s for sub in cls.__subclasses__() for s in [sub, *_subclasses(sub)]]
+
+
+def _has_slot(field: FieldInfo) -> bool:
+    if any(isinstance(item, Slot) for item in field.metadata):
+        return True
+    return _slot_in(field.annotation) is not None
+
+
+def _slot_in(annotation: Any) -> Slot | None:
+    if typing.get_origin(annotation) is Annotated:
+        for item in annotation.__metadata__:
+            if isinstance(item, Slot):
+                return item
+    for arg in typing.get_args(annotation):
+        if (slot := _slot_in(arg)) is not None:
+            return slot
+    return None
+
+
+def _widen_field(field: FieldInfo) -> FieldInfo | None:
+    """``field`` with each slot in it taking its registry's current classes."""
+    slots = [item for item in field.metadata if isinstance(item, Slot)]
+    if slots:
+        (slot,) = slots
+        # The slot is the field's own annotation: take the registry's current
+        # union, and keep the rest of the field (default, alias, description,
+        # other metadata) as it was declared.
+        union = FieldInfo.from_annotated_attribute(
+            slot.registry.annotation(),  # type: ignore[arg-type]
+            PydanticUndefined,
+        )
+        widened = copy.copy(field)
+        widened.annotation = union.annotation
+        widened.discriminator = union.discriminator
+        # Pydantic runs before-validators last-declared first: the registry's
+        # go first in the list, so the field's own validators see the input
+        # before the registry checks its type.
+        widened.metadata = [
+            *union.metadata,
+            *(item for item in field.metadata if not _from_registry(item)),
+            slot,
+        ]
+        return widened
+    if _slot_in(field.annotation) is None:
+        return None
+    widened = FieldInfo.merge_field_infos(field)
+    widened.annotation = _widen_annotation(field.annotation)
+    return widened
+
+
+def _from_registry(item: Any) -> bool:
+    """Whether a field's metadata item is one a registry put there."""
+    if isinstance(item, Slot):
+        return True
+    owner = getattr(getattr(item, "func", None), "__self__", None)
+    return isinstance(item, pydantic.BeforeValidator) and isinstance(owner, Registry)
+
+
+def _widen_annotation(annotation: Any) -> Any:
+    if typing.get_origin(annotation) is Annotated:
+        for item in annotation.__metadata__:
+            if isinstance(item, Slot):
+                return Annotated[item.registry.annotation(), item]
+    origin, args = typing.get_origin(annotation), typing.get_args(annotation)
+    if not args:
+        return annotation
+    widened = tuple(_widen_annotation(arg) for arg in args)
+    if origin in (Union, types.UnionType):
+        return Union[widened]  # noqa: UP007
+    return origin[widened] if len(widened) > 1 else origin[widened[0]]

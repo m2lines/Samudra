@@ -9,7 +9,8 @@ SPDX-License-Identifier: CC-BY-4.0
 ## Overview
 
 Configuration is defined by `config.py` and values are stored in YAML files within the `src/samudra/configs/`
-directory. Configuration files can include other configuration files using the `!include` directive.
+directory. Configuration files can include other configuration files using the `!include` directive. A config can
+also use model types that code outside Samudra registers: see [Your own model types](#your-own-model-types).
 
 Each configuration file is associated with a Pydantic model — you can generate JSON schemas
 for them with `uv run src/samudra/config_schema.py` (which is run automatically in pre-commit).
@@ -32,6 +33,89 @@ like `--data '{"key": "value"}'` or a YAML file with a leading `@` symbol: `--da
 
 Training runs create a YAML file in the checkpoint directory with the final configuration used which
 you can use to reproduce the run by passing to train e.g. `uv run -m samudra.train path/to/config.yaml`.
+
+## Your own model types
+
+`model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
+model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config
+class. Its `build` method gets the run's data and returns the emulator:
+
+```python
+import torch
+
+import samudra as sam
+from samudra.config import SamudraConfig
+
+
+class Gained(sam.Emulator):
+    """Another emulator's network and target, with its output scaled by a
+    trained gain."""
+
+    def __init__(self, inner: sam.Emulator, gain: float) -> None:
+        super().__init__(
+            inner.network,
+            out_channels=inner.out_channels,
+            input_steps=inner.input_steps,
+            target=inner.target,
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(gain))
+
+    def predict(self, state, forcing, ctx, **inputs):
+        output, memory = super().predict(state, forcing, ctx, **inputs)
+        return self.gain * output, memory
+
+
+@sam.register_model("gained")
+class GainedConfig(SamudraConfig):
+    gain: float = 1.0
+
+    def build(self, data: sam.OceanData) -> sam.Emulator:
+        return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
+```
+
+Subclassing `SamudraConfig` keeps its fields (`unet`, `residual`, …). The decorator adds the `type` field, so the
+YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
+
+```yaml
+model:
+  type: gained
+  gain: 2.0
+  unet: ...
+```
+
+```bash
+samudra train my_train.yaml --model.gain 3.0
+```
+
+The decorator runs when its module is imported, in one of three ways:
+
+- A script imports the module before it loads a config. This works for any code that builds a config in Python.
+- The config lists the module under `plugins:`. `from_yaml`, `from_yaml_and_cli` and the `samudra` commands import
+  each module there before they read the rest of the config.
+
+  ```yaml
+  plugins: [my_project.models]
+  model:
+    type: gained
+  ```
+
+- An installed package names the module as an entry point in the `samudra.plugins` group. The `samudra` commands,
+  `from_yaml` and `from_yaml_and_cli` load every such module; `import samudra` loads none. In the package's
+  `pyproject.toml`:
+
+  ```toml
+  [project.entry-points."samudra.plugins"]
+  my_project = "my_project.models"
+  ```
+
+`samudra plugins` lists the registered types and where each came from. Name modules after it to load them as well.
+
+Registering a name that's taken raises an error naming the module that took it. Pass `replace=True` to replace it on
+purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
+registered names.
+
+A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
+Samudra's. To rerun it, install those packages.
 
 ## Data locations
 
@@ -138,3 +222,5 @@ slot rather than to the step before, so those checkpoints don't load with `model
 ::: samudra.config
 
 ::: samudra.config_base
+
+::: samudra.registry

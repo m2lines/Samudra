@@ -5,16 +5,20 @@
 import argparse
 import importlib.resources
 import os
+import sys
 import textwrap
+import typing
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
     CliSettingsSource,
+    CliSuppress,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     YamlConfigSettingsSource,
@@ -74,6 +78,25 @@ class TopLevelConfig(BaseSettings):
 
     model_config = SettingsConfigDict(nested_model_default_partial_update=True)
 
+    # Plugins load before the command line is parsed, so it can't set them
+    # (from_yaml_and_cli rejects them); CliSuppress keeps them out of --help.
+    plugins: CliSuppress[list[str]] = Field(
+        default=[],
+        description=(
+            "Modules to import before the rest of the config is validated, so the "
+            "types they register (``samudra.register_model`` and the like) can be "
+            "used. Installed packages can provide types through the "
+            "``samudra.plugins`` entry-point group instead."
+        ),
+    )
+    plugin_sources: CliSuppress[dict[str, str]] = Field(
+        default={},
+        description=(
+            "Written when a run saves its config: the package and version each "
+            "plugin type it uses came from, by ``category/type``. Not read."
+        ),
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -91,8 +114,21 @@ class TopLevelConfig(BaseSettings):
 
     @classmethod
     def from_yaml(cls, config_path: Path | str) -> Self:
-        """Load and validate a YAML config without CLI overrides."""
-        return cls(**cls._load_yaml(config_path))
+        """Load and validate a YAML config without CLI overrides.
+
+        It first loads the plugins installed packages provide and those the
+        config lists under ``plugins:``, so their types validate.
+        """
+        values = cls._load_yaml(config_path)
+        cls._load_plugins(values)
+        return cls(**values)
+
+    @classmethod
+    def _load_plugins(cls, values: dict[str, Any]) -> None:
+        from samudra.registry import import_plugins, load_entry_points
+
+        load_entry_points()
+        import_plugins(values.get("plugins", []))
 
     @classmethod
     def _load_yaml(cls, config_path: Path | str) -> dict[str, Any]:
@@ -129,6 +165,22 @@ class TopLevelConfig(BaseSettings):
             help="Path to a config YAML file, or a bundled preset name",
         )
 
+        # Plugins register types, and the parser offers each type's fields as
+        # options, so plugins load before the parser is built.
+        argv = sys.argv[1:] if args_to_parse is None else args_to_parse
+        for name in ("--plugins", "--plugin_sources"):
+            if any(arg.partition("=")[0] == name for arg in argv):
+                raise ValueError(
+                    f"{name} can't be set on the command line: plugins load "
+                    "before it is parsed. List them under `plugins:` in the config."
+                )
+        config_path = _config_argument(argv)
+        # Installed plugins load even without a config, so --help lists their
+        # fields; a config's own plugins load with it.
+        cls._load_plugins(
+            cls._load_yaml(config_path) if config_path is not None else {}
+        )
+
         cli_source = IncludeYamlCliSettingsSource(
             cls,
             root_parser=parser,
@@ -147,8 +199,79 @@ class TopLevelConfig(BaseSettings):
 
     def save_yaml(self, save_path: Path) -> None:
         """Save config to YAML file."""
+        from samudra.registry import plugin_sources
+
+        values = self.model_dump(mode="json")
+        values["plugin_sources"] = plugin_sources(self)
         with open(save_path, "w") as f:
-            yaml.safe_dump(self.model_dump(mode="json"), f)
+            yaml.safe_dump(values, f)
+
+
+def config_classes(*roots: type[BaseModel]) -> list[type[BaseModel]]:
+    """Every config class reachable from ``roots`` through field types, each
+    after the configs its fields hold, so a rebuild in this order sees its
+    inner configs rebuilt first.
+    """
+    order: list[type[BaseModel]] = []
+    seen: set[type[BaseModel]] = set()
+
+    def visit(cls: type[BaseModel]) -> None:
+        if cls in seen:
+            return
+        seen.add(cls)
+        for field in cls.model_fields.values():
+            for inner in configs_in_annotation(field.annotation):
+                visit(inner)
+        order.append(cls)
+
+    for root in roots:
+        visit(root)
+    return order
+
+
+def configs_in_annotation(annotation: Any) -> Iterator[type[BaseModel]]:
+    """The config classes a type annotation names, through unions, Annotated,
+    and containers such as ``list[...]``, but not inside their fields.
+    """
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        yield annotation
+        return
+    for arg in typing.get_args(annotation):
+        yield from configs_in_annotation(arg)
+
+
+def configs_in(value: Any) -> Iterator[BaseModel]:
+    """Every config inside a config instance, itself included, at any depth."""
+    if isinstance(value, BaseModel):
+        yield value
+        for name in type(value).model_fields:
+            yield from configs_in(getattr(value, name))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from configs_in(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from configs_in(item)
+
+
+def _config_argument(args: list[str]) -> str | None:
+    """The config path among command-line arguments: the first that is
+    neither an option nor an option's value. Every option but help takes a
+    value, as ``--key value`` or ``--key=value``; after ``--``, every
+    argument is positional.
+    """
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            return next(tokens, None)
+        if token in ("-h", "--help"):
+            continue
+        if token.startswith("-"):
+            if "=" not in token:
+                next(tokens, None)
+            continue
+        return token
+    return None
 
 
 class IncludeYamlCliSettingsSource(CliSettingsSource):

@@ -11,7 +11,7 @@ import os
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +69,54 @@ logger = logging.getLogger(__name__)
 
 # A debug run trains on this many batches per epoch.
 DEBUG_TRAIN_BATCHES = 4
+
+
+def _backward_and_sync(
+    module: nn.parallel.DistributedDataParallel, loss: torch.Tensor
+) -> None:
+    """Only step on accumulated gradients after DDP has reduced them."""
+
+    def trainable() -> Iterator[nn.Parameter]:
+        for name, parameter in module.module.named_parameters():
+            if parameter.requires_grad and name not in module.parameters_to_ignore:
+                yield parameter
+
+    # Default DDP requires every parameter, so watching one is enough. With
+    # unused-parameter detection any trainable subset may participate.
+    watched = (
+        tuple(trainable()) if module.find_unused_parameters else (next(trainable()),)
+    )
+    reached = False
+
+    def mark_reached(grad: torch.Tensor) -> None:
+        nonlocal reached
+        reached = True
+
+    with torch.autograd.graph.register_multi_grad_hook(
+        watched, mark_reached, mode="any"
+    ):
+        loss.backward()
+
+    # The reducer detects unfinished buckets, but a disconnected loss starts
+    # no reduction at all. Earlier microbatches can still have local gradients.
+    module._check_reducer_finalized()
+    if not reached and any(p.grad is not None for p in trainable()):
+        raise RuntimeError(
+            "The final backward did not reach any trained parameter. "
+            "DDP did not synchronize the accumulated gradients."
+        )
+
+
+@contextlib.contextmanager
+def _no_sync(module: nn.parallel.DistributedDataParallel) -> Iterator[None]:
+    # no_sync also skips buffer broadcasts on the next forward. Keep those
+    # broadcasts for models and objectives that update buffers between batches.
+    forward_sync = module.require_forward_param_sync
+    with module.no_sync():
+        try:
+            yield
+        finally:
+            module.require_forward_param_sync = forward_sync
 
 
 def checkpoint_monitor(
@@ -352,6 +400,12 @@ class Trainer:
             else total_batches
         )
 
+        ddp = (
+            self._objective_loss
+            if accumulation > 1
+            and isinstance(self._objective_loss, nn.parallel.DistributedDataParallel)
+            else None
+        )
         for batch_index, batch in enumerate(
             metric_logger.log_every(self.train_loader, 1, header)
         ):
@@ -376,22 +430,27 @@ class Trainer:
             with self.train_progress.batch(
                 batch, world_size=self.world_size, device=self.device
             ) as batch_progress:
-                batch_output: TrainBatchOutput = self._objective_loss(batch)
-
-                # Scale loss by this accumulation cycle's actual microbatch count.
-                scaled_loss = batch_output.loss / r
-                scaled_loss.backward()
+                is_last = batch_index + 1 == total_batches
+                should_step = (batch_index + 1) % accumulation == 0 or is_last
+                # DDP decides during forward whether to reduce gradients on backward.
+                with (
+                    _no_sync(ddp)
+                    if ddp is not None and not should_step
+                    else contextlib.nullcontext()
+                ):
+                    batch_output: TrainBatchOutput = self._objective_loss(batch)
+                    scaled_loss = batch_output.loss / r
+                    if ddp is not None and should_step:
+                        _backward_and_sync(ddp, scaled_loss)
+                    else:
+                        scaled_loss.backward()
 
                 train_aggregator.record_batch(batch_output)
 
                 self.num_batches_seen += 1
 
-                is_last = batch_index + 1 == total_batches
-                should_step = (batch_index + 1) % accumulation == 0
-                optimizer_stepped = should_step or is_last
-                batch_progress.optimizer_stepped = optimizer_stepped
-                # Step optimizer after accumulating enough batches or at the end
-                if optimizer_stepped:
+                batch_progress.optimizer_stepped = should_step
+                if should_step:
                     torch.nn.utils.clip_grad_norm_(
                         self._trained.parameters(),
                         self.grad_clip,
@@ -662,14 +721,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     )
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
-    emulator = cfg.model.build(
-        prog_channels=num_prog_in,
-        boundary_channels=num_boundary_in,
-        out_channels=num_out,
-        input_steps=input_steps,
-        grid_sizes=[source.grid_size for source in data.train_sources],
-        statistics=data.primary_source.statistics(layout.prognostic_var_names),
-    )
+    emulator = cfg.model.build(data)
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,

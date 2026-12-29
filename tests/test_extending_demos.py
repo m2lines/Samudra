@@ -13,6 +13,7 @@ private name to keep working, means a change closed an extension point that
 users build on.
 """
 
+from contextlib import closing
 from typing import Any, cast
 
 import pytest
@@ -43,12 +44,13 @@ def data(data_source, pytestconfig):
 
 
 def fit(emulator, objective, data, length=1, **kwargs):
+    # Finish the short epoch so workers can deliver every prefetched batch
+    # before shutdown (see #1112).
     trainer = sam.Trainer(
         emulator,
         objective,
         data,
         curriculum=sam.Curriculum.constant(length=length, batch_size=2),
-        max_train_batches=2,
         **kwargs,
     )
     trainer.fit(epochs=1)
@@ -411,30 +413,36 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     weights = torch.tensor([5.0, 10.0, 15.0, 20.0, 30.0])  # dz * std, per level
     network = ConservativeColumn(data, weights)
     emulator = RecurrentEmulator.for_data(network, data)
-    batch = next(
-        iter(
-            data.loaders(
-                sam.objective.Window(steps=1),
-                batch_size=2,
-                val_batch_size=2,
-                device=torch.device("cpu"),
-                seed=0,
-            ).train
+    loaders = data.loaders(
+        sam.objective.Window(steps=1),
+        batch_size=2,
+        val_batch_size=2,
+        device=torch.device("cpu"),
+        seed=0,
+    )
+
+    def check_column_heat(batch):
+        first = batch[0]
+
+        state = emulator.start(first.prognostic, batch.ctx)
+        prediction, _ = emulator.step(state, first.forcing, batch.ctx)
+
+        def column_heat(x):
+            wet = batch.ctx.label_mask[network.heat]
+            return (network.weights * x[:, network.heat] * wet).sum(dim=1)
+
+        flux = network.surface_flux(first.forcing)[:, 0]
+        wet_columns = batch.ctx.label_mask[network.heat].any(dim=0)
+        gained = column_heat(prediction) - column_heat(first.prognostic)
+        torch.testing.assert_close(
+            gained[:, wet_columns], flux[:, wet_columns], rtol=1e-5, atol=1e-4
         )
-    )
-    first = batch[0]
 
-    state = emulator.start(first.prognostic, batch.ctx)
-    prediction, _ = emulator.step(state, first.forcing, batch.ctx)
+    with closing(loaders):
+        checked = 0
+        for batch in loaders.train:
+            check_column_heat(batch)
+            checked += 1
+        assert checked > 0
 
-    def column_heat(x):
-        wet = batch.ctx.label_mask[network.heat]
-        return (network.weights * x[:, network.heat] * wet).sum(dim=1)
-
-    flux = network.surface_flux(first.forcing)[:, 0]
-    wet_columns = batch.ctx.label_mask[network.heat].any(dim=0)
-    gained = column_heat(prediction) - column_heat(first.prognostic)
-    torch.testing.assert_close(
-        gained[:, wet_columns], flux[:, wet_columns], rtol=1e-5, atol=1e-4
-    )
     fit(emulator, sam.objective.Rollout(sam.losses.mse, detach_every=2), data, length=3)

@@ -154,7 +154,7 @@ if [[ "${SMOKE}" == "1" ]]; then
     "--gradient_accumulation_steps=1"
     "--save_freq=1"
     "--steps=1"
-    "--data_stride=[1]"
+    "--data.strides=[1]"
   )
 fi
 

@@ -113,8 +113,6 @@ loss:
   metric: mse
 finetune: false
 resume_ckpt_path: null
-# Temporal spacing between input and target frames; 1 uses consecutive frames.
-data_stride: [1]
 # Autoregressive forecast steps per training rollout. A curriculum lists stages,
 # for example: steps: [{length: 1}, {length: 4, from_epoch: 20}].
 steps: 1
@@ -134,6 +132,8 @@ data:
   input_steps: 1
   # Number of future raw ocean states emitted by each model call.
   output_steps: 1
+  # Temporal spacing between a training window's states; 1 uses consecutive ones.
+  strides: [1]
   loading:
     type: cpu
     pin_mem: true

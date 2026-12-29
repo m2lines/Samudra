@@ -845,7 +845,7 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     assert target == StatesConfig()
 
 
-def test_the_old_data_stride_setting_is_data_strides():
+def test_the_old_data_stride_setting_is_data_strides(tmp_path):
     with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
         values = yaml.safe_load(f)
     old = TrainConfig.model_validate({**values, "data_stride": [1, 2]})
@@ -854,6 +854,17 @@ def test_the_old_data_stride_setting_is_data_strides():
         TrainConfig.model_validate(
             {**values, "data_stride": [1], "data": {**values["data"], "strides": [2]}}
         )
+    # A data config built in code keeps its sources.
+    data = DataConfig.model_validate(values["data"])
+    built = TrainConfig.model_validate({**values, "data": data, "data_stride": [2]})
+    assert built.data.strides == [2] and built.data.sources == data.sources
+    # A config that spells it the old way is overridden the old way.
+    path = tmp_path / "old.yaml"
+    path.write_text(yaml.safe_dump({**values, "data_stride": [1]}))
+    cfg = TrainConfig.from_yaml_and_cli([str(path), "--data_stride=[1,2]"])
+    assert cfg.data.strides == [1, 2]
+    with pytest.raises(ValidationError, match="pass --data_stride"):
+        TrainConfig.from_yaml_and_cli([str(path), "--data.strides=[1,2]"])
 
 
 def test_optimizer_config_builds_the_optimizer_it_describes():

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's network with every U-Net norm modulated by a 4-channel noise
+# field, drawn fresh for each member at each step. At initialization it computes
+# exactly what the control does. Per-block checkpointing can't replay the noise,
+# so checkpoint_unet recomputes each whole U-Net call instead.
+type: samudra_crps
+noise_channels: 4
+checkpointing: null
+checkpoint_unet: true
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: true
+unet: !include ../unet.yaml

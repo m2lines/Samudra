@@ -4,7 +4,7 @@
 
 """Observation training on the proposed library API: a paper port.
 
-This is held-out experiment 1 of ``docs/design/extension-seams.md``: the core of
+This is held-out experiment 1 of ``docs/design/extending-samudra.md``: the core of
 ``samudra.observations`` rewritten as one plugin against the API that note
 proposes. It does not run, because much of that API doesn't exist yet. Its
 value is the count of what goes away and the list of what the design misses.

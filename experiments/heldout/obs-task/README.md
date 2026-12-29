@@ -6,8 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Observation training on the proposed API: a paper port
 
-An experiment record, not intended to merge. It is held-out experiment 1 of the extension-seams design note
-(`docs/design/extension-seams.md` on `design/extension-seams`): the core of `samudra.observations` rewritten as one
+An experiment record, not intended to merge. It is held-out experiment 1 of the Extending Samudra design note
+(`docs/design/extending-samudra.md`, #1144): the core of `samudra.observations` rewritten as one
 plugin script, `obs_task.py`, against the API that note proposes. The ten earlier ports were the design's training set;
 this one is part of its test set, because the design wasn't derived from it.
 

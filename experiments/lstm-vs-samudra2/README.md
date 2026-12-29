@@ -10,6 +10,9 @@ SPDX-License-Identifier: CC-BY-4.0
 literature review, baselines, metrics fixed in advance and the rule for a win — is in #1114. This copy rebuilds the
 experiment's code on `main` as three standalone scripts.*
 
+
+**Loss.** Every arm trains with `mse`, the per-channel mean squared error over wet cells. The original runs and the Δ-norm 2→1 control used `legacy_mse`, which averages over every cell with land as zero and so weights each channel by its wet fraction: a deep level with half the surface's ocean cells counts about half as much. Results here therefore don't compare one-to-one with runs trained with `legacy_mse`; a matched comparison needs a control trained with `mse`.
+
 ## The question
 
 A recurrent network carries a hidden state from one step to the next; Samudra 2 sees only its two newest input

@@ -661,9 +661,19 @@ class Corrector(nn.Module):
 
 It takes the same arguments as `predict`, plus the prediction, so `step`'s signature doesn't
 change, and it never sees the label. It declares the step inputs it needs, such as the interval
-(2.4). `step` becomes network → land mask → target → correctors, and
-a corrector leaves land as the target set it. Correctors run in training as well as in forecasts,
-so gradients flow through them.
+(2.4). Correctors run in training as well as in forecasts, so gradients flow through them.
+
+**The land mask becomes the first corrector.** `step` becomes network → target → correctors, and
+the first corrector, always present, sets land to the value the data fills land with. The model
+config's `correctors:` lists only the ones after it, so a config can't drop the mask by accident.
+This is the same result as today whenever land inputs are zero, which they are by default
+(`masked_fill_value: 0`): masking the network's output before an increments target decodes it
+leaves land at the input's land value, and masking the decoded state sets it directly. The
+gradients reaching the network are the same, since land never reaches the loss. With a nonzero fill
+value it fixes an inconsistency: today a model that predicts states writes zeros on land while the
+data writes the fill value, so from the second step on the network sees different land values from
+the ones it trained on at the first. A budget corrector that runs after the mask sees a state with
+land already set, and leaves it alone.
 
 The main use is enforcing budgets: heat, salt and carbon inventories that change only through
 surface fluxes. Each budget is a corrector that projects the predicted state onto states whose
@@ -873,6 +883,36 @@ becoming a class whose tensors broadcast against the batch (2.1), the horizontal
 8. Window reads (3.1), source mixtures and windows defined by a rule (3.2), then splits made of
    several runs and intervals.
 9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5).
+
+## A design-space check
+
+A second kind of test is a paper that surveys a design space. Siddiqui et al. (2024, "Exploring
+the design space of deep-learning-based weather forecasting systems") varies nearly every choice a
+weather emulator makes, one at a time, under a fixed compute budget. Each axis should be a config
+change or a plugin here, not a fork:
+
+| Axis the paper varies | How it is expressed here | Status |
+| --- | --- | --- |
+| Architecture: U-Nets, Segformer, ResNet, SETR, Swin, GraphCast, Point Transformer, OctFormer, FNO, SFNO, Pangu, a graph-wrapped U-Net | a registered network (1.1); graph and point networks gather wet cells through the context's masks and coordinates (2.1, 2.2) | fits |
+| Predicting the state or its change | the target (`States`, `Increments`) | exists |
+| One, two or four input steps | `input_steps` | exists |
+| Static inputs: land-sea mask, topography, sphere coordinates | static channels (2.3) and `ctx.geometry` | fits |
+| Solar zenith angle, recomputed at every step | the network declares the interval as a step input (2.4) and computes it from `ctx.geometry` | fits, once the Rust loader supplies step inputs |
+| Padding: zeros, circular in longitude, reflected at the poles | a network setting today (`pad`) | **gap**: on tripolar and LLC grids the right padding follows from the grid's topology, so it belongs with the context (see "A full LLC4320 globe") |
+| Pretraining: autoencoder, masked and denoising autoencoders, ImageNet weights | an objective without a rollout; loading part of a network into another (4.2) | fits; loading third-party checkpoints waits on the RFC's Hugging Face plan |
+| Rollout fine-tuning: loss on the last step, discounted intermediate steps, scheduled sampling | edits to the recipe (1.2) | fits |
+| Sequential fine-tunes of 1, 2 and 4 steps | curriculum stages | exists |
+| Step stride: 6, 12, 24 hours | windows given by a rule (3.2) and step intervals (2.4) | fits |
+| Gaussian or Perlin input noise in training | an edit to the recipe's start; Perlin noise on a curved grid needs `ctx.geometry` | fits |
+| L1, L2, Huber, latitude-weighted losses | registered losses; area weighting through `ctx.geometry` (2.2) | fits |
+| AdamW with cosine decay | registered optimizers and schedules | exists |
+| A fixed compute budget across all of the above | nothing yet | **gap**: training stops after a number of epochs; a callback can't end it after a number of samples or GPU-hours, though `TrainProgress` already counts both |
+| Running the grid of experiments | configs that build on other configs | **gap**: out of scope below, but a design-space study is mostly this |
+
+So the model and training API covers the paper's space. What it lacks is the experiment-management
+layer around it: a compute budget as a stopping rule, sweeps built from a base config, and padding
+that follows the grid. The first is small (a callback that can end `fit`), and the second is the
+"configs that build on configs" item below, which a study like this would move into scope.
 
 ## Held-out experiments
 

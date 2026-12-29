@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../../../src/samudra/configs/schemas/TrainConfig.json
+
+# The deterministic control: Δ-norm 2→1 with wet-cell MSE, trained one step per
+# sample as the diffusion arm is. Otherwise the samudra_om4 preset's recipe:
+# 70 epochs, lr 6e-4 with cosine decay, EMA 0.999.
+debug: false
+disk_mode: true
+save_freq: 5
+# Roughly one year: 72 model calls of one five-day step.
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+loss: mse
+finetune: false
+resume_ckpt_path: null
+steps: 1
+preemptible: true
+
+backend: auto
+
+experiment:
+  name: diffusion-control
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include models/control.yaml

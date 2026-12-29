@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798504393740,
+  "lastUpdate": 1798504396179,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -30765,6 +30765,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.05469635701242322",
             "extra": "mean: 12.048578351800018 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "liqianhao1020@gmail.com",
+            "name": "Qianhao Li",
+            "username": "Qianhao-Li"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "faafeb086b1961b105ad5c243c66b877e4104a22",
+          "message": "Defer DDP gradient reduction to optimizer steps during accumulation (#1123)\n\nSamudra now synchronizes gradients on the microbatch that steps the\noptimizer, including a short final window. The DDP-wrapped objective\nruns both forward and backward under `no_sync()` on earlier\nmicrobatches. OpenAI Codex assisted with diagnosis, implementation and\ntesting.\n\nRefs #911\n\n<details>\n<summary>Correctness and CPU measurements</summary>\n\nThe trainer preserves per-batch buffer broadcasts and loss reductions.\nIt restores PyTorch's internal `require_forward_param_sync` flag and\nchecks for incomplete buckets with `_check_reducer_finalized()`. A\ndisconnected loss can leave rank-local gradients without starting any\nbucket. A temporary hook checks that the stepping backward reached a DDP\nparameter before an optimizer or EMA update. Default DDP requires every\ntrainable parameter, so the hook watches one. With unused-parameter\ndetection enabled it watches all managed trainable parameters. The\nexisting unused-parameter setting stays unchanged. Callbacks inspecting\ngradients between steps see local contributions.\n\n- The two-rank Gloo regression test compares against synchronizing every\nbackward. With accumulation 4, seven microbatches synchronized at 4 and\n7, with 14 per-batch loss reductions in both runs. It covers changing\nresolutions, mutable buffers, EMA, accumulation 1 an unfinished\nreduction, a disconnected final loss and a connected zero gradient.\n- In a separate reduced OM4 test with synthetic inputs, BF16, four\nrollout steps, dynamic MSE and Adam, the ranks agreed and the largest\nweight difference from baseline was 1.2e-10. Reduction order can affect\nrounding. A separate FP32 increment-prediction run differed by up to\n9.3e-5 in one bias after two updates, with a maximum loss difference of\n9.6e-7.\n- A small CPU training loop took 12.95 ms before and 9.67 ms after per\n16-microbatch epoch (median slower-rank time, 24 alternating pairs,\naccumulation 4, PyTorch 2.9.1). These timings are load-dependent. GPU\nthroughput, NCCL and SyncBatchNorm were not tested. As with standard\nDDP, ranks must issue matching collectives.\n\n47 focused CPU tests passed, along with Ruff and mypy for the changed\nfiles.\n\n</details>\n\n---------\n\nCo-authored-by: Qianhao-Li <216084933+Qianhao-Li@users.noreply.github.com>",
+          "timestamp": "2026-12-29T00:06:59Z",
+          "tree_id": "e2b1aacc3e3aa22585307bc2afa99f5845997259",
+          "url": "https://github.com/m2lines/Samudra/commit/faafeb086b1961b105ad5c243c66b877e4104a22"
+        },
+        "date": 1798504395768,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0038397174359115,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00767708619208304",
+            "extra": "mean: 996.1749696000084 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3418088899863798,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008344181079049258",
+            "extra": "mean: 2.925611443399987 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08307276109703383,
+            "unit": "iter/sec",
+            "range": "stddev: 0.039330858019220226",
+            "extra": "mean: 12.0376400976 sec\nrounds: 5"
           }
         ]
       }

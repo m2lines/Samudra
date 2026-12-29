@@ -327,7 +327,8 @@ class Denoising(sam.Objective):
     def validate(self, emulator, batch):
         sigma = self.sample_noise_level(batch)
         noisy = batch[0].label + sigma * torch.randn_like(batch[0].label)
-        return {"denoising_loss": self.denoise_loss(emulator.network, noisy, sigma, batch.ctx)}
+        with emulator.autocast():                  # the model's precision (1.6)
+            return {"denoising_loss": self.denoise_loss(emulator.network, noisy, sigma, batch.ctx)}
 
 # train.yaml
 #   validation_score: {metric: val/denoising_loss, mode: min}   # any logged metric
@@ -428,7 +429,10 @@ loss = sam.losses.crps(pred, label4, ctx4, members=4)   # folds (4B, ...) to (B,
 model must run the same way in training and in inference; the rest belong to the trainer.
 
 - `precision: bf16` on the model config, applied by the emulator around the network in `predict`, so
-  training, rollout validation, `forecast` and `samudra eval` all run as the model was trained. It
+  training, rollout validation, `forecast` and `samudra eval` all run as the model was trained. The
+  emulator exposes the same context as `emulator.autocast()`, which an objective that calls
+  `emulator.network` directly (diffusion, 1.3) uses, so that training path runs in the model's
+  precision too. It
   replaces the `use_bfloat16` fields of the Samudra, multi-resolution and mini model configs, which
   stay for a release as deprecated aliases; setting both is an error. The multi-resolution and mini
   models, whose flash attention requires bf16, read the same setting. A module can still opt out
@@ -704,9 +708,12 @@ their windows came from.**
   compatible, so it waits. Observation training compares a prediction with these through an
   observation operator of its own, in the loop (1.2). Masks that change from window to window or
   step to step travel with their observations, not in the context.
-- `ModelBatch` gains `origins`, the window index of each window (the batch's source is in the
-  context, 2.1, because a network may condition on it, as the observation task's per-source input
-  adapters do). It records where a window came from, and it is what replay needs (3.1).
+- `ModelBatch` gains `origins`: for each window, the window dataset it came from and its index in
+  that dataset. The index alone isn't enough, because the data builds one window dataset per source
+  and stride, and the same index under strides 1 and 2 selects different times. Origins record
+  where a window came from, and they are what replay needs (3.1). The batch's source is also in the
+  context (2.1), because a network may condition on it, as the observation task's per-source input
+  adapters do.
 
 <details>
 <summary>Sketch: intervals, observations and sources in a loop</summary>
@@ -723,7 +730,7 @@ for step in batch.steps:
         err = surface_temperature(prediction) - sst.values
         loss = loss + ctx.geometry.mean(err ** 2, where=sst.mask)   # over the observed area
 
-batch.origins          # which window each sample came from
+batch.origins          # which window dataset and index each sample came from
 batch.ctx.source       # which source the batch came from, for a network that conditions on it
 
 
@@ -875,9 +882,10 @@ calls and with a second read of every replayed row.
 | A split is one interval; normalization comes from the released statistics | JEPA | can't hold a decade out, or fit anomalies on the training years |
 | An epoch is every window | JEPA | rescale epochs by hand |
 
-**3.1 Proposed now:** a public `OceanData.read(window, indices, device, start=None)`. With the
-batch's `origins` (2.4), #1046's replay, already a plugin, reads through one public path instead of
-four internal calls. It doesn't remove the second read; choosing the loader's sampler would, and
+**3.1 Proposed now:** a public `OceanData.read(window, origins, device, start=None)`, which reads
+the windows that `origins` names, each from its own window dataset. With the batch's `origins`
+(2.4), #1046's replay, already a plugin, reads through one public path instead of four internal
+calls. It doesn't remove the second read; choosing the loader's sampler would, and
 waits until replay has shown it helps.
 
 <details>
@@ -885,7 +893,7 @@ waits until replay has shown it helps.
 
 ```python
 stored = self.buffer.sample(n)                          # states the model produced, with their origins
-truth = data.read(sam.Window(steps=self.steps), indices=stored.origins, device=device)
+truth = data.read(sam.Window(steps=self.steps), origins=stored.origins, device=device)
 state = emulator.start(stored.states, truth.ctx)        # the model's own state, not truth[0]
 # ... then the recipe's loop over truth.steps
 ```

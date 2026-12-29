@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Samudra Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from pydantic import TypeAdapter
 
-from samudra.config import DynamicLossConfig, Loss, build_loss_fn
+from samudra.config import LOSSES, DynamicLossConfig
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.loss import loss_fn_from_metric
 
@@ -87,8 +89,10 @@ def test_large_grid_and_history_channels(dtype):
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_config_builds_plain_and_dynamic_variants(metric, dynamic):
     value = dict(type="dynamic", metric=metric, limit=20) if dynamic else metric
-    config: Loss = TypeAdapter(Loss).validate_python(value)
-    fn = build_loss_fn(config, torch.device("cpu"), 2, "constant")
+    config = TypeAdapter(LOSSES.annotation()).validate_python(value)
+    data = SimpleNamespace(layout=SimpleNamespace(prognostic_var_names=("a", "b")))
+    model = SimpleNamespace(pad="constant")
+    fn = config.build(data, model, torch.device("cpu"))
     mask = torch.tensor([[[True, True]], [[True, False]]])
     pred = torch.full((1, 2, 1, 2), 2.0)
     actual = fn(pred, torch.zeros_like(pred), grid(mask))

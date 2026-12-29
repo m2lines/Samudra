@@ -2,18 +2,75 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import abc
 from collections.abc import Callable
-from typing import Literal
+from typing import Annotated, Any, TypeVar
 
 import torch
 from pydantic import BaseModel, Field
 
+from samudra.registry import infer_from_fields, new_registry
 
-class CosineSchedulerConfig(BaseModel):
+
+class ScheduleConfig(BaseModel, abc.ABC):
+    """A learning-rate schedule. Each registers under a name
+    (``samudra.register_schedule``), which a config's ``scheduler.type`` picks.
+    """
+
+    type: str = Field(default="", description="The schedule type.")
+    target_epochs: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "The epochs the schedule spans; the run's epochs when unset. An "
+            "architecture search sets it to its longest rung, so every rung "
+            "follows one schedule."
+        ),
+    )
+
+    @abc.abstractmethod
+    def build(
+        self, optimizer: torch.optim.Optimizer, epochs: int
+    ) -> torch.optim.lr_scheduler.LRScheduler:
+        """The schedule for ``optimizer`` over ``target_epochs``, or over a run
+        of ``epochs`` epochs when that is unset.
+        """
+
+
+def _schedule_type(schedule: dict[str, Any]) -> str:
+    """The type of a schedule mapping written before schedules had ``type:``,
+    as the old union of the built-in schedules read it.
+    """
+    builtins: dict[str, type[BaseModel]] = {
+        "cosine": CosineSchedulerConfig,
+        "cosine_with_tail": CosineWithTailSchedulerConfig,
+        "cosine_with_warmup": CosineWithWarmupConfig,
+        "linear_cooldown": LinearCooldownSchedulerConfig,
+    }
+    return infer_from_fields(schedule, builtins, "scheduler")
+
+
+SCHEDULES = new_registry(
+    "schedule",
+    ScheduleConfig,  # type: ignore[type-abstract]
+    infer_type=_schedule_type,
+)
+S = TypeVar("S", bound=ScheduleConfig)
+
+
+def register_schedule(
+    name: str, *, replace: bool = False
+) -> Callable[[type[S]], type[S]]:
+    """Register a schedule config under ``name``, which ``scheduler.type`` then
+    picks. The class subclasses ``ScheduleConfig`` and returns its schedule from
+    ``build(optimizer, epochs)``. See ``samudra.registry`` for how plugins load.
+    """
+    return SCHEDULES.register(name, replace=replace)
+
+
+@register_schedule("cosine")
+class CosineSchedulerConfig(ScheduleConfig):
     """Cosine scheduler; see pytorch CosineAnnealingLR."""
-
-    type: Literal["cosine"] = "cosine"
-    target_epochs: int | None = None
 
     def build(
         self, optimizer: torch.optim.Optimizer, epochs: int
@@ -22,11 +79,9 @@ class CosineSchedulerConfig(BaseModel):
         return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_epochs)
 
 
-class CosineWithTailSchedulerConfig(BaseModel):
+@register_schedule("cosine_with_tail")
+class CosineWithTailSchedulerConfig(ScheduleConfig):
     """Cosine scheduler which goes to tail_lr for the last tail_epochs."""
-
-    type: Literal["cosine_with_tail"] = "cosine_with_tail"
-    target_epochs: int | None = None
 
     tail_lr: float
     tail_epochs: int = 10
@@ -50,11 +105,9 @@ class CosineWithTailSchedulerConfig(BaseModel):
         )
 
 
-class CosineWithWarmupConfig(BaseModel):
+@register_schedule("cosine_with_warmup")
+class CosineWithWarmupConfig(ScheduleConfig):
     """Cosine scheduler which goes from warmup_lr to the default lr for the first warmup_epochs."""
-
-    type: Literal["cosine_with_warmup"] = "cosine_with_warmup"
-    target_epochs: int | None = None
 
     warmup_lr: float = 1e-6
     warmup_epochs: int = 5
@@ -88,7 +141,8 @@ class CosineWithWarmupConfig(BaseModel):
         )
 
 
-class LinearCooldownSchedulerConfig(BaseModel):
+@register_schedule("linear_cooldown")
+class LinearCooldownSchedulerConfig(ScheduleConfig):
     """Reduce LR to final_lr over the supplied number of optimizer/epoch steps.
 
     The first step already decreases LR; the last step uses final_lr. The caller
@@ -96,9 +150,7 @@ class LinearCooldownSchedulerConfig(BaseModel):
     each optimizer update (or epoch) to prepare the next learning rate.
     """
 
-    type: Literal["linear_cooldown"] = "linear_cooldown"
     final_lr: float = Field(gt=0)
-    target_epochs: int | None = Field(default=None, ge=1)
 
     def build(
         self, optimizer: torch.optim.Optimizer, epochs: int
@@ -125,6 +177,10 @@ class LinearCooldownSchedulerConfig(BaseModel):
         )
 
 
+# A training config's schedule: any registered type.
+ScheduleSlot = Annotated[ScheduleConfig, SCHEDULES.slot]
+
+# The built-in schedules alone, for configs that don't take plugin types.
 SchedulerConfig = (
     CosineSchedulerConfig
     | CosineWithTailSchedulerConfig

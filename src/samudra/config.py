@@ -8,7 +8,16 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Self,
+    TypeVar,
+    assert_never,
+)
 
 import cftime
 import numpy as np
@@ -61,13 +70,13 @@ from samudra.models.modules.augment_input import (
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
 from samudra.models.modules.padding import Padding
+from samudra.objective import Objective, Rollout
 from samudra.post_train_eval import CheckpointSweep
-from samudra.registry import new_registry, open_registries
+from samudra.registry import infer_from_fields, new_registry, open_registries
 from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
-    ChannelStatistics,
     DataBundle,
     SourceSplits,
     SourceTree,
@@ -96,10 +105,11 @@ from samudra.utils.loss import (
     loss_fn_from_metric,
 )
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
-from samudra.utils.schedule import SchedulerConfig
+from samudra.utils.schedule import ScheduleSlot
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
+    from samudra.callbacks import Callback
     from samudra.data import OceanData
     from samudra.data_backend import TrainingSourceBackend
     from samudra.datasets import TrainBatchLoader, TrainingWindows
@@ -313,7 +323,7 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             "written with the means and stds by "
             "``ocean_preprocessing.make_norm_datasets``. Read only when set. A "
             "training or eval config whose model needs it "
-            "(``model.residual.scale: increment_rms``) sets it by the naming "
+            "(``model.target: {type: increments, scale: increment_rms}``) sets it by the naming "
             "convention when unset: for OM4 and CM4, "
             "``<stem>_increment_rms.zarr`` beside the data; " + LOCATION_DOCS
         ),
@@ -1106,7 +1116,52 @@ class UNetBackboneConfig(BaseConfig):
         )
 
 
-class ResidualConfig(BaseConfig):
+class TargetConfig(BaseConfig, abc.ABC):
+    """What the network predicts, and how that becomes the next states.
+
+    Each registers under a name (``samudra.register_target``), which a model
+    config's ``target.type`` picks.
+    """
+
+    type: str = Field(default="", description="The target type.")
+
+    @abc.abstractmethod
+    def build(self, data: "OceanData") -> Target:
+        """The target for ``data``'s variables and steps."""
+
+    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
+        """Check the data suits this target, and request the statistics it
+        needs; the training and eval configs call it when they validate.
+        """
+
+
+TARGETS = new_registry(
+    "target",
+    TargetConfig,  # type: ignore[type-abstract]
+)
+TC = TypeVar("TC", bound=TargetConfig)
+
+
+def register_target(
+    name: str, *, replace: bool = False
+) -> Callable[[type[TC]], type[TC]]:
+    """Register a target config under ``name``, which ``model.target.type``
+    then picks. The class subclasses ``TargetConfig`` and returns its target
+    from ``build(data)``. See ``samudra.registry`` for how plugins load.
+    """
+    return TARGETS.register(name, replace=replace)
+
+
+@register_target("states")
+class StatesConfig(TargetConfig):
+    """The network predicts the next states themselves."""
+
+    def build(self, data: "OceanData") -> Target:
+        return States()
+
+
+@register_target("increments")
+class IncrementsConfig(TargetConfig):
     """Predict each next state as one-step increments on the input, not the state.
 
     Each output step is the network's output, times a per-variable ``scale``,
@@ -1134,73 +1189,56 @@ class ResidualConfig(BaseConfig):
         return self.scale == "increment_rms"
 
     def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
-        """Check the data suits this head, and request the statistics it needs.
-
-        q is the RMS of one stored step, so with ``increment_rms`` every model
-        step must be one stored step: no stride.
+        """Q is the RMS of one stored step, so with ``increment_rms`` every
+        model step must be one stored step: no stride.
         """
         if not self.needs_increment_rms:
             return
         if any(stride != 1 for stride in data_stride):
             # A stride of s makes each model step span s stored steps.
             raise ValueError(
-                "residual.scale='increment_rms' needs data_stride == [1]; q is the "
+                "target.scale='increment_rms' needs data_stride == [1]; q is the "
                 f"RMS of a single step, got data_stride={list(data_stride)}"
             )
         if len(data.sources) != 1:
             raise ValueError(
-                "residual.scale='increment_rms' is defined for a single data "
+                "target.scale='increment_rms' is defined for a single data "
                 "source's normalization"
             )
         data.sources[0].require_increment_rms()
 
-    def build(
-        self,
-        *,
-        prog_channels: int,
-        out_channels: int,
-        input_steps: int,
-        statistics: ChannelStatistics | None,
-    ) -> Increments:
-        n_var, remainder = divmod(prog_channels, input_steps)
-        if not n_var or remainder or out_channels % n_var:
-            raise ValueError(
-                f"Got {prog_channels} input and {out_channels} output channels for "
-                f"{input_steps} input steps: not whole steps of the same variables"
-            )
+    def build(self, data: "OceanData") -> Target:
+        names = data.layout.prognostic_var_names
         if not self.needs_increment_rms:
-            scale = torch.ones(n_var)
+            scale = torch.ones(len(names))
         else:
-            if statistics is None:
-                raise ValueError(
-                    "residual.scale='increment_rms' needs the data source's "
-                    "prognostic statistics"
-                )
+            statistics = data.primary_source.statistics(names)
             scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
-            if scale.numel() != n_var:
-                raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
+            if scale.numel() != len(names):
+                raise ValueError(
+                    f"Got {scale.numel()} scales for {len(names)} variables"
+                )
         return Increments(
-            scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
+            scale=scale, output_steps=data.output_steps, scale_kind=self.scale
         )
 
 
-def _residual_flag(value: Any) -> Any:
-    """Read ``residual: true`` as the default head and ``false`` as none."""
-    if value is True:
-        return ResidualConfig()
-    if value is False:
-        return None
-    return value
+TargetSlot = Annotated[TargetConfig, TARGETS.slot]
 
 
-# ``model.residual``: a ResidualConfig, ``true`` for its defaults, or
-# ``false``/omitted for no residual head.
-ResidualSetting = Annotated[
-    ResidualConfig | None,
-    pydantic.BeforeValidator(
-        _residual_flag, json_schema_input_type=ResidualConfig | bool | None
-    ),
-]
+def _migrate_residual(residual: Any) -> Any:
+    """The target an old ``model.residual`` setting means: ``true`` or a
+    mapping of its options for increments, and ``false`` or none for states.
+    """
+    if residual is True:
+        return {"type": "increments"}
+    if residual is False or residual is None:
+        return {"type": "states"}
+    if isinstance(residual, dict):
+        return {"type": "increments", **residual}
+    raise ValueError(
+        f"model.residual must be true, false or a mapping, got {residual!r}"
+    )
 
 
 class BaseModelConfig(BaseConfig, abc.ABC):
@@ -1211,44 +1249,39 @@ class BaseModelConfig(BaseConfig, abc.ABC):
     """
 
     type: str = Field(default="", description="The model type.")
-    residual: ResidualSetting = Field(
-        default=None,
+    target: TargetSlot = Field(
+        default=StatesConfig(),
         description=(
-            "Predict each next state as an increment on the input. Omit it, or "
-            "set it to false, to predict full states. ``residual: true`` adds "
-            "the unscaled network output to the newest input; a mapping sets "
-            "the ResidualConfig options."
+            "What the network predicts: ``states``, or ``increments`` on the "
+            "input, optionally scaled (``{type: increments, scale: "
+            "increment_rms}``). The old spelling, ``residual: true``, ``false`` "
+            "or a mapping of the increments options, still loads."
         ),
     )
 
     @pydantic.model_validator(mode="before")
     @classmethod
-    def reject_pred_residuals(cls, data: Any) -> Any:
-        if not isinstance(data, dict) or "pred_residuals" not in data:
+    def _migrate_old_settings(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
             return data
-        # Saved run configs spell out the old default; it means no head.
-        if data["pred_residuals"] is False:
-            return {k: v for k, v in data.items() if k != "pred_residuals"}
-        raise ValueError(
-            "model.pred_residuals was replaced by model.residual: use "
-            "`residual: true` for `pred_residuals: true`"
-        )
-
-    def _build_residual(
-        self,
-        prog_channels: int,
-        out_channels: int,
-        input_steps: int,
-        statistics: ChannelStatistics | None,
-    ) -> Target:
-        if self.residual is None:
-            return States()
-        return self.residual.build(
-            prog_channels=prog_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            statistics=statistics,
-        )
+        data = dict(data)
+        if "pred_residuals" in data:
+            # Saved run configs spell out the old default; it means states.
+            if data.pop("pred_residuals") is not False:
+                raise ValueError(
+                    "model.pred_residuals was replaced by model.target: use "
+                    "`target: increments` for `pred_residuals: true`"
+                )
+        if "residual" in data:
+            if "target" in data:
+                raise ValueError(
+                    "Set model.target or its old spelling, model.residual, not both"
+                )
+            data["target"] = _migrate_residual(data.pop("residual"))
+        # A training setting the training config reads as objective.detach_every
+        # before the model validates; a config that doesn't train ignores it.
+        data.pop("gradient_detach_interval", None)
+        return data
 
     last_kernel_size: int = 3
     pad: str = "circular"
@@ -1263,11 +1296,6 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         and nonlinearities.""",
     )
 
-    gradient_detach_interval: int = Field(
-        default=0,
-        description="""Interval for detaching gradients in autoregressive training. `0` means no detaching.""",
-    )
-
     add_3d_coordinates: bool = Field(
         default=False,
         description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
@@ -1277,13 +1305,11 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         """The emulator this config describes, sized for ``data``.
 
         A registered model overrides it to build an emulator of its own. The
-        stock one wraps ``build_network``'s network, predicting states or, with
-        ``residual``, increments.
+        stock one wraps ``build_network``'s network, with ``target``'s target.
         """
         layout = data.layout
-        prog_channels = data.input_steps * len(layout.prognostic_var_names)
         network = self.build_network(
-            prog_channels=prog_channels,
+            prog_channels=data.input_steps * len(layout.prognostic_var_names),
             boundary_channels=data.input_steps * len(layout.boundary_var_names),
             out_channels=data.out_channels,
             input_steps=data.input_steps,
@@ -1293,12 +1319,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             network,
             out_channels=data.out_channels,
             input_steps=data.input_steps,
-            target=self._build_residual(
-                prog_channels,
-                data.out_channels,
-                data.input_steps,
-                data.primary_source.statistics(layout.prognostic_var_names),
-            ),
+            target=self.target.build(data),
         )
 
     def build_network(
@@ -1536,25 +1557,13 @@ class SamudraMiniConfig(BaseModelConfig):
 
 
 def _model_type(model: dict[str, Any]) -> str:
-    """The type of a model config written before models had ``type:``.
-
-    It's the first built-in, in the order validation tried them before, with
-    a field for each of the config's keys that names a built-in's field. Keys
-    that name none, such as retired settings, are left to validation.
-    """
-    builtins = {
+    """The type of a model config written before models had ``type:``."""
+    builtins: dict[str, type[pydantic.BaseModel]] = {
         "samudra": SamudraConfig,
         "samudra_multi": SamudraMultiConfig,
         "samudra_mini": SamudraMiniConfig,
     }
-    known = set().union(*(cls.model_fields for cls in builtins.values()))
-    keys = model.keys() & known
-    for name, cls in builtins.items():
-        if keys <= cls.model_fields.keys():
-            return name
-    raise ValueError(
-        f"Set model.type: no built-in model has all of the fields {sorted(keys)}"
-    )
+    return infer_from_fields(model, builtins, "model")
 
 
 ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
@@ -1698,8 +1707,103 @@ class RolloutValidationConfig(BaseConfig):
 TrainBackendConfig = Literal["cpu", "cuda", "nccl", "auto"]
 
 
-class DynamicLossConfig(pydantic.BaseModel):
-    type: Literal["dynamic"] = "dynamic"
+class LossConfig(BaseConfig, abc.ABC):
+    """A training loss. Each registers under a name (``samudra.register_loss``),
+    which a config's ``loss.type`` picks; ``loss: mse`` is short for
+    ``loss: {type: mse}``.
+    """
+
+    type: str = Field(default="", description="The loss type.")
+
+    @abc.abstractmethod
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        """The loss function, for ``data`` and the model ``model`` describes."""
+
+    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+        """Callbacks the built ``loss`` needs during training; none by default."""
+        return []
+
+
+def _loss_type(loss: dict[str, Any]) -> str:
+    """The type of a loss mapping written before losses had ``type:``, as the
+    old union of the dynamic and gradient losses read it.
+    """
+    builtins: dict[str, type[pydantic.BaseModel]] = {
+        "dynamic": DynamicLossConfig,
+        "gradient": GradientLossConfig,
+    }
+    return infer_from_fields(loss, builtins, "loss")
+
+
+LOSSES = new_registry(
+    "loss",
+    LossConfig,  # type: ignore[type-abstract]
+    infer_type=_loss_type,
+)
+L = TypeVar("L", bound=LossConfig)
+
+
+def register_loss(name: str, *, replace: bool = False) -> Callable[[type[L]], type[L]]:
+    """Register a loss config under ``name``, which ``loss.type`` then picks.
+
+    The class subclasses ``LossConfig`` and returns its loss function from
+    ``build(data, model, device)``. See ``samudra.registry`` for how plugins load.
+    """
+    return LOSSES.register(name, replace=replace)
+
+
+class MetricLossConfig(LossConfig):
+    """A loss that computes one metric."""
+
+    _metric: ClassVar[LossMetric]
+
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return loss_fn_from_metric(self._metric)
+
+
+@register_loss("mse")
+class MSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error over wet cells."""
+
+    _metric = "mse"
+
+
+@register_loss("legacy_mse")
+class LegacyMSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error with land zeroed, averaged over every cell."""
+
+    _metric = "legacy_mse"
+
+
+@register_loss("mae")
+class MAELossConfig(MetricLossConfig):
+    """Per-channel mean absolute error with land zeroed, averaged over every cell."""
+
+    _metric = "mae"
+
+
+@register_loss("mse_mae")
+class MSEMAELossConfig(MetricLossConfig):
+    """The average of the squared and absolute errors per channel, land zeroed."""
+
+    _metric = "mse_mae"
+
+
+@register_loss("mse_diff_weighted")
+class MSEDiffWeightedLossConfig(MetricLossConfig):
+    """The first channel's squared error, then twice the squared error of each
+    difference between adjacent channels, land zeroed.
+    """
+
+    _metric = "mse_diff_weighted"
+
+
+@register_loss("dynamic")
+class DynamicLossConfig(LossConfig):
     metric: LossMetric = "mse"
     limit: float | None = Field(
         description="The ratio of the largest weight to the smallest weight across all channels which we'll allow. Default of None means no limit.",
@@ -1707,9 +1811,25 @@ class DynamicLossConfig(pydantic.BaseModel):
         ge=1.0,
     )
 
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return DynamicLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            limit=self.limit,
+            device=device,
+            num_channels=len(data.layout.prognostic_var_names),
+        )
 
-class GradientLossConfig(pydantic.BaseModel):
-    type: Literal["gradient"] = "gradient"
+    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+        from samudra.callbacks import LossScales
+
+        assert isinstance(loss, DynamicLoss)
+        return [LossScales(loss)]
+
+
+@register_loss("gradient")
+class GradientLossConfig(LossConfig):
     # at the moment this metric is only used for the non-gradient loss
     # (and would take a bit of refactoring to make it work for the gradient loss too)
     # so we fix it to MAE for now until it's clear we what flexibility is needed here.
@@ -1721,36 +1841,160 @@ class GradientLossConfig(pydantic.BaseModel):
         ge=0.0,
     )
 
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return GradientLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            gradient_weight=self.alpha,
+            pad_mode=model.pad,
+        )
 
-Loss = LossMetric | DynamicLossConfig | GradientLossConfig
+
+LossSlot = Annotated[LossConfig, LOSSES.slot]
 
 
-def build_loss_fn(
-    loss_cfg: Loss,
-    device: torch.device,
-    num_channels: int,
-    pad_mode: str,
-) -> LossFnWithContext:
-    match loss_cfg:
-        case str():
-            return loss_fn_from_metric(loss_cfg)
-        case DynamicLossConfig(metric=metric, limit=limit):
-            loss_fn = loss_fn_from_metric(metric)
-            return DynamicLoss(
-                loss_fn=loss_fn,
-                limit=limit,
-                device=device,
-                num_channels=num_channels,
+class ObjectiveConfig(BaseConfig, abc.ABC):
+    """What training minimizes, from the loss: for example, the loss summed
+    over a rollout. Each registers under a name (``samudra.register_objective``),
+    which a config's ``objective.type`` picks. Without a type, it's ``rollout``.
+    """
+
+    type: str = Field(default="", description="The objective type.")
+
+    @abc.abstractmethod
+    def build(self, loss: LossFnWithContext, data: "OceanData") -> Objective:
+        """The objective, from the loss the config's ``loss`` builds."""
+
+
+OBJECTIVES = new_registry(
+    "objective",
+    ObjectiveConfig,  # type: ignore[type-abstract]
+    infer_type=lambda objective: "rollout",
+)
+OBJ = TypeVar("OBJ", bound=ObjectiveConfig)
+
+
+def register_objective(
+    name: str, *, replace: bool = False
+) -> Callable[[type[OBJ]], type[OBJ]]:
+    """Register an objective config under ``name``, which ``objective.type``
+    then picks. The class subclasses ``ObjectiveConfig`` and returns its
+    objective from ``build(loss, data)``. See ``samudra.registry`` for how
+    plugins load.
+    """
+    return OBJECTIVES.register(name, replace=replace)
+
+
+@register_objective("rollout")
+class RolloutObjectiveConfig(ObjectiveConfig):
+    """The loss summed over an autoregressive rollout's steps."""
+
+    detach_every: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Detach the gradient every this many rollout steps; 0 never does. "
+            "The old spelling is model.gradient_detach_interval."
+        ),
+    )
+    delayed_loss_estimate: bool = Field(
+        default=False,
+        description=(
+            "Estimate each step's loss from the previous batch, so the rollout "
+            "doesn't wait for it. The old spelling is a top-level "
+            "delayed_loss_estimate."
+        ),
+    )
+
+    def build(self, loss: LossFnWithContext, data: "OceanData") -> Objective:
+        return Rollout(
+            loss,
+            detach_every=self.detach_every,
+            delayed_loss_estimate=self.delayed_loss_estimate,
+        )
+
+
+ObjectiveSlot = Annotated[ObjectiveConfig, OBJECTIVES.slot]
+
+
+class CallbackConfig(BaseConfig, abc.ABC):
+    """A callback that observes training. Each registers under a name
+    (``samudra.register_callback``), and a config lists the ones to run under
+    ``callbacks``, each picked by ``type``.
+    """
+
+    type: str = Field(default="", description="The callback type.")
+
+    @abc.abstractmethod
+    def build(self, data: "OceanData", output_dir: Path) -> "Callback":
+        """The callback, for the run's data and output directory. Its hooks get
+        the trainer as it runs.
+        """
+
+
+CALLBACKS = new_registry(
+    "callback",
+    CallbackConfig,  # type: ignore[type-abstract]
+)
+CB = TypeVar("CB", bound=CallbackConfig)
+
+
+def register_callback(
+    name: str, *, replace: bool = False
+) -> Callable[[type[CB]], type[CB]]:
+    """Register a callback config under ``name``, which an entry of
+    ``callbacks`` then picks with ``type``. The class subclasses
+    ``CallbackConfig`` and returns its callback from ``build(data,
+    output_dir)``. See ``samudra.registry`` for how plugins load.
+    """
+    return CALLBACKS.register(name, replace=replace)
+
+
+CallbackSlot = Annotated[CallbackConfig, CALLBACKS.slot]
+
+
+def _migrate_objective_config(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with the rollout settings training configs once spelled
+    elsewhere (a top-level ``delayed_loss_estimate``, and
+    ``model.gradient_detach_interval``) moved into ``objective``.
+    """
+    old = {}
+    if "delayed_loss_estimate" in data:
+        data = dict(data)
+        old["delayed_loss_estimate"] = data.pop("delayed_loss_estimate")
+    model = data.get("model")
+    if isinstance(model, dict) and "gradient_detach_interval" in model:
+        model = dict(model)
+        old["detach_every"] = model.pop("gradient_detach_interval")
+        data = {**data, "model": model}
+    if not old:
+        return data
+    objective = data.get("objective", {})
+    if isinstance(objective, str):
+        objective = {"type": objective}
+    elif isinstance(objective, pydantic.BaseModel):
+        objective = objective.model_dump()
+    objective = dict(objective)
+    defaults = RolloutObjectiveConfig.model_fields
+    if objective.get("type", "rollout") != "rollout":
+        # Saved configs spell out the defaults, which mean nothing to another
+        # objective; anything else would be lost.
+        changed = {k: v for k, v in old.items() if v != defaults[k].default}
+        if changed:
+            raise ValueError(
+                f"{sorted(changed)} configure the rollout objective, but "
+                f"objective.type is {objective['type']!r}"
             )
-        case GradientLossConfig(metric=metric, alpha=alpha):
-            loss_fn = loss_fn_from_metric(metric)
-            return GradientLoss(
-                loss_fn=loss_fn,
-                gradient_weight=alpha,
-                pad_mode=pad_mode,
+        return data
+    for key, value in old.items():
+        if key in objective and objective[key] != value:
+            raise ValueError(
+                f"objective.{key} is {objective[key]!r} but its old spelling "
+                f"says {value!r}: set only objective.{key}"
             )
-        case _:
-            assert_never(loss_cfg)
+        objective[key] = value
+    return {**data, "objective": objective}
 
 
 class RolloutStage(BaseConfig):
@@ -1816,13 +2060,46 @@ class RolloutCurriculum(BaseConfig):
         return self
 
 
-class OptimizerConfig(BaseConfig):
-    """The optimizer. The learning rate is the top-level ``learning_rate``."""
+class OptimizerConfig(BaseConfig, abc.ABC):
+    """The optimizer. The learning rate is the top-level ``learning_rate``.
 
-    type: Literal["adam", "adamw"] = Field(
-        default="adam",
-        description="``adam``, or ``adamw`` for decoupled weight decay.",
-    )
+    Each registers under a name (``samudra.register_optimizer``), which a
+    config's ``optimizer.type`` picks. Without a type, it's ``adam``.
+    """
+
+    type: str = Field(default="", description="The optimizer type.")
+
+    @abc.abstractmethod
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        """A function from parameters to the optimizer this config describes."""
+
+
+OPTIMIZERS = new_registry(
+    "optimizer",
+    OptimizerConfig,  # type: ignore[type-abstract]
+    infer_type=lambda optimizer: "adam",
+)
+OC = TypeVar("OC", bound=OptimizerConfig)
+
+
+def register_optimizer(
+    name: str, *, replace: bool = False
+) -> Callable[[type[OC]], type[OC]]:
+    """Register an optimizer config under ``name``, which ``optimizer.type``
+    then picks. The class subclasses ``OptimizerConfig`` and returns, from
+    ``build(learning_rate)``, a function from parameters to the optimizer. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return OPTIMIZERS.register(name, replace=replace)
+
+
+@register_optimizer("adam")
+class AdamConfig(OptimizerConfig):
+    """Adam."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.Adam
     betas: tuple[float, float] = Field(
         default=(0.9, 0.999),
         description=(
@@ -1837,15 +2114,23 @@ class OptimizerConfig(BaseConfig):
     def build(
         self, learning_rate: float
     ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
-        """A function from parameters to the optimizer this config describes."""
-        optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[self.type]
         return partial(
-            optimizer,
+            self._optimizer,
             lr=learning_rate,
             betas=self.betas,
             eps=self.eps,
             weight_decay=self.weight_decay,
         )
+
+
+@register_optimizer("adamw")
+class AdamWConfig(AdamConfig):
+    """AdamW: Adam with decoupled weight decay."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.AdamW
+
+
+OptimizerSlot = Annotated[OptimizerConfig, OPTIMIZERS.slot]
 
 
 class TrainConfig(TopLevelConfig):
@@ -1878,7 +2163,7 @@ class TrainConfig(TopLevelConfig):
     preemptible: bool = True
     batch_size: int = 2
     learning_rate: float = 2e-4
-    optimizer: OptimizerConfig = OptimizerConfig()
+    optimizer: OptimizerSlot = AdamConfig()
     grad_clip: float = Field(
         default=1.0,
         gt=0,
@@ -1888,15 +2173,18 @@ class TrainConfig(TopLevelConfig):
         ),
     )
     gradient_accumulation_steps: int = 1
-    scheduler: SchedulerConfig | None = None
-    loss: Loss = "mse"
+    scheduler: ScheduleSlot | None = None
+    loss: LossSlot = MSELossConfig()
     finetune: bool = False
     resume_ckpt_path: str | None = None
     debug: bool = False
     test_using_ema: bool = True
     ema_decay: float = 0.999
     faster_decay_at_start: bool = True
-    delayed_loss_estimate: bool = False
+    objective: ObjectiveSlot = Field(
+        default=RolloutObjectiveConfig(),
+        description="What training minimizes, from the loss.",
+    )
     backend: TrainBackendConfig = "auto"
 
     # Profiling parameters
@@ -1918,6 +2206,20 @@ class TrainConfig(TopLevelConfig):
     experiment: ExperimentConfig
     data: DataConfig
     model: ModelSlot
+    callbacks: list[CallbackSlot] = Field(
+        default=[],
+        description=(
+            "Callbacks to run after Samudra's own, each picked by ``type``; "
+            "register one with ``samudra.register_callback``."
+        ),
+    )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _migrate_objective(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        return _migrate_objective_config(data)
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -2005,8 +2307,7 @@ class TrainConfig(TopLevelConfig):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
-        if (residual := self.model.residual) is not None:
-            residual.configure_data(self.data, self.data_stride)
+        self.model.target.configure_data(self.data, self.data_stride)
         if self.validation_score == "rollout_rmse":
             if self.rollout_validation is None:
                 raise ValueError(
@@ -2193,9 +2494,8 @@ class EvalConfig(TopLevelConfig):
     )
 
     @pydantic.model_validator(mode="after")
-    def _residual_head_fits_the_data(self) -> Self:
-        if self.model.residual is not None:
-            self.model.residual.configure_data(self.data, data_stride=(1,))
+    def _target_fits_the_data(self) -> Self:
+        self.model.target.configure_data(self.data, data_stride=(1,))
         return self
 
     @pydantic.model_validator(mode="after")

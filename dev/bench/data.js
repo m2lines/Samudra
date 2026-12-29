@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798504396179,
+  "lastUpdate": 1798506831830,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15378,6 +15378,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.09114733648428212",
             "extra": "mean: 17.532470868400004 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "16da1f5bbc66fba3a81241aff1ff2760bb60dd8b",
+          "message": "Register model types, picked by model.type, with plugins (#1126)\n\nCode outside Samudra can now add a model type. It registers a config\nclass with `@sam.register_model(\"name\")`, a config picks it with\n`model.type: name`, and the class's `build(data)` returns the emulator.\nSamudra's three models register the same way. A plugin module loads in\none of three ways: a script imports it, a config lists it under\n`plugins:`, or an installed package names it as a `samudra.plugins`\nentry point. This is the first of two registry PRs and replaces the\n`emulator=` callable in #1115 and #1117. Written by Claude Opus 5.5\n(Claude Code).\n\n<details>\n<summary>What changed, and what to look at</summary>\n\n### Using it\n\n```python\nimport samudra as sam\nfrom samudra.config import SamudraConfig\n\n\n@sam.register_model(\"gained\")\nclass GainedConfig(SamudraConfig):\n    gain: float = 1.0\n\n    def build(self, data: sam.OceanData) -> sam.Emulator:\n        return Gained(super().build(data), self.gain)\n```\n\n```yaml\nplugins: [my_project.models]   # or import it in a script, or install a package with an entry point\nmodel:\n  type: gained\n  gain: 2.0\n  unet: ...\n```\n\n`samudra train my.yaml --model.gain 3.0` works: the command loads\nplugins before it builds its argument parser, so each plugin field gets\na flag. The user docs are in `docs/config.md` under \"Your own model\ntypes\".\n\n### Behavior\n\n- **`type:`.** It selects the class. The decorator adds a `type:\nLiteral[name]` field to the class, so a subclass doesn't declare one.\n- **Old configs.** A config without `type` still loads. The type is the\nbuilt-in model whose own fields the config sets (`perceiver` →\n`samudra_mini`, `encoder` → `samudra_multi`), or `samudra` if it sets\nnone. That is the type the old smart union picked.\n- **Name collisions.** Registering a name that's taken raises an error\nnaming the module that registered it. `replace=True` replaces it on\npurpose, including a built-in.\n- **Unknown types.** An unknown `type` fails validation. The error lists\nthe registered names and the three ways to load more.\n- **Entry points.** These load only in `from_yaml`, `from_yaml_and_cli`\nand the `samudra` commands, never on `import samudra`.\n- **Provenance.** `save_yaml` writes `plugin_sources`: the package,\nversion and module of each type the run used that isn't Samudra's.\nNothing reads the field back. It's there so a person can reproduce the\nrun.\n- **`samudra plugins [module ...]`.** Lists every registered type and\nwhere it came from.\n- **`BaseModelConfig.build(data: OceanData) -> Emulator`.** It replaces\nthe six-argument form. Training passes its `OceanData`. Eval builds one\nfrom its bundle, which holds the same sources. Statistics come from the\nsame stores, because they aren't sliced by time.\n\n### How it works (`src/samudra/registry.py`)\n\nEach category has a `Registry`. A config field opts in with the\nregistry's slot, for example `model: Annotated[BaseModelConfig,\nMODELS.slot]`. Type checkers see the base class. After each\nregistration, the registry:\n\n1. replaces every slot's annotation with a discriminated union of the\nregistered classes;\n2. rebuilds each config that holds a slot, innermost first, starting\nfrom every `TopLevelConfig` subclass and every registered class.\n\nPydantic has no public API for widening a union after its classes are\ndefined. So this assigns `model_fields[...]` and calls\n`model_rebuild(force=True)`. That is the part most likely to break on a\nPydantic upgrade. On our pinned Pydantic it validates, dumps, generates\nCLI flags and produces JSON schemas correctly. Importing\n`samudra.config` now takes 35 ms, against 28 ms on main.\n\n### For review\n\n- **The slot mechanism.** It is generic on purpose: PR 2 adds loss,\nobjective, target, optimizer, schedule and callback registries through\nthe same `new_registry` and slot calls.\n- **`register_model` lives in `samudra.config` and is exported as\n`sam.register_model`.** The other categories will follow the same\npattern.\n- **Configs outside `TopLevelConfig`.** A config not reachable from a\n`TopLevelConfig` subclass doesn't see plugin types. None exist today.\n- **Observation configs are untouched.**\n\n### Next\n\n- **PR 2:** registries for the other pre-freeze categories.\n- **#1118:** rebase with `emulator=` dropped.\n- **#1115 and #1117:** superseded by these two PRs.\n\n### Tests\n\n- **New:** `tests/test_registry.py`, 9 tests. Each covers one behavior:\n  - YAML and CLI fields of a registered type;\n  - a registered type's emulator in `build_trainer`;\n  - inferring the type of a config without one;\n  - collisions and `replace=True`;\n  - the unknown-type error;\n  - `plugins:` loading;\n  - an entry point's provenance surviving save and reload;\n  - `samudra plugins`.\n- **Existing suites:** config, trainer, eval, post-train eval, LLC,\nquickstart and observation config pass on CPU (228 tests).\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-29T00:48:12Z",
+          "tree_id": "fe7087f8de0488087aac538a6c8d47a23dcd0fab",
+          "url": "https://github.com/m2lines/Samudra/commit/16da1f5bbc66fba3a81241aff1ff2760bb60dd8b"
+        },
+        "date": 1798506829475,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9987763601289149,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002667895380007103",
+            "extra": "mean: 1.001225139000013 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3312485032846908,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0077737349222852595",
+            "extra": "mean: 3.018881565000015 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05672027767586998,
+            "unit": "iter/sec",
+            "range": "stddev: 0.23785644740818387",
+            "extra": "mean: 17.630379133799998 sec\nrounds: 5"
           }
         ]
       }

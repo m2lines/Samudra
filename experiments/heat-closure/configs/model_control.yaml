@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Control: the 1° Δ-norm 2→1 model with no closure. Its fine-tune is
+# "EP → snap back" of the rollout-label experiments.
+type: samudra
+target: { type: increments, scale: increment_rms }
+checkpointing: all
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include unet.yaml

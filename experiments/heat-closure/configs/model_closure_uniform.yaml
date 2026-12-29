@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's model with a heat budget closure (heat_closure.py): every step's
+# change in global heat content equals the newest input's hfds over the ocean
+# times the step, plus offset_zj_per_year. This arm spreads each step's shortfall as the same temperature change in every wet cell.
+#
+# The offset is OM4's geothermal heating (1.079 ZJ/yr, from hfgeou) plus the
+# stored data's own leftover with this flux alignment (+0.009 ZJ/yr), both
+# measured with true cell volumes by the step-0 budget check on v2026-09. It
+# goes with those volumes: build them with
+#   python heat_closure.py geometry $DATA/OM4.zarr $DATA/om4_onedeg_closure_geometry.npz \
+#     --native-static https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/raw/ocean_static_no_mask_table.zarr
+# and point volumes at the file (relative to the working directory, or
+# absolute). volumes: store uses the store's own volumes (#973), which leave
+# -0.46 ZJ/yr: the offset would then be 0.62.
+type: heat_closed
+offset_zj_per_year: 1.088
+spread: uniform
+volumes: om4_onedeg_closure_geometry.npz
+target: { type: increments, scale: increment_rms }
+checkpointing: all
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include unet.yaml

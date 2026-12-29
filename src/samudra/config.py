@@ -69,6 +69,7 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
+from samudra.models.modules.padding import Padding
 from samudra.objective import Objective, Rollout
 from samudra.post_train_eval import CheckpointSweep
 from samudra.registry import new_registry, open_registries
@@ -848,7 +849,7 @@ class BlockConfig(BaseConfig):
             out_channels: int,
             dilation: int,
             n_layers: int,
-            pad: str,
+            pad: "str | Padding",
             checkpoint_simple: bool,
         ) -> CoreBlock:
             match self.block_type:
@@ -1071,7 +1072,7 @@ class UNetBackboneConfig(BaseConfig):
     def build(
         self,
         in_channels: int,
-        pad: str,
+        pad: "str | Padding",
         checkpointing: Checkpointing | None,
     ) -> UNetBackbone:
         assert len(self.ch_width) == len(self.dilation) == len(self.n_layers), (

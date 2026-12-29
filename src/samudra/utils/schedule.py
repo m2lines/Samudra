@@ -4,12 +4,12 @@
 
 import abc
 from collections.abc import Callable
-from typing import Annotated, TypeVar
+from typing import Annotated, Any, TypeVar
 
 import torch
 from pydantic import BaseModel, Field
 
-from samudra.registry import new_registry
+from samudra.registry import infer_from_fields, new_registry
 
 
 class ScheduleConfig(BaseModel, abc.ABC):
@@ -37,7 +37,24 @@ class ScheduleConfig(BaseModel, abc.ABC):
         """
 
 
-SCHEDULES = new_registry("schedule", ScheduleConfig)  # type: ignore[type-abstract]
+def _schedule_type(schedule: dict[str, Any]) -> str:
+    """The type of a schedule mapping written before schedules had ``type:``,
+    as the old union of the built-in schedules read it.
+    """
+    builtins: dict[str, type[BaseModel]] = {
+        "cosine": CosineSchedulerConfig,
+        "cosine_with_tail": CosineWithTailSchedulerConfig,
+        "cosine_with_warmup": CosineWithWarmupConfig,
+        "linear_cooldown": LinearCooldownSchedulerConfig,
+    }
+    return infer_from_fields(schedule, builtins, "scheduler")
+
+
+SCHEDULES = new_registry(
+    "schedule",
+    ScheduleConfig,  # type: ignore[type-abstract]
+    infer_type=_schedule_type,
+)
 S = TypeVar("S", bound=ScheduleConfig)
 
 

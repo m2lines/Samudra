@@ -130,6 +130,7 @@ class Registry(Generic[C]):
         self.slot = Slot(self)
         self._infer_type = infer_type
         self._entries: dict[str, tuple[type[C], Source]] = {}
+        self._discriminator = pydantic.Field(discriminator="type")
 
     def register(
         self, name: str, *, replace: bool = False
@@ -139,7 +140,8 @@ class Registry(Generic[C]):
         def decorate(cls: type[T]) -> type[T]:
             # Where the decorator ran, which may not be where the class is
             # defined: importing it registers the class again in a new process.
-            registered_in = sys._getframe(1).f_globals.get("__name__", cls.__module__)
+            caller = sys._getframe(1)
+            registered_in = caller.f_globals.get("__name__", cls.__module__)
             if not (isinstance(cls, type) and issubclass(cls, self.base)):
                 raise TypeError(
                     f"A {self.category} must subclass {self.base.__name__}; got {cls!r}"
@@ -163,7 +165,10 @@ class Registry(Generic[C]):
             )
             cls.model_rebuild(force=True)
             self._entries[name] = (cast(type[C], cls), _source_of(registered_in))
-            _first_registration.setdefault(registered_in, len(_first_registration))
+            # Outermost first: a module mid-import began before the modules
+            # it imports, so first appearances follow the order imports began.
+            for module in reversed(_importing(caller)):
+                _registering.setdefault(module)
             _rebuild_configs()
             return cast(type[T], cls)
 
@@ -181,7 +186,7 @@ class Registry(Generic[C]):
     def source(self, name: str) -> Source:
         return self._entries[name][1]
 
-    def annotation(self, *, optional: bool = False) -> Any:
+    def annotation(self, *, optional: bool = False, extra: tuple[Any, ...] = ()) -> Any:
         """The type a slot takes: the union of the registered classes, picked
         by ``type``, with the type inferred where a config predates it, and
         ``None`` too if ``optional``.
@@ -189,7 +194,10 @@ class Registry(Generic[C]):
         The union is flat, with ``None`` among the classes, because the
         command line decodes a JSON value only for a union of configs it sees.
         """
-        classes: list[Any] = [cls for cls, _ in self._entries.values()]
+        classes: list[Any] = [
+            Annotated[cls, *extra] if extra else cls
+            for cls, _ in self._entries.values()
+        ]
         check = pydantic.BeforeValidator(self._check)
         if not classes:
             # Nothing validates until a type registers: _check rejects a type,
@@ -198,7 +206,7 @@ class Registry(Generic[C]):
         choices: Any = Union[tuple(classes + [type(None)] * optional)]  # noqa: UP007
         if len(classes) == 1:
             return Annotated[choices, check]
-        return Annotated[choices, pydantic.Field(discriminator="type"), check]
+        return Annotated[choices, self._discriminator, check]
 
     def _reject(self, value: Any) -> Any:
         if value is None:
@@ -239,10 +247,28 @@ _open = False
 # Set while a plugin module loads, so its registrations know their package.
 _loading: Source | None = None
 _entry_points_loaded = False
-# Each module that has registered a type, by when it first did: the order a
-# fresh process must import them in. A module keeps its place after another
-# replaces its types, because it may import that module partway through.
-_first_registration: dict[str, int] = {}
+# Each module that has registered a type, or whose import led to one, in the
+# order their imports began, kept after another module replaces its types: a
+# fresh process must import them all, in this order, or importing one again
+# collides with the replacement.
+_registering: dict[str, None] = {}
+
+
+def _importing(caller: types.FrameType) -> list[str]:
+    """The module that registered from ``caller``, and the modules whose
+    imports led to it: each module mid-import on the stack below Samudra's
+    own code (``import_plugins``, say, or Samudra registering its types).
+    """
+    modules = []
+    frame: types.FrameType | None = caller
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module.partition(".")[0] == "samudra":
+            break
+        if frame is caller or frame.f_code.co_name == "<module>":
+            modules.append(module)
+        frame = frame.f_back
+    return modules
 
 
 def new_registry(
@@ -298,20 +324,37 @@ def load_entry_points() -> None:
     _entry_points_loaded = True
 
 
-def plugin_modules() -> list[str]:
-    """The modules that registered types other than Samudra's, which a fresh
-    process imports to know the same types, in the order they registered them,
-    so a module that replaces another's type comes after it. A script's own
-    types are left out: a process the script spawns runs it again.
+def infer_from_fields(
+    value: dict[str, Any], builtins: dict[str, type[BaseModel]], field: str
+) -> str:
+    """The type of a config written before its kind had ``type:``: the first
+    of ``builtins``, in the order validation once tried them, with a field for
+    each of the config's keys that names a built-in's field. Keys that name
+    none, such as retired settings, are left to validation.
     """
-    modules = {
-        source.module
-        for registry in _REGISTRIES
-        for _, source in registry._entries.values()
-        if source.distribution != "samudra"
-        and source.module not in ("__main__", "__mp_main__")
-    }
-    return sorted(modules, key=_first_registration.__getitem__)
+    known = set().union(*(cls.model_fields for cls in builtins.values()))
+    keys = value.keys() & known
+    for name, cls in builtins.items():
+        if keys <= cls.model_fields.keys():
+            return name
+    raise ValueError(
+        f"Set {field}.type: no built-in type has all of the fields {sorted(keys)}"
+    )
+
+
+def plugin_modules() -> list[str]:
+    """The modules that registered types other than Samudra's, or whose
+    imports led to one, which a fresh process imports to know the same types.
+    They come in the order their imports began, so replaying them repeats this
+    process's imports. A script's own types are left out: a process the script
+    spawns runs it again.
+    """
+    return [
+        module
+        for module in _registering
+        if module.partition(".")[0] != "samudra"
+        and module not in ("__main__", "__mp_main__")
+    ]
 
 
 def plugin_sources(config: BaseModel) -> dict[str, str]:
@@ -343,20 +386,20 @@ def _loading_from(source: Source) -> Iterator[None]:
     global _loading
     previous, _loading = _loading, source
     before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
-    first_registration = dict(_first_registration)
+    registering = dict(_registering)
     try:
         yield
     except BaseException:
         # Python forgets the module that raised, but not the modules it
-        # imported: forget those that registered types too, so a retry runs
-        # their registrations again.
-        for module in set(_first_registration) - set(first_registration):
+        # imported: forget those that registered types, or imported one that
+        # did, so a retry runs their registrations again.
+        for module in set(_registering) - set(registering):
             if module.partition(".")[0] != "samudra":
                 sys.modules.pop(module, None)
         for registry, entries in before:
             registry._entries = entries
-        _first_registration.clear()
-        _first_registration.update(first_registration)
+        _registering.clear()
+        _registering.update(registering)
         _rebuild_configs()
         raise
     finally:
@@ -441,42 +484,52 @@ def _widen_field(field: FieldInfo) -> FieldInfo | None:
     """``field`` with each slot in it taking its registry's current classes."""
     slots = [item for item in field.metadata if isinstance(item, Slot)]
     optional = type(None) in typing.get_args(field.annotation)
+    kept = [item for item in field.metadata if isinstance(item, _SlotMetadata)]
+    extra = kept[0].items if kept else ()
     if not slots and optional:
-        # ``Annotated[Base, slot] | None``: the slot, or None.
-        slots = [
-            item
-            for arg in typing.get_args(field.annotation)
-            if typing.get_origin(arg) is Annotated
-            for item in arg.__metadata__
-            if isinstance(item, Slot)
-        ]
+        # ``Annotated[Base, slot, ...] | None``: the slot, or None. What else
+        # the author put beside the slot applies to each type, not to None.
+        for arg in typing.get_args(field.annotation):
+            if typing.get_origin(arg) is Annotated and any(
+                isinstance(item, Slot) for item in arg.__metadata__
+            ):
+                slots = [item for item in arg.__metadata__ if isinstance(item, Slot)]
+                extra = tuple(i for i in arg.__metadata__ if not _from_registry(i))
     if slots:
         (slot,) = slots
         # The slot is the field's own annotation: take the registry's current
         # union, and keep the rest of the field (alias, description, other
         # metadata) as it was declared.
         union = FieldInfo.from_annotated_attribute(
-            slot.registry.annotation(optional=optional),  # type: ignore[arg-type]
+            slot.registry.annotation(optional=optional, extra=extra),  # type: ignore[arg-type]
             PydanticUndefined,
         )
         widened = copy.copy(field)
         widened.annotation = union.annotation
         widened.discriminator = union.discriminator
-        if isinstance(field.default, BaseModel):
+        default = field.default
+        if not isinstance(default, BaseModel):
+            default = _default_of(field)
+        merge = []
+        if isinstance(default, BaseModel):
             # A config default becomes a factory, for two reasons. A top-level
             # config merges a default config's fields into the config it's
             # given, so another type would get the default's fields. And a
             # plugin may replace the default's type, whose class then differs.
+            # A config of the default's type still updates the default.
             widened.default = PydanticUndefined
-            widened.default_factory = partial(
-                _current_default, slot.registry, field.default
-            )
+            widened.default_factory = partial(_current_default, slot.registry, default)
+            merge = [
+                pydantic.BeforeValidator(partial(_onto_default, slot.registry, default))
+            ]
         # Pydantic runs before-validators last-declared first: the registry's
         # go first in the list, so the field's own validators see the input
         # before the registry checks its type.
         widened.metadata = [
             *union.metadata,
+            *merge,
             *(item for item in field.metadata if not _from_registry(item)),
+            *([_SlotMetadata(extra)] if extra else []),
             slot,
         ]
         return widened
@@ -497,11 +550,47 @@ def _current_default(registry: Registry[Any], default: BaseModel) -> BaseModel:
     return cls(**default.model_dump(exclude_unset=True, exclude={"type"}))
 
 
+@dataclasses.dataclass(frozen=True)
+class _SlotMetadata:
+    """What an author put beside an optional slot, kept so every rebuild
+    applies it to each type again.
+    """
+
+    items: tuple[Any, ...]
+
+
+def _default_of(field: FieldInfo) -> Any:
+    """A widened field's original default config, which its factory holds."""
+    factory = field.default_factory
+    if isinstance(factory, partial) and factory.func is _current_default:
+        return factory.args[1]
+    return None
+
+
+def _onto_default(registry: Registry[Any], default: BaseModel, value: Any) -> Any:
+    """A mapping that picks the default's type, explicitly or as the registry
+    infers it, laid over the default; any other value as it is.
+    """
+    if not isinstance(value, dict):
+        return value
+    picked = value.get("type")
+    if picked is None and registry._infer_type is not None:
+        picked = registry._infer_type(value)
+    if picked != default.type:  # type: ignore[attr-defined]
+        return value
+    return {**_current_default(registry, default).model_dump(), **value}
+
+
 def _from_registry(item: Any) -> bool:
     """Whether a field's metadata item is one a registry put there."""
-    if isinstance(item, Slot):
+    if isinstance(item, (Slot, _SlotMetadata)):
         return True
-    owner = getattr(getattr(item, "func", None), "__self__", None)
+    if any(item is registry._discriminator for registry in _REGISTRIES):
+        return True
+    func = getattr(item, "func", None)
+    if isinstance(func, partial) and func.func is _onto_default:
+        return True
+    owner = getattr(func, "__self__", None)
     return isinstance(item, pydantic.BeforeValidator) and isinstance(owner, Registry)
 
 
@@ -509,7 +598,8 @@ def _widen_annotation(annotation: Any) -> Any:
     if typing.get_origin(annotation) is Annotated:
         for item in annotation.__metadata__:
             if isinstance(item, Slot):
-                return Annotated[item.registry.annotation(), item]
+                extra = [i for i in annotation.__metadata__ if not _from_registry(i)]
+                return Annotated[item.registry.annotation(), *extra, item]
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
     if not args:
         return annotation

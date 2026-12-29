@@ -171,6 +171,10 @@ def _worker(rank, rendezvous):
             _, steps, _, reductions = _train(rank, 2, False, cap=2, loss_fn=connected)
         assert steps == 1
         assert reductions == [2]
+        # The failed reductions above can leave collectives running on Gloo's
+        # threads; tearing down under them aborts the worker ("terminate called
+        # without an active exception"). Gloo's barrier waits for all earlier work.
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 

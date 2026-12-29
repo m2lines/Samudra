@@ -11,6 +11,9 @@ plugin script, `ep_snapback.py`, which imports only `samudra`, PyTorch and pydan
 researcher writes these experiments against the plugin API, and find out what the library makes hard. In particular,
 should the three unmerged library feature PRs these experiments depend on merge, or live as plugins?
 
+
+**Loss.** Every arm trains with `mse`, the per-channel mean squared error over wet cells. The original runs and the Δ-norm 2→1 control used `legacy_mse`, which averages over every cell with land as zero and so weights each channel by its wet fraction: a deep level with half the surface's ocean cells counts about half as much. Results here therefore don't compare one-to-one with runs trained with `legacy_mse`; a matched comparison needs a control trained with `mse`.
+
 ## Background
 
 A *training rollout* feeds each of the model's predictions back in as its next input. The model here is
@@ -48,10 +51,10 @@ OM4's 9.8):
 
 | Arm | Config | Starts from | Rollouts | Labels and loss |
 | --- | --- | --- | --- | --- |
-| Error-persistence base | `configs/base.yaml` | scratch | 8 steps, 70 epochs | error persistence, `legacy_mse` |
-| Snap back | `configs/snap_back.yaml` | the base | 12 → 64 steps, 36 epochs | snap back, `legacy_mse` |
+| Error-persistence base | `configs/base.yaml` | scratch | 8 steps, 70 epochs | error persistence, `mse` |
+| Snap back | `configs/snap_back.yaml` | the base | 12 → 64 steps, 36 epochs | snap back, `mse` |
 | Snap back + multiscale loss | `configs/snap_back_multiscale.yaml` | the base | 12 → 64 steps | snap back, multiscale loss |
-| Snap back + band bias penalty | `configs/snap_back_band_bias.yaml` | the base | 12 → 64 steps | snap back, `legacy_mse` + band bias (weight 0.0025; the lower arm is 0.00025) |
+| Snap back + band bias penalty | `configs/snap_back_band_bias.yaml` | the base | 12 → 64 steps | snap back, `mse` + band bias (weight 0.0025; the lower arm is 0.00025) |
 
 The base is the 1° Δ-norm 2→1 control recipe (learning rate 6e-4, cosine schedule, global batch 32, seed 15) with one
 change: `objective: error_persistence`. The fine-tunes share the long-rollout recipe: constant learning rate 1e-5,

@@ -27,7 +27,7 @@ faster_decay_at_start: false
 test_using_ema: true
 loss:
   type: multiscale
-  metric: legacy_mse
+  metric: mse
   scales: [{ block: global }, { block: 30 }, { block: 10 }]
 objective: rollout
 steps: !include finetune_steps.yaml

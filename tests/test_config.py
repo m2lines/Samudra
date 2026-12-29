@@ -850,14 +850,27 @@ def test_the_old_data_stride_setting_is_data_strides(tmp_path):
         values = yaml.safe_load(f)
     old = TrainConfig.model_validate({**values, "data_stride": [1, 2]})
     assert old.data.strides == [1, 2]
-    with pytest.raises(ValidationError, match="set one"):
-        TrainConfig.model_validate(
-            {**values, "data_stride": [1], "data": {**values["data"], "strides": [2]}}
-        )
+    for set_strides, old_strides in (([2], [1]), ([1], [2])):
+        with pytest.raises(ValidationError, match="set one"):
+            TrainConfig.model_validate(
+                {
+                    **values,
+                    "data_stride": old_strides,
+                    "data": {**values["data"], "strides": set_strides},
+                }
+            )
     # A data config built in code keeps its sources.
     data = DataConfig.model_validate(values["data"])
     built = TrainConfig.model_validate({**values, "data": data, "data_stride": [2]})
     assert built.data.strides == [2] and built.data.sources == data.sources
+    with pytest.raises(ValidationError, match="set one"):
+        TrainConfig.model_validate(
+            {
+                **values,
+                "data": data.model_copy(update={"strides": [1]}),
+                "data_stride": [2],
+            }
+        )
     # A config that spells it the old way is overridden the old way.
     path = tmp_path / "old.yaml"
     path.write_text(yaml.safe_dump({**values, "data_stride": [1]}))

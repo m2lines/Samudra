@@ -31,6 +31,7 @@ from pydantic import (
     WithJsonSchema,
     model_validator,
 )
+from pydantic_settings import CliSuppress
 from torch import nn
 from torch.nn import GELU
 
@@ -2256,6 +2257,12 @@ class TrainConfig(TopLevelConfig):
     # Profiling parameters
     profiler: ProfilerConfig = ProfilerConfig()
 
+    data_stride: CliSuppress[list[int] | None] = Field(
+        default=None,
+        exclude=True,
+        description="The old spelling of data.strides, which it moves to.",
+    )
+
     # Data parameters at root level
     steps: RolloutCurriculum = Field(
         default=RolloutCurriculum.model_validate(4),
@@ -2289,21 +2296,36 @@ class TrainConfig(TopLevelConfig):
     @pydantic.model_validator(mode="before")
     @classmethod
     def _migrate_data_stride(cls, data: Any) -> Any:
-        """Move the old top-level ``data_stride`` to ``data.strides``."""
+        """Move the old top-level ``data_stride`` to ``data.strides``.
+
+        Both set to different strides is a conflict. A data config arrives here
+        with every field spelled out (the settings base dumps one built in code),
+        so ``data.strides`` at its default counts as unset.
+        """
         if not isinstance(data, dict) or "data_stride" not in data:
             return data
         data = dict(data)
         strides = data.pop("data_stride")
-        old = data.get("data")
-        if isinstance(old, pydantic.BaseModel):
-            old = old.model_dump(exclude_unset=True)
-        old = dict(old or {})
-        if "strides" in old and list(old["strides"]) != list(strides):
+        if strides is None:
+            return data
+        given = data.get("data")
+        if isinstance(given, DataConfig):
+            # A built config keeps its sources as built.
+            set_strides = given.strides if "strides" in given.model_fields_set else None
+            moved: Any = given.model_copy(update={"strides": list(strides)})
+        else:
+            given = dict(given or {})
+            set_strides = given.get("strides")
+            if set_strides is not None and list(set_strides) == [1]:
+                set_strides = None  # The default.
+            moved = {**given, "strides": strides}
+        if set_strides is not None and list(set_strides) != list(strides):
             raise ValueError(
-                f"data.strides is {list(old['strides'])} but its old spelling, "
-                f"data_stride, says {list(strides)}: set one"
+                f"data.strides is {list(set_strides)} but its old spelling, "
+                f"data_stride, says {list(strides)}: set one. To override a "
+                "config that spells it the old way, pass --data_stride"
             )
-        data["data"] = {**old, "strides": strides}
+        data["data"] = moved
         return data
 
     @pydantic.model_validator(mode="before")

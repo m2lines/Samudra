@@ -76,7 +76,8 @@ class GatedBlock(nn.Module):
         self.gate = nn.Conv2d(block.in_channels, block.out_channels, 1)
 
     def forward(self, x):
-        return x + torch.sigmoid(self.gate(x)) * self.block.branch(x)
+        gate = torch.sigmoid(self.gate(x))
+        return self.block.skip_module(x) + gate * self.block.branch(x)
 ```
 
 **A new block in a trained model.** Adding a block changes a trained model's

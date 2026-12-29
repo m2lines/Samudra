@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The error-persistence base: the 1° Δ-norm 2→1 control recipe, trained from
+# scratch on 8-step rollouts, with one change: rollout steps 2-8 are graded on the
+# step the model takes from its own state against the step the data took
+# (objective: error_persistence), not on landing back on the data.
+#
+# Global batch 32: 4 GPUs x batch 4 x accumulation 2 in the original run.
+plugins: [ep_snapback]
+
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation: !include rollout_validation.yaml
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 2
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: legacy_mse
+objective: error_persistence
+steps: 8
+preemptible: true
+backend: auto
+
+experiment:
+  name: ep_snapback_base
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

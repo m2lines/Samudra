@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The long-rollout fine-tune's curriculum: rollouts lengthen from 12 to 64
+# five-day calls (60 to 320 days) over 36 epochs, six epochs per stage.
+- { length: 12 }
+- { length: 16, from_epoch: 7 }
+- { length: 24, from_epoch: 13 }
+- { length: 32, from_epoch: 19 }
+- { length: 48, from_epoch: 25 }
+- { length: 64, from_epoch: 31 }

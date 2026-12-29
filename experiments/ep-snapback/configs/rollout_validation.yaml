@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A one-year validation rollout every epoch, which also picks the best checkpoint
+# (validation_score: rollout_rmse).
+days: [360]
+frequency: 1
+steps_forward: 1

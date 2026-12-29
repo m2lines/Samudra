@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Fine-tuned from the error-persistence base (base.yaml) on rollouts that
+# lengthen from 12 to 64 steps at a constant learning rate of 1e-5, with snap-back
+# labels: every step is graded on landing on the data, the built-in rollout
+# objective. 8 GPUs x batch 1 x accumulation 4 make a global batch of 32.
+#
+# Plus the band bias penalty: each depth band's signed heat-content error
+# (0-700 m, 700-2000 m, below), averaged over the rollout before squaring. The
+# weight puts the penalty's gradient at about 10% of the data loss's at the
+# start (a gradient-norm probe at weight 1 measured a median ratio of about 40);
+# the lower arm used 0.00025 (--objective.weight 0.00025).
+plugins: [ep_snapback]
+
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation: !include rollout_validation.yaml
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5
+scheduler: { type: cosine_with_tail, tail_lr: 1.0e-5, tail_epochs: 30 }
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: legacy_mse
+objective:
+  type: band_bias
+  variable: thetao
+  band_edges_m: [0.0, 700.0, 2000.0]
+  weight: 0.0025
+  scale: 1.0e-3
+steps: !include finetune_steps.yaml
+finetune: true
+resume_ckpt_path: null  # the base's saved_nets/ema_ckpt.pt, set on the command line
+preemptible: false  # a fine-tune can't be requeued
+backend: auto
+
+experiment:
+  name: ep_snapback_snap_back_band_bias
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

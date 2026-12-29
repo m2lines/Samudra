@@ -75,7 +75,8 @@ jobs:
         run: |
           uv venv /tmp/data-env
           uv pip install --python /tmp/data-env 'torch>=2.9,<2.13' --index-url https://download.pytorch.org/whl/cpu
-          uv pip install --python /tmp/data-env -e . -e ./verification -e "./data[test]"
+          # Numba 0.63.0b1 accepts NumPy 2.6 but imports the removed np.row_stack.
+          uv pip install --python /tmp/data-env --prerelease-package numba=disallow -e . -e ./verification -e "./data[test]"
           echo /tmp/data-env/bin >> "$GITHUB_PATH"
       - name: Explore and shrink
         id: data-campaign

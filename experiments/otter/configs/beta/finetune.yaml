@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's long-rollout fine-tune (12 to 64 steps over 36 epochs at
+# 1e-5, batch 2 x 4 accumulation x 4 GPUs), from the base run's EMA weights
+# (--resume_ckpt_path), with the base run's optimizer.
+plugins: [otter]
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation: { days: [360], frequency: 1, steps_forward: 1 }
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 2
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5
+optimizer: { type: muon_adamw, momentum: 0.95, betas: [0.9, 0.95], weight_decay: 0.1 }
+scheduler: null
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: mse
+steps:
+  - { length: 12 }
+  - { length: 16, from_epoch: 7 }
+  - { length: 24, from_epoch: 13 }
+  - { length: 32, from_epoch: 19 }
+  - { length: 48, from_epoch: 25 }
+  - { length: 64, from_epoch: 31 }
+finetune: true
+resume_ckpt_path: null
+preemptible: false
+backend: auto
+experiment:
+  name: otter-finetune
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb: { mode: disabled, project: default }
+data: !include data.yaml

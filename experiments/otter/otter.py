@@ -35,6 +35,7 @@ Cristiana Diaconu, under the MIT License (LICENSES/MIT.txt). Every piece the
 library should arguably provide is marked ``# Library gap:``.
 """
 
+import functools
 import math
 import sys
 from typing import Any, Literal
@@ -46,10 +47,17 @@ import torch.utils.checkpoint
 from torch import nn
 
 import samudra as sam
-from samudra.config import BaseModelConfig, RolloutObjectiveConfig, SamudraConfig
+from samudra.config import (
+    BaseModelConfig,
+    OptimizerConfig,
+    RolloutObjectiveConfig,
+    SamudraConfig,
+)
 from samudra.constants import Boundary, GridSize, Prognostic
 from samudra.objective import TrainBatchOutput
 from samudra.utils.ctx import BatchGrid
+from samudra.utils.device import autocast
+from samudra.utils.schedule import ScheduleConfig
 
 SECONDS_PER_DAY = 86_400.0
 
@@ -535,9 +543,11 @@ class SwinUNet(nn.Module):
         attn_dropout: float,
         drop_path: float,
         checkpoint: bool,
+        bfloat16: bool = False,
     ) -> None:
         super().__init__()
         self.patch, self.land_mask, self.checkpoint = patch, land_mask, checkpoint
+        self.use_bfloat16 = bfloat16
         self.uses_moe = feedforward.type == "moe"
         self.time_periods: torch.Tensor | None
         if time_scales > 0:
@@ -611,6 +621,14 @@ class SwinUNet(nn.Module):
                 (x, embedding[:, :, None, None].expand(-1, -1, *x.shape[2:])), 1
             )
 
+        # Library gap: mixed precision is a `type: samudra` setting
+        # (`Samudra.autocast`), not the trainer's, so a new network repeats it.
+        # In bfloat16, scaled_dot_product_attention uses flash kernels.
+        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
+            return self._swin(x, ctx).float()
+
+    def _swin(self, x: torch.Tensor, ctx: BatchGrid) -> torch.Tensor:
+        """Tokenise, run the Swin U-Net, and project back to the grid."""
         tokens = self.tokeniser(x).permute(0, 2, 3, 1)
         if self.positions is not None:
             tokens = tokens + self.positions(ctx)
@@ -735,6 +753,10 @@ class OtterConfig(BaseModelConfig):
     dropout: float = pydantic.Field(default=0.1, ge=0, lt=1)
     attn_dropout: float = pydantic.Field(default=0.0, ge=0, lt=1)
     drop_path: float = pydantic.Field(default=0.1, ge=0, lt=1)
+    bfloat16: bool = pydantic.Field(
+        default=False,
+        description="Run the Swin U-Net in bfloat16 autocast; the output is float32.",
+    )
 
     @pydantic.model_validator(mode="after")
     def _check(self) -> "OtterConfig":
@@ -809,6 +831,7 @@ class OtterConfig(BaseModelConfig):
             attn_dropout=self.attn_dropout,
             drop_path=self.drop_path,
             checkpoint=self.checkpointing == "all",
+            bfloat16=self.bfloat16,
         )
 
     def check_grid(self, grid: GridSize) -> None:
@@ -965,6 +988,119 @@ class RolloutWithAuxConfig(RolloutObjectiveConfig):
             loss,
             detach_every=self.detach_every,
             delayed_loss_estimate=self.delayed_loss_estimate,
+        )
+
+
+# --- Otter's optimizer -----------------------------------------------------------
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Muon for the 2-D weight matrices and AdamW for everything else, as Otter
+    trains. Adapted from otter/experiment/utils.py (``get_muon_optimizer``).
+
+    Muon orthogonalises each matrix's momentum (five Newton-Schulz steps), and
+    ``adjust_lr_fn="match_rms_adamw"`` scales its step so one learning rate and
+    weight decay serve both halves. Convolutions, norms and biases aren't 2-D
+    and go to AdamW.
+
+    It is one optimizer, so Samudra's trainer, schedules and checkpoints use it
+    unchanged: ``param_groups`` are the two inner optimizers' own groups, so a
+    schedule that sets ``lr`` sets both.
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        *,
+        lr: float,
+        momentum: float,
+        betas: tuple[float, float],
+        weight_decay: float,
+    ) -> None:
+        params = [p for p in params if p.requires_grad]
+        matrices = [p for p in params if p.ndim == 2]
+        rest = [p for p in params if p.ndim != 2]
+        if not matrices or not rest:
+            raise ValueError("MuonAdamW needs both 2-D and other parameters")
+        super().__init__(params, {"lr": lr})
+        self.muon = torch.optim.Muon(
+            matrices,
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        self.adamw = torch.optim.AdamW(
+            rest, lr=lr, betas=betas, weight_decay=weight_decay
+        )
+        self.param_groups = self.muon.param_groups + self.adamw.param_groups
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> None:  # type: ignore[override]
+        if closure is not None:
+            raise ValueError("MuonAdamW takes no closure")
+        self.muon.step()
+        self.adamw.step()
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.muon.zero_grad(set_to_none=set_to_none)
+        self.adamw.zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self) -> dict[str, Any]:  # type: ignore[override]
+        return {"muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # type: ignore[override]
+        self.muon.load_state_dict(state_dict["muon"])
+        self.adamw.load_state_dict(state_dict["adamw"])
+
+
+@sam.register_optimizer("muon_adamw")
+class MuonAdamWConfig(OptimizerConfig):
+    """Otter's optimizer: Muon for matrices, AdamW for the rest."""
+
+    momentum: float = pydantic.Field(default=0.95, gt=0, lt=1)
+    betas: tuple[float, float] = (0.9, 0.95)
+    weight_decay: float = pydantic.Field(default=0.1, ge=0)
+
+    def build(self, learning_rate: float) -> Any:
+        return functools.partial(
+            MuonAdamW,
+            lr=learning_rate,
+            momentum=self.momentum,
+            betas=self.betas,
+            weight_decay=self.weight_decay,
+        )
+
+
+@sam.register_schedule("warmup_cosine")
+class WarmupCosineConfig(ScheduleConfig):
+    """A linear warmup from ``start_factor`` times the learning rate, then a
+    cosine decay to zero, stepped per epoch like Samudra's other schedules.
+
+    Otter warms up over 500 optimizer steps; at 1° an epoch is about 180
+    steps, so the default is 3 epochs.
+    """
+
+    # Library gap: `cosine_with_warmup` asserts a single parameter group, and
+    # schedules step per epoch only, so a warmup in optimizer steps (Otter's)
+    # can only be approximated in whole epochs.
+    warmup_epochs: int = pydantic.Field(default=3, ge=1)
+    start_factor: float = pydantic.Field(default=0.1, gt=0, le=1)
+
+    def build(
+        self, optimizer: torch.optim.Optimizer, epochs: int
+    ) -> torch.optim.lr_scheduler.LRScheduler:
+        total = self.target_epochs if self.target_epochs is not None else epochs
+        if self.warmup_epochs >= total:
+            raise ValueError("warmup_epochs must be fewer than the run's epochs")
+        warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=self.start_factor, total_iters=self.warmup_epochs
+        )
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total - self.warmup_epochs
+        )
+        return torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[warmup, cosine], milestones=[self.warmup_epochs]
         )
 
 

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The 8-year forecast (2014-10-10 to 2022-12-24) the scorecard reads, as
+# predictions.zarr in the experiment's output directory.
+plugins: [otter]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+experiment:
+  name: forecast-8yr
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb: { mode: disabled, project: default }
+data: !include data.yaml

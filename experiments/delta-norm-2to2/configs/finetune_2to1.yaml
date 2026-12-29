@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→1, job 2: the late + long fine-tune, from job 1's final EMA weights.
+# The 2→1 two-job recipe's stages (12 to 64 one-step calls, 60 to 320 days),
+# at a constant 1e-5 with a fresh optimizer and EMA. Identical to
+# finetune_2to2.yaml except data, lengths and paths. Written for 8 GPUs,
+# effective batch 32 in every stage:
+#
+#   epochs  1- 6  12 calls ( 60 days)  batch 2 x accumulation 2
+#   epochs  7-12  16 calls ( 80 days)  batch 2 x 2
+#   epochs 13-18  24 calls (120 days)  batch 2 x 2
+#   epochs 19-24  32 calls (160 days)  batch 2 x 2
+#   epochs 25-30  48 calls (240 days)  batch 1 x 4
+#   epochs 31-36  64 calls (320 days)  batch 1 x 4
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 2
+gradient_accumulation_steps: 2
+learning_rate: 1.0e-5
+scheduler: null
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: legacy_mse
+steps:
+  - { length: 12 }
+  - { length: 16, from_epoch: 7 }
+  - { length: 24, from_epoch: 13 }
+  - { length: 32, from_epoch: 19 }
+  - { length: 48, from_epoch: 25, batch_size: 1, gradient_accumulation_steps: 4 }
+  - { length: 64, from_epoch: 31, batch_size: 1, gradient_accumulation_steps: 4 }
+finetune: true
+resume_ckpt_path: .LOCAL/delta_norm_2to1_base/saved_nets/ema_ckpt.pt
+preemptible: false
+backend: auto
+
+experiment:
+  name: delta_norm_2to1_finetune
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data_2to1.yaml
+model: !include model.yaml

@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→2, job 2: the late + long fine-tune, from job 1's final EMA weights.
+#
+# finetune: true takes only the weights: a fresh optimizer, a fresh EMA with
+# this config's decay, and epochs counted from 1 again. The learning rate is a
+# constant 1e-5 (no scheduler). The rollout lengthens over six 6-epoch stages,
+# the horizons of the 2→1 two-job recipe, in two-step calls. Written for
+# 8 GPUs, effective batch 32 in every stage:
+#
+#   epochs  1- 6   6 calls ( 60 days)  batch 2 x accumulation 2
+#   epochs  7-12   8 calls ( 80 days)  batch 2 x 2
+#   epochs 13-18  12 calls (120 days)  batch 2 x 2
+#   epochs 19-24  16 calls (160 days)  batch 2 x 2
+#   epochs 25-30  24 calls (240 days)  batch 1 x 4
+#   epochs 31-36  32 calls (320 days)  batch 1 x 4
+#
+# save_freq 6 keeps a checkpoint at each stage end. A fine-tune can't be
+# preemptible: on restart it would reload job 1's weights and start over.
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 2
+gradient_accumulation_steps: 2
+learning_rate: 1.0e-5
+scheduler: null
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: legacy_mse
+steps:
+  - { length: 6 }
+  - { length: 8, from_epoch: 7 }
+  - { length: 12, from_epoch: 13 }
+  - { length: 16, from_epoch: 19 }
+  - { length: 24, from_epoch: 25, batch_size: 1, gradient_accumulation_steps: 4 }
+  - { length: 32, from_epoch: 31, batch_size: 1, gradient_accumulation_steps: 4 }
+finetune: true
+# Job 1's final EMA weights, relative to the directory the jobs run from
+# (base_output_dir / name / saved_nets).
+resume_ckpt_path: .LOCAL/delta_norm_2to2_base/saved_nets/ema_ckpt.pt
+preemptible: false
+backend: auto
+
+experiment:
+  name: delta_norm_2to2_finetune
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data_2to2.yaml
+model: !include model.yaml

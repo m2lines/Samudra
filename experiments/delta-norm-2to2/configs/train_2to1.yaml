@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→1 (the control), job 1: trained from scratch with the same
+# curriculum as Δ-norm 2→2, matched by horizon. Each call predicts one
+# five-day step, so it takes twice as many calls for the same days. Written
+# for 8 GPUs, effective batch 32 in every stage.
+#
+#   epochs  1-44   2 calls ( 10 days)  batch 4 x accumulation 1
+#   epochs 45-54   4 calls ( 20 days)  batch 4 x 1
+#   epochs 55-61   8 calls ( 40 days)  batch 4 x 1
+#   epochs 62-66  16 calls ( 80 days)  batch 2 x 2
+#   epochs 67-70  32 calls (160 days)  batch 1 x 4
+#
+# The earlier 2→1 curriculum run started at 1 call (5 days) for epochs 1-29;
+# 2→2 can't train a 5-day horizon, so this control starts at 10 days instead
+# and differs from train_2to2.yaml only in data and lengths.
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+gradient_accumulation_steps: 1
+learning_rate: 0.0006
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: legacy_mse
+steps:
+  - { length: 2 }
+  - { length: 4, from_epoch: 45 }
+  - { length: 8, from_epoch: 55 }
+  - { length: 16, from_epoch: 62, batch_size: 2, gradient_accumulation_steps: 2 }
+  - { length: 32, from_epoch: 67, batch_size: 1, gradient_accumulation_steps: 4 }
+finetune: false
+resume_ckpt_path: null
+preemptible: true
+backend: auto
+
+experiment:
+  name: delta_norm_2to1_base
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data_2to1.yaml
+model: !include model.yaml

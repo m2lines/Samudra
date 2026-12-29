@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The Δ-norm backbone for both arms: the 1° Samudra U-Net with BatchNorm, in
+# fp32 (the samudra_om4_v2 preset's network), predicting scaled increments.
+#
+# With target increments, each output step is an increment on the step before
+# it, starting from the newest input: z1 = x[t] + q d1, z2 = z1 + q d2, with
+# gradients through z1. q = tau / sigma per channel, tau from the data's
+# increment RMS store. The loss compares d with the label's increments on the
+# *predicted* previous step, which is Yuan's two-head objective. With one
+# output step (2→1) the same setting is plain x[t+1] = x[t] + q d.
+checkpointing: all
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+target:
+  type: increments
+  scale: increment_rms
+
+unet:
+  ch_width: [280, 380, 480, 520]
+  dilation: [1, 2, 4, 8]
+  n_layers: [1, 1, 1, 1]
+
+  core_block:
+    block_type: "conv_next_block"
+    kernel_size: 3
+    activation: "capped_gelu"
+    upscale_factor: 2
+    norm: "batch"
+
+  down_sampling_block: "avg_pool"
+  up_sampling_block: "zonally_periodic_upsample"

@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→2, job 1: trained from scratch with a rollout step curriculum.
+#
+# Each call predicts two chained five-day steps (10 days). The curriculum
+# lengthens the training rollout from 1 to 16 calls, 10 to 160 days. Written
+# for 8 GPUs: batch_size is per GPU, so the effective batch is
+# 8 x batch_size x gradient_accumulation_steps = 32 in every stage.
+#
+#   epochs  1-44   1 call  ( 10 days)  batch 4 x accumulation 1
+#   epochs 45-54   2 calls ( 20 days)  batch 4 x 1
+#   epochs 55-61   4 calls ( 40 days)  batch 4 x 1
+#   epochs 62-66   8 calls ( 80 days)  batch 2 x 2
+#   epochs 67-70  16 calls (160 days)  batch 1 x 4
+#
+# train_2to1.yaml is identical except data and lengths: the same horizons in
+# one-step calls. The cosine schedule spans all 70 epochs.
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+gradient_accumulation_steps: 1
+learning_rate: 0.0006
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+# Land zeroed and averaged over every cell, as the Δ-norm runs' loss; in the
+# target's units (d) this is the 1/q²-weighted state MSE.
+loss: legacy_mse
+steps:
+  - { length: 1 }
+  - { length: 2, from_epoch: 45 }
+  - { length: 4, from_epoch: 55 }
+  - { length: 8, from_epoch: 62, batch_size: 2, gradient_accumulation_steps: 2 }
+  - { length: 16, from_epoch: 67, batch_size: 1, gradient_accumulation_steps: 4 }
+finetune: false
+resume_ckpt_path: null
+preemptible: true
+backend: auto
+
+experiment:
+  name: delta_norm_2to2_base
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data_2to2.yaml
+model: !include model.yaml

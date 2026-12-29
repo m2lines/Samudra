@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→1: the eight-year rollout from 2014-10 and the observation
+# metrics. Pass the checkpoint with --ckpt_path and name the output with
+# --experiment.name, once for the base and once for the fine-tune (see the
+# README). The data and model must match training: a checkpoint records its
+# target, and q comes from the same increment RMS store.
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+experiment:
+  name: delta_norm_2to1_eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data_2to1.yaml
+model: !include model.yaml
+# The bundled preset's published observation products. `!include` takes paths
+# relative to this file, so a preset is reached through src/.
+observations: !include ../../../src/samudra/configs/data/obs.yaml

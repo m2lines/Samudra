@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→1: two input states, one five-day output per model call.
+#
+# The Python loader, because the Rust loader rejects the derived
+# hfds_anomalies channel. It took ~26 s per 1° batch on Torch, against ~2.5 s
+# of GPU time per step, so expect a data-bound run.
+sources: !include sources.yaml
+loading:
+  type: cpu
+  concurrent_compute: true
+input_steps: 2
+output_steps: 1

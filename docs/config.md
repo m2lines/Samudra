@@ -182,6 +182,7 @@ from typing import Annotated
 
 import torch
 import torch.nn.functional as F
+from pydantic import Field
 
 import samudra as sam
 from samudra.config import LossConfig
@@ -202,7 +203,7 @@ PENALTIES = sam.new_registry("penalty", PenaltyConfig)
 
 @PENALTIES.register("power")
 class PowerConfig(PenaltyConfig):
-    exponent: float = 2.0
+    exponent: float = Field(2.0, ge=1.0)  # below 1, the gradient at an error of 0 is NaN
 
     def build(self):
         return lambda error: error.abs() ** self.exponent

@@ -10,6 +10,9 @@ This is an experiment record, not intended to merge. It ports two earlier experi
 `experiment/delta-norm-2to2` and `experiment/delta-norm-2to2-step-curriculum`, to `main`. Both had patched the
 library. Here the whole experiment is configuration: no plugin and no library change.
 
+
+**Loss.** Every arm trains with `mse`, the per-channel mean squared error over wet cells. The original runs and the Δ-norm 2→1 control used `legacy_mse`, which averages over every cell with land as zero and so weights each channel by its wet fraction: a deep level with half the surface's ocean cells counts about half as much. Results here therefore don't compare one-to-one with runs trained with `legacy_mse`; a matched comparison needs a control trained with `mse`.
+
 ## The question
 
 **Δ-norm** is GraphCast-style residual normalization. The network predicts a unit-scale increment `d` for each channel,
@@ -42,7 +45,7 @@ Shared settings:
 - data: official v2026-09 1° OM4, trained on 1975–2013-09, with the Python loader;
 - network: the 1° U-Net with BatchNorm, in fp32;
 - target: `{type: increments, scale: increment_rms}`, where `τ` comes from the published `OM4_increment_rms.zarr`;
-- loss: `legacy_mse`;
+- loss: `mse` (over wet cells; see Loss below);
 - seed 15, and EMA 0.999 in job 1 and 0.99 in job 2;
 - 8 GPUs, for an effective batch of 32 in every stage.
 

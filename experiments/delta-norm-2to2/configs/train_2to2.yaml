@@ -35,7 +35,7 @@ faster_decay_at_start: true
 test_using_ema: true
 # Land zeroed and averaged over every cell, as the Δ-norm runs' loss; in the
 # target's units (d) this is the 1/q²-weighted state MSE.
-loss: legacy_mse
+loss: mse
 steps:
   - { length: 1 }
   - { length: 2, from_epoch: 45 }

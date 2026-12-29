@@ -30,7 +30,7 @@ scheduler: null
 ema_decay: 0.99
 faster_decay_at_start: false
 test_using_ema: true
-loss: legacy_mse
+loss: mse
 steps:
   - { length: 12 }
   - { length: 16, from_epoch: 7 }

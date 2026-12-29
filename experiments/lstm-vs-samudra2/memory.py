@@ -58,9 +58,6 @@ from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
 
-PAD = common.PAD
-
-
 # The update gate's starting bias: sigmoid(-3) ≈ 0.05, so a new state at first
 # replaces about 5% of the old each call, a memory of roughly 20 calls (100
 # days). This is the role of the LSTM's initial forget bias in NeuralHydrology.
@@ -78,11 +75,13 @@ class MinConvGRU(nn.Module):
     ``h'`` is a convex combination of ``h`` and a value in [-1, 1], so a state
     that starts at zero (``h=None``) stays in [-1, 1]. ``W``, a 1x1
     convolution, starts at zero, so the cell starts as the identity on ``x``.
+    ``padding`` is the grid's, the U-Net's own.
     """
 
-    def __init__(self, channels: int, hidden: int) -> None:
+    def __init__(self, channels: int, hidden: int, padding: sam.models.Padding) -> None:
         super().__init__()
         self.hidden = hidden
+        self.padding = padding
         self.gates = nn.Conv2d(channels, 2 * hidden, kernel_size=3)
         assert self.gates.bias is not None
         with torch.no_grad():
@@ -97,7 +96,7 @@ class MinConvGRU(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if h is None:
             h = x.new_zeros(len(x), self.hidden, *x.shape[-2:])
-        gate, candidate = self.gates(PAD(x, 1)).chunk(2, dim=1)
+        gate, candidate = self.gates(self.padding(x, 1)).chunk(2, dim=1)
         z = torch.sigmoid(gate)
         h = (1 - z) * h + z * torch.tanh(candidate)
         return x + self.readout(h), h
@@ -161,11 +160,14 @@ class UNetWithMemory(nn.Module):
 def memory_cells(
     unet: sam.models.UNetBackbone, levels: int, hidden: int
 ) -> list[MinConvGRU]:
-    """A cell for each of the ``levels`` coarsest skip merges, as wide as its skip."""
+    """A cell for each of the ``levels`` coarsest skip merges, as wide as its
+    skip, padding as the U-Net does.
+    """
     if len(unet.up_levels) < levels:
         raise ValueError(f"The U-Net has {len(unet.up_levels)} levels, not {levels}")
     return [
-        MinConvGRU(level.skip_channels, hidden) for level in unet.up_levels[:levels]
+        MinConvGRU(level.skip_channels, hidden, unet.padding)
+        for level in unet.up_levels[:levels]
     ]
 
 
@@ -205,7 +207,8 @@ def record_state_stats(model: nn.Module, rows: list[dict[str, float]]) -> None:
             x_out, h = output
             h_in = torch.zeros_like(h) if h_in is None else h_in
             with torch.no_grad():
-                gate, _ = cast(MinConvGRU, module).gates(PAD(x, 1)).chunk(2, dim=1)
+                cell = cast(MinConvGRU, module)
+                gate, _ = cell.gates(cell.padding(x, 1)).chunk(2, dim=1)
                 rows.append(
                     {
                         "cell": i,

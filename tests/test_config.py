@@ -726,6 +726,7 @@ def test_rust_loading_reads_derived_channels_stored_in_every_store(tmp_path):
             means_location=stores["means"],
             stds_location=stores["stds"],
             source_type="om4",
+            native_readable=True,
             data_layout=source.build_layout(),
         )
 

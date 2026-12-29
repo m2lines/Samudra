@@ -35,7 +35,7 @@ def main() -> int:
         raise ValueError("This config has no `scorecard` block; nothing to score.")
 
     root = cfg.experiment.resolved_data_root
-    bundle = cfg.data.build(root, include_inference=True)
+    bundle = cfg.data.build(root, include_inference=True).bundle
     source = bundle.inference_source
     if source is None:
         raise ValueError("Inference time is not configured for the first data source")

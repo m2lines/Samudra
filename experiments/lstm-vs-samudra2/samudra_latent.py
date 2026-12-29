@@ -49,7 +49,6 @@ from collections.abc import Callable
 from typing import Any, ClassVar, cast
 
 import common
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -58,8 +57,8 @@ import samudra as sam
 from samudra.config import SamudraConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.emulator import Emulator
-from samudra.models import DownLevel, MiddleStage, UNetFeatures
-from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
+from samudra.models import DownLevel, MiddleStage, SkipMerge, UNetFeatures
+from samudra.models.modules.blocks import DropPath, ZonallyPeriodicBilinearUpsample
 from samudra.utils.ctx import BatchGrid
 
 logger = logging.getLogger(__name__)
@@ -68,14 +67,6 @@ logger = logging.getLogger(__name__)
 FORCING_WIDTH = 64
 
 STATE_STATS = ("call", "level", "rms", "absmax", "update_rms")
-
-
-def _pad_to(x: torch.Tensor, shape: torch.Size) -> torch.Tensor:
-    """Zero-pad ``x`` to ``shape``'s grid, as the U-Net pads an upsampled map."""
-    pads = np.array(shape[-2:]) - np.array(x.shape[-2:])
-    return F.pad(
-        x, [pads[1] // 2, pads[1] - pads[1] // 2, pads[0] // 2, pads[0] - pads[0] // 2]
-    )
 
 
 def _latent(features: UNetFeatures) -> list[torch.Tensor]:
@@ -113,6 +104,9 @@ class Processor(nn.Module):
         self.context = nn.ModuleList(
             nn.Conv2d(coarse, fine, 1) for fine, coarse in zip(widths[:-1], widths[1:])
         )
+        # Joins a level's input and the coarser level's new state as the U-Net
+        # joins a skip: padded to the finer grid, which pooling may have floored.
+        self.merge = SkipMerge(DropPath())
 
     def _forcing(
         self, boundary: Boundary, latent: list[torch.Tensor]
@@ -131,8 +125,8 @@ class Processor(nn.Module):
             z = latent[level]
             x = z + forcing[level]
             if level < len(latent) - 1:
-                coarse = self.upsample(new[level + 1])
-                x = x + self.context[level](_pad_to(coarse, z.shape))
+                coarse = self.context[level](self.upsample(new[level + 1]))
+                x = self.merge(coarse, x)
             block = cast(sam.models.ConvNeXtBlock, self.blocks[level])
             new[level] = z + block.branch(x)
         return UNetFeatures(skips=tuple(new[:-1]), bottleneck=new[-1])

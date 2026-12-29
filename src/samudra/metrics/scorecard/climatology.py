@@ -95,7 +95,7 @@ def main() -> None:
     path = Path(target.path)
     if path.exists():
         raise FileExistsError(f"{path} exists; the climatology is never overwritten.")
-    bundle = cfg.data.build(root, include_inference=False)
+    bundle = cfg.data.build(root, include_inference=False).bundle
     if len(bundle.train_sources) != 1:
         raise ValueError("The climatology is defined for a single training source.")
     train = bundle.train_sources[0].to_xarray_dataset()

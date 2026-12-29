@@ -30,3 +30,4 @@ inference_loading:
   persistent_workers: true
 input_steps: 2
 output_steps: 1
+strides: [1]

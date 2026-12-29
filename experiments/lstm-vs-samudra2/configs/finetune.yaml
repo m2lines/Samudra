@@ -43,7 +43,6 @@ test_using_ema: true
 loss: legacy_mse
 finetune: false
 resume_ckpt_path: null
-data_stride: [1]
 steps:
   - { length: 12 }
   - { length: 16, from_epoch: 7 }

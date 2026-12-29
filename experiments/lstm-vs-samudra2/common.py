@@ -35,9 +35,6 @@ from samudra.utils.ema import ema_parameter_name
 
 logger = logging.getLogger(__name__)
 
-# Periodic in longitude, zeros in latitude, as the control pads.
-PAD = sam.models.GlobePadding("circular")
-
 # What a forecast calls after each step, if anything (``Emulator.forecast``).
 OnStep = Callable[[sam.ForecastStep], None]
 
@@ -151,22 +148,6 @@ def _forecast_weights(model: Emulator, path: str, *, ema: bool) -> dict[str, Any
     return weights
 
 
-def _data(cfg: TrainConfig) -> OceanData:
-    """The config's data, with the held-out inference window."""
-    assert isinstance(cfg.data_stride, list)
-    return OceanData(
-        cfg.data.build(
-            data_root=cfg.experiment.resolved_data_root, include_inference=True
-        ),
-        cfg.data.loading,
-        input_steps=cfg.data.input_steps,
-        output_steps=cfg.data.output_steps,
-        strides=cfg.data_stride,
-        normalize_before_mask=cfg.data.normalize_before_mask,
-        masked_fill_value=cfg.data.masked_fill_value,
-    )
-
-
 def run_forecast(
     config: Path,
     weights: str,
@@ -202,7 +183,7 @@ def run_forecast(
     torch.backends.cudnn.benchmark = True
     rows: list[dict[str, float]] = []
     with MultitonScope():
-        data = _data(cfg)
+        data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=True)
         model = model_cfg.build(data)
         model.load_state_dict(_forecast_weights(model, weights, ema=ema))
         model.to("cuda" if torch.cuda.is_available() else "cpu")

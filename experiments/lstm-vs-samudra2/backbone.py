@@ -78,7 +78,8 @@ STATE_STATS = (
     "input_mean",
 )
 
-PAD = common.PAD
+# Periodic in longitude, zeros in latitude, as the control pads.
+PAD = sam.models.GlobePadding("circular")
 
 
 class Block(nn.Module):

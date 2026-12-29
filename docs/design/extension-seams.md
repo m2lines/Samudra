@@ -9,6 +9,9 @@ SPDX-License-Identifier: Apache-2.0
 **Status:** proposal, for review. It builds on the [library RFC](library-rfc.md) and the type
 registries (#1126, #1127, #1128, #1132).
 
+Sketches in the collapsed sections use the proposed names. They show the shape of the code, not
+finished code.
+
 To test the library's design, we wrote ten experiments against `main` as standalone scripts. Each
 script imports only `samudra`, and none shares code with another. So whenever two scripts repeat
 the same code, or a script copies code out of the library, that marks a gap in the library. Each
@@ -138,6 +141,24 @@ U-Net's fields (`last_kernel_size`, `pad`, `add_3d_coordinates`) move from `Base
 `SamudraConfig`, so other models don't have to refuse them; a model that reads one of them, as
 JEPA reads `pad`, declares it.
 
+<details>
+<summary>Sketch: a model that picks its own emulator</summary>
+
+```python
+@sam.register_model("otter")
+class OtterConfig(sam.BaseModelConfig):        # no U-Net fields to refuse any more
+    dim: int = 192
+    window: int = 15
+
+    def build_network(self, prog_channels, boundary_channels, out_channels, input_steps, grid_sizes):
+        return SwinUNet(self.dim, self.window, prog_channels, boundary_channels, out_channels)
+
+    def build_emulator(self, network, *, data, target):
+        return DatedEmulator.for_data(network, data, target=target)   # its `inputs = ("time",)`
+```
+
+</details>
+
 Declaring step inputs such as the date on the network instead of the emulator was considered and
 left out: with this hook it costs one line, while a `Network.inputs` attribute would need every
 emulator and loader path to read it.
@@ -190,6 +211,34 @@ their own:
   of `next_state` on a random fraction of steps;
 - supervision at some steps only skips the comparison when a step has no label.
 
+<details>
+<summary>Sketch: three variants, each a copy of the recipe with a line or two changed</summary>
+
+```python
+class ScheduledSampling(sam.Rollout):
+    """Feed the truth instead of the prediction on a shrinking fraction of steps."""
+
+    def loss(self, emulator, batch):
+        state = emulator.start(batch[0].prognostic, batch.ctx)
+        per_step = []
+        for index, step in enumerate(batch.steps):
+            prediction, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
+            per_step.append(self.loss_fn(
+                *emulator.loss_coordinates(state.history, prediction, step.label), batch.ctx))
+            if torch.rand(()) < self.p_truth:                                     # changed
+                next_state = emulator.advance_history(state.history, step.label)  # changed
+            state = next_state
+        loss = torch.stack(per_step).mean()
+        return sam.TrainBatchOutput(loss, metrics={"loss": loss})
+
+# Error persistence: the comparison line becomes
+#     label = step.label + (state.history[:, -1] - batch[index].prognostic[:, -1])
+# Supervision at some steps only: the comparison is wrapped in
+#     if step.label is not None:
+```
+
+</details>
+
 The recipe stays this short because features live in the parts, not the loop: ensemble members
 (1.5) and correctors (2.6) happen inside `start` and `step`, so a copied loop gets them without
 changes. That is also what keeps copies from drifting as the library changes. The parts are
@@ -227,6 +276,22 @@ A diffusion objective calls `emulator.network` directly, because `predict` sampl
 proposed as a gap: a diffusion objective and a diffusion model are designed as a pair, and a
 generic "training forward" method would be a second path every emulator has to keep in sync.
 
+<details>
+<summary>Sketch: an objective's own validation and a metric that selects checkpoints</summary>
+
+```python
+class Denoising(sam.Objective):
+    def validate(self, emulator, batch):
+        sigma = self.sample_noise_level(batch)
+        noisy = batch[0].label + sigma * torch.randn_like(batch[0].label)
+        return {"denoising_loss": self.denoise_loss(emulator.network, noisy, sigma, batch.ctx)}
+
+# train.yaml
+#   validation_score: val/denoising_loss   # any logged metric, not one of three
+```
+
+</details>
+
 **1.4 An objective sees the curriculum and its progress.**
 
 - `ObjectiveConfig.check(curriculum)` runs when the train config is validated, so a rollout length
@@ -241,6 +306,28 @@ generic "training forward" method would be a second path every emulator has to k
   buffers).
 - `samudra` exports `ModelBatch` and `TrainBatchOutput` (it already exports `RolloutStep` and
   `RolloutState`), which the rollout recipe (1.2) uses.
+
+<details>
+<summary>Sketch: checking the curriculum early, and acting once per optimizer step</summary>
+
+```python
+@sam.register_objective("jepa")
+class JEPAConfig(sam.ObjectiveConfig):
+    min_steps: int = 2
+
+    def check(self, curriculum):                   # runs when the config loads, not at epoch 1
+        if any(stage.length < self.min_steps for stage in curriculum.stages):
+            raise ValueError(f"JEPA needs rollouts of at least {self.min_steps} steps")
+
+
+class JEPA(sam.Objective):
+    def after_batch(self, emulator, batch, output, progress):
+        if progress.optimizer_stepped:              # once per optimizer step, with accumulation
+            self.teacher.update_from(emulator.network)
+        self.kl_weight = min(1.0, progress.epoch / self.warmup_epochs)
+```
+
+</details>
 
 **1.5 Randomness and ensembles: settle the shape now.** Two ports needed these. Their shape must be
 fixed before the API freeze on 2027-01-08, after which the public API changes only compatibly:
@@ -268,6 +355,22 @@ The API that follows:
 Splitting one window's members across GPUs is then splitting the batch axis, plus a gather inside
 the loss; review question 2 asks whether that is enough.
 
+<details>
+<summary>Sketch: an ensemble on the batch axis</summary>
+
+```python
+gen = torch.Generator(device).manual_seed(7)
+state = emulator.start(history, ctx, members=4, generator=gen)        # batch B becomes 4B
+prediction, state = emulator.step(state, forcing, ctx, generator=gen) # forcing repeated to 4B
+members = prediction.unflatten(0, (-1, 4))                            # (B, 4, C, y, x)
+loss = sam.losses.crps(members, label)                                # a deterministic model: 4 equal members
+
+# A forecast, after the freeze:
+#   emulator.forecast(data, steps=73, members=16)
+```
+
+</details>
+
 **1.6 Trainer settings any network gets.** These are small, and each is a property of the trainer
 rather than of a model:
 
@@ -280,6 +383,19 @@ rather than of a model:
   experts.
 - Schedules that work with several parameter groups. Optionally, a schedule may step per optimizer
   step instead of per epoch.
+
+<details>
+<summary>Sketch: the trainer settings in YAML</summary>
+
+```yaml
+precision: bf16                       # the objective's forward pass under autocast
+ddp:
+  find_unused_parameters: true        # drop-path and idle experts on several GPUs
+optimizer: {type: muon_adamw, lr: 2.0e-4}
+scheduler: {type: cosine_with_warmup, warmup: 500, interval: step}   # several param groups
+```
+
+</details>
 
 **Not proposed (YAGNI until a second experiment needs it):**
 
@@ -353,6 +469,22 @@ each tile has its own coordinates, areas and masks, and the batch's context stac
 reads the context works the same either way. Time-varying things (the date, the interval) stay on
 the steps (2.4).
 
+<details>
+<summary>Sketch: the same code on a whole grid and on tiles</summary>
+
+```python
+ctx = data.context()                         # OM4: every tensor has a leading axis of 1
+ctx.geometry.area.shape                      # (1, 180, 360), built once, cached
+
+tiles = data.context(batch.origins)          # LLC4320 tiles: one geometry per window
+tiles.geometry.area.shape                    # (B, 752, 752)
+
+def loss(prediction, label, ctx):            # one function serves both
+    return ctx.geometry.mean((prediction - label) ** 2)
+```
+
+</details>
+
 **2.2 `Geometry`: where the cells are, how big they are, and how to sum over them.** It holds 2-D
 latitude and longitude, cell area, layer thickness per cell (including partial bottom cells) and
 ocean fraction, all read from the store and never broadcast from 1-D axes. Cell volume follows from
@@ -375,6 +507,20 @@ must sum across GPUs, and under tiling its output depends on where a tile sits. 
 of the network, not of `Geometry`, and a network meant for tiles or shards chooses its norm
 accordingly.
 
+<details>
+<summary>Sketch: reductions instead of hand-written sums</summary>
+
+```python
+sst = ctx.variables.index("thetao", depth_level=0)
+global_sst = ctx.geometry.mean(prediction[:, sst])                 # ocean-area weighted
+heat = RHO0 * CP * ctx.geometry.integral(temperature, over="volume")  # J, per window
+
+# Under overlapping tiles, ownership weights count each cell once.
+# With the grid split across GPUs, the same calls sum across them.
+```
+
+</details>
+
 On the data side, sources expose these measures, `to_xarray_dataset` keeps fields that have a depth
 axis, `DataLayout.dz` comes from the store, and the true cell volumes (#973) are published as a
 static field. `Geometry` can convert itself to an `xarray.Dataset` with the names the analysis code
@@ -388,6 +534,20 @@ static), with its units and its mask, and marks which channels are the two compo
 channel names. `Normalizer` converts between normalized and physical units with the source's own
 statistics, so a loss or correction in physical units works with any number of sources. Both wrap
 what exists (`DataLayout` and the per-source statistics) rather than replace it.
+
+<details>
+<summary>Sketch: channels by name, and physical units</summary>
+
+```python
+v = ctx.variables
+t3 = v.index("thetao", depth_level=3)            # no parsing "thetao_3"
+u, w = v.vector_pair("uo")                       # rotated together on a curved grid
+deep = v.indices("thetao", depth=(1000, None))   # every level below 1 km
+
+temperature_c = ctx.normalizer.to_physical(prediction, channels=v.indices("thetao"))
+```
+
+</details>
 
 **2.4 Steps know their time interval, their forcing and their targets; batches know where their
 windows came from.**
@@ -412,6 +572,30 @@ windows came from.**
   the context (2.1), because a network may condition on it, as the observation task's per-source
   input adapters do.
 
+<details>
+<summary>Sketch: intervals, targets and sources in a loop</summary>
+
+```python
+for step in batch.steps:
+    interval = step.inputs["interval"]                     # a declared step input
+    days = (interval.end - interval.start).days            # 5, or 6 across a leap year
+
+    if step.label is not None:                             # dense truth, when there is one
+        loss = loss + mse(prediction, step.label, ctx)
+    if "sst" in step.targets:                              # observations, at some steps
+        obs, mask = step.targets["sst"]
+        loss = loss + ctx.geometry.mean(((surface_temperature(prediction) - obs) ** 2) * mask)
+
+batch.origins          # which source and window each sample came from
+batch.ctx.source       # the same, for a network that conditions on its source
+
+
+class HeatBudget(sam.Corrector):
+    inputs = ("interval",)        # the emulator asks the data for the union of declared inputs
+```
+
+</details>
+
 **2.5 Blocks can see the grid at their own resolution, and conditioning is separate.** A block in
 the U-Net's third level (a resolution of the U-Net, not a depth level) works on a 45 × 90 map, so it needs the land mask and cell areas at that
 resolution, not the 180 × 360 ones. Today nothing provides them, so Otter max-pools the mask in
@@ -435,6 +619,28 @@ so conditioning can't be silently dropped.
 them. A norm factory can return a conditional norm, `norm(x, cond)`, and norm types are registered,
 so `core_block.norm` can name one in YAML. With this, CRPS and diffusion lose their shared state
 and their whole-U-Net checkpointing, about 130 lines in CRPS alone.
+
+<details>
+<summary>Sketch: a block that wants the land mask, and a conditional norm</summary>
+
+```python
+class AxialAttention(nn.Module):
+    def forward(self, x, *, ctx):                  # takes `ctx`, so the U-Net passes it
+        land = ~ctx.at(x.shape).grid.wet           # the mask at this level's resolution
+        return x + self.attend(x, key_padding_mask=land)
+
+
+@sam.register_norm("noise_film")
+class NoiseFiLM(nn.Module):
+    def forward(self, x, cond):                    # cond: the diffusion noise level
+        gamma, beta = self.film(cond).chunk(2, dim=1)
+        return (1 + gamma) * self.norm(x) + beta
+
+# model.yaml
+#   core_block: {norm: {type: noise_film}}
+```
+
+</details>
 
 The acceptance test is the variant of Otter that puts its Swin blocks inside Samudra's U-Net: it
 should mask land with no shared state. A larger test, rebuilding all of Otter's network as a
@@ -470,6 +676,32 @@ corrector plugin. The corrector itself is not much shorter than its emulator sub
 that correctors stack, and that most of that port's code, its geometry and step lengths, goes away
 with 2.2–2.4.
 
+<details>
+<summary>Sketch: a heat-budget corrector, in the style of fme's</summary>
+
+```python
+@sam.register_corrector("heat_budget")
+class HeatBudget(sam.Corrector):
+    inputs = ("interval",)
+
+    def forward(self, prediction, state, forcing, ctx, *, interval):
+        th = ctx.variables.indices("thetao")
+        T0 = ctx.normalizer.to_physical(state.history[:, th], channels=th)
+        T1 = ctx.normalizer.to_physical(prediction[:, th], channels=th)
+        q = ctx.normalizer.to_physical(forcing.over_step("hfds"))           # W m-2 into the ocean
+        seconds = (interval.end - interval.start).total_seconds()
+
+        heat_in = seconds * ctx.geometry.integral(q, over="area") / RHO0_CP   # K m^3
+        target = ctx.geometry.integral(T0, over="volume") + heat_in
+        scale = target / ctx.geometry.integral(T1, over="volume")             # one factor, as fme's
+        return ctx.normalizer.replace(prediction, th, T1 * scale[:, None, None, None])
+
+# model.yaml
+#   correctors: [{type: heat_budget}]
+```
+
+</details>
+
 ## Category 3: an objective can't read the data it wants
 
 Replay and JEPA's best configuration restart rollouts from the model's own stored states, so they
@@ -489,6 +721,17 @@ calls and with a second read of every replayed row.
 internal calls. It doesn't remove the
 second read; choosing the loader's sampler would, and waits until replay has shown it helps.
 
+<details>
+<summary>Sketch: replay reading the truth that follows a stored state</summary>
+
+```python
+stored = self.buffer.sample(n)                          # states the model produced, with their origins
+truth = data.read(sam.Window(steps=self.steps), indices=stored.origins, device=device)
+batch = truth.with_first_state(stored.states)           # roll out from the model's own state
+```
+
+</details>
+
 Splits made of several intervals also wait, until a model needs to hold out whole runs or scenarios
 rather than a span of years.
 
@@ -499,6 +742,19 @@ steps long, and their time bins are anchored at each month's start. Today `Ocean
 of one shape, and a window is a fixed number of steps. Both have to generalize before the
 observation task can move onto the library: a mixture of sources with a sampling rule, and a window
 given by a rule (fixed length, or calendar-aligned) rather than a count.
+
+<details>
+<summary>Sketch: a mixture in YAML</summary>
+
+```yaml
+data:
+  mixture:
+    - {source: observations, weight: 0.5, window: {calendar: month}}   # 6 or 7 steps
+    - {source: om4, weight: 0.25, window: {steps: 7}}
+    - {source: cm4, weight: 0.25, window: {steps: 7}}
+```
+
+</details>
 
 ## Category 4: running experiments with a trained model
 
@@ -528,6 +784,28 @@ the three needs is then ordinary Python:
 - **Gradients** flow because nothing stops them. The caller marks the forcing as requiring
   gradients and sets `checkpoint=True`.
 
+<details>
+<summary>Sketch: a pulse experiment, a running diagnostic, and a sensitivity map</summary>
+
+```python
+pulse = 20.0 * region_mask(ctx, "southern_ocean")         # W m-2 extra heat flux into the ocean
+
+def with_pulse(steps):
+    for forcing, inputs in steps:
+        yield add_to(forcing, "hfds", pulse), inputs
+
+heat = []
+for prediction, state in emulator.rollout(state0, with_pulse(data.steps(start, years=100)), ctx):
+    heat.append(ocean_heat(prediction, ctx).detach())     # keep a number, drop the field
+
+# A sensitivity map: how deep heat after one year depends on each step's surface flux.
+forcing = data.forcing(start, steps=73).requires_grad_()
+*_, (last, _) = emulator.rollout(state0, as_steps(forcing), ctx, checkpoint=True)
+deep_heat(last, ctx).backward()                           # forcing.grad: one map per step
+```
+
+</details>
+
 `rollout` replaces the private inference loop that `forecast` and rollout validation share today,
 so the RFC's "the inference loop is private" no longer holds: it becomes public, as this method.
 `forecast` becomes data → `rollout` → dataset, and gains a `forcing=` transform for the common
@@ -541,6 +819,19 @@ loads its weights strictly, and adding a block to a level renames its parameters
 explicit mapping from old parameter names to new ones, and the new parameters start as their module
 defines: a module can offer `start_as_identity`, as `ConvNeXtBlock` does today, behind a small
 protocol. Anything the mapping doesn't account for is an error.
+
+<details>
+<summary>Sketch: growing a pretrained model with an explicit mapping</summary>
+
+```python
+model = sam.models.samudra2(data_with_tracers)            # more channels than the checkpoint
+sam.load_pretrained(model, "samudra2-quarter-degree.pt", mapping={
+    "network.embed.*": sam.grow(new_channels="zeros"),    # tracer inputs start at zero
+    "network.head.*": sam.grow(new_channels="zeros"),     # tracer outputs start at zero
+})                                                        # anything unmapped is an error
+```
+
+</details>
 
 ## What adopting it would change in the ports
 

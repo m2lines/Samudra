@@ -167,6 +167,82 @@ registered names.
 A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
 Samudra's. To rerun it, install those packages.
 
+### A plugin's own registry
+
+A plugin can make a registry for parts of its own that vary, so that its configs pick them by `type:` as Samudra's
+do. `sam.new_registry(category, base)` makes one from a config base class, which declares `type: str` and may be
+abstract. Classes register with the registry's `register` decorator, and a field annotated
+`Annotated[Base, REGISTRY.slot]` takes any of them. For example, a loss whose penalty on each error is chosen by
+type:
+
+```python
+import abc
+from collections.abc import Callable
+from typing import Annotated
+
+import torch
+import torch.nn.functional as F
+
+import samudra as sam
+from samudra.config import LossConfig
+from samudra.config_base import BaseConfig
+
+
+class PenaltyConfig(BaseConfig, abc.ABC):
+    """How a pointwise loss penalizes each error."""
+
+    type: str = ""
+
+    @abc.abstractmethod
+    def build(self) -> Callable[[torch.Tensor], torch.Tensor]: ...
+
+
+PENALTIES = sam.new_registry("penalty", PenaltyConfig)
+
+
+@PENALTIES.register("power")
+class PowerConfig(PenaltyConfig):
+    exponent: float = 2.0
+
+    def build(self):
+        return lambda error: error.abs() ** self.exponent
+
+
+@PENALTIES.register("huber")
+class HuberConfig(PenaltyConfig):
+    delta: float = 1.0
+
+    def build(self):
+        return lambda error: F.huber_loss(
+            error, torch.zeros_like(error), reduction="none", delta=self.delta
+        )
+
+
+@sam.register_loss("pointwise")
+class PointwiseLossConfig(LossConfig):
+    penalty: Annotated[PenaltyConfig, PENALTIES.slot] = PowerConfig()
+
+    def build(self, data, model, device):
+        penalty = self.penalty.build()
+
+        def loss(pred, label, ctx):  # per channel, over wet cells
+            wet = ctx.label_mask.to(torch.bool).expand_as(pred)
+            error = (pred - label).masked_fill(~wet, 0)
+            count = wet.sum(dim=(0, 2, 3)).clamp_min(1)
+            return penalty(error).sum(dim=(0, 2, 3)) / count
+
+        return loss
+```
+
+```yaml
+loss:
+  type: pointwise
+  penalty: {type: huber, delta: 0.5}   # or `penalty: huber`, with its default fields
+```
+
+A penalty type that isn't registered fails validation with the registered names, and another plugin can add one with
+`@PENALTIES.register(...)` once it imports this module.
+
 ## Data locations
 
 Each data source reads its data from `data_location`, plus the statistics stores for that data: its means and

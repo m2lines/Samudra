@@ -8,9 +8,11 @@ package's entry point."""
 
 import importlib
 import importlib.metadata
+import re
 import sys
 import textwrap
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
 
@@ -60,10 +62,12 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 @pytest.fixture(autouse=True)
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
-    saved = [dict(r._entries) for r in registry._REGISTRIES]
+    registries = list(registry._REGISTRIES)
+    saved = [dict(r._entries) for r in registries]
     registering = dict(registry._registering)
     modules = set(sys.modules)
     yield
+    registry._REGISTRIES[:] = registries
     for r, entries in zip(registry._REGISTRIES, saved, strict=True):
         r._entries = entries
     registry._registering.clear()
@@ -341,6 +345,36 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
     # They load before the command line is parsed, so it can't name them.
     with pytest.raises(ValueError, match="--plugins can't be set"):
         TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
+
+
+def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
+    # The plugin guide's example, run as written.
+    guide = (Path(__file__).parents[1] / "docs/config.md").read_text()
+    section = guide.split("### A plugin's own registry")[1]
+    code = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert code is not None
+    (tmp_path / "samudra_test_plugin_penalties.py").write_text(code.group(1))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = write_config(tmp_path, plugins=["samudra_test_plugin_penalties"])
+
+    def loss_from(penalty: Any) -> Any:
+        values = yaml.safe_load(Path(path).read_text())
+        values["loss"] = {"type": "pointwise", "penalty": penalty}
+        Path(path).write_text(yaml.safe_dump(values))
+        return TrainConfig.from_yaml(path).loss
+
+    assert type(loss_from("power").penalty).__name__ == "PowerConfig"
+    loss = loss_from({"type": "huber", "delta": 0.5})
+    assert cast(Any, loss).penalty.delta == 0.5
+    fn = loss.build(cast(Any, None), cast(Any, None), torch.device("cpu"))
+    ctx = SimpleNamespace(label_mask=torch.ones(1, 1, 2, 2))
+    # Huber with delta 0.5 at an error of 2: 0.5 * (2 - 0.5 / 2).
+    assert (
+        fn(torch.full((1, 1, 2, 2), 2.0), torch.zeros(1, 1, 2, 2), ctx).item() == 0.875
+    )
+    with pytest.raises(ValidationError, match="Unknown penalty type 'cubic'") as error:
+        loss_from("cubic")
+    assert "penalty registry's `register` decorator" in str(error.value)
 
 
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(

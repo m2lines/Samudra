@@ -33,11 +33,14 @@ _OBJECTS = {
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "ModelBatch": "samudra.datasets",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
+    "TrainBatchOutput": "samudra.objective",
     "Trainer": "samudra.train",
+    "new_registry": "samudra.registry",
     "register_callback": "samudra.config",
     "register_data_source": "samudra.config",
     "register_loss": "samudra.config",
@@ -97,7 +100,10 @@ if TYPE_CHECKING:
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
+    from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, RolloutState
+    from samudra.objective import TrainBatchOutput
+    from samudra.registry import new_registry
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA

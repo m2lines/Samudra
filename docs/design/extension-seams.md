@@ -146,7 +146,11 @@ input becomes a one-line `build_emulator` override that returns its `Emulator` s
 U-Net's fields (`last_kernel_size`, `pad`, `add_3d_coordinates`) move from `BaseModelConfig` to the
 configs that read them (`SamudraConfig`; the multi-resolution and mini models also read
 `add_3d_coordinates`, and the multi-resolution model `pad`), so other models don't have to refuse
-them; a plugin that reads one of them, as JEPA reads `pad`, declares it.
+them; a plugin that reads one of them, as JEPA reads `pad`, declares it. `pad` also becomes a
+registered type rather than a string. Blocks already accept a `Padding` module, which a grid's
+topology can subclass (tripolar, or an LLC face with its neighbours), but a config can only name a
+mode string (`"circular"`, `"constant"`, `"reflect"`, `"replicate"`); with a registry, `pad: {type: tripolar}` reaches every block, and the
+strings stay as shorthands.
 
 <details>
 <summary>Sketch: a model that picks its own emulator</summary>
@@ -400,6 +404,9 @@ rather than of a model:
   experts.
 - Schedules that work with several parameter groups. Optionally, a schedule may step per optimizer
   step instead of per epoch.
+- Validation every N optimizer updates, as well as every N epochs. When an update draws from a
+  mixture of sources (3.2), an epoch has no natural length; the observation task validates every
+  250 updates.
 
 <details>
 <summary>Sketch: the trainer settings in YAML</summary>
@@ -408,8 +415,40 @@ rather than of a model:
 precision: bf16                       # the objective's forward pass under autocast
 ddp:
   find_unused_parameters: true        # drop-path and idle experts on several GPUs
+validation_every: {updates: 250}      # proposed; or {epochs: 1}, as today
 optimizer: {type: muon_adamw, lr: 2.0e-4}
 scheduler: {type: cosine_with_warmup, warmup_steps: 500, interval: step}  # proposed; several param groups
+```
+
+</details>
+
+**1.7 Plugins can make registries of their own.** A plugin whose parts vary, as the observation
+task's likelihoods, priors and model-error terms do, wants the same `type:`-selected configs the
+library's registries give. `sam.registry.new_registry` already makes one, but nothing documents it
+as public, and an abstract config base needs a `# type: ignore` there, as the library's own
+registries do. The proposal: document `new_registry` and the `register_*` pattern in the plugin
+guide, export it from `samudra`, and fix its typing so an abstract base passes mypy.
+
+<details>
+<summary>Sketch: a plugin's own registry</summary>
+
+```python
+class LikelihoodConfig(sam.BaseConfig, abc.ABC):
+    type: str = ""
+
+    @abc.abstractmethod
+    def build(self, data) -> nn.Module: ...
+
+
+LIKELIHOODS = sam.new_registry("obs_likelihood", LikelihoodConfig)   # no type: ignore
+
+
+@LIKELIHOODS.register("learned_gaussian")
+class LearnedGaussianConfig(LikelihoodConfig):
+    initial_log_variance: float = 0.0
+
+# objective.yaml
+#   likelihood: {type: learned_gaussian}
 ```
 
 </details>
@@ -906,8 +945,9 @@ lines removed. Steps 1–4 change public signatures (among them `start`'s, `afte
 they land before the API freeze on 2027-01-08, as do two parts of step 5: an optional `step.label`,
 and step inputs declared by the components that use them. The rest only adds to public types.
 
-1. The public batch types (1.4), `build_emulator` and the U-Net fields' move (1.1), metrics and the
-   callback order (1.3), and the trainer settings (1.6).
+1. The public batch types (1.4), `build_emulator`, the U-Net fields' move and registered padding
+   (1.1), metrics and the callback order (1.3), the trainer settings (1.6), and public registries
+   for plugins (1.7).
 2. The public rollout parts and the reference recipe (1.2), and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
 3. The ensemble shape: generators and members on the batch axis (1.5).
@@ -936,7 +976,7 @@ change or a plugin here, not a fork:
 | One, two or four input steps | `input_steps` | exists |
 | Static inputs: land-sea mask, topography, sphere coordinates | static channels (2.3) and `ctx.geometry` | fits |
 | Solar zenith angle, recomputed at every step | the network declares the interval as a step input (2.4) and computes it from `ctx.geometry` | fits, once the Rust loader supplies step inputs |
-| Padding: zeros, circular in longitude, reflected at the poles | a network setting today (`pad`) | **gap**: on tripolar and LLC grids the right padding follows from the grid's topology, so it belongs with the context (see "A full LLC4320 globe") |
+| Padding: zeros, circular in longitude, reflected at the poles | a registered padding type (1.1); blocks already take a `Padding` module | fits once `pad` is registered; choosing the padding from the grid's topology by default waits for a connectivity object (see "A full LLC4320 globe") |
 | Pretraining: autoencoder, masked and denoising autoencoders, ImageNet weights | an objective without a rollout; loading part of a network into another (4.2) | fits; loading third-party checkpoints waits on the RFC's Hugging Face plan |
 | Rollout fine-tuning: loss on the last step, discounted intermediate steps, scheduled sampling | edits to the recipe (1.2) | fits |
 | Sequential fine-tunes of 1, 2 and 4 steps | curriculum stages | exists |
@@ -947,11 +987,11 @@ change or a plugin here, not a fork:
 | A fixed compute budget across all of the above | the search runner's rungs, which are budgets in epochs | **gap**: a budget in samples or GPU-hours, which is fair across batch sizes and models of different cost; a callback can't end training early, though `TrainProgress` already counts both |
 | Running the grid of experiments | the search runner (`python -m samudra.search`, docs/search.md): each candidate is a config plus command-line overrides, trained under successive halving | exists; each grid point is listed as a candidate rather than generated |
 
-So the model and training API covers the paper's space, and the search runner already runs a
-grid of such configs, which keeps working because every proposal here is config-driven. Two things
-are missing around it: a compute budget in samples or GPU-hours (a callback that can end `fit`,
-which the runner's rungs could then use), and padding that follows the grid. When 1.3 lets
-`validation_score` name any metric, the runner's ranking works unchanged; only its check that
+So the model and training API covers the paper's space, and the search runner already runs a grid of
+such configs, which keeps working because every proposal here is config-driven. Two things are
+missing around it: a compute budget in samples or GPU-hours (a callback that can end `fit`, which
+the runner's rungs could then use), and padding chosen from the grid's topology by default. When 1.3
+lets `validation_score` name any metric, the runner's ranking works unchanged; only its check that
 rollout validation runs at every rung, which looks for `rollout_rmse` by name, has to follow.
 
 ## Held-out experiments

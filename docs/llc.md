@@ -43,7 +43,7 @@ samudra eval samudra_llc/eval.yaml --experiment.data_root /path/to/coarse_LLC432
 
 The training interval is 2011-09-13 00:00 through 2012-09-13 23:00 UTC; validation
 is 2012-09-14 00:00 through 2012-11-15 14:00 UTC. Endpoints are inclusive and
-cannot overlap. Timestamps remain Gregorian and hourly. `data_stride: [1]`
+cannot overlap. Timestamps remain Gregorian and hourly. `data.strides: [1]`
 uses hourly spacing within training windows; a larger stride selects spaced
 snapshots without temporal averaging. The presets explicitly use two input
 and two output states, with the Samudra model on the Gaussian grid and

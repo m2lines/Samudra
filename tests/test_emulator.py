@@ -60,17 +60,7 @@ class Persistence(torch.nn.Module):
 
 
 def _validation_data(cfg: TrainConfig) -> OceanData:
-    bundle = cfg.data.build(
-        data_root=cfg.experiment.resolved_data_root, include_inference=False
-    )
-    return OceanData(
-        bundle,
-        cfg.data.loading,
-        input_steps=cfg.data.input_steps,
-        output_steps=cfg.data.output_steps,
-        normalize_before_mask=cfg.data.normalize_before_mask,
-        masked_fill_value=cfg.data.masked_fill_value,
-    )
+    return cfg.data.build(cfg.experiment.resolved_data_root, include_inference=False)
 
 
 def _persistence(data: OceanData) -> Emulator:

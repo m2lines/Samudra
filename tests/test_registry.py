@@ -33,6 +33,7 @@ from samudra.config import (
     DynamicLossConfig,
     MAELossConfig,
     MSELossConfig,
+    Om4DataSourceConfig,
     OptimizerConfig,
     RolloutObjectiveConfig,
     SamudraConfig,
@@ -183,10 +184,19 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
         def build(self, data, output_dir):
             return Writes(output_dir)
 
+    @sam.register_data_source("om4_mirror")
+    class MirrorConfig(Om4DataSourceConfig):
+        pass
+
     gained = register_gained()
+    data = train_config.data.model_dump()
     cfg = TrainConfig.model_validate(
         {
             **train_config.model_dump(),
+            "data": {
+                **data,
+                "sources": [{**data["sources"][0], "type": "om4_mirror"}],
+            },
             "model": {
                 **train_config.model.model_dump(),
                 "type": "gained",
@@ -200,6 +210,7 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
         }
     )
     assert type(cfg.model) is gained
+    assert type(cfg.data.sources[0]) is MirrorConfig
 
     with MultitonScope():
         trainer = build_trainer(cfg)

@@ -13,7 +13,6 @@ from samudra.aggregator import Aggregator
 from samudra.backend import init_eval_backend
 from samudra.config import EvalConfig, ObsMetricsConfig, ScorecardConfig
 from samudra.constants import BoundaryVarNames, Grid, PrognosticVarNames
-from samudra.data import OceanData
 from samudra.datasets import InferenceDataset
 from samudra.emulator import migrate_checkpoint
 from samudra.metrics.run import open_predictions, run_observation_metrics
@@ -43,10 +42,8 @@ class Eval:
         set_seed(cfg.experiment.rand_seed)
 
         logger.info("Loading data")
-        self.data_bundle = cfg.data.build(
-            cfg.experiment.resolved_data_root,
-            include_inference=True,
-        )
+        data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=True)
+        self.data_bundle = data.bundle
 
         # Getting prognostic and boundary variables
         self.data_layout = self.data_bundle.data_layout
@@ -97,14 +94,6 @@ class Eval:
 
         # Model: built for the data as training built it, from the same
         # sources and their statistics.
-        data = OceanData(
-            self.data_bundle,
-            cfg.data.loading,
-            input_steps=self.input_steps,
-            output_steps=self.output_steps,
-            normalize_before_mask=cfg.data.normalize_before_mask,
-            masked_fill_value=cfg.data.masked_fill_value,
-        )
         self.model = cfg.model.build(data).to(self.device)
 
         get_model_summary(self.model, None, cfg.debug)

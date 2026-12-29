@@ -7,7 +7,6 @@
 from collections.abc import Callable
 from typing import Protocol
 
-from samudra.config import DataSourceType
 from samudra.constants import DataLayout
 from samudra.native_reader import Om4IoRuntime, build_om4_reader
 from samudra.utils.data import CanonicalReader, XarrayCanonicalReader
@@ -21,7 +20,8 @@ class TrainingSourceBackend(Protocol):
         data_location: ResolvedLocation,
         means_location: ResolvedLocation,
         stds_location: ResolvedLocation,
-        source_type: DataSourceType,
+        source_type: str,
+        native_readable: bool,
         data_layout: DataLayout,
     ) -> None: ...
 
@@ -41,7 +41,8 @@ class PythonSourceBackend:
         data_location: ResolvedLocation,
         means_location: ResolvedLocation,
         stds_location: ResolvedLocation,
-        source_type: DataSourceType,
+        source_type: str,
+        native_readable: bool,
         data_layout: DataLayout,
     ) -> None:
         pass
@@ -70,13 +71,14 @@ class NativeOm4SourceBackend:
         data_location: ResolvedLocation,
         means_location: ResolvedLocation,
         stds_location: ResolvedLocation,
-        source_type: DataSourceType,
+        source_type: str,
+        native_readable: bool,
         data_layout: DataLayout,
     ) -> None:
-        if source_type != "om4" and source_type != "cm4":
+        if not native_readable:
             raise ValueError(
-                f"loading.type={self._name!r} currently supports OM4/CM4 sources only; "
-                f"got {source_type!r}"
+                f"loading.type={self._name!r} reads only OM4-family stores; "
+                f"got source type {source_type!r}"
             )
         locations = {
             "data_location": data_location,

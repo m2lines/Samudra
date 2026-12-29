@@ -4,6 +4,7 @@
 
 
 import pathlib
+from typing import ClassVar
 
 import cftime
 import numpy as np
@@ -217,6 +218,16 @@ def test_rust_loading_rejects_non_local_locations_before_open(tmp_path):
 
     with pytest.raises(ValueError, match="requires local data"):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
+
+
+def test_rust_loading_rejects_a_source_it_cannot_read_when_the_config_loads():
+    class OpaqueConfig(Om4DataSourceConfig):
+        native_readable: ClassVar[bool] = False
+
+    source = OpaqueConfig.model_validate(om4_source_config().model_dump())
+    DataConfig(sources=[source])  # The Python loaders read any source.
+    with pytest.raises(ValidationError, match="reads only OM4-family stores"):
+        DataConfig(sources=[source], loading=RustDataLoadingConfig())
 
 
 def test_data_config_output_steps_default_and_override():
@@ -454,7 +465,7 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
         }
     )
 
-    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True)
+    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True).bundle
     source = container.train_sources[0]
     source_data, _, _ = source._xarray_datasets_for_testing()
 
@@ -473,14 +484,20 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
 
     training_container = cfg.build(
         LocalLocation(path=tmp_path), include_inference=False
-    )
+    ).bundle
     assert training_container.inference_source is None
     assert training_container.train_sources[0].time.size == 2
     assert training_container.val_sources[0].time.size == 2
 
-    without_inference = cfg.model_copy(
-        update={"sources": [cfg.sources[0].model_copy(update={"inference_time": None})]}
-    ).build(LocalLocation(path=tmp_path), include_inference=True)
+    without_inference = (
+        cfg.model_copy(
+            update={
+                "sources": [cfg.sources[0].model_copy(update={"inference_time": None})]
+            }
+        )
+        .build(LocalLocation(path=tmp_path), include_inference=True)
+        .bundle
+    )
     assert without_inference.inference_source is None
     assert without_inference.train_sources[0].time.size == 2
     assert without_inference.val_sources[0].time.size == 2
@@ -870,6 +887,43 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     # Saved run configs spell out the old default.
     target = SamudraConfig.model_validate({"pred_residuals": False}).target
     assert target == StatesConfig()
+
+
+def test_the_old_data_stride_setting_is_data_strides(tmp_path):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    old = TrainConfig.model_validate({**values, "data_stride": [1, 2]})
+    assert old.data.strides == [1, 2]
+    same = {**values, "data_stride": [2], "data": {**values["data"], "strides": ["2"]}}
+    assert TrainConfig.model_validate(same).data.strides == [2]
+    for set_strides, old_strides in (([2], [1]), ([1], [2])):
+        with pytest.raises(ValidationError, match="set one"):
+            TrainConfig.model_validate(
+                {
+                    **values,
+                    "data_stride": old_strides,
+                    "data": {**values["data"], "strides": set_strides},
+                }
+            )
+    # A data config built in code keeps its sources.
+    data = DataConfig.model_validate(values["data"])
+    built = TrainConfig.model_validate({**values, "data": data, "data_stride": [2]})
+    assert built.data.strides == [2] and built.data.sources == data.sources
+    with pytest.raises(ValidationError, match="set one"):
+        TrainConfig.model_validate(
+            {
+                **values,
+                "data": data.model_copy(update={"strides": [1]}),
+                "data_stride": [2],
+            }
+        )
+    # A config that spells it the old way is overridden the old way.
+    path = tmp_path / "old.yaml"
+    path.write_text(yaml.safe_dump({**values, "data_stride": [1]}))
+    cfg = TrainConfig.from_yaml_and_cli([str(path), "--data_stride=[1,2]"])
+    assert cfg.data.strides == [1, 2]
+    with pytest.raises(ValidationError, match="pass --data_stride"):
+        TrainConfig.from_yaml_and_cli([str(path), "--data.strides=[1,2]"])
 
 
 def test_optimizer_config_builds_the_optimizer_it_describes():

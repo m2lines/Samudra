@@ -124,7 +124,7 @@ def inference_dataset_pair(
 ) -> tuple[TrainConfig, InferenceDataset, DataLayout]:
     bundle = train_config.data.build(
         train_config.experiment.resolved_data_root, include_inference=True
-    )
+    ).bundle
     source = bundle.inference_source
     assert source is not None
     dataset = InferenceDataset(
@@ -216,7 +216,7 @@ def make_loader(
     container = cfg.data.build(
         cfg.experiment.resolved_data_root,
         include_inference=False,
-    )
+    ).bundle
     data_layout = container.data_layout
     prognostic = data_layout.prognostic_var_names
     boundary = data_layout.boundary_var_names
@@ -242,7 +242,7 @@ def make_loader(
                 )
             )
             for source in sources
-            for stride in cfg.data_stride
+            for stride in cfg.data.strides
         ]
 
         host_dataset: ConcatDataset = ConcatDataset(dataset_list)
@@ -291,7 +291,7 @@ def calc_num_samples(cfg: TrainConfig, time_slice: slice, source_count: int = 1)
     steps = cfg.stage_at(1).length
     input_steps = cfg.data.input_steps
     output_steps = cfg.data.output_steps
-    stride = cfg.data_stride[0]
+    stride = cfg.data.strides[0]
 
     n_samples = data_size - steps * output_steps * stride - (input_steps - 1) * stride
     return n_samples * source_count
@@ -678,7 +678,9 @@ def _llc_data_config(
 
 
 def _llc_torch_dataset(config: DataConfig, tmp_path) -> TorchTrainDataset:
-    container = config.build(LocalLocation(path=tmp_path), include_inference=False)
+    container = config.build(
+        LocalLocation(path=tmp_path), include_inference=False
+    ).bundle
     data_layout = container.data_layout
     return TorchTrainDataset(
         TrainingWindows(

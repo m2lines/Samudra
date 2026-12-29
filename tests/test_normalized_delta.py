@@ -294,7 +294,7 @@ def train_yaml(**changes) -> dict:
 
 def test_a_scaled_head_needs_every_model_step_to_be_one_stored_step():
     TrainConfig.model_validate(train_yaml())
-    with pytest.raises(ValidationError, match=re.escape("data_stride == [1]")):
+    with pytest.raises(ValidationError, match=re.escape("data.strides == [1]")):
         TrainConfig.model_validate(train_yaml(top__data_stride=[1, 2]))
 
 

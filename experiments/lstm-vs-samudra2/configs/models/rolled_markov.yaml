@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q2b-markov: the rolled arm (rolled.yaml) with its latent reset every call, so
+# it carries nothing across the rollout. Train with objectives/checkpointed.yaml.
+type: rolled_unet
+carry: false
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include unet.yaml

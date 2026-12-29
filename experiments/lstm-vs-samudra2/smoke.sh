@@ -43,7 +43,7 @@ for arm in ${ARMS:-$default_arms}; do
   name=lstm-smoke-${SCRIPT%.py}-$STAGE-$arm-$(echo "$shape" | tr -dc 0-9)-${CODE_COMMIT:0:9}
   warm=""
   [[ $STAGE == finetune ]] && warm=$(warm_start_args "$arm" "$FROM")
-  args="$EXP/configs/$config $(arm_args "$arm") $warm --experiment.name=$name \
+  args="$EXP/configs/$config $(arm_args "$arm" "$SCRIPT") $warm --experiment.name=$name \
 --experiment.data_root=$DATA_ROOT --experiment.base_output_dir=$SCR/runs \
 --experiment.wandb.mode=disabled --debug=true --epochs=1 $shape \
 --gradient_accumulation_steps=1"

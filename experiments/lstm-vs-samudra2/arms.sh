@@ -11,12 +11,17 @@
 
 EXP=experiments/lstm-vs-samudra2
 
-arm_args() {  # arm_args ARM
-  local arm=$1
+model_file() {  # model_file ARM [SCRIPT]: Q2 and Q2b both name an arm markov
+  if [[ $1 == markov && ${2:-} == samudra_latent.py ]]; then echo rolled_markov; else echo "$1"; fi
+}
+
+arm_args() {  # arm_args ARM [SCRIPT]
+  local arm
+  arm=$(model_file "$1" "${2:-}")
   test -e "$CODE_DIR/$EXP/configs/models/$arm.yaml" || { echo "unknown arm $arm" >&2; return 2; }
   local args="--model=@$EXP/configs/models/$arm.yaml"
   case $arm in
-    latent | markov | rolled) args="$args --objective=@$EXP/configs/objectives/checkpointed.yaml" ;;
+    latent | markov | rolled | rolled_markov) args="$args --objective=@$EXP/configs/objectives/checkpointed.yaml" ;;
     anchored) args="$args --objective=@$EXP/configs/objectives/anchored.yaml" ;;
   esac
   echo "$args"

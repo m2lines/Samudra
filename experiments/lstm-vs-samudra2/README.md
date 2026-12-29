@@ -68,7 +68,7 @@ model type that composes them, so the stock `samudra train` runs every arm.
 | (none) | the control's U-Net | `samudra` | `control` |
 | `memory.py` (Q1) | `UNetWithMemory`: the control's U-Net with memory cells at its skip merges | `unet_memory` | `mem`, `reset` |
 | `backbone.py` (Q2) | `LatentLSTM`: an encoder, a forcing encoder, an LSTM processor and a decoder | `latent_lstm` | `latent`, `markov`, `anchored` |
-| `samudra_latent.py` (Q2b) | `RolledUNet`: the control's U-Net split into encoder and decoder, with a processor | `rolled_unet` | `rolled` (and `markov` at forecast) |
+| `samudra_latent.py` (Q2b) | `RolledUNet`: the control's U-Net split into encoder and decoder, with a processor | `rolled_unet` | `rolled`, `markov` (`rolled_markov.yaml`) |
 
 `backbone.py` also registers the anchored arm's objective, `consistent_rollout`.
 

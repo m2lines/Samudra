@@ -13,10 +13,12 @@
 #
 #   [ARMS="latent anchored"] bash experiments/lstm-vs-samudra2/launch_q2.sh
 #
-# SCRIPT=samudra_latent.py launches the rolled Samudra 2 arm instead, as runs
-# named lstm-vs-samudra2-s2latent-*, in W&B group lstm-vs-samudra2-q2. SCRIPT
-# now picks only the arms and the names: every arm is a model file
-# (configs/models/ARM.yaml) that `samudra train` runs (arms.sh).
+# SCRIPT=samudra_latent.py launches the rolled Samudra 2 arms instead (rolled by
+# default; ARMS="rolled markov" for both), as runs named
+# lstm-vs-samudra2-s2latent-*, in W&B group lstm-vs-samudra2-q2. SCRIPT now
+# picks only the arms and the names: every arm is a model file
+# (configs/models/ARM.yaml, Q2b's markov rolled_markov.yaml) that
+# `samudra train` runs (arms.sh).
 #
 # A run directory that already exists is refused, so a relaunch can't
 # overwrite a finished run.
@@ -42,7 +44,7 @@ for arm in ${ARMS:-$default_arms}; do
   base=$prefix-base-$arm-${CODE_COMMIT:0:9}
   tuned=$prefix-$arm-${CODE_COMMIT:0:9}
   test ! -e "$RUNS/$base" && test ! -e "$RUNS/$tuned"
-  common="$(arm_args "$arm") --experiment.data_root=$DATA_ROOT \
+  common="$(arm_args "$arm" "$SCRIPT") --experiment.data_root=$DATA_ROOT \
 --experiment.base_output_dir=$RUNS --experiment.wandb.mode=online \
 --experiment.wandb.group=lstm-vs-samudra2-q2"
   base_job=$(submit_train "$base" "$EXP/configs/train.yaml $common \

@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Registered types (models, losses, optimizers, schedules): picked by
-``type:``, from a script, ``plugins:`` or an installed package's entry point."""
+"""Registered types (models, targets, losses, objectives, optimizers, schedules,
+callbacks): picked by ``type:``, from a script, ``plugins:`` or an installed
+package's entry point."""
 
 import importlib
 import importlib.metadata
@@ -28,17 +29,22 @@ from samudra.config import (
     AdamConfig,
     AdamWConfig,
     BaseModelConfig,
+    CallbackConfig,
     DynamicLossConfig,
     MAELossConfig,
     MSELossConfig,
     OptimizerConfig,
+    RolloutObjectiveConfig,
     SamudraConfig,
     SamudraMiniConfig,
     SamudraMultiConfig,
+    TargetConfig,
     TrainConfig,
 )
 from samudra.config_base import TopLevelConfig
 from samudra.emulator import Emulator
+from samudra.objective import Rollout
+from samudra.targets import States
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.schedule import (
@@ -152,14 +158,45 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
         def build(self, optimizer, epochs):
             return torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
 
+    class MarkedStates(States):
+        pass
+
+    @sam.register_target("marked_states")
+    class MarkedStatesConfig(TargetConfig):
+        def build(self, data):
+            return MarkedStates()
+
+    class MarkedRollout(Rollout):
+        pass
+
+    @sam.register_objective("marked_rollout")
+    class MarkedRolloutConfig(RolloutObjectiveConfig):
+        def build(self, loss, data):
+            return MarkedRollout(loss, detach_every=self.detach_every)
+
+    class Writes(Callback):
+        def __init__(self, output_dir):
+            self.output_dir = output_dir
+
+    @sam.register_callback("writes")
+    class WritesConfig(CallbackConfig):
+        def build(self, data, output_dir):
+            return Writes(output_dir)
+
     gained = register_gained()
     cfg = TrainConfig.model_validate(
         {
             **train_config.model_dump(),
-            "model": {**train_config.model.model_dump(), "type": "gained"},
+            "model": {
+                **train_config.model.model_dump(),
+                "type": "gained",
+                "target": "marked_states",
+            },
             "loss": "marked_mse",
+            "objective": {"type": "marked_rollout", "detach_every": 2},
             "optimizer": {"type": "sgd", "momentum": 0.25},
             "scheduler": "constant",
+            "callbacks": ["writes"],
         }
     )
     assert type(cfg.model) is gained
@@ -172,6 +209,11 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     assert type(trainer.optimizer) is torch.optim.SGD
     assert trainer.optimizer.defaults["momentum"] == 0.25
     assert type(trainer.scheduler) is torch.optim.lr_scheduler.ConstantLR
+    assert type(trainer.model.target) is MarkedStates
+    assert type(trainer.objective) is MarkedRollout
+    assert trainer.objective.detach_every == 2
+    (writes,) = [c for c in trainer.callbacks if isinstance(c, Writes)]
+    assert writes.output_dir == cfg.experiment.output_dir
 
 
 @pytest.mark.parametrize(
@@ -481,3 +523,22 @@ def test_a_slot_default_takes_updates_of_its_own_type_only():
     assert (
         Run.model_validate({"optimizer": {"type": "adamw"}}).optimizer == AdamWConfig()
     )
+
+
+def test_old_objective_settings_configure_the_rollout_objective(tmp_path):
+    path = write_config(tmp_path)
+    model = {**model_of(path), "gradient_detach_interval": 3}
+    path = write_config(tmp_path, model=model, delayed_loss_estimate=True)
+
+    objective = TrainConfig.from_yaml(path).objective
+
+    assert objective == RolloutObjectiveConfig(
+        detach_every=3, delayed_loss_estimate=True
+    )
+    path = write_config(
+        tmp_path,
+        model=model,
+        objective={"type": "rollout", "detach_every": 2},
+    )
+    with pytest.raises(ValidationError, match="old spelling says 3"):
+        TrainConfig.from_yaml(path)

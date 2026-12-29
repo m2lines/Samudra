@@ -20,15 +20,16 @@ from samudra.config import (
     DataConfig,
     EvalConfig,
     GpuDataLoadingConfig,
+    IncrementsConfig,
     JulianDate,
     LlcDataSourceConfig,
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
-    ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
     SamudraConfig,
+    StatesConfig,
     TrainConfig,
 )
 from samudra.config_schema import get_pydantic_models
@@ -816,16 +817,26 @@ def test_stage_after_the_last_epoch_warns():
         _train_config(epochs=10, steps=[{"length": 1}, {"length": 4, "from_epoch": 11}])
 
 
-@pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])
-def test_residual_flag_selects_the_default_head_or_none(flag, expected):
-    assert SamudraConfig.model_validate({"residual": flag}).residual == expected
+@pytest.mark.parametrize(
+    "residual,expected",
+    [
+        (True, IncrementsConfig()),
+        (False, StatesConfig()),
+        ({"scale": "increment_rms"}, IncrementsConfig(scale="increment_rms")),
+    ],
+)
+def test_the_old_residual_setting_is_the_target_it_meant(residual, expected):
+    assert SamudraConfig.model_validate({"residual": residual}).target == expected
+    with pytest.raises(ValidationError, match="not both"):
+        SamudraConfig.model_validate({"residual": residual, "target": "states"})
 
 
 def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
-    with pytest.raises(ValidationError, match="replaced by model.residual"):
+    with pytest.raises(ValidationError, match="replaced by model.target"):
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
-    assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+    target = SamudraConfig.model_validate({"pred_residuals": False}).target
+    assert target == StatesConfig()
 
 
 def test_optimizer_config_builds_the_optimizer_it_describes():

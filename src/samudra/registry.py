@@ -198,13 +198,23 @@ class Registry(Generic[C]):
             Annotated[cls, *extra] if extra else cls
             for cls, _ in self._entries.values()
         ]
-        if not classes:
-            raise RuntimeError(f"No {self.category} types are registered")
         check = pydantic.BeforeValidator(self._check)
+        if not classes:
+            # Nothing validates until a type registers: _check rejects a type,
+            # and _reject anything else.
+            return Annotated[Any, pydantic.BeforeValidator(self._reject), check]
         choices: Any = Union[tuple(classes + [type(None)] * optional)]  # noqa: UP007
         if len(classes) == 1:
             return Annotated[choices, check]
         return Annotated[choices, self._discriminator, check]
+
+    def _reject(self, value: Any) -> Any:
+        if value is None:
+            return value
+        raise ValueError(
+            f"No {self.category} types are registered; register one with "
+            f"@samudra.register_{self.category}"
+        )
 
     def _check(self, value: Any) -> Any:
         if isinstance(value, str):

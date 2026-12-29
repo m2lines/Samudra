@@ -22,7 +22,7 @@ import xarray as xr
 import yaml
 from pydantic import ValidationError
 
-from samudra.config import LlcDataSourceConfig, ResidualConfig, TrainConfig
+from samudra.config import IncrementsConfig, LlcDataSourceConfig, TrainConfig
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, migrate_checkpoint
 from samudra.objective import Rollout
@@ -219,7 +219,7 @@ def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
     with pytest.raises(ValueError, match="increment RMS differs"):
         residual_model(2 * q).load_state_dict(saved)
     # Each mismatch names the setting the checkpoint needs.
-    needed = re.escape("set `model.residual: {scale: increment_rms}`")
+    needed = re.escape("set `model.target: {type: increments, scale: increment_rms}`")
     with pytest.raises(ValueError, match=needed):
         residual_model(torch.ones(N)).load_state_dict(saved)
     with pytest.raises(ValueError, match=needed):
@@ -227,7 +227,7 @@ def test_a_checkpoint_loads_only_into_the_head_it_was_trained_with(tmp_path):
 
     direct = residual_model(None).state_dict()
     residual_model(None).load_state_dict(direct)
-    with pytest.raises(ValueError, match="remove model.residual"):
+    with pytest.raises(ValueError, match=re.escape("set `model.target: states`")):
         residual_model(torch.ones(N)).load_state_dict(direct)
 
 
@@ -239,7 +239,9 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
 
     residual_model(None).load_state_dict(legacy)
     residual_model(torch.ones(N)).load_state_dict(legacy)
-    with pytest.raises(ValueError, match="records no residual head"):
+    with pytest.raises(
+        ValueError, match=re.escape("Load it with `model.target: states`")
+    ):
         residual_model(Q).load_state_dict(legacy)
     # No other target existed before targets were recorded, so none loads them.
 
@@ -255,7 +257,9 @@ def test_checkpoints_from_before_the_head_was_recorded_still_load():
     legacy = residual_model(None, output_steps=2).state_dict()
     del legacy["target._extra_state"]
     residual_model(None, output_steps=2).load_state_dict(legacy)
-    with pytest.raises(ValueError, match="records no residual head"):
+    with pytest.raises(
+        ValueError, match=re.escape("Load it with `model.target: states`")
+    ):
         residual_model(torch.ones(N), output_steps=2).load_state_dict(legacy)
     # The Δ-norm experiment branches saved q as a residual_scale buffer, in the
     # layout from before the emulator (no format_version, no network. prefix).
@@ -350,7 +354,7 @@ def scaled_head_config(
     )
     source = train_config.data.sources[0]
     source.data_increment_rms_location = LocalLocation(path=tmp_path / "rms.zarr")
-    train_config.model.residual = ResidualConfig(scale="increment_rms")
+    train_config.model.target = IncrementsConfig(scale="increment_rms")
     return channels, torch.tensor(tau / stds, dtype=torch.float32)
 
 

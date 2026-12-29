@@ -8,7 +8,16 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Self,
+    TypeVar,
+    assert_never,
+)
 
 import cftime
 import numpy as np
@@ -61,7 +70,7 @@ from samudra.models.modules.augment_input import (
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
 from samudra.post_train_eval import CheckpointSweep
-from samudra.registry import new_registry, open_registries
+from samudra.registry import infer_from_fields, new_registry, open_registries
 from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
@@ -95,10 +104,11 @@ from samudra.utils.loss import (
     loss_fn_from_metric,
 )
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
-from samudra.utils.schedule import SchedulerConfig
+from samudra.utils.schedule import ScheduleSlot
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
+    from samudra.callbacks import Callback
     from samudra.data import OceanData
     from samudra.data_backend import TrainingSourceBackend
     from samudra.datasets import TrainBatchLoader, TrainingWindows
@@ -1535,25 +1545,13 @@ class SamudraMiniConfig(BaseModelConfig):
 
 
 def _model_type(model: dict[str, Any]) -> str:
-    """The type of a model config written before models had ``type:``.
-
-    It's the first built-in, in the order validation tried them before, with
-    a field for each of the config's keys that names a built-in's field. Keys
-    that name none, such as retired settings, are left to validation.
-    """
-    builtins = {
+    """The type of a model config written before models had ``type:``."""
+    builtins: dict[str, type[pydantic.BaseModel]] = {
         "samudra": SamudraConfig,
         "samudra_multi": SamudraMultiConfig,
         "samudra_mini": SamudraMiniConfig,
     }
-    known = set().union(*(cls.model_fields for cls in builtins.values()))
-    keys = model.keys() & known
-    for name, cls in builtins.items():
-        if keys <= cls.model_fields.keys():
-            return name
-    raise ValueError(
-        f"Set model.type: no built-in model has all of the fields {sorted(keys)}"
-    )
+    return infer_from_fields(model, builtins, "model")
 
 
 ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
@@ -1697,8 +1695,103 @@ class RolloutValidationConfig(BaseConfig):
 TrainBackendConfig = Literal["cpu", "cuda", "nccl", "auto"]
 
 
-class DynamicLossConfig(pydantic.BaseModel):
-    type: Literal["dynamic"] = "dynamic"
+class LossConfig(BaseConfig, abc.ABC):
+    """A training loss. Each registers under a name (``samudra.register_loss``),
+    which a config's ``loss.type`` picks; ``loss: mse`` is short for
+    ``loss: {type: mse}``.
+    """
+
+    type: str = Field(default="", description="The loss type.")
+
+    @abc.abstractmethod
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        """The loss function, for ``data`` and the model ``model`` describes."""
+
+    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+        """Callbacks the built ``loss`` needs during training; none by default."""
+        return []
+
+
+def _loss_type(loss: dict[str, Any]) -> str:
+    """The type of a loss mapping written before losses had ``type:``, as the
+    old union of the dynamic and gradient losses read it.
+    """
+    builtins: dict[str, type[pydantic.BaseModel]] = {
+        "dynamic": DynamicLossConfig,
+        "gradient": GradientLossConfig,
+    }
+    return infer_from_fields(loss, builtins, "loss")
+
+
+LOSSES = new_registry(
+    "loss",
+    LossConfig,  # type: ignore[type-abstract]
+    infer_type=_loss_type,
+)
+L = TypeVar("L", bound=LossConfig)
+
+
+def register_loss(name: str, *, replace: bool = False) -> Callable[[type[L]], type[L]]:
+    """Register a loss config under ``name``, which ``loss.type`` then picks.
+
+    The class subclasses ``LossConfig`` and returns its loss function from
+    ``build(data, model, device)``. See ``samudra.registry`` for how plugins load.
+    """
+    return LOSSES.register(name, replace=replace)
+
+
+class MetricLossConfig(LossConfig):
+    """A loss that computes one metric."""
+
+    _metric: ClassVar[LossMetric]
+
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return loss_fn_from_metric(self._metric)
+
+
+@register_loss("mse")
+class MSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error over wet cells."""
+
+    _metric = "mse"
+
+
+@register_loss("legacy_mse")
+class LegacyMSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error with land zeroed, averaged over every cell."""
+
+    _metric = "legacy_mse"
+
+
+@register_loss("mae")
+class MAELossConfig(MetricLossConfig):
+    """Per-channel mean absolute error with land zeroed, averaged over every cell."""
+
+    _metric = "mae"
+
+
+@register_loss("mse_mae")
+class MSEMAELossConfig(MetricLossConfig):
+    """The average of the squared and absolute errors per channel, land zeroed."""
+
+    _metric = "mse_mae"
+
+
+@register_loss("mse_diff_weighted")
+class MSEDiffWeightedLossConfig(MetricLossConfig):
+    """The first channel's squared error, then twice the squared error of each
+    difference between adjacent channels, land zeroed.
+    """
+
+    _metric = "mse_diff_weighted"
+
+
+@register_loss("dynamic")
+class DynamicLossConfig(LossConfig):
     metric: LossMetric = "mse"
     limit: float | None = Field(
         description="The ratio of the largest weight to the smallest weight across all channels which we'll allow. Default of None means no limit.",
@@ -1706,9 +1799,25 @@ class DynamicLossConfig(pydantic.BaseModel):
         ge=1.0,
     )
 
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return DynamicLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            limit=self.limit,
+            device=device,
+            num_channels=len(data.layout.prognostic_var_names),
+        )
 
-class GradientLossConfig(pydantic.BaseModel):
-    type: Literal["gradient"] = "gradient"
+    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+        from samudra.callbacks import LossScales
+
+        assert isinstance(loss, DynamicLoss)
+        return [LossScales(loss)]
+
+
+@register_loss("gradient")
+class GradientLossConfig(LossConfig):
     # at the moment this metric is only used for the non-gradient loss
     # (and would take a bit of refactoring to make it work for the gradient loss too)
     # so we fix it to MAE for now until it's clear we what flexibility is needed here.
@@ -1720,36 +1829,17 @@ class GradientLossConfig(pydantic.BaseModel):
         ge=0.0,
     )
 
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return GradientLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            gradient_weight=self.alpha,
+            pad_mode=model.pad,
+        )
 
-Loss = LossMetric | DynamicLossConfig | GradientLossConfig
 
-
-def build_loss_fn(
-    loss_cfg: Loss,
-    device: torch.device,
-    num_channels: int,
-    pad_mode: str,
-) -> LossFnWithContext:
-    match loss_cfg:
-        case str():
-            return loss_fn_from_metric(loss_cfg)
-        case DynamicLossConfig(metric=metric, limit=limit):
-            loss_fn = loss_fn_from_metric(metric)
-            return DynamicLoss(
-                loss_fn=loss_fn,
-                limit=limit,
-                device=device,
-                num_channels=num_channels,
-            )
-        case GradientLossConfig(metric=metric, alpha=alpha):
-            loss_fn = loss_fn_from_metric(metric)
-            return GradientLoss(
-                loss_fn=loss_fn,
-                gradient_weight=alpha,
-                pad_mode=pad_mode,
-            )
-        case _:
-            assert_never(loss_cfg)
+LossSlot = Annotated[LossConfig, LOSSES.slot]
 
 
 class RolloutStage(BaseConfig):
@@ -1815,13 +1905,46 @@ class RolloutCurriculum(BaseConfig):
         return self
 
 
-class OptimizerConfig(BaseConfig):
-    """The optimizer. The learning rate is the top-level ``learning_rate``."""
+class OptimizerConfig(BaseConfig, abc.ABC):
+    """The optimizer. The learning rate is the top-level ``learning_rate``.
 
-    type: Literal["adam", "adamw"] = Field(
-        default="adam",
-        description="``adam``, or ``adamw`` for decoupled weight decay.",
-    )
+    Each registers under a name (``samudra.register_optimizer``), which a
+    config's ``optimizer.type`` picks. Without a type, it's ``adam``.
+    """
+
+    type: str = Field(default="", description="The optimizer type.")
+
+    @abc.abstractmethod
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        """A function from parameters to the optimizer this config describes."""
+
+
+OPTIMIZERS = new_registry(
+    "optimizer",
+    OptimizerConfig,  # type: ignore[type-abstract]
+    infer_type=lambda optimizer: "adam",
+)
+OC = TypeVar("OC", bound=OptimizerConfig)
+
+
+def register_optimizer(
+    name: str, *, replace: bool = False
+) -> Callable[[type[OC]], type[OC]]:
+    """Register an optimizer config under ``name``, which ``optimizer.type``
+    then picks. The class subclasses ``OptimizerConfig`` and returns, from
+    ``build(learning_rate)``, a function from parameters to the optimizer. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return OPTIMIZERS.register(name, replace=replace)
+
+
+@register_optimizer("adam")
+class AdamConfig(OptimizerConfig):
+    """Adam."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.Adam
     betas: tuple[float, float] = Field(
         default=(0.9, 0.999),
         description=(
@@ -1836,15 +1959,23 @@ class OptimizerConfig(BaseConfig):
     def build(
         self, learning_rate: float
     ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
-        """A function from parameters to the optimizer this config describes."""
-        optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[self.type]
         return partial(
-            optimizer,
+            self._optimizer,
             lr=learning_rate,
             betas=self.betas,
             eps=self.eps,
             weight_decay=self.weight_decay,
         )
+
+
+@register_optimizer("adamw")
+class AdamWConfig(AdamConfig):
+    """AdamW: Adam with decoupled weight decay."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.AdamW
+
+
+OptimizerSlot = Annotated[OptimizerConfig, OPTIMIZERS.slot]
 
 
 class TrainConfig(TopLevelConfig):
@@ -1877,7 +2008,7 @@ class TrainConfig(TopLevelConfig):
     preemptible: bool = True
     batch_size: int = 2
     learning_rate: float = 2e-4
-    optimizer: OptimizerConfig = OptimizerConfig()
+    optimizer: OptimizerSlot = AdamConfig()
     grad_clip: float = Field(
         default=1.0,
         gt=0,
@@ -1887,8 +2018,8 @@ class TrainConfig(TopLevelConfig):
         ),
     )
     gradient_accumulation_steps: int = 1
-    scheduler: SchedulerConfig | None = None
-    loss: Loss = "mse"
+    scheduler: ScheduleSlot | None = None
+    loss: LossSlot = MSELossConfig()
     finetune: bool = False
     resume_ckpt_path: str | None = None
     debug: bool = False

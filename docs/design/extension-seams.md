@@ -15,12 +15,11 @@ the same code, or a script copies code out of the library, that marks a gap in t
 script marks these places with a `# Library gap:` comment and lists them in its README.
 
 The ports were written in parallel, so no port saw another's gaps. This note collects all of them,
-checks each claim against `main` at d859ba825, and groups them by the seam that would close them.
-A *seam* is a place where a subclass, plugin or config can change the library's behaviour without
-copying library code. The note then checks the seams against the experiments the lab that develops
-Samudra plans next, and against the cost each one adds. The aim is a library that handles the
-problem's inherent complexity (grids, budgets, ensembles, long rollouts) with as few concepts of its
-own as possible.
+checks each claim against `main` at d859ba825, and groups them by the seam that would close them. A
+*seam* is a place where a subclass, plugin or config can change the library's behaviour without
+copying library code. The note then checks the cost each seam adds. The aim is a library that
+handles the problem's inherent complexity (grids, budgets, ensembles, long rollouts) with as few
+concepts of its own as possible.
 
 | Experiment | PR | What it needed from the library |
 | --- | --- | --- |
@@ -82,36 +81,10 @@ how many of the ten PRs hit a gap the seam would close.
 | Trainer settings any network gets: precision, multi-GPU training, schedules over several parameter groups | 1 | 1.6 |
 | Configs that build on configs; plugin plumbing | 6–10 each | out of scope here |
 
-Ensembles and correctors have only one or two ports behind them; the lab's plans (next section)
-are why they are proposed anyway. The trainer settings are small, and every new network would
+Ensembles and correctors have only one or two ports behind them. They are proposed anyway because
+probabilistic models and budget constraints are common in ocean and climate emulation; ACE and
+SamudrACE already use correctors. The trainer settings are small, and every new network would
 otherwise repeat them.
-
-## What the lab's plans add
-
-The ports test what the library already tries to do. The lab's research plans test what it will
-have to do. In broad terms, they include:
-
-- probabilistic models trained with the CRPS on small ensembles, on several simulations and on
-  observations at once;
-- models of the ocean's response to forcing, such as rising CO₂;
-- biogeochemical tracers added to a pretrained model, with explicit, differentiable chemistry;
-- coupling with an atmosphere emulator, as in SamudrACE;
-- heat, salt and carbon budgets enforced on every predicted state;
-- large ensembles of long forecasts under altered forcing, with diagnostics computed on the GPU as
-  the run goes;
-- gradients of ocean quantities with respect to the forcing, through long rollouts;
-- training and inference split across GPUs by data, by ensemble member and by region of the grid.
-
-Three conclusions follow, and the proposals below include them:
-
-- **Ensembles can't wait.** The planned models are probabilistic, so the shape of an ensemble must
-  be settled before the API freeze on 2027-01-08, after which the public API changes only
-  compatibly (1.5).
-- **Correctors are central.** The planned models enforce budgets, and the explicit chemistry and
-  the age tracer are the same kind of step (2.6).
-- **Running experiments with a trained model is its own category.** Forecasts with altered forcing,
-  running diagnostics and gradients through a rollout have no seam today (category 4), and neither
-  does loading a pretrained model into a larger one.
 
 ## Category 1: the training path has no seam for "the same, plus a little"
 
@@ -223,15 +196,16 @@ generic "training forward" method would be a second path every emulator has to k
 - `samudra` exports `ModelBatch` and `TrainBatchOutput` (it already exports `RolloutStep` and
   `RolloutState`). `Emulator.advance_history` becomes public.
 
-**1.5 Randomness and ensembles: settle the shape now.** Two ports needed these, and the lab's
-planned models are probabilistic, so their shape must be fixed before the API freeze, even if the
-evaluation tooling comes later. The shape follows one idea: what `predict` returns is a sample from
-the model's forecast distribution. A deterministic model's distribution has a single value, so one
-sample is all of it; CRPS and diffusion models draw several. A set of members is then an empirical
-distribution, and MSE and CRPS are both scores of a distribution against the truth. Evaluation and
-checkpoint selection treat deterministic and probabilistic models the same way, without special
-cases. Otter's own forecasting model is built this way: it returns a `Distribution`, and its
-deterministic models return a `Delta` (`otter/models/distributions.py` in
+**1.5 Randomness and ensembles: settle the shape now.** Two ports needed these. Their shape must be
+fixed before the API freeze on 2027-01-08, after which the public API changes only compatibly:
+changing tensor shapes later would break every network and loss. The evaluation tooling can come
+later. The shape follows one idea: what `predict` returns is a sample from the model's forecast
+distribution. A deterministic model's distribution has a single value, so one sample is all of it;
+CRPS and diffusion models draw several. A set of members is then an empirical distribution, and MSE
+and CRPS are both scores of a distribution against the truth. Evaluation and checkpoint selection
+treat deterministic and probabilistic models the same way, without special cases. Otter's own
+forecasting model is built this way: it returns a `Distribution`, and its deterministic models
+return a `Delta` (`otter/models/distributions.py` in
 [cambridge-mlg/otter](https://github.com/cambridge-mlg/otter)).
 
 The API that follows:
@@ -411,15 +385,16 @@ change, and it never sees the label. It declares the step inputs it needs, such 
 a corrector leaves land as the target set it. Correctors run in training as well as in forecasts,
 so gradients flow through them.
 
-The lab plans to enforce budgets in its models: heat, salt and carbon inventories that change
-only through surface fluxes. Each budget is a corrector that projects the predicted state onto states whose
+The main use is enforcing budgets: heat, salt and carbon inventories that change only through
+surface fluxes. Each budget is a corrector that projects the predicted state onto states whose
 inventory change matches the integrated flux, using `ctx.geometry.integral` (2.2), physical units
-(2.3), and the interval and the forcing over it (2.4). Explicit carbonate chemistry, gas exchange and an age tracer's clock
-are correctors of the same shape. Ai2's `fme` library, which ACE and SamudrACE run on, calls this
-concept a corrector; its ocean heat content correction scales predicted temperature by one uniform
-factor so the heat budget closes. The heat closure port (#1141) becomes a corrector plugin. The
-corrector itself is not much shorter than its emulator subclass; the gain is that correctors stack,
-and that most of that port's code, its geometry and step lengths, goes away with 2.2–2.4.
+(2.3), and the interval and the forcing over it (2.4). Explicit carbonate chemistry, gas exchange
+and an age tracer's clock are correctors of the same shape. Ai2's `fme` library, which ACE and
+SamudrACE run on, calls this concept a corrector; its ocean heat content correction scales predicted
+temperature by one uniform factor so the heat budget closes. The heat closure port (#1141) becomes a
+corrector plugin. The corrector itself is not much shorter than its emulator subclass; the gain is
+that correctors stack, and that most of that port's code, its geometry and step lengths, goes away
+with 2.2–2.4.
 
 ## Category 3: an objective can't read the data it wants
 
@@ -440,16 +415,16 @@ calls and with a second read of every replayed row.
 internal calls. It doesn't remove the
 second read; choosing the loader's sampler would, and waits until replay has shown it helps.
 
-Splits made of several intervals also wait, but not for long: models of the forced response hold
-out whole scenarios and forcing amplitudes, so a split must become a set of runs and intervals before
-they train.
+Splits made of several intervals also wait, until a model needs to hold out whole runs or scenarios
+rather than a span of years.
 
 ## Category 4: running experiments with a trained model
 
-No port needed this, because the ports train models and score them. The lab's plans use trained
-models as instruments: forecasts under altered forcing, diagnostics computed as a long run goes, and
-gradients through a rollout. Today `forecast` reads the forcing from the data, holds every field in
-memory and runs without gradients, so none of these is possible without copying its loop.
+No port needed this, because the ports train models and score them. Science with an emulator also
+uses a trained model as an instrument: forecasts under altered forcing, diagnostics computed as a
+long run goes, and gradients through a rollout. Today `forecast` reads the forcing from the data,
+holds every field in memory and runs without gradients, so none of these is possible without copying
+its loop.
 
 **4.1 `Emulator.rollout`: the forecast loop on tensors, as a generator.**
 
@@ -464,8 +439,8 @@ every step; there is no label), and yields one prediction and state per step. It
 `checkpoint=True` recomputes each step's activations in the backward pass to bound memory. Each of
 the three needs is then ordinary Python:
 
-- **Altered forcing** is a transformed iterable: add a pulse over the Southern Ocean, or subtract a
-  wind trend, before the forcing reaches the model.
+- **Altered forcing** is a transformed iterable: add a pulse to one region's heat flux, or remove a
+  trend from the wind stress, before the forcing reaches the model.
 - **Running diagnostics** are the loop body: reduce each prediction with `ctx.geometry`, keep the
   sums, and drop the fields.
 - **Gradients** flow because nothing stops them. The caller marks the forcing as requiring
@@ -478,13 +453,12 @@ case. Training keeps its own loop in `Rollout.loss`, because it interleaves labe
 and detaching the state every few steps; once `rollout` has settled, `Rollout.loss` can be
 rebuilt on it.
 
-**4.2 Loading a pretrained model into a larger one.** The biogeochemistry models add tracer
-channels to a pretrained backbone, the forced-response models add inputs, and the 1° models start
-from the quarter-degree one. Today a fine-tune loads its weights strictly, and adding a block to a
-level renames its parameters. A loader takes an explicit mapping from old parameter names to new
-ones, and the new parameters start as their module defines: a module can offer
-`start_as_identity`, as `ConvNeXtBlock` does today, behind a small protocol. Anything the mapping
-doesn't account for is an error.
+**4.2 Loading a pretrained model into a larger one.** A fine-tune that adds channels or inputs to a
+pretrained model, or starts a model at one resolution from another, needs this. Today a fine-tune
+loads its weights strictly, and adding a block to a level renames its parameters. A loader takes an
+explicit mapping from old parameter names to new ones, and the new parameters start as their module
+defines: a module can offer `start_as_identity`, as `ConvNeXtBlock` does today, behind a small
+protocol. Anything the mapping doesn't account for is an error.
 
 ## What adopting it would change in the ports
 
@@ -528,8 +502,7 @@ only add to public types.
 
 - **Sharing heat and salt content between training and analysis.** `Geometry`'s reductions and its
   conversion to xarray (2.2) make this a later, separate change, together with settling the two heat
-  capacities (#975). The lab's plan to compute every diagnostic the same way on the emulator and on
-  its parent will need it within the first year.
+  capacities (#975).
 - **Configs that build on other configs or on earlier runs** (Δ-norm 2→2, error persistence, LSTM,
   heat closure, Otter, axial attention): there is no `extends:` or override on include, `!include`
   can't name a bundled preset, `--model=@file` merges rather than replaces, eval can't start from a
@@ -545,7 +518,7 @@ only add to public types.
 1. Should per-channel losses become named metrics (1.3), replacing `loss_per_channel` in
    `TrainBatchOutput`? The dynamic loss and the logs read them today.
 2. Is "members on the batch axis, each window's members together" (1.5) the right ensemble shape,
-   given that the lab will split members across GPUs? The alternative is a member axis of its own,
+   given that members may be split across GPUs? The alternative is a member axis of its own,
    which every network and loss would then see.
 3. Should `Geometry` and the data changes behind it (2.2) land in `samudra` and `data/` together, or
    `samudra` first, reading what the stores already hold?

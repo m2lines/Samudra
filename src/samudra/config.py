@@ -2221,7 +2221,7 @@ class TrainConfig(TopLevelConfig):
     data_stride: CliSuppress[list[int] | None] = Field(
         default=None,
         exclude=True,
-        description="The old spelling of data.strides, which it moves to.",
+        description="The way to configure data.strides, which has now moved.",
     )
 
     # Data parameters at root level

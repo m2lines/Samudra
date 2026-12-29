@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The official 1° OM4 v2026-09 dataset (docs/data.md): set experiment.data_root
+# to a copy of s3://m2lines-pubs/Samudra/v2026-09/om4_onedeg/, which holds OM4.zarr
+# with its means, stds and OM4_increment_rms.zarr (read because the model
+# predicts increments scaled by it). Two input states, one five-day output per
+# call: the Δ-norm 2→1 setup. The Python loader reads hfds_anomalies as it is
+# derived on the fly; it is slow at 1° (about 26 s per batch on Torch in the
+# error-persistence port). Whatever the loader, replay.py reads its replayed
+# windows through this Python path.
+sources:
+  - type: om4
+    prognostic_vars_key: thermo_dynamic_all
+    boundary_vars_key: tau_hfds_hfds_anom
+    train_time:
+      start: "1975-01-03"
+      end: "2013-09-30"
+    val_time:
+      start: "2013-10-05"
+      end: "2014-10-05"
+    inference_time:
+      start: "2014-10-10"
+      end: "2022-12-24"
+    data_location: OM4.zarr
+    data_means_location: OM4_means.zarr
+    data_stds_location: OM4_stds.zarr
+loading:
+  type: cpu
+  concurrent_compute: true
+inference_loading:
+  num_workers: 4
+  persistent_workers: true
+input_steps: 2
+output_steps: 1

@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The replay arm: the control (control.yaml) with #1046's replay settings. Every
+# row of every batch restarts from a buffer entry (replay_fraction: 1, as in
+# #1046): 32 entries per rank, each advanced one model step each time it trains,
+# restarted from truth when its lead would reach the cap, and 4 other entries
+# restarted every 16 batches.
+#
+# The lead cap grows from 3 to 5 to 7 model steps at epochs 8 and 16. An
+# objective sees the epoch only through the curriculum stage, so `steps` has
+# three stages of the same 4-step rollout, and the caps are listed per stage.
+#
+# Global batch 32: 4 GPUs x batch 4 x accumulation 2.
+plugins: [replay]
+
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation: !include rollout_validation.yaml
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 2
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: mse
+objective:
+  type: replay
+  buffer_size: 32
+  replay_fraction: 1.0
+  max_lead_steps: [3, 5, 7]
+  advance_steps: 1
+  refresh_every: 16
+  seed: 15
+steps:
+  - { length: 4 }
+  - { length: 4, from_epoch: 8 }
+  - { length: 4, from_epoch: 16 }
+preemptible: true
+backend: auto
+
+experiment:
+  name: replay_replay
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

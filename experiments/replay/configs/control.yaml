@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control: the 1° Δ-norm 2→1 recipe on #1046's 4-step rollouts, every
+# rollout starting from a true state (the built-in rollout objective).
+#
+# Global batch 32: 4 GPUs x batch 4 x accumulation 2.
+debug: false
+disk_mode: true
+save_freq: 5
+rollout_validation: !include rollout_validation.yaml
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 2
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: mse
+objective: rollout
+steps: 4
+preemptible: true
+backend: auto
+
+experiment:
+  name: replay_control
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model.yaml

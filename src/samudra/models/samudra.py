@@ -58,11 +58,29 @@ class Samudra(nn.Module):
     def forward(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
+        fts = self.embed(prognostic, boundary, ctx)
+        with self.autocast():
+            fts = self.unet(fts)
+        return self.head(fts)
+
+    def autocast(self) -> torch.autocast:
+        """The precision the network runs its U-Net in: bfloat16 if configured.
+
+        ``forward`` runs ``unet`` inside it; code that calls the U-Net's stages
+        itself (``unet.encode``, ``unet.decode``) should too.
+        """
+        return autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16)
+
+    def embed(
+        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+    ) -> torch.Tensor:
+        """The U-Net's input: the states and forcing stacked by channel, with
+        any positional and coordinate channels.
+        """
         # Samudra is a single-scale model; fuse prognostic + boundary into
         # the single channel-stacked input its backbone expects.
         fts = torch.cat((prognostic, boundary), dim=1)
-
-        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
+        with self.autocast():
             if self.positional_params is not None:
                 pos = self.positional_params.unsqueeze(0).expand(
                     fts.shape[0], -1, -1, -1
@@ -71,13 +89,14 @@ class Samudra(nn.Module):
 
             if self.add_3d_coordinates is not None:
                 fts = self.add_3d_coordinates(fts, ctx.input_resolution_cpu)
+        return fts
 
-            fts = self.unet(fts)
-            fts = self.padding(fts, self.N_pad)
+    def head(self, fts: torch.Tensor) -> Prognostic:
+        """The output convolution, in float32, from the U-Net's output."""
+        fts = self.padding(fts, self.N_pad)
         # TODO(jder): would be nice to keep inputs in bfloat16 and
         # have the convolution use float32 internally & in output dtype.
-        fts = fts.to(torch.float32)
-        return self.decoder(fts)
+        return self.decoder(fts.to(torch.float32))
 
 
 # Samudra 2's architecture, as in the samudra_om4_v2 preset's model.yaml.

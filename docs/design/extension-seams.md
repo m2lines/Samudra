@@ -73,10 +73,11 @@ how many of the ten PRs hit a gap the seam would close.
 | Conditioning reaches blocks and norms inside the U-Net | 4 | 2.5 |
 | An objective sees the curriculum, its progress and the optimizer's steps | 4 | 1.4 |
 | Steps that know their time interval; batches that know where their windows came from | 4 | 2.4 |
-| Hooks in the rollout loop | 3 | 1.2 |
+| A rollout loop that is easy to change | 3 | 1.2 |
 | Public batch types | 3 | 1.4 |
 | Randomness and ensembles | 2 | 1.5 |
 | Reading a chosen window of training data | 2 | 3.1 |
+| Mixing sources; windows that follow the calendar | 0 (the observation task) | 3.2 |
 | Corrections applied to each prediction | 1 | 2.6 |
 | Trainer settings any network gets: precision, multi-GPU training, schedules over several parameter groups | 1 | 1.6 |
 | Configs that build on configs; plugin plumbing | 6–10 each | out of scope here |
@@ -94,7 +95,7 @@ otherwise repeat them.
 | --- | --- | --- |
 | `BaseModelConfig.build` always makes a plain `Emulator` | LSTM (×3 scripts), CRPS, diffusion, heat closure, JEPA, Otter | build the stock emulator, then move its network and target into their own class; Otter subclasses `Emulator` for one line, `inputs = ("time",)`, and overrides `build` too |
 | Every model config inherits the U-Net's fields (`last_kernel_size`, `pad`, `add_3d_coordinates`) | JEPA, Otter | reject non-default values by hand |
-| `Rollout.loss` has no hooks | LSTM consistency, error persistence, band bias, replay | copy the ~30-line loop to change a label, add a term, or start from a stored state |
+| `Rollout.loss` can't be changed in part | LSTM consistency, error persistence, band bias, replay | copy the ~30-line loop, with internal pieces, to change a label, add a term, or start from a stored state |
 | A loss term made inside the network has no way out | Otter (mixture-of-experts load balancing) | pass it through a mutable list the objective sets and reads |
 | An objective can't report metrics | error persistence, band bias, JEPA, replay, diffusion, Otter | write them to the text log or a CSV file |
 | Config callbacks run after `Checkpoint` and `WandBLogging` | JEPA, error persistence, diffusion | their metrics reach neither, so they can't select checkpoints |
@@ -141,22 +142,67 @@ Declaring step inputs such as the date on the network instead of the emulator wa
 left out: with this hook it costs one line, while a `Network.inputs` attribute would need every
 emulator and loader path to read it.
 
-**1.2 `Rollout` exposes its loop as hooks.** The loop stays in one place, and a subclass
-overrides only the step it changes:
+**1.2 The rollout loop is a short recipe built from public parts.** Four ports copied `Rollout.loss`
+to change one thing in it. One fix is to give the loop hooks, one per thing a port changed. But
+hooks derived from four ports cover the cases those four ports needed. A rollout objective can vary
+along at least six axes, and hooks fitted to the ports cover two and a half of them:
+
+| What a rollout objective can vary | Examples | Hooks fitted to the ports? |
+| --- | --- | --- |
+| Where it starts | the data; a replayed state; a learned initializer | partly |
+| What drives each step | forcing from the data; altered forcing; a coupled atmosphere that reacts to predicted SST | no |
+| What the next step takes as input | its own prediction; the truth (teacher forcing); a random mix of the two (scheduled sampling); the prediction nudged toward observations | no |
+| What each step is compared against | the label; a modified label; a label at some steps only; observations in their own space; nothing | partly |
+| How comparisons combine | per-step weights; terms over the whole rollout | yes |
+| Where gradients flow | detaching every few steps; truncated backpropagation | the existing `detach_every` only |
+
+`Emulator.start` takes step inputs, like `step`, so a learned initializer that builds the first
+state from observations, their masks and a forcing history (as the observation task's does) is a
+`start` override.
+
+So the library offers parts, not a framework to plug into. Every piece the loop uses is public and
+documented, and `Rollout.loss` is the reference recipe, short enough to read in one glance and to
+copy and edit:
 
 ```python
-class Rollout(Objective):
-    def label(self, emulator, index, state, prediction, step) -> Tensor: ...  # error persistence
-    def step_terms(self, emulator, index, state, prediction, next_state, step) -> dict[str, Tensor]: ...
-    def rollout_terms(self, emulator, states, predictions, batch) -> dict[str, Tensor]: ...  # band bias, replay
+def loss(self, emulator, batch):
+    state = emulator.start(batch[0].prognostic, batch.ctx)            # where it starts
+    per_step = []
+    for index, step in enumerate(batch.steps):
+        if self.detach_every and index and index % self.detach_every == 0:
+            state = state.detach()                                     # where gradients flow
+        prediction, next_state = emulator.step(                        # what drives the step
+            state, step.forcing, batch.ctx, **step.inputs)
+        per_step.append(self.loss_fn(                                  # what it's compared against
+            *emulator.loss_coordinates(state.history, prediction, step.label), batch.ctx))
+        state = next_state                                             # what the next step takes
+    loss = torch.stack(per_step).mean()                                # how comparisons combine
+    return TrainBatchOutput(loss, metrics={"loss": loss})
 ```
 
-`state` is the state the step started from, which a loss on increments needs, and `next_state` the
-state after it, which the LSTM consistency term compares. A term is a named, weighted scalar; the
-loss is the sum of all terms, and each one is logged under its name (1.3), so terms need no type of
-their own. Error persistence shrinks to about ten lines, and band bias and the LSTM consistency loss
-to one override each. Replay changes the batch's first state, forcing and labels before calling
-`Rollout.loss`, and reads the rollout's final states in `rollout_terms`.
+Each variant the ports and their successors need is then a small edit to this recipe, in a class of
+their own:
+
+- error persistence adds the carried-over error to `step.label`;
+- the LSTM consistency term and band bias add named terms to `metrics` and to the loss;
+- replay starts from a stored state instead of `batch[0].prognostic`;
+- scheduled sampling sets `state` to `emulator.advance_history(state.history, step.label)` instead
+  of `next_state` on a random fraction of steps;
+- supervision at some steps only skips the comparison when a step has no label.
+
+The recipe stays this short because features live in the parts, not the loop: ensemble members
+(1.5) and correctors (2.6) happen inside `start` and `step`, so a copied loop gets them without
+changes. That is also what keeps copies from drifting as the library changes. The parts are
+`Emulator.start`, `step`, `loss_coordinates` and `advance_history` (made public),
+`RolloutState.detach`, `ModelBatch` and `TrainBatchOutput` (exported, 1.4), and the loss itself. A
+term is a named scalar: the objective adds it to the loss with its weight and puts it in `metrics`,
+which reach the logs and checkpoint selection (1.3). It needs no type of its own.
+
+The alternative was one hook, `transition(emulator, index, state, prediction, next_state, step) ->
+(terms, next_state)`, which covers every axis but the first two. It would make the library a
+framework: you could plug into it, but then you would have to. The held-out experiments (see the
+end of this note) write their loops from the recipe; if they repeat the same edits to it, that
+repetition is the evidence for adding a helper or a hook.
 
 Two objectives still don't combine automatically. If a recipe needs both, such as error persistence
 with band bias, it composes them in a subclass. A general way to combine objectives waits until a
@@ -168,7 +214,7 @@ would put a training concern into the emulator's inference interface.
 channel by which an objective's numbers reach the logs and checkpoint selection:
 
 - `TrainBatchOutput` gains `metrics: dict[str, Tensor]`, averaged across ranks like the loss. It
-  holds every term from 1.2, and anything else the objective wants logged.
+  holds every named term in the loss (1.2), and anything else the objective wants logged.
 - An optional `Objective.validate(emulator, batch) -> dict[str, Tensor]` defaults to today's
   one-step loss. The diffusion objective returns its cheap denoising loss, instead of running the
   full sampler; an ensemble objective returns the CRPS.
@@ -194,7 +240,7 @@ generic "training forward" method would be a second path every emulator has to k
 - Objective state is saved and restored per rank when an objective asks for it (replay's
   buffers).
 - `samudra` exports `ModelBatch` and `TrainBatchOutput` (it already exports `RolloutStep` and
-  `RolloutState`). `Emulator.advance_history` becomes public.
+  `RolloutState`), which the rollout recipe (1.2) uses.
 
 **1.5 Randomness and ensembles: settle the shape now.** Two ports needed these. Their shape must be
 fixed before the API freeze on 2027-01-08, after which the public API changes only compatibly:
@@ -242,8 +288,9 @@ rather than of a model:
   training loss from EDM, Karras et al. 2022);
 - a teacher network, or an EMA the objective can run (JEPA keeps its own);
 - forcing that depends on each predicted state during training, as a coupled fine-tune with an
-  atmosphere emulator would need. Neither the hooks nor rewriting the batch covers it; it waits
-  for that fine-tune.
+  atmosphere emulator would need. A loop written from the recipe (1.2) can call an atmosphere
+  model between steps, but feeding that model's output back as forcing needs a coupling interface;
+  it waits for that fine-tune.
 
 ## Category 2: the library has no model of the ocean it emulates
 
@@ -286,6 +333,7 @@ class StepContext:
     geometry: Geometry       # cell areas, 2-D coordinates, thicknesses, ocean fraction (2.2)
     variables: Variables     # what each channel is (2.3)
     normalizer: Normalizer   # physical and normalized units, per channel (2.3)
+    source: Tensor           # which source each window came from (2.4)
 
     def at(self, shape) -> "StepContext": ...   # coarsened to a feature map's shape (2.5)
 ```
@@ -294,20 +342,38 @@ Each part changes for its own reasons, and a new need becomes a new part, not a 
 masks. `BatchGrid` and `Geometry` together are the RFC's `Grid`. Existing code reads `BatchGrid`'s
 fields through `ctx` in 13 places in `samudra` (6 of them the mask) and in 18 lines of tests; each
 becomes `ctx.grid.…`. Because `StepContext` is public, that change lands before the API freeze
-(see the order of work). The context comes
-from the data, one per source, and travels by reference, so it costs nothing per batch; its
-coarsened versions are computed once per source and cached. Anything that varies per window belongs
-on the batch or its steps (2.4), not here. The data builds it, through a new `data.context()`,
-which tests call on the mock data as they build a batch today.
+(see the order of work). The data builds the context, through a new `data.context()`, which
+tests call on the mock data as they build a batch today.
+
+**Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
+batch size. When a whole grid is one window, as for OM4 today, the context is built once per
+source with a leading 1, travels by reference and costs nothing per batch, and its coarsened
+versions are cached. When windows are regional tiles, as in native-resolution LLC4320 training,
+each tile has its own coordinates, areas and masks, and the batch's context stacks them. Code that
+reads the context works the same either way. Time-varying things (the date, the interval) stay on
+the steps (2.4).
 
 **2.2 `Geometry`: where the cells are, how big they are, and how to sum over them.** It holds 2-D
 latitude and longitude, cell area, layer thickness per cell (including partial bottom cells) and
 ocean fraction, all read from the store and never broadcast from 1-D axes. Cell volume follows from
-those. It also owns the reductions over the grid: `ctx.geometry.mean(x)` and
-`ctx.geometry.integral(x)`, over area or volume. Losses, correctors and diagnostics call these
-instead of writing `(x * area).sum()`. When training is split across GPUs by domain, these
-reductions are the one place that must sum across GPUs, so routing every global sum through them
-keeps that change in one place. Ai2's `fme` does the same with its `GriddedOperations`.
+those. Its horizontal axes are named `y` and `x`, not latitude and longitude, because on a curved
+grid they are indices, not coordinates.
+
+It also owns the reductions over the grid: `ctx.geometry.mean(x)` and `ctx.geometry.integral(x)`,
+over area or volume. Losses, correctors and diagnostics call these instead of writing
+`(x * area).sum()`. Three things then have one home:
+
+- **Ownership.** When tiles overlap, each cell is counted once, through an ownership weight.
+- **Fixed denominators.** A mean's denominator comes from the masks, not from the batch, so losses
+  over chunks of a batch add up to the loss over the whole batch.
+- **Sums across GPUs.** When a grid is split across GPUs, these reductions are the one place that
+  must sum across them, and they run their collective on the right device.
+
+Ai2's `fme` routes its reductions through one object in the same way (`GriddedOperations`). Norm
+layers are reductions too: a GroupNorm normalizes over the whole map, so under domain splitting it
+must sum across GPUs, and under tiling its output depends on where a tile sits. That is a property
+of the network, not of `Geometry`, and a network meant for tiles or shards chooses its norm
+accordingly.
 
 On the data side, sources expose these measures, `to_xarray_dataset` keeps fields that have a depth
 axis, `DataLayout.dz` comes from the store, and the true cell volumes (#973) are published as a
@@ -316,14 +382,15 @@ already reads (`areacello`, `ocean_fraction`, `dz`), so training and analysis sh
 geometry while today's metrics and invariants stay as they are.
 
 **2.3 `Variables` and `Normalizer`.** These are the RFC's objects, landed in their smallest form.
-`Variables` describes each channel as a variable, a level and a kind (prognostic, forcing or
-static), with its units and its mask: `ctx.variables.index("thetao", depth_level=3)` replaces parsing
+`Variables` describes each channel as a variable, a depth level and a kind (prognostic, forcing or
+static), with its units and its mask, and marks which channels are the two components of a vector
+(`uo` and `vo`, wind stress), which a grid with rotated faces must rotate together: `ctx.variables.index("thetao", depth_level=3)` replaces parsing
 channel names. `Normalizer` converts between normalized and physical units with the source's own
 statistics, so a loss or correction in physical units works with any number of sources. Both wrap
 what exists (`DataLayout` and the per-source statistics) rather than replace it.
 
-**2.4 Steps know their time interval and their forcing; batches know where their windows came
-from.**
+**2.4 Steps know their time interval, their forcing and their targets; batches know where their
+windows came from.**
 
 - Each `RolloutStep` can carry the interval it covers, as a step input with start and end times
   per window. OM4's values are 5-day means, so a step is an interval rather than an instant. The
@@ -335,8 +402,15 @@ from.**
   union, and each component receives only what it declared.
 - A step can also carry the forcing over the interval it predicts, as well as at its input times.
   A budget corrector needs the surface flux into the ocean during the step it corrects.
-- `ModelBatch` gains `origins`, the source and window index of each window, which the emulator
-  never sees. It records where a window came from, and it is what replay needs (3.1).
+- A step can carry targets other than the next state: named, each with its own mask, such as
+  gridded SST and SSH at some steps, or a monthly mean of interior profiles. The dense label stays
+  `step.label` and may be absent, and the others are `step.targets`. Observation training compares
+  a prediction with these through an observation operator of its own, in the loop (1.2). Masks
+  that change from window to window or step to step travel with their targets, not in the context.
+- `ModelBatch` gains `origins`, the source and window index of each window. It records where a
+  window came from, and it is what replay needs (3.1). Which source a window came from is also in
+  the context (2.1), because a network may condition on it, as the observation task's per-source
+  input adapters do.
 
 **2.5 Blocks can see the grid at their own resolution, and conditioning is separate.** A block in
 the U-Net's third level (a resolution of the U-Net, not a depth level) works on a 45 × 90 map, so it needs the land mask and cell areas at that
@@ -418,6 +492,14 @@ second read; choosing the loader's sampler would, and waits until replay has sho
 Splits made of several intervals also wait, until a model needs to hold out whole runs or scenarios
 rather than a span of years.
 
+**3.2 A mixture of sources, and windows defined by a rule.** Observation training draws each update
+from one source, in a set proportion, from sources whose forcing differs (eight atmospheric fields
+for observations, three for OM4). Its windows follow calendar months, so they are six or seven
+steps long, and their time bins are anchored at each month's start. Today `OceanData` holds sources
+of one shape, and a window is a fixed number of steps. Both have to generalize before the
+observation task can move onto the library: a mixture of sources with a sampling rule, and a window
+given by a rule (fixed length, or calendar-aligned) rather than a count.
+
 ## Category 4: running experiments with a trained model
 
 No port needed this, because the ports train models and score them. Science with an emulator also
@@ -449,8 +531,8 @@ the three needs is then ordinary Python:
 `rollout` replaces the private inference loop that `forecast` and rollout validation share today,
 so the RFC's "the inference loop is private" no longer holds: it becomes public, as this method.
 `forecast` becomes data → `rollout` → dataset, and gains a `forcing=` transform for the common
-case. Training keeps its own loop in `Rollout.loss`, because it interleaves labels, losses, hooks
-and detaching the state every few steps; once `rollout` has settled, `Rollout.loss` can be
+case. Training keeps its own short loop in `Rollout.loss` (1.2), because it interleaves labels,
+losses and detaching the state every few steps; once `rollout` has settled, the recipe can be
 rebuilt on it.
 
 **4.2 Loading a pretrained model into a larger one.** A fine-tune that adds channels or inputs to a
@@ -479,24 +561,85 @@ across five of them.
 ## Order of work
 
 Each step is a small PR. After each, update the ports to drop the code it replaces and record the
-lines removed. Steps 1–3, and the change of `StepContext` from an alias into a class with its
-`grid` part, change public signatures, so they land before the API freeze on 2027-01-08; the rest
-only add to public types.
+lines removed. Steps 1–3 change public signatures, and so do three smaller decisions: `StepContext`
+becoming a class whose tensors broadcast against the batch (2.1), the horizontal axes named `y` and
+`x` (2.2), and `step.label` becoming optional (2.4). Those land before the API freeze on
+2027-01-08; the rest only add to public types.
 
 1. The public batch types (1.4), `build_emulator` and the U-Net fields' move (1.1), metrics and the
    callback order (1.3), and the trainer settings (1.6).
-2. `Rollout` hooks (1.2), and the objective's view of the curriculum and its progress (the rest of
+2. The public rollout parts and the reference recipe (1.2), and the objective's view of the curriculum and its progress (the rest of
    1.4).
 3. The ensemble shape: generators and members on the batch axis (1.5).
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
    This touches `data/` too.
-5. Time intervals, declared step inputs and forcing over the predicted interval, and origins on
-   batches, including the Rust loader's step inputs (2.4); then correctors (2.6), which use them.
+5. Time intervals, declared step inputs, forcing over the predicted interval, named targets, and
+   origins and sources, including the Rust loader's step inputs (2.4); then correctors (2.6), which
+   use them.
 6. Grid-aware blocks and conditioning through the U-Net, with registered norm types (2.5), accepted
    when Otter's Swin blocks mask land inside Samudra's U-Net.
 7. `Emulator.rollout` and `forecast(forcing=)` (4.1), then the loading seam (4.2).
-8. Window reads (3.1), then splits made of several runs and intervals.
+8. Window reads (3.1), source mixtures and windows defined by a rule (3.2), then splits made of
+   several runs and intervals.
 9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5).
+
+## Held-out experiments
+
+The ten ports were the design's training set: every seam above was derived from them, so they can't
+show what the design missed. The experiments below are its test set, chosen because the design
+wasn't derived from them. Each is written against the proposed API, on a branch that implements
+the parts it needs, and smoke-tested on a cluster. Where one needs more than a small change to the
+design, that is the finding.
+
+1. **Observation training, the hard acceptance test.** Port the core of `samudra.observations`
+   (about 5,700 lines) onto the library: OM4 and gridded observations at five-day steps, with
+   observation targets at some steps only, a learned initializer, and per-source input adapters.
+   A reading of the code estimates 1,300–1,800 lines after the port; the port measures it. It
+   exercises 1.2's recipe, 2.4's targets and sources, and 3.2.
+2. **Scheduled sampling and nudging.** At each step of a training rollout, feed the next step either
+   the model's own prediction or the truth, at random, or the prediction nudged toward
+   observations. This is the axis of 1.2 no port touched: what the next step takes as input.
+3. **An initializer and processor trained by expectation-maximization (#1040), and by empirical
+   Bayes.** EM alternates estimating the full ocean from observations with training on that
+   estimate. The empirical-Bayes variant optimizes directly, learning noise variances, and possibly
+   the latent states themselves, with the network. Learned variances already work, because an
+   objective that is an `nn.Module` is optimized with the emulator. Optimizing latent states needs a
+   table of states indexed by `origins`, too large for a DDP parameter: the test finds out what
+   that needs.
+4. **LLC-shaped tiles.** LLC4320 coarsened by 45 gives 13 faces of 96 × 96 with their real
+   coordinates, areas and masks. Train on overlapping tiles of a face, as native-resolution LLC
+   training does, and check that pooled means over tiles equal the stitched face, that losses agree
+   across 1, 2 and 4 GPUs, that coarsening never crosses a face edge, and that a tiled run matches an
+   untiled one. This exercises 2.1's broadcasting context and 2.2's reductions.
+5. **Coupled training.** A second, simple model (a slab atmosphere, say) supplies the forcing from
+   the predicted sea surface temperature at each step of training. This is the "what drives each
+   step" axis of 1.2.
+6. **The first-time user.** Someone who knows only the quickstart writes an experiment. If the
+   design made the simple path harder, this shows it.
+
+## Directions to track
+
+These have no design yet. Each is recorded so that decisions made now don't close it off.
+
+- **Mixed time semantics.** Six-hourly snapshots (LLC4320) and five-day means (OM4) in one task.
+  `Variables` would record whether a field is a mean over its interval or an instant, and 2.4's
+  intervals give each value its time span. How a model trained on one emits the other is open.
+- **A coupling interface.** Training and running the ocean with an atmosphere emulator (as with
+  Ai2's ACE in SamudrACE) or other groups' models, which exchange fluxes and surface fields at
+  different time steps. 4.1's `rollout` and 1.2's recipe let one loop call two models; a shared
+  interface between them is the open part.
+- **Emulator distillation.** A teacher supervises the rollouts of a student, scoring the student's
+  own states rather than states from the data. The teacher could be a physics solver (as in
+  Solver-as-Teacher), a larger emulator, or an ensemble's mean. In the recipe (1.2) this is a
+  comparison against the teacher's step from the student's state; the open parts are running the
+  teacher in the loop and caching its outputs.
+- **Several resolutions at once.** One network trained on 1°, ½° and ¼° together. 2.1's per-source
+  contexts and 2.5's `ctx.at(shape)` keep this possible; batching across resolutions is the open
+  part.
+- **A full LLC4320 globe.** Native training uses tiles (held-out experiment 4). A model over all 13
+  faces needs the faces in the tensor shape, a connectivity object that says which face edges meet
+  and how they are rotated, halo exchange that rotates vector pairs (2.3) across those edges, and
+  norms that are safe under splitting (2.2).
 
 ## Out of scope here
 
@@ -510,8 +653,10 @@ only add to public types.
 - **Plugin plumbing** (all ten): plugins load only by module name on `PYTHONPATH`, and can't be
   named on the command line; `plugin_sources` records no version or hash; the mock test data isn't
   public; there is no public checkpoint loader.
-- **Splitting one window's grid across GPUs.** 2.2 keeps the change to one place, but the halo
-  exchange itself (each GPU copying a border of its neighbours' cells) is out of scope.
+- **Splitting one window's grid across GPUs.** 2.2 keeps the reductions in one place, but the halo
+  exchange itself (each GPU copying a border of its neighbours' cells) is out of scope. PhysicsNeMo's
+  `ShardTensor` provides domain-parallel convolutions, norms and pooling; native LLC training has
+  tried it.
 
 ## Questions for review
 

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The patch-2 arm with Otter's mixture-of-experts feed-forward (ten experts,
+# two per token). Its load-balancing loss needs the objective this plugin
+# registers: train with --objective.type=rollout_with_aux. Not one of the
+# three arms; see README.md.
+type: otter
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+patch_size: 2
+dim: 720
+heads: 12
+window: 15
+blocks_per_stage: [1]
+bottom_blocks: 4
+feedforward:
+  type: moe
+  experts: 10
+  k: 2
+  expert_hidden_ratio: 1.7777777777777777
+  expert_hidden_layers: 2
+  w_importance: 1.0
+  w_load: 1.0
+time_scales: 16
+time_periods_days: [10.0, 365.25]
+position_scales: 128
+pole_mask: true
+land_mask: true
+dropout: 0.1
+attn_dropout: 0.0
+drop_path: 0.0

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q1-mem: the control with a memory cell at each of the decoder's three
+# coarsest skip merges, carried through the whole rollout (memory.py).
+type: unet_memory
+carry: true
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include unet.yaml

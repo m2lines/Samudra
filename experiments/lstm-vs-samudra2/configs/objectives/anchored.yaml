@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The anchored arm's objective: the rollout plus a pull of the rolled latent
+# toward the encoding of the true state (latent_lstm.py).
+type: consistent_rollout
+weight: 0.1

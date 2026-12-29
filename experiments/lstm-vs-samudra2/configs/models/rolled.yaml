@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q2b-rolled: the control's U-Net split into encoder and decoder, its latent
+# rolled forward by a processor (rolled_unet.py).
+type: rolled_unet
+carry: true
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include unet.yaml

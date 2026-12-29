@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q2-anchored: latent, with its forget gate capped at 1 - 1/64 so every
+# channel's memory settles within the longest training rollout (64 calls).
+# Train with objectives/anchored.yaml.
+type: latent_lstm
+carry: true
+forget_max: 0.984375
+target: { type: increments, scale: increment_rms }

@@ -454,7 +454,7 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
         }
     )
 
-    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True)
+    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True).bundle
     source = container.train_sources[0]
     source_data, _, _ = source._xarray_datasets_for_testing()
 
@@ -473,14 +473,20 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
 
     training_container = cfg.build(
         LocalLocation(path=tmp_path), include_inference=False
-    )
+    ).bundle
     assert training_container.inference_source is None
     assert training_container.train_sources[0].time.size == 2
     assert training_container.val_sources[0].time.size == 2
 
-    without_inference = cfg.model_copy(
-        update={"sources": [cfg.sources[0].model_copy(update={"inference_time": None})]}
-    ).build(LocalLocation(path=tmp_path), include_inference=True)
+    without_inference = (
+        cfg.model_copy(
+            update={
+                "sources": [cfg.sources[0].model_copy(update={"inference_time": None})]
+            }
+        )
+        .build(LocalLocation(path=tmp_path), include_inference=True)
+        .bundle
+    )
     assert without_inference.inference_source is None
     assert without_inference.train_sources[0].time.size == 2
     assert without_inference.val_sources[0].time.size == 2
@@ -837,6 +843,17 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     # Saved run configs spell out the old default.
     target = SamudraConfig.model_validate({"pred_residuals": False}).target
     assert target == StatesConfig()
+
+
+def test_the_old_data_stride_setting_is_data_strides():
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    old = TrainConfig.model_validate({**values, "data_stride": [1, 2]})
+    assert old.data.strides == [1, 2]
+    with pytest.raises(ValidationError, match="set one"):
+        TrainConfig.model_validate(
+            {**values, "data_stride": [1], "data": {**values["data"], "strides": [2]}}
+        )
 
 
 def test_optimizer_config_builds_the_optimizer_it_describes():

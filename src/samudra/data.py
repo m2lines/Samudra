@@ -326,15 +326,7 @@ def om4(
         loading=loading if loading is not None else CpuDataLoadingConfig(),
         input_steps=input_steps,
         output_steps=output_steps,
+        strides=list(strides),
     )
     # Every location above is absolute, so the root they resolve against is unused.
-    bundle = config.build(LocalLocation(path=Path.cwd()), include_inference=False)
-    return OceanData(
-        bundle,
-        config.loading,
-        input_steps=input_steps,
-        output_steps=output_steps,
-        strides=strides,
-        normalize_before_mask=config.normalize_before_mask,
-        masked_fill_value=config.masked_fill_value,
-    )
+    return config.build(LocalLocation(path=Path.cwd()), include_inference=False)

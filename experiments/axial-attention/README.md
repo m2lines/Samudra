@@ -11,6 +11,9 @@ added axial and full self-attention blocks to Samudra's U-Net by changing the li
 config classes, and new constructor arguments on the U-Net. Here the same idea is one standalone script,
 `axial_attention.py`, which changes nothing in `samudra`. It is an experiment record, not intended to merge.
 
+
+**Loss.** Every arm trains with `mse`, the per-channel mean squared error over wet cells. The original runs and the Δ-norm 2→1 control used `legacy_mse`, which averages over every cell with land as zero and so weights each channel by its wet fraction: a deep level with half the surface's ocean cells counts about half as much. Results here therefore don't compare one-to-one with runs trained with `legacy_mse`; a matched comparison needs a control trained with `mse`.
+
 ## The question
 
 Does global context at the U-Net's coarsest resolutions improve forecasts? A ConvNeXt block sees a 3×3 window
@@ -34,7 +37,7 @@ what the control computes with the same seed. The arms differ from the control o
 
 All arms share the 1° Samudra 2 U-Net (`configs/unet.yaml`: widths 280, 380, 480, 520, BatchNorm, fp32) and the
 residual 2→1 recipe: two input states, one five-day output per call, scaled increments (`target: {type:
-increments, scale: increment_rms}`), `legacy_mse`, 8-step rollouts, 70 epochs, lr 6e-4 with cosine decay, and EMA
+increments, scale: increment_rms}`), `mse` (over wet cells), 8-step rollouts, 70 epochs, lr 6e-4 with cosine decay, and EMA
 0.999. The data is OM4 v2026-09 at 1° (`configs/data.yaml`), read by the Python loader.
 
 | Arm | Model YAML | Attention after | Parameters |

@@ -1002,9 +1002,10 @@ design, that is the finding.
 
 These have no design yet. Each is recorded so that decisions made now don't close it off.
 
-- **Mixed time semantics.** Hourly snapshots (LLC4320) and five-day means (OM4) in one task.
-  `Variables` would record whether a field is a mean over its interval or an instant, and 2.4's
-  intervals give each value its time span. How a model trained on one emits the other is open.
+- **Mixed time semantics.** Hourly snapshots (LLC4320), daily observations and five-day means
+  (OM4) in one task. Each observation would carry a time kernel (an instant, or a mean over its
+  interval), and the emulator would define a trajectory that observation operators query in time.
+  The idea and its options are tracked in #1148.
 - **A coupling interface.** Training and running the ocean with an atmosphere emulator (as with
   Ai2's ACE in SamudrACE) or other groups' models, which exchange fluxes and surface fields at
   different time steps. 4.1's `rollout` and 1.2's recipe let one loop call two models; a shared

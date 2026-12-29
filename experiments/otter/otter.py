@@ -476,8 +476,10 @@ class TokenPositions(nn.Module):
         # axes (BatchGrid.input_resolution_cpu), so a curvilinear grid's 2-D
         # coordinates can't reach a network; this embedding, like Otter's, is
         # right only for rectilinear grids.
+        # The coordinates live on the CPU; the periods, on the model's device.
         lat, lon = (
-            torch.as_tensor(c, dtype=torch.float64) for c in ctx.input_resolution_cpu
+            torch.as_tensor(c, dtype=torch.float64, device=self.periods.device)
+            for c in ctx.input_resolution_cpu
         )
         lat = lat.reshape(-1, self.patch).mean(1)
         radians = torch.deg2rad(lon.reshape(-1, self.patch))

@@ -70,7 +70,7 @@ from samudra.models.modules.augment_input import (
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
 from samudra.post_train_eval import CheckpointSweep
-from samudra.registry import new_registry, open_registries
+from samudra.registry import infer_from_fields, new_registry, open_registries
 from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
@@ -1545,25 +1545,13 @@ class SamudraMiniConfig(BaseModelConfig):
 
 
 def _model_type(model: dict[str, Any]) -> str:
-    """The type of a model config written before models had ``type:``.
-
-    It's the first built-in, in the order validation tried them before, with
-    a field for each of the config's keys that names a built-in's field. Keys
-    that name none, such as retired settings, are left to validation.
-    """
-    builtins = {
+    """The type of a model config written before models had ``type:``."""
+    builtins: dict[str, type[pydantic.BaseModel]] = {
         "samudra": SamudraConfig,
         "samudra_multi": SamudraMultiConfig,
         "samudra_mini": SamudraMiniConfig,
     }
-    known = set().union(*(cls.model_fields for cls in builtins.values()))
-    keys = model.keys() & known
-    for name, cls in builtins.items():
-        if keys <= cls.model_fields.keys():
-            return name
-    raise ValueError(
-        f"Set model.type: no built-in model has all of the fields {sorted(keys)}"
-    )
+    return infer_from_fields(model, builtins, "model")
 
 
 ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
@@ -1726,7 +1714,22 @@ class LossConfig(BaseConfig, abc.ABC):
         return []
 
 
-LOSSES = new_registry("loss", LossConfig)  # type: ignore[type-abstract]
+def _loss_type(loss: dict[str, Any]) -> str:
+    """The type of a loss mapping written before losses had ``type:``, as the
+    old union of the dynamic and gradient losses read it.
+    """
+    builtins: dict[str, type[pydantic.BaseModel]] = {
+        "dynamic": DynamicLossConfig,
+        "gradient": GradientLossConfig,
+    }
+    return infer_from_fields(loss, builtins, "loss")
+
+
+LOSSES = new_registry(
+    "loss",
+    LossConfig,  # type: ignore[type-abstract]
+    infer_type=_loss_type,
+)
 L = TypeVar("L", bound=LossConfig)
 
 

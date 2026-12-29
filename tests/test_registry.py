@@ -16,7 +16,7 @@ from typing import Annotated, Any, cast
 import pytest
 import torch
 import yaml
-from pydantic import BeforeValidator, Field, ValidationError
+from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
 
 import samudra as sam
 from samudra import registry
@@ -24,9 +24,11 @@ from samudra.callbacks import Callback
 from samudra.cli import main
 from samudra.config import (
     MODELS,
+    OPTIMIZERS,
     AdamConfig,
     AdamWConfig,
     BaseModelConfig,
+    DynamicLossConfig,
     MAELossConfig,
     MSELossConfig,
     OptimizerConfig,
@@ -41,6 +43,7 @@ from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.schedule import (
     CosineSchedulerConfig,
+    CosineWithWarmupConfig,
     LinearCooldownSchedulerConfig,
     ScheduleConfig,
 )
@@ -51,13 +54,13 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
     saved = [dict(r._entries) for r in registry._REGISTRIES]
-    first_registration = dict(registry._first_registration)
+    registering = dict(registry._registering)
     modules = set(sys.modules)
     yield
     for r, entries in zip(registry._REGISTRIES, saved, strict=True):
         r._entries = entries
-    registry._first_registration.clear()
-    registry._first_registration.update(first_registration)
+    registry._registering.clear()
+    registry._registering.update(registering)
     registry._rebuild_configs()
     for module in set(sys.modules) - modules:
         if module.startswith("samudra_test_plugin"):
@@ -184,6 +187,18 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
             ["--scheduler", '{"type": "linear_cooldown", "final_lr": 1e-6}'],
             "scheduler",
             LinearCooldownSchedulerConfig,
+        ),
+        # Written before these had a type: picked by their fields.
+        (
+            ["--loss", '{"limit": 20}', "--validation_score=one_step_rmse"],
+            "loss",
+            DynamicLossConfig,
+        ),
+        (["--scheduler", '{"target_epochs": 3}'], "scheduler", CosineSchedulerConfig),
+        (
+            ["--scheduler", '{"warmup_epochs": 1, "target_epochs": 3}'],
+            "scheduler",
+            CosineWithWarmupConfig,
         ),
     ],
 )
@@ -361,23 +376,45 @@ def test_a_plugin_s_modules_are_those_that_register_its_types(tmp_path, monkeypa
         "import samudra_test_plugin_a_override\n"
         'sam.register_model("kept")(type("KeptConfig", (DefinedConfig,), {}))\n'
     )
+    # And a module whose only type another replaces wholly, later: a fresh
+    # process still imports it, first, or importing it again collides.
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_z_whole", "whole")
+    (tmp_path / "samudra_test_plugin_b_replacer.py").write_text(
+        "import samudra as sam\n"
+        "from samudra_test_plugin_defs import DefinedConfig\n\n"
+        'sam.register_model("whole", replace=True)(\n'
+        '    type("ReplacerConfig", (DefinedConfig,), {})\n'
+        ")\n"
+    )
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    registry.import_plugins(["samudra_test_plugin_regs"])
+    registry.import_plugins(
+        [
+            "samudra_test_plugin_regs",
+            "samudra_test_plugin_z_whole",
+            "samudra_test_plugin_b_replacer",
+        ]
+    )
 
     assert registry.plugin_modules() == [
         "samudra_test_plugin_regs",
         "samudra_test_plugin_a_override",
+        "samudra_test_plugin_z_whole",
+        "samudra_test_plugin_b_replacer",
     ]
 
 
 def test_a_plugin_that_fails_partway_registers_nothing(tmp_path, monkeypatch):
     # So a fixed copy loads in the same process without colliding with itself.
-    # Its helper module, which registers a type too, is taken back with it.
+    # A type it registers through a chain of imports (partway imports middle,
+    # which imports helper, which registers) is taken back with it.
     write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_helper", "helper")
+    (tmp_path / "samudra_test_plugin_middle.py").write_text(
+        "import samudra_test_plugin_helper\n"
+    )
     write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
     module = tmp_path / "samudra_test_plugin_partway.py"
-    fixed = "import samudra_test_plugin_helper\n" + module.read_text()
+    fixed = "import samudra_test_plugin_middle\n" + module.read_text()
     module.write_text(fixed + "\nraise RuntimeError('typo')\n")
 
     with pytest.raises(RuntimeError, match="typo"):
@@ -403,10 +440,18 @@ def test_a_slot_keeps_its_field_settings_when_types_are_added():
     def gained_by_default(value: Any) -> Any:
         return {"type": "gained", **value} if isinstance(value, dict) else value
 
+    def not_mini(value: Any) -> Any:
+        assert not isinstance(value, SamudraMiniConfig), "no mini"
+        return value
+
+    NotMini = Annotated[BaseModelConfig, MODELS.slot, AfterValidator(not_mini)]
+
     class Run(TopLevelConfig):
         architecture: Annotated[
             BaseModelConfig, MODELS.slot, BeforeValidator(gained_by_default)
         ] = Field(alias="arch")
+        spare: NotMini | None = None
+        others: list[NotMini] = []
 
     registry._rebuild_configs()
     register_gained()
@@ -414,3 +459,25 @@ def test_a_slot_keeps_its_field_settings_when_types_are_added():
     # The alias stays, and the field's validator still sees the input first.
     run = Run.model_validate({"arch": {}})
     assert type(run.architecture).__name__ == "GainedConfig"
+    # Validators beside optional and list slots still apply to each type.
+    for checked in ({"spare": "samudra_mini"}, {"others": ["samudra_mini"]}):
+        with pytest.raises(ValidationError, match="no mini"):
+            Run.model_validate({"arch": {}, **checked})
+    assert Run.model_validate({"arch": {}, "spare": None}).spare is None
+
+
+def test_a_slot_default_takes_updates_of_its_own_type_only():
+    class Run(TopLevelConfig):
+        optimizer: Annotated[OptimizerConfig, OPTIMIZERS.slot] = AdamConfig(
+            weight_decay=0.3
+        )
+
+    registry._rebuild_configs()
+
+    assert Run().optimizer == AdamConfig(weight_decay=0.3)
+    assert Run.model_validate({"optimizer": {"eps": 1e-6}}).optimizer == AdamConfig(
+        weight_decay=0.3, eps=1e-6
+    )
+    assert (
+        Run.model_validate({"optimizer": {"type": "adamw"}}).optimizer == AdamWConfig()
+    )

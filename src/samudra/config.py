@@ -763,9 +763,9 @@ class DataConfig(BaseConfig):
         default=[1],
         min_length=1,
         description=(
-            "Spacings, in stored time steps, between the states of a training "
-            "window. Training samples windows at every stride; validation and "
-            "inference use the stored spacing."
+            "Spacings, in stored time steps, between the states of a window. "
+            "Training and one-step validation sample windows at every stride; "
+            "validation and inference rollouts use the stored spacing."
         ),
     )
     normalize_before_mask: bool = True
@@ -2025,6 +2025,16 @@ def _migrate_objective_config(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "objective": objective}
 
 
+def _as_ints(values: Any) -> Any:
+    """``values`` as a list of ints, as validation will read them; as given if
+    they don't read as ints, for validation to reject.
+    """
+    try:
+        return pydantic.TypeAdapter(list[int]).validate_python(values)
+    except pydantic.ValidationError:
+        return values
+
+
 class RolloutStage(BaseConfig):
     """One stage of the training rollout curriculum."""
 
@@ -2287,7 +2297,7 @@ class TrainConfig(TopLevelConfig):
             given = dict(given or {})
             set_strides = given.get("strides")
             moved = {**given, "strides": strides}
-        if set_strides is not None and list(set_strides) != list(strides):
+        if set_strides is not None and _as_ints(set_strides) != _as_ints(strides):
             raise ValueError(
                 f"data.strides is {list(set_strides)} but its old spelling, "
                 f"data_stride, says {list(strides)}: set one. To override a "

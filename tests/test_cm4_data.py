@@ -111,6 +111,7 @@ def test_cm4_loads_compact_fields_and_slices_native_dates(tmp_path: Path) -> Non
         means_location=LocalLocation(path=tmp_path / "CM4_means.zarr"),
         stds_location=LocalLocation(path=tmp_path / "CM4_stds.zarr"),
         source_type="cm4",
+        native_readable=cfg.sources[0].native_readable,
         data_layout=cfg.sources[0].build_layout(),
     )
 

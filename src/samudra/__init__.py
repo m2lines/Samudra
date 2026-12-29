@@ -39,6 +39,7 @@ _OBJECTS = {
     "StepContext": "samudra.utils.ctx",
     "Trainer": "samudra.train",
     "register_callback": "samudra.config",
+    "register_data_source": "samudra.config",
     "register_loss": "samudra.config",
     "register_model": "samudra.config",
     "register_objective": "samudra.config",
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     from samudra.callbacks import Callback
     from samudra.config import (
         register_callback,
+        register_data_source,
         register_loss,
         register_model,
         register_objective,

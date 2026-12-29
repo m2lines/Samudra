@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+ch_width: [280, 380, 480, 520]
+dilation: [1, 2, 4, 8]
+n_layers: [1, 1, 1, 1]
+core_block: {norm: instance, instance_norm_affine: true, activation: capped_gelu, upscale_factor: 2}

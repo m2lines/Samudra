@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Observations and OM4, as a mixture of sources (design 3.2, proposed).
+# Relative paths use experiment.data_root.
+#
+# Each optimizer update draws all its micro-batches from one source, cycling
+# obs, om4 (today's `pretrain_mix: om4-obs`). Windows are calendar months:
+# 19 five-day history bins before the month's start, then the bins that cover
+# the month (six or seven), anchored at the month's start.
+type: mixture
+rule: {type: cycle, per: optimizer_update, order: [obs, om4]}
+windows_per_epoch: 800    # 100 updates of 8 windows; an epoch over a mixture has no natural size
+# One normalization for the state, shared by every source: the observation
+# fit for observed channels and OM4's for the rest (prepared by
+# data/prepare_observation_normalization.py).
+normalizer:
+  means: obs/normalization/observation_means.zarr
+  stds: obs/normalization/observation_stds.zarr
+  increment_rms: om4_onedeg/OM4_increment_rms.zarr   # q = OM4's typical change / the shared std
+# Grid, geometry, masks and variables: OM4's, which the observations were
+# remapped onto.
+context_from: om4
+sources:
+  obs:
+    type: daily_observations
+    archive: obs/daily
+    normalization: obs/normalization
+    train: ["1993-05", "2013-07"]
+    validation_origin: "2013-11-01"
+    validation_steps: 73
+  om4:
+    type: simulation_as_observations
+    coverage_from: obs
+    forcing_from: obs           # shared_era5: OM4 windows forced by ERA5 at OM4's bins
+    simulation:
+      type: om4
+      data_location: om4_onedeg/OM4.zarr
+      prognostic_vars_key: thermo_dynamic_all
+      boundary_vars_key: tau_hfds
+      train_time: {start: "1975-01-01", end: "2013-07-31"}
+      val_time: {start: "2013-11-01", end: "2014-10-31"}

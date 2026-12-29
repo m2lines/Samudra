@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Today's best model (src/samudra/configs/observations/deterministic.yaml plus
+# experiment/om4-obs-best's scaled residual head), with an initializer that
+# outputs a mean and a spread (M2).
+type: surface_initialized_obs
+target: {type: increments, scale: increment_rms}
+initializer:
+  distribution: diagonal_gaussian
+  smoother: false
+  backbone: !include unet_initializer.yaml
+evolution_backbone: !include unet_evolution.yaml
+dynamics: shared              # or per_family: one evolution network per source family
+forcing_mode: shared_era5
+output_kernel_size: 3
+activation_checkpointing: true

@@ -944,13 +944,15 @@ change or a plugin here, not a fork:
 | Gaussian or Perlin input noise in training | an edit to the recipe's start; Perlin noise on a curved grid needs `ctx.geometry` | fits |
 | L1, L2, Huber, latitude-weighted losses | registered losses; area weighting through `ctx.geometry` (2.2) | fits |
 | AdamW with cosine decay | registered optimizers and schedules | exists |
-| A fixed compute budget across all of the above | nothing yet | **gap**: training stops after a number of epochs; a callback can't end it after a number of samples or GPU-hours, though `TrainProgress` already counts both |
-| Running the grid of experiments | configs that build on other configs | **gap**: out of scope below, but a design-space study is mostly this |
+| A fixed compute budget across all of the above | the search runner's rungs, which are budgets in epochs | **gap**: a budget in samples or GPU-hours, which is fair across batch sizes and models of different cost; a callback can't end training early, though `TrainProgress` already counts both |
+| Running the grid of experiments | the search runner (`python -m samudra.search`, docs/search.md): each candidate is a config plus command-line overrides, trained under successive halving | exists; each grid point is listed as a candidate rather than generated |
 
-So the model and training API covers the paper's space. What it lacks is the experiment-management
-layer around it: a compute budget as a stopping rule, sweeps built from a base config, and padding
-that follows the grid. The first is small (a callback that can end `fit`), and the second is the
-"configs that build on configs" item below, which a study like this would move into scope.
+So the model and training API covers the paper's space, and the search runner already runs a
+grid of such configs, which keeps working because every proposal here is config-driven. Two things
+are missing around it: a compute budget in samples or GPU-hours (a callback that can end `fit`,
+which the runner's rungs could then use), and padding that follows the grid. When 1.3 lets
+`validation_score` name any metric, the runner's ranking works unchanged; only its check that
+rollout validation runs at every rung, which looks for `rollout_rmse` by name, has to follow.
 
 ## Held-out experiments
 

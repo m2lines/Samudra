@@ -667,7 +667,7 @@ change, and it never sees the label. It declares the step inputs it needs, such 
 the first corrector, always present, sets land to the value the data fills land with. The model
 config's `correctors:` lists only the ones after it, so a config can't drop the mask by accident.
 This is the same result as today whenever land inputs are zero, which they are by default
-(`masked_fill_value: 0`): masking the network's output before an increments target decodes it
+(`masked_fill_value: 0`, and no shipped config changes it): masking the network's output before an increments target decodes it
 leaves land at the input's land value, and masking the decoded state sets it directly. The
 gradients reaching the network are the same, since land never reaches the loss. With a nonzero fill
 value it fixes an inconsistency: today a model that predicts states writes zeros on land while the

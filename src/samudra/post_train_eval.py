@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from samudra.registry import import_plugins, plugin_modules
 from samudra.utils.location import LocalLocation, Location, ResolvedLocation
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.train import CheckpointPaths
@@ -200,7 +201,16 @@ def _worker_main(
     data_root: ResolvedLocation,
     device: torch.device,
     queue: multiprocessing.Queue,
+    plugins: list[str],
 ) -> None:
+    # A spawned worker starts without the parent's plugin types, which the eval
+    # config may use.
+    try:
+        import_plugins(plugins)
+    except Exception as exc:
+        exc.add_note(f"checkpoint sweep worker on {device} failed to import plugins")
+        queue.put(exc)
+        raise
     try:
         for checkpoint_path in entries:
             queue.put(
@@ -307,6 +317,7 @@ def run_checkpoint_sweep(
                 data_root,
                 device,
                 queue,
+                plugin_modules(),
             ),
         )
         process.start()

@@ -721,14 +721,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
     )
     logger.info(f"Number of outputs (prognostic): {num_out}")
 
-    emulator = cfg.model.build(
-        prog_channels=num_prog_in,
-        boundary_channels=num_boundary_in,
-        out_channels=num_out,
-        input_steps=input_steps,
-        grid_sizes=[source.grid_size for source in data.train_sources],
-        statistics=data.primary_source.statistics(layout.prognostic_var_names),
-    )
+    emulator = cfg.model.build(data)
     loss_fn = build_loss_fn(
         cfg.loss,
         device=device,

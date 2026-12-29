@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798526031249,
+  "lastUpdate": 1798526038733,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -31035,6 +31035,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0300701809425473",
             "extra": "mean: 12.06642372020002 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "1bac45d53c3b1b26fc8bb31cb68afbffc7d64cec",
+          "message": "Give the U-Net named stages: levels, middle, up levels, encode and decode (#1120)\n\n`UNetBackbone` gets named stages: `levels` (each a block and a\ndownsampler), `middle`, and `up_levels` (each an upsampler, a skip merge\nand a block). It also gets `encode()`, which returns `UNetFeatures` (the\nskips and the bottleneck), and `decode()`. A model change becomes\nreplacing a module in code, for example `unet.levels[3].block =\nnn.Sequential(unet.levels[3].block,\nAttention(unet.levels[3].channels))`, with no config schema and no\ncopied forward pass. The stages are views into the existing `layers`, so\ncheckpoints keep their parameter names. Stacked on #1119. An adversarial\nreview found no bugs, and independently confirmed bit-for-bit equality\nwith `main` across 432 U-Net and 32 full-network configurations; its\nminor findings are fixed in the last commit. Written by Claude Code\n(Claude Opus 5.5).\n\n<details>\n<summary>Design</summary>\n\n- **Stages are views.**\n- `unet.levels[i].block = m` writes into `unet.layers`, so no parameter\nmoves and the state dict keeps its keys.\n- Each view reports `channels` and `dilation` (an up level also reports\n`skip_channels`), so inserted modules can be sized without config.\n- Assigning to `unet.middle` itself raises with a hint. `nn.Module`\nwould otherwise silently register an unused child, so the API is\n`unet.middle.block = …`.\n- **Each skip is its level's output**, whatever the level's block is. An\ninserted module's output reaches the decoder by construction. A previous\nattention experiment (#611) missed exactly this: it took the skip after\nthe ConvNeXt block, before its attention.\n- **`encode(x) -> UNetFeatures`**: the skips (finest first) and the\nbottleneck, which is the middle block's input. **`decode(features)`**\nexpects the middle block's output in `bottleneck`. `forward =\ndecode(replace(f, bottleneck=middle(f.bottleneck)))`. `UNetFeatures` is\na registered pytree, so a rollout can carry it as memory.\n- **`SkipMerge`**: pad (or crop) the upsampled features to the skip's\ngrid, then add the skip through drop-path. Replace a level's merge to\ndrop or gate a skip.\n- **`Samudra`** splits into `embed` (stack inputs, positional and\ncoordinate channels), the U-Net under `autocast()`, and `head` (the\noutput convolution in float32).\n- **Removed dead code:**\n- the bare-`Conv2d` padding branch in `UNetBackbone.forward` (no layer\nwas ever a bare `Conv2d`);\n  - the zero-filled `skip_inputs` that were never read;\n  - an in-place add.\n\n- **Exports:** `UNetFeatures`, `SkipMerge` and the view types\n`DownLevel`, `MiddleStage` and `UpLevel` join the blocks in\n`samudra.models`.\n- **Small behaviour changes:**\n- `SkipMerge` raises unless the upsampled features are at most one row\nor column short of the skip's grid (pooling floors odd grids). Before,\nany mismatch was silently padded or cropped, which matters now that\n`decode` is public.\n- The U-Net no longer has a `drop_path` attribute: the merges hold it,\nand reassigning the attribute would silently have done nothing.\n\n### Checks\n\n- **Bit-for-bit, by the reviewer:** 432 U-Net configurations (1, 2 and 4\nlevels; even and odd grids; both block types; all three upsamplers;\nevery checkpointing mode; drop-path; train and eval) match the base\nbranch in outputs, every gradient and the full state dict, BatchNorm\nstatistics included. So do 32 full `Samudra` networks (bf16, positional\nchannels, checkpointing, drop-path). Peak memory matches to within 0.07\nMiB. `torch.compile` gives the same output, with the same 10 graph\nbreaks as the base branch.\n- **Bit-for-bit, by me:** the Samudra 2 network (its preset's\narchitecture, narrowed to 16–40 channels for CPU) gives identical\noutputs *and* input gradients on this branch and on `main`. That holds\nin eval and train mode, both with no checkpointing in float32, and with\nper-layer checkpointing, bfloat16 and drop-path 0.3. Parameter names are\nunchanged, so `main`'s weights load.\n- **Speed:** a forward pass of that network (batch 4, 96×192, CPU, 2\nthreads) takes a median 90 ms here against 93 ms on `main`, which is\nnoise.\n- **New tests** (`tests/test_unet_stages.py`), one per contract:\n  - a skip is its level's output, whatever its block is;\n  - `forward` is `decode` after the middle after `encode`;\n  - a level's merge decides how its skip joins;\n- modules sized from the stages (conditioning on a static field at every\nlevel, generically) fit every stage;\n- each stage's reported widths and dilations match its modules, with one\nand three levels, on an odd grid;\n  - a stage can't be overwritten;\n  - features are a pytree;\n  - `layers` keeps the layout that checkpoints name parameters by;\n  - `Samudra` is `head` after its U-Net after `embed`.\n- **Locally:** these plus `test_blocks`, `test_config`,\n`test_surface_initialized`, `test_positional_channels` and\n`test_emulator` pass (the quickstart and SamudraMini suites too).\n\n### Deferred\n\n- A helper to widen a trained checkpoint's first layer for new input\nchannels: one user so far.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-29T06:08:42Z",
+          "tree_id": "24e530efd32ab40e13ddf886482f96ed1f0e3c12",
+          "url": "https://github.com/m2lines/Samudra/commit/1bac45d53c3b1b26fc8bb31cb68afbffc7d64cec"
+        },
+        "date": 1798526038352,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9831441844736897,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005126370065347912",
+            "extra": "mean: 1.017144805199996 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3363598383901563,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00922966021582852",
+            "extra": "mean: 2.9730065420000074 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08286964727543342,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05788717239170071",
+            "extra": "mean: 12.067144399400002 sec\nrounds: 5"
           }
         ]
       }

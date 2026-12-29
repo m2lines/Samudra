@@ -288,11 +288,19 @@ LOCATION_DOCS = (
 )
 
 
-type DataSourceType = Literal["om4", "cm4", "llc"]
-
-
 class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
-    type: DataSourceType
+    """A data source: a store of one simulation's or product's data, its
+    statistics, and its time splits.
+
+    Each source registers under a name (``samudra.register_data_source``),
+    which ``data.sources[].type`` picks. A source subclasses this and says how
+    to read its store into canonical channels.
+    """
+
+    # Whether the Rust loader can read the store: OM4-family stores only.
+    native_readable: ClassVar[bool] = False
+
+    type: str = Field(default="", description="The data source type.")
     train_time: SourceTimeConfigT = Field(frozen=True)
     val_time: SourceTimeConfigT = Field(frozen=True)
     inference_time: SourceTimeConfigT | None = Field(default=None, frozen=True)
@@ -416,6 +424,7 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             means_location=resolved_statistics["means"],
             stds_location=resolved_statistics["stds"],
             source_type=self.type,
+            native_readable=self.native_readable,
             data_layout=self.build_layout(),
         )
         chunks: dict[str, int] | None = {} if turn_on_dask else None
@@ -607,9 +616,30 @@ class InferenceDataLoadingConfig(BaseConfig):
     persistent_workers: bool = True
 
 
+SOURCES = new_registry(
+    "data source",
+    BaseDataSourceConfig,  # type: ignore[type-abstract]
+)
+DS = TypeVar("DS", bound=BaseDataSourceConfig)
+
+
+def register_data_source(
+    name: str, *, replace: bool = False
+) -> Callable[[type[DS]], type[DS]]:
+    """Register a data source config under ``name``, which a source's
+    ``type`` then picks. The class subclasses ``BaseDataSourceConfig``. The
+    Python loaders (``loading.type`` ``cpu`` and ``gpu``) read any source; the
+    Rust loader reads only sources whose class sets ``native_readable``. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return SOURCES.register(name, replace=replace)
+
+
 class Om4FamilyDataSourceConfig[Om4FamilyTimeConfigT: Om4TimeConfig | Cm4TimeConfig](
     BaseDataSourceConfig[Om4FamilyTimeConfigT]
 ):
+    native_readable: ClassVar[bool] = True
+
     """Shared physical channels and layouts for the OM4 and CM4 oceans."""
 
     prognostic_vars_key: str = "thermo_dynamic_all"
@@ -667,12 +697,13 @@ class Om4FamilyDataSourceConfig[Om4FamilyTimeConfigT: Om4TimeConfig | Cm4TimeCon
         return canonical, data_layout
 
 
+@register_data_source("om4")
 class Om4DataSourceConfig(Om4FamilyDataSourceConfig[Om4TimeConfig]):
-    type: Literal["om4"] = "om4"
+    pass
 
 
+@register_data_source("cm4")
 class Cm4DataSourceConfig(Om4FamilyDataSourceConfig[Cm4TimeConfig]):
-    type: Literal["cm4"] = "cm4"
     boundary_vars_key: str = "tau_hfds_wfo"
 
     def canonicalize_datasets(
@@ -686,8 +717,8 @@ class Cm4DataSourceConfig(Om4FamilyDataSourceConfig[Cm4TimeConfig]):
         return super().canonicalize_datasets(source)
 
 
+@register_data_source("llc")
 class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
-    type: Literal["llc"] = "llc"
     prognostic_vars_key: str = "all"
     boundary_vars_key: str = "all"
 
@@ -729,10 +760,7 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
         return SourceTree.from_datasets(data, means=means, stds=stds), layout
 
 
-DataSourceConfig = Annotated[
-    Om4DataSourceConfig | Cm4DataSourceConfig | LlcDataSourceConfig,
-    Field(discriminator="type"),
-]
+DataSourceConfig = Annotated[BaseDataSourceConfig, SOURCES.slot]
 
 
 class DataConfig(BaseConfig):
@@ -786,6 +814,17 @@ class DataConfig(BaseConfig):
                 "remove the setting"
             )
         return {k: v for k, v in data.items() if k != "loader_version"}
+
+    @pydantic.model_validator(mode="after")
+    def _loader_reads_the_sources(self) -> Self:
+        if isinstance(self.loading, RustDataLoadingConfig):
+            unreadable = [s.type for s in self.sources if not s.native_readable]
+            if unreadable:
+                raise ValueError(
+                    f"loading.type='rust' reads only OM4-family stores; source "
+                    f"types {unreadable} need loading.type='cpu' or 'gpu'"
+                )
+        return self
 
     @pydantic.model_validator(mode="after")
     def validate_step_configuration(self) -> Self:

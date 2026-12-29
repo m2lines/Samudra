@@ -125,8 +125,7 @@ class VizTemplateConfig(TopLevelConfig):
         """Grid geometry named by the data source, if there is one."""
         if self.data is None:
             return None
-        source = self.data.sources[0]
-        return source.grid_type
+        return self.data.sources[0].build_layout().grid_type
 
     def _grid_type(self, groundtruth: xr.Dataset) -> GridType:
         """Horizontal grid geometry for this run.

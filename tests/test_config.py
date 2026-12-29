@@ -4,6 +4,7 @@
 
 
 import pathlib
+from typing import ClassVar
 
 import cftime
 import numpy as np
@@ -217,6 +218,16 @@ def test_rust_loading_rejects_non_local_locations_before_open(tmp_path):
 
     with pytest.raises(ValueError, match="requires local data"):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
+
+
+def test_rust_loading_rejects_a_source_it_cannot_read_when_the_config_loads():
+    class OpaqueConfig(Om4DataSourceConfig):
+        native_readable: ClassVar[bool] = False
+
+    source = OpaqueConfig.model_validate(om4_source_config().model_dump())
+    DataConfig(sources=[source])  # The Python loaders read any source.
+    with pytest.raises(ValidationError, match="reads only OM4-family stores"):
+        DataConfig(sources=[source], loading=RustDataLoadingConfig())
 
 
 def test_data_config_output_steps_default_and_override():

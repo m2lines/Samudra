@@ -36,11 +36,12 @@ you can use to reproduce the run by passing to train e.g. `uv run -m samudra.tra
 
 ## Extending Samudra
 
-Code outside Samudra can add a type of model, target, loss, objective, optimizer, learning-rate schedule or callback,
-and a config picks it by name with `type:`:
+Code outside Samudra can add a type of data source, model, target, loss, objective, optimizer, learning-rate schedule
+or callback, and a config picks it by name with `type:`:
 
 | Config field | Register with | Subclass | `build` takes | and returns |
 | --- | --- | --- | --- | --- |
+| `data.sources`, a list | `sam.register_data_source` | `BaseDataSourceConfig` | the data root and the loader's source backend | the source's splits |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
@@ -50,7 +51,10 @@ and a config picks it by name with `type:`:
 | `callbacks`, a list | `sam.register_callback` | `CallbackConfig` | the data and the run's output directory | the callback |
 
 A name alone is short for that type with its default fields: `loss: mae` means `loss: {type: mae}`, and
-`optimizer: adamw` means `optimizer: {type: adamw}`. Samudra's own types register the same way; `samudra plugins`
+`optimizer: adamw` means `optimizer: {type: adamw}`. A data source says how to read its store into canonical
+channels; the Python loaders (`loading.type: cpu` or `gpu`) read any source, and the Rust loader reads only sources
+whose class sets `native_readable`, as OM4 and CM4 do, which a config checks when it loads. Samudra's own types
+register the same way; `samudra plugins`
 lists them. Callbacks listed under `callbacks` run after Samudra's own; Samudra registers none, since its own are set
 by other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
 does to log its weights.

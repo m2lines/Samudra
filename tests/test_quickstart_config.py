@@ -10,7 +10,7 @@ from pathlib import Path
 
 import nbformat
 
-from samudra.config import SamudraConfig, TrainConfig
+from samudra.config import Om4DataSourceConfig, SamudraConfig, TrainConfig
 from samudra.utils.location import S3Location
 from scripts.build_quickstart_notebook import render_quickstart_yaml
 
@@ -176,6 +176,7 @@ def test_quickstart_yaml_config_validates(tmp_path):
     assert cfg.model.unet.ch_width == [280, 380, 480, 520]
     assert cfg.data.input_steps == 1
     assert cfg.data.output_steps == 1
+    assert isinstance(cfg.data.sources[0], Om4DataSourceConfig)
     assert cfg.data.sources[0].prognostic_vars_key == "thermo_dynamic_5"
     data_location = cfg.data.sources[0].data_location
     assert isinstance(data_location, S3Location)

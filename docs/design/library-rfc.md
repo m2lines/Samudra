@@ -385,7 +385,7 @@ loss weights for example, trains along with the emulator. Its parameters come af
 emulator's, so an emulator-only run's optimizer state keeps its layout.
 
 **`Rollout` is today's objective, extracted from `BaseModel.forward`:**
-`Rollout(loss_fn, *, detach_every=0, delayed_loss_estimate=False)`. Its loss is the sum of the
+`Rollout(loss_fn, *, detach_every=0, delayed_loss_estimate=False, checkpoint_steps=False)`. Its loss is the sum of the
 per-step losses, as before. `detach_every` is the old `gradient_detach_interval`, a training choice
 that had been living on the model. The rollout length comes from the curriculum stage. The label
 policies of #1067 (`ErrorPersistence()`, `Blend(λ)`) come after the hackathon, as `Rollout`
@@ -707,7 +707,7 @@ wired from the same fields as before:
 | --- | --- |
 | `data:`, `data_stride` | `OceanData` |
 | `model:` | A network, wrapped in an `Emulator` whose target comes from `model.residual`, with `data.input_steps`/`output_steps` |
-| `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval` | `Rollout(loss_fn, detach_every=..., delayed_loss_estimate=...)` |
+| `loss:` (including `delayed_loss_estimate`), `model.gradient_detach_interval`, `checkpoint_rollout_steps` | `Rollout(loss_fn, detach_every=..., delayed_loss_estimate=..., checkpoint_steps=...)` |
 | `steps:`, `rollout_stages:`, `batch_size`, `gradient_accumulation_steps` | The trainer's `Curriculum` |
 | `learning_rate`, `scheduler:`, `ema_decay`, `faster_decay_at_start`, `test_using_ema`, `use_bfloat16`, `model.checkpointing` | `Trainer` arguments (`test_using_ema` becomes `eval_with_ema`; activation checkpointing stays a network setting) |
 | `experiment.wandb:`, `save_freq`, `rollout_validation:`, `validation_score`, `profiler:`, `experiment.search` | Callbacks |

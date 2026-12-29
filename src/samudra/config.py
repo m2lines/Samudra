@@ -1904,11 +1904,22 @@ class RolloutObjectiveConfig(ObjectiveConfig):
         ),
     )
 
+    checkpoint_steps: bool = Field(
+        default=False,
+        description=(
+            "Recompute each rollout step's activations in the backward pass "
+            "instead of keeping them all: memory for one step, not the whole "
+            "rollout, for about one more forward pass. Independent of "
+            "model.checkpointing, which checkpoints layers within a step."
+        ),
+    )
+
     def build(self, loss: LossFnWithContext, data: "OceanData") -> Objective:
         return Rollout(
             loss,
             detach_every=self.detach_every,
             delayed_loss_estimate=self.delayed_loss_estimate,
+            checkpoint_steps=self.checkpoint_steps,
         )
 
 

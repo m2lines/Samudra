@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# configs/models/otter.yaml plus bfloat16 autocast (flash attention on B200).
+# configs/models/otter.yaml plus bfloat16 autocast (flash attention on B200), without the
+# date embedding: the Rust loader can't supply step inputs, and the control
+# has no date input either (the forcing carries the seasonal cycle).
 type: otter
 checkpointing: all
 target: { type: increments, scale: increment_rms }
@@ -13,7 +15,7 @@ window: 15
 blocks_per_stage: [1]
 bottom_blocks: 4
 feedforward: { type: swiglu }
-time_scales: 16
+time_scales: 0
 time_periods_days: [10.0, 365.25]
 position_scales: 128
 pole_mask: true

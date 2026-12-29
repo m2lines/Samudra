@@ -2257,10 +2257,21 @@ class TrainConfig(TopLevelConfig):
     # Profiling parameters
     profiler: ProfilerConfig = ProfilerConfig()
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        data = kwargs.get("data")
+        if isinstance(data, DataConfig):
+            # The settings base dumps a config built in code with every field
+            # spelled out, defaults included; pass on only the fields it set,
+            # so the old data_stride can tell a set data.strides from a default.
+            kwargs["data"] = {
+                name: getattr(data, name) for name in data.model_fields_set
+            }
+        super().__init__(*args, **kwargs)
+
     data_stride: CliSuppress[list[int] | None] = Field(
         default=None,
         exclude=True,
-        description="The old spelling of data.strides, which it moves to.",
+        description="The way to configure data.strides, which has now moved.",
     )
 
     # Data parameters at root level
@@ -2298,9 +2309,7 @@ class TrainConfig(TopLevelConfig):
     def _migrate_data_stride(cls, data: Any) -> Any:
         """Move the old top-level ``data_stride`` to ``data.strides``.
 
-        Both set to different strides is a conflict. A data config arrives here
-        with every field spelled out (the settings base dumps one built in code),
-        so ``data.strides`` at its default counts as unset.
+        Both set to different strides is a conflict.
         """
         if not isinstance(data, dict) or "data_stride" not in data:
             return data
@@ -2316,8 +2325,6 @@ class TrainConfig(TopLevelConfig):
         else:
             given = dict(given or {})
             set_strides = given.get("strides")
-            if set_strides is not None and list(set_strides) == [1]:
-                set_strides = None  # The default.
             moved = {**given, "strides": strides}
         if set_strides is not None and list(set_strides) != list(strides):
             raise ValueError(

@@ -132,8 +132,6 @@ data:
   input_steps: 1
   # Number of future raw ocean states emitted by each model call.
   output_steps: 1
-  # Temporal spacing between a training window's states; 1 uses consecutive ones.
-  strides: [1]
   loading:
     type: cpu
     pin_mem: true

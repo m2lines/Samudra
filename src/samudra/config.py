@@ -620,7 +620,8 @@ class InferenceDataLoadingConfig(BaseConfig):
 
 SOURCES = new_registry(
     "data source",
-    BaseDataSourceConfig,  # type: ignore[type-abstract]
+    BaseDataSourceConfig,
+    decorator="samudra.register_data_source",
 )
 DS = TypeVar("DS", bound=BaseDataSourceConfig)
 
@@ -1205,7 +1206,8 @@ class TargetConfig(BaseConfig, abc.ABC):
 
 TARGETS = new_registry(
     "target",
-    TargetConfig,  # type: ignore[type-abstract]
+    TargetConfig,
+    decorator="samudra.register_target",
 )
 TC = TypeVar("TC", bound=TargetConfig)
 
@@ -1411,8 +1413,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
 MODELS = new_registry(
     "model",
-    BaseModelConfig,  # type: ignore[type-abstract]
+    BaseModelConfig,
     infer_type=lambda model: _model_type(model),
+    decorator="samudra.register_model",
 )
 M = TypeVar("M", bound=BaseModelConfig)
 
@@ -1807,8 +1810,9 @@ def _loss_type(loss: dict[str, Any]) -> str:
 
 LOSSES = new_registry(
     "loss",
-    LossConfig,  # type: ignore[type-abstract]
+    LossConfig,
     infer_type=_loss_type,
+    decorator="samudra.register_loss",
 )
 L = TypeVar("L", bound=LossConfig)
 
@@ -1937,8 +1941,9 @@ class ObjectiveConfig(BaseConfig, abc.ABC):
 
 OBJECTIVES = new_registry(
     "objective",
-    ObjectiveConfig,  # type: ignore[type-abstract]
+    ObjectiveConfig,
     infer_type=lambda objective: "rollout",
+    decorator="samudra.register_objective",
 )
 OBJ = TypeVar("OBJ", bound=ObjectiveConfig)
 
@@ -2003,7 +2008,8 @@ class CallbackConfig(BaseConfig, abc.ABC):
 
 CALLBACKS = new_registry(
     "callback",
-    CallbackConfig,  # type: ignore[type-abstract]
+    CallbackConfig,
+    decorator="samudra.register_callback",
 )
 CB = TypeVar("CB", bound=CallbackConfig)
 
@@ -2156,8 +2162,9 @@ class OptimizerConfig(BaseConfig, abc.ABC):
 
 OPTIMIZERS = new_registry(
     "optimizer",
-    OptimizerConfig,  # type: ignore[type-abstract]
+    OptimizerConfig,
     infer_type=lambda optimizer: "adam",
+    decorator="samudra.register_optimizer",
 )
 OC = TypeVar("OC", bound=OptimizerConfig)
 

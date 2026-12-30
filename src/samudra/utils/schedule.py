@@ -52,8 +52,9 @@ def _schedule_type(schedule: dict[str, Any]) -> str:
 
 SCHEDULES = new_registry(
     "schedule",
-    ScheduleConfig,  # type: ignore[type-abstract]
+    ScheduleConfig,
     infer_type=_schedule_type,
+    decorator="samudra.register_schedule",
 )
 S = TypeVar("S", bound=ScheduleConfig)
 

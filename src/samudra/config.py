@@ -46,7 +46,7 @@ from samudra.constants import (
     build_om4_layout,
 )
 from samudra.curriculum import Curriculum, TrainStage
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, Precision
 from samudra.models import Samudra, SamudraMini, SamudraMulti
 from samudra.models.modules import (
     AvgPool,
@@ -1448,6 +1448,16 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             "or a mapping of the increments options, still loads."
         ),
     )
+    precision: Precision = Field(
+        default="fp32",
+        description=(
+            "The precision the emulator runs the network in, in training, "
+            "validation and forecasts: ``fp32``, or ``bf16`` for bfloat16 mixed "
+            "precision under autocast. A module can opt out locally, as "
+            "Samudra's float32 output convolution does. Replaces "
+            "``use_bfloat16``, which still loads."
+        ),
+    )
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -1468,6 +1478,25 @@ class BaseModelConfig(BaseConfig, abc.ABC):
                     "Set model.target or its old spelling, model.residual, not both"
                 )
             data["target"] = _migrate_residual(data.pop("residual"))
+        if "use_bfloat16" in data:
+            # Parsed as the old bool field did, so "false" is false and an
+            # unrecognized value is an error.
+            old = pydantic.TypeAdapter(bool).validate_python(data.pop("use_bfloat16"))
+            implied = "bf16" if old else "fp32"
+            if data.setdefault("precision", implied) != implied:
+                raise ValueError(
+                    f"model.precision is {data['precision']!r} but its old "
+                    f"spelling, model.use_bfloat16, says {implied!r}: set "
+                    "model.precision only"
+                )
+            # FutureWarning, not DeprecationWarning: Python shows it to users by
+            # default, once per place it is raised.
+            warnings.warn(
+                "model.use_bfloat16 is deprecated; set model.precision: "
+                f"{implied} instead",
+                FutureWarning,
+                stacklevel=2,
+            )
         # A training setting the training config reads as objective.detach_every
         # before the model validates; a config that doesn't train ignores it.
         data.pop("gradient_detach_interval", None)
@@ -1512,7 +1541,16 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             input_steps=data.input_steps,
             grid_sizes=[source.grid_size for source in data.train_sources],
         )
-        return self.build_emulator(network, data=data, target=self.target.build(data))
+        emulator = self.build_emulator(
+            network, data=data, target=self.target.build(data)
+        )
+        if emulator.precision != self.precision:
+            raise ValueError(
+                f"{type(self).__name__}.build_emulator returned an emulator with "
+                f"precision {emulator.precision!r}, but model.precision is "
+                f"{self.precision!r}: pass precision=self.precision to it"
+            )
+        return emulator
 
     def build_emulator(
         self, network: torch.nn.Module, *, data: "OceanData", target: Target
@@ -1521,9 +1559,10 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
         The stock one is a plain ``Emulator``. A model whose emulator predicts
         differently (with memory, a sampler or a step input such as the date)
-        overrides this to return its ``Emulator`` subclass.
+        overrides this to return its ``Emulator`` subclass, built with
+        ``precision=self.precision``.
         """
-        return Emulator.for_data(network, data, target=target)
+        return Emulator.for_data(network, data, target=target, precision=self.precision)
 
     def build_network(
         self,
@@ -1594,10 +1633,6 @@ class SamudraConfig(BaseModelConfig):
         default=0,
         description="""Number of channels used for a learned positional embedding""",
     )
-    use_bfloat16: bool = Field(
-        default=False,
-        description="Use bfloat16 for most layers rather than float32.",
-    )
 
     def build_network(
         self,
@@ -1630,7 +1665,6 @@ class SamudraConfig(BaseModelConfig):
             pos_channels=self.pos_channels,
             add_3d_coordinates=add_3d_coordinates,
             grid_size=grid_sizes[0],
-            use_bfloat16=self.use_bfloat16,
         )
 
 
@@ -1651,9 +1685,12 @@ class SamudraMultiConfig(BaseModelConfig):
         "Shared by the encoder and decoder for consistent spatial semantics.",
     )
     embedding_dim: int = 128
-    use_bfloat16: bool = Field(
-        default=True,
-        description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
+    precision: Precision = Field(
+        default="bf16",
+        description=(
+            "The precision the emulator runs the network in; flash attention "
+            "needs ``bf16``. Replaces ``use_bfloat16``, which still loads."
+        ),
     )
     pad: PaddingSlot = Field(
         default=GlobePaddingConfig(),
@@ -1680,10 +1717,10 @@ class SamudraMultiConfig(BaseModelConfig):
         )
 
         impl = self.perceiver_implementation
-        if impl == "flash" and not self.use_bfloat16:
+        if impl == "flash" and self.precision != "bf16":
             raise ValueError(
                 "Perceiver implementation resolves to flash attention. "
-                "Please set `use_bfloat16=True` or `perceiver_implementation='naive'`."
+                "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
         in_channels = prog_channels + boundary_channels
@@ -1716,7 +1753,6 @@ class SamudraMultiConfig(BaseModelConfig):
             decoder=decoder,
             add_3d_coordinates=add_3d_coordinates,
             checkpointing=self.checkpointing,
-            use_bfloat16=self.use_bfloat16,
         )
 
 
@@ -1746,9 +1782,12 @@ class SamudraMiniConfig(BaseModelConfig):
         description="Optional chunk size for query decoding. If set, PerceiverIO is called "
         "over query chunks to reduce memory use.",
     )
-    use_bfloat16: bool = Field(
-        default=True,
-        description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
+    precision: Precision = Field(
+        default="bf16",
+        description=(
+            "The precision the emulator runs the network in; flash attention "
+            "needs ``bf16``. Replaces ``use_bfloat16``, which still loads."
+        ),
     )
 
     def build_network(
@@ -1760,10 +1799,10 @@ class SamudraMiniConfig(BaseModelConfig):
         grid_sizes: list[GridSize],
     ) -> torch.nn.Module:
         impl = self.perceiver_implementation
-        if impl == "flash" and not self.use_bfloat16:
+        if impl == "flash" and self.precision != "bf16":
             raise ValueError(
                 "Perceiver implementation resolves to flash attention. "
-                "Please set `use_bfloat16=True` or `perceiver_implementation='naive'`."
+                "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
         in_channels = prog_channels + boundary_channels
@@ -1781,7 +1820,6 @@ class SamudraMiniConfig(BaseModelConfig):
             query_chunk_size=self.query_chunk_size,
             perceiver_io=perceiver_io,
             checkpointing=self.checkpointing,
-            use_bfloat16=self.use_bfloat16,
         )
 
 
@@ -1962,12 +2000,13 @@ class ScoreMonitor:
     """What a checkpoint monitors for a ``validation_score``.
 
     ``metric`` is the log key of the score, ``every`` how often (in epochs) it
-    is logged, ``mode`` which way is better, and ``identity`` what a resumed
-    run compares to keep its best score.
+    is logged, or ``None`` when one-step validation logs it every so many
+    optimizer updates instead, ``mode`` which way is better, and ``identity``
+    what a resumed run compares to keep its best score.
     """
 
     metric: str
-    every: int
+    every: int | None
     identity: dict[str, Any]
     mode: ScoreMode = "min"
 
@@ -2012,14 +2051,19 @@ def _rollout_metric_horizon(
 def checkpoint_monitor(
     validation_score: ValidationScoreName | ValidationScoreConfig,
     rollout_validation: "RolloutValidationConfig | None",
+    validation_every: "ValidationEvery | None" = None,
 ) -> ScoreMonitor:
     """What a checkpoint monitors for ``validation_score``.
 
     The names are shorthands for a metric to minimize. ``rollout_rmse`` is the
     longest configured rollout horizon's RMSE, and is logged as often as
-    rollout validation runs; so is any metric under ``rollout_val/``. Other
+    rollout validation runs; so is any metric under ``rollout_val/``. A
+    ``val/`` metric is logged as often as one-step validation runs
+    (``validation_every``, every epoch by default): every so many epochs, or,
+    every so many updates, mid-epoch, where the checkpoint scores it. Other
     metrics are compared every epoch.
     """
+    one_step_every = 1 if validation_every is None else validation_every.epochs
     if isinstance(validation_score, ValidationScoreConfig):
         metric = validation_score.metric
         identity = {"metric": metric, "mode": describe_mode(validation_score.mode)}
@@ -2030,6 +2074,8 @@ def checkpoint_monitor(
                 f"{'train/mean/' + metric.removeprefix('train/batch/')!r}, or a "
                 "val/ metric"
             )
+        if metric.startswith("val/"):
+            return ScoreMonitor(metric, one_step_every, identity, validation_score.mode)
         if not metric.startswith(ROLLOUT_VALIDATION_PREFIX):
             return ScoreMonitor(metric, 1, identity, validation_score.mode)
         if rollout_validation is None:
@@ -2045,9 +2091,11 @@ def checkpoint_monitor(
     identity = {"metric": validation_score}
     match validation_score, rollout_validation:
         case "validation_loss", _:
-            return ScoreMonitor("val/mean/loss", 1, identity)
+            return ScoreMonitor("val/mean/loss", one_step_every, identity)
         case "one_step_rmse", _:
-            return ScoreMonitor("val/reduced/normalized_rmse/channel_mean", 1, identity)
+            return ScoreMonitor(
+                "val/reduced/normalized_rmse/channel_mean", one_step_every, identity
+            )
         case "rollout_rmse", None:
             raise ValueError(
                 "rollout_rmse checkpoint selection requires rollout_validation"
@@ -2529,6 +2577,37 @@ class AdamWConfig(AdamConfig):
 OptimizerSlot = Annotated[OptimizerConfig, OPTIMIZERS.slot]
 
 
+class DDPConfig(BaseConfig):
+    """Settings for DistributedDataParallel (DDP), which trains on several GPUs."""
+
+    find_unused_parameters: bool = Field(
+        default=False,
+        description=(
+            "Let some parameters get no gradient on a step, as with drop-path "
+            "(randomly skipped blocks) or idle experts. It costs a pass over "
+            "the autograd graph each step, so it is off by default."
+        ),
+    )
+
+
+class ValidationEvery(BaseConfig):
+    """How often one-step validation runs: every ``epochs`` epochs (1-based,
+    so epochs 1, 1 + N, ...), or every ``updates`` optimizer updates. Set one.
+    """
+
+    epochs: int | None = Field(default=None, ge=1)
+    updates: int | None = Field(default=None, ge=1)
+
+    @pydantic.model_validator(mode="after")
+    def _one_cadence(self) -> Self:
+        if (self.epochs is None) == (self.updates is None):
+            raise ValueError(
+                "validation_every takes one of epochs or updates, as "
+                "{epochs: N} or {updates: N}"
+            )
+        return self
+
+
 class TrainConfig(TopLevelConfig):
     # Training parameters
     disk_mode: bool = True
@@ -2542,6 +2621,20 @@ class TrainConfig(TopLevelConfig):
         ),
     )
     rollout_validation: RolloutValidationConfig | None = None
+    validation_every: ValidationEvery = Field(
+        # A factory, not an instance: the settings loader merges an instance
+        # default into what the user gives, so {updates: N} would gain epochs: 1.
+        default_factory=lambda: ValidationEvery(epochs=1),
+        description=(
+            "How often one-step validation runs: ``{epochs: N}`` (every epoch "
+            "by default) or ``{updates: N}`` optimizer updates, for runs whose "
+            "epochs are long. With updates, validation runs mid-epoch, its "
+            "metrics are logged with that batch, the best checkpoint is "
+            "chosen there, and images are logged every "
+            "``validation_image_log_freq`` validations. Rollout validation "
+            "keeps its own ``rollout_validation.frequency``."
+        ),
+    )
     validation_score: ValidationScoreName | ValidationScoreConfig = Field(
         default="validation_loss",
         description=(
@@ -2572,6 +2665,10 @@ class TrainConfig(TopLevelConfig):
     )
     gradient_accumulation_steps: int = 1
     scheduler: ScheduleSlot | None = None
+    ddp: DDPConfig = Field(
+        default=DDPConfig(),
+        description="DistributedDataParallel settings, for training on several GPUs.",
+    )
     loss: LossSlot = MSELossConfig()
     finetune: bool = False
     resume_ckpt_path: str | None = None
@@ -2757,6 +2854,11 @@ class TrainConfig(TopLevelConfig):
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
         self.model.target.configure_data(self.data)
+        if self.experiment.search is not None and self.validation_every.epochs != 1:
+            raise ValueError(
+                "An architecture search reads one-step validation every epoch: "
+                "leave validation_every at {epochs: 1}"
+            )
         if monitor.needs_rollout_validation:
             assert self.rollout_validation is not None, "checkpoint_monitor checks"
             if len(self.data.sources) != 1:

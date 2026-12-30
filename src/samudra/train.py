@@ -7,13 +7,14 @@ import dataclasses
 import datetime
 import gc
 import logging
+import math
 import os
 import time
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import dask
 import torch
@@ -38,10 +39,16 @@ from samudra.callbacks import (
 )
 from samudra.config import TrainConfig, checkpoint_monitor
 from samudra.curriculum import Curriculum, TrainStage
-from samudra.data import StageLoaders, TrainerData
+from samudra.data import OceanData, StageLoaders, TrainerData
 from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput, Validates
+from samudra.objective import (
+    Objective,
+    ObjectiveLoss,
+    TrainBatchOutput,
+    Validates,
+    Window,
+)
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -124,6 +131,53 @@ ScheduleFactory = Callable[
 ]
 
 
+def _training_window(
+    objective: Objective, emulator: Emulator, stage: TrainStage
+) -> Window:
+    """The window training reads in ``stage``: the objective's, with the
+    inputs the emulator's steps need.
+    """
+    window = objective.window(stage)
+    return dataclasses.replace(
+        window, inputs=tuple(dict.fromkeys(window.inputs + emulator.inputs))
+    )
+
+
+def optimizer_updates(
+    data: OceanData,
+    objective: Objective,
+    emulator: Emulator,
+    curriculum: Curriculum,
+    epochs: int,
+    *,
+    seed: int = 0,
+    distributed: "DistributedConfig | None" = None,
+    max_train_batches: int | None = None,
+) -> int:
+    """How many optimizer updates training from epoch 1 through ``epochs``
+    makes, by the curriculum's batch settings in each epoch.
+
+    An epoch steps after every ``gradient_accumulation_steps`` batches, and
+    after its last batch. A schedule that steps per update spans this many.
+    """
+    per_stage: dict[TrainStage, int] = {}
+    total = 0
+    for epoch in range(1, epochs + 1):
+        stage = curriculum.stage_at(epoch)
+        if stage not in per_stage:
+            batches = data.train_batches(
+                _training_window(objective, emulator, stage),
+                batch_size=stage.batch_size,
+                seed=seed,
+                distributed=distributed,
+            )
+            if max_train_batches is not None:
+                batches = min(batches, max_train_batches)
+            per_stage[stage] = math.ceil(batches / stage.gradient_accumulation_steps)
+        total += per_stage[stage]
+    return total
+
+
 class Trainer[B: TrainBatch]:
     """Trains an emulator on an objective: the loop, and the state that is part
     of the math.
@@ -138,9 +192,13 @@ class Trainer[B: TrainBatch]:
     parameters to train (the emulator's, then any of the objective's) and from
     the optimizer. Validation and checkpoints use the EMA weights when
     ``eval_with_ema`` is set (see ``eval_weights``).
+    The schedule steps after each epoch, or with ``schedule_interval="step"``
+    after each optimizer update.
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
-    training runs under distributed data parallel (DDP) on ``device``.
+    training runs under distributed data parallel (DDP) on ``device``;
+    ``find_unused_parameters`` lets some parameters get no gradient on a step
+    (drop-path, idle experts), at the cost of a pass over the graph.
 
     ``B`` is the type of the batches the data's loaders yield and the objective
     reads: a ``ModelBatch`` for the library's data and objectives, or a
@@ -163,6 +221,7 @@ class Trainer[B: TrainBatch]:
         curriculum: Curriculum,
         optimizer: OptimizerFactory = torch.optim.Adam,
         schedule: ScheduleFactory | None = None,
+        schedule_interval: Literal["epoch", "step"] = "epoch",
         ema: EMA = EMA(),
         eval_with_ema: bool = True,
         grad_clip: float = 1.0,
@@ -170,11 +229,16 @@ class Trainer[B: TrainBatch]:
         val_batch_size: int | None = None,
         device: torch.device | str = "cpu",
         distributed: "DistributedConfig | None" = None,
+        find_unused_parameters: bool = False,
         seed: int = 0,
         max_train_batches: int | None = None,
     ) -> None:
         if grad_clip <= 0:
             raise ValueError(f"grad_clip must be positive, got {grad_clip}")
+        if schedule_interval not in ("epoch", "step"):
+            raise ValueError(
+                f"schedule_interval must be 'epoch' or 'step', got {schedule_interval!r}"
+            )
         self.device = torch.device(device)
         self.distributed = distributed
         self.world_size = get_world_size()
@@ -207,6 +271,11 @@ class Trainer[B: TrainBatch]:
         self._trained = ObjectiveLoss(self.model, self.objective).to(self.device)
         self.optimizer = optimizer(self._trained.parameters())
         self.scheduler = schedule(self.optimizer) if schedule is not None else None
+        self._schedule_interval = schedule_interval
+        # Whether the schedule steps after each optimizer update, not each epoch.
+        self._schedule_per_update = (
+            self.scheduler is not None and schedule_interval == "step"
+        )
         self.grad_clip = grad_clip
         self.ema = ema
         self.eval_with_ema = eval_with_ema
@@ -216,6 +285,7 @@ class Trainer[B: TrainBatch]:
             self._objective_loss = nn.parallel.DistributedDataParallel(
                 nn.SyncBatchNorm.convert_sync_batchnorm(self._objective_loss),
                 device_ids=[distributed.gpu],
+                find_unused_parameters=find_unused_parameters,
             )
         self._ema: EMATracker = ema.build(self.model)
 
@@ -455,6 +525,8 @@ class Trainer[B: TrainBatch]:
                     self.optimizer.step()
                     self.optimizer.zero_grad()
                     self._ema(model=self.model)
+                    if self._schedule_per_update:
+                        self.scheduler.step()  # type: ignore[union-attr]
 
             lr = (
                 self.optimizer.param_groups[-1]["lr"]
@@ -536,7 +608,7 @@ class Trainer[B: TrainBatch]:
             ):
                 break
 
-        if self.scheduler is not None:
+        if self.scheduler is not None and not self._schedule_per_update:
             self.scheduler.step()
 
         logger.info(f"Aggregating train logs")
@@ -551,10 +623,7 @@ class Trainer[B: TrainBatch]:
         gradient accumulation.
         """
         self.stage = stage
-        window = self.objective.window(stage)
-        window = dataclasses.replace(
-            window, inputs=tuple(dict.fromkeys(window.inputs + self.model.inputs))
-        )
+        window = _training_window(self.objective, self.model, stage)
         local_effective = stage.batch_size * stage.gradient_accumulation_steps
         global_effective = local_effective * self.world_size
         logger.info(
@@ -599,6 +668,7 @@ class Trainer[B: TrainBatch]:
             state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
+            state["scheduler_interval"] = self._schedule_interval
         return state
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
@@ -625,6 +695,12 @@ class Trainer[B: TrainBatch]:
         if finetune:
             self._ema = self.ema.build(self.model)
             return
+        if checkpoint.get("mid_epoch"):
+            raise ValueError(
+                "This checkpoint was saved partway through an epoch, as the best "
+                "of validation every so many updates: evaluate or fine-tune from "
+                "it, or resume from the latest checkpoint"
+            )
 
         # Load EMA state
         model_ema_state_dict = checkpoint["ema"]
@@ -637,6 +713,15 @@ class Trainer[B: TrainBatch]:
 
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         if self.scheduler and "scheduler" in checkpoint:
+            # Checkpoints from before schedules could step per update stepped
+            # per epoch.
+            saved_interval = checkpoint.get("scheduler_interval", "epoch")
+            if saved_interval != self._schedule_interval:
+                raise ValueError(
+                    f"This checkpoint's schedule stepped per {saved_interval}, but "
+                    f"this run's steps per {self._schedule_interval}: resume with "
+                    f"scheduler.interval: {saved_interval}, or fine-tune instead"
+                )
             self.scheduler.load_state_dict(checkpoint["scheduler"])
         objective_state = checkpoint.get("loss_fn_state")
         if (load := getattr(self.objective, "load_state_dict", None)) is not None:
@@ -763,7 +848,9 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     # Run in list order, on every rank. Validation and the config's callbacks
     # add metrics, which the checkpoint can monitor, and the loggers report
     # what the others added.
-    monitor = checkpoint_monitor(cfg.validation_score, cfg.rollout_validation)
+    monitor = checkpoint_monitor(
+        cfg.validation_score, cfg.rollout_validation, cfg.validation_every
+    )
     checkpoint = Checkpoint(
         ckpt_paths,
         monitor=monitor.metric,
@@ -782,6 +869,8 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
             log_images=_sync_flag_from_main(wandb_logger.enabled, device, distributed),
             image_every=cfg.validation_image_log_freq,
             max_batches=4 if cfg.debug else None,
+            every_epochs=cfg.validation_every.epochs,
+            every_updates=cfg.validation_every.updates,
         )
     )
     if (rollout := cfg.rollout_validation) is not None:
@@ -811,17 +900,38 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
 
+    curriculum = cfg.curriculum()
+    max_train_batches = DEBUG_TRAIN_BATCHES if cfg.debug else None
+    schedule: ScheduleFactory | None = None
+    if (scheduler := cfg.scheduler) is not None:
+        length = scheduler.length(
+            cfg.epochs,
+            partial(
+                optimizer_updates,
+                data,
+                objective,
+                emulator,
+                curriculum,
+                seed=cfg.experiment.rand_seed,
+                distributed=distributed,
+                max_train_batches=max_train_batches,
+            ),
+        )
+
+        def schedule(
+            optimizer: torch.optim.Optimizer,
+        ) -> torch.optim.lr_scheduler.LRScheduler:
+            assert scheduler is not None
+            return scheduler.build(optimizer, length)
+
     trainer = Trainer(
         emulator,
         objective,
         data,
-        curriculum=cfg.curriculum(),
+        curriculum=curriculum,
         optimizer=cfg.optimizer.build(cfg.learning_rate),
-        schedule=(
-            partial(cfg.scheduler.build, epochs=cfg.epochs)
-            if cfg.scheduler is not None
-            else None
-        ),
+        schedule=schedule,
+        schedule_interval=cfg.scheduler.interval if cfg.scheduler else "epoch",
         ema=EMA(decay=cfg.ema_decay, faster_decay_at_start=cfg.faster_decay_at_start),
         eval_with_ema=cfg.test_using_ema,
         grad_clip=cfg.grad_clip,
@@ -829,8 +939,9 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
         val_batch_size=cfg.batch_size,
         device=device,
         distributed=distributed,
+        find_unused_parameters=cfg.ddp.find_unused_parameters,
         seed=cfg.experiment.rand_seed,
-        max_train_batches=DEBUG_TRAIN_BATCHES if cfg.debug else None,
+        max_train_batches=max_train_batches,
     )
     trainer.epochs = cfg.epochs
     if saved is not None:

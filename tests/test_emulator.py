@@ -136,6 +136,50 @@ def test_forecast_gives_each_step_the_times_it_predicts(train_config):
     )
 
 
+class RecordsMatmulDtype(Persistence):
+    """Persistence that records the dtype autocast gives a matrix product."""
+
+    def __init__(self, channels: int, output_steps: int) -> None:
+        super().__init__(channels, output_steps)
+        self.dtypes: list[torch.dtype] = []
+
+    def forward(self, prognostic, boundary, ctx):
+        self.dtypes.append((prognostic @ prognostic.transpose(-1, -2)).dtype)
+        return super().forward(prognostic, boundary, ctx)
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+@pytest.mark.parametrize(
+    "precision,dtype", [("fp32", torch.float32), ("bf16", torch.bfloat16)]
+)
+def test_forecast_runs_the_network_in_the_emulators_precision(
+    train_config, precision, dtype
+):
+    data = _validation_data(train_config)
+    network = RecordsMatmulDtype(len(data.layout.prognostic_var_names), 1)
+    emulator = Emulator.for_data(network, data, precision=precision)
+
+    emulator.forecast(data, steps=data.output_steps)
+
+    assert network.dtypes == [dtype]
+
+
+def test_autocast_is_bfloat16_for_a_bf16_emulator_and_does_nothing_for_fp32():
+    def emulator(precision):
+        return Emulator(
+            OnesNetwork(), out_channels=1, input_steps=1, precision=precision
+        )
+
+    x = torch.ones(2, 2)
+    with emulator("bf16").autocast():
+        assert (x @ x).dtype == torch.bfloat16
+    with emulator("fp32").autocast():
+        assert (x @ x).dtype == torch.float32
+    # fp32 leaves an autocast the caller entered in place.
+    with torch.autocast("cpu", dtype=torch.bfloat16), emulator("fp32").autocast():
+        assert (x @ x).dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
 def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
     data = _validation_data(train_config)

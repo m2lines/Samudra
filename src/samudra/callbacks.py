@@ -202,15 +202,22 @@ class ProgressBar(Callback):
 
 
 class Validation(Callback):
-    """One-step validation: adds ``val/...`` metrics to the epoch's logs.
+    """One-step validation: adds ``val/...`` metrics to the logs.
 
     Runs the emulator one step on each batch of the trainer's validation
     loader, under the trainer's evaluation weights, and scores it with
     ``loss_fn`` and the validation aggregators on ``data``'s primary source.
-    If the trainer's objective defines ``validate``, it also runs on each
-    batch, and its metrics are logged as ``val/<name>``; see ``Objective``.
-    With ``log_images``, it adds images every ``image_every`` epochs (1-based:
-    epochs 1, 1 + image_every, ...). ``max_batches`` caps the batches, for
+
+    It runs every ``every_epochs`` epochs (1-based: epochs 1, 1 + N, ...;
+    every epoch when neither is given) and adds to the epoch's logs, or
+    instead every ``every_updates`` optimizer
+    updates, mid-epoch, adding to the logs of the batch whose update it
+    follows; then training resumes in training mode. If the trainer's
+    objective defines ``validate``, it also runs on each batch, and its
+    metrics are logged as ``val/<name>``; see ``Objective``. With
+    ``log_images``, it adds images every ``image_every`` epochs (1-based:
+    epochs 1, 1 + image_every, ...), or with ``every_updates`` every
+    ``image_every`` validations. ``max_batches`` caps the batches, for
     debugging.
 
     It scores the trainer's validation batches with ``data``'s grid,
@@ -228,12 +235,49 @@ class Validation(Callback):
         log_images: bool = False,
         image_every: int = 10,
         max_batches: int | None = None,
+        every_epochs: int | None = None,
+        every_updates: int | None = None,
     ) -> None:
+        if every_epochs is not None and every_updates is not None:
+            raise ValueError("Set one of every_epochs or every_updates")
+        if every_updates is None and every_epochs is None:
+            every_epochs = 1
+        for name, every in (
+            ("every_epochs", every_epochs),
+            ("every_updates", every_updates),
+        ):
+            if every is not None and every < 1:
+                raise ValueError(f"{name} must be positive, got {every}")
         self.data = data
         self.loss_fn = loss_fn
         self.log_images = log_images
         self.image_every = image_every
         self.max_batches = max_batches
+        self.every_epochs = every_epochs
+        self.every_updates = every_updates
+
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        if self.every_updates is None or not end.progress.optimizer_stepped:
+            return
+        updates = trainer.train_progress.optimizer_steps
+        if updates % self.every_updates:
+            return
+        start = time.perf_counter()
+        # The epoch being trained; it ends after this batch at the earliest.
+        logs = self.validate(
+            trainer,
+            trainer.start_epoch,
+            images=should_log_validation_images(
+                updates // self.every_updates, self.image_every
+            ),
+        )
+        trainer.model.train(True)
+        logger.info(
+            f"Achieved Validation Loss = {logs['val/mean/loss']:.3f} after "
+            f"{updates} updates"
+        )
+        end.logs.update(logs)
+        end.logs["validation_seconds"] = time.perf_counter() - start
 
     def on_fit_start(self, trainer: "Trainer") -> None:
         if trainer.data is not self.data:
@@ -246,6 +290,10 @@ class Validation(Callback):
             )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
+        if self.every_epochs is None or not should_run_on_epoch_freq(
+            end.epoch, self.every_epochs
+        ):
+            return
         start = time.perf_counter()
         logs = self.validate(trainer, end.epoch)
         seconds = time.perf_counter() - start
@@ -254,8 +302,16 @@ class Validation(Callback):
         end.logs["epoch_validation_seconds"] = seconds
         end.logs["epoch_total_seconds"] += seconds
 
-    def validate(self, trainer: "Trainer", epoch: int) -> Mapping[str, Any]:
-        """The ``val/...`` metrics of ``trainer``'s emulator at ``epoch``."""
+    def validate(
+        self, trainer: "Trainer", epoch: int, *, images: bool | None = None
+    ) -> Mapping[str, Any]:
+        """The ``val/...`` metrics of ``trainer``'s emulator at ``epoch``.
+
+        ``images`` says whether to add images, when ``log_images`` is set; by
+        default, every ``image_every`` epochs.
+        """
+        if images is None:
+            images = should_log_validation_images(epoch, self.image_every)
         data, device = self.data, trainer.device
         trainer.model.eval()
         source = data.primary_source
@@ -267,8 +323,7 @@ class Validation(Callback):
             data.output_steps * len(data.layout.prognostic_var_names),
             data.layout.to(device),
             data.preprocessor,
-            include_image_aggregators=self.log_images
-            and should_log_validation_images(epoch, self.image_every),
+            include_image_aggregators=self.log_images and images,
         )
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
@@ -495,7 +550,12 @@ class Checkpoint(Callback):
     finite and no worse than the best so far, that epoch is also saved as the
     best, with the EMA weights if training validates with them. ``mode`` says
     which scores are better: lower (``"min"``), higher (``"max"``), or nearer a
-    target (``TargetMode(target=...)``).
+    target (``TargetMode(target=...)``). A batch whose logs hold ``monitor``
+    (validation that runs every so many optimizer updates puts it there, and
+    then ``monitor_every`` is ``None``) is scored the same way, and saved as
+    the best with the weights after that update; its checkpoint records the
+    last whole epoch and is marked ``mid_epoch``, so it can be evaluated or
+    fine-tuned from, but training can't resume from it.
 
     A checkpoint holds the trainer's ``state_dict()``, the epoch, ``extra``
     (such as the W&B run a resumed run continues), and the best score so far
@@ -510,7 +570,7 @@ class Checkpoint(Callback):
         *,
         monitor: str,
         identity: dict[str, Any],
-        monitor_every: int = 1,
+        monitor_every: int | None = 1,
         mode: ScoreMode = "min",
         save_every: int,
         extra: Mapping[str, Any] | None = None,
@@ -524,36 +584,30 @@ class Checkpoint(Callback):
         self.extra = dict(extra or {})
         self.best_score = worst_score(mode)
 
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        if self.monitor not in end.logs or not is_main_process():
+            return
+        self._keep_if_best(
+            trainer,
+            float(end.logs[self.monitor]),
+            trainer.start_epoch - 1,
+            mid_epoch=True,
+        )
+
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
         if not is_main_process():
             return
         epoch = end.epoch
-        score = None
-        if should_run_on_epoch_freq(epoch, self.monitor_every):
+        if self.monitor_every is not None and should_run_on_epoch_freq(
+            epoch, self.monitor_every
+        ):
             if self.monitor not in end.logs:
                 raise KeyError(
                     f"The checkpoint monitors {self.monitor!r}, which epoch {epoch} "
                     "did not log. Check validation_score, and that the callback or "
                     "objective that reports it runs before the checkpoint."
                 )
-            score = float(end.logs[self.monitor])
-        with trainer.eval_weights():
-            if (
-                score is not None
-                and math.isfinite(score)
-                and rank_score(score, self.mode)
-                <= rank_score(self.best_score, self.mode)
-            ):
-                logger.info(
-                    f"Epoch validation checkpoint score ({score:.3f}) is no worse "
-                    f"than the previous best score ({self.best_score:.3f})."
-                )
-                logger.info(
-                    "Saving best validation checkpoint to "
-                    f"{self.paths.best_validation_checkpoint_path}"
-                )
-                self.best_score = score
-                self.save(trainer, epoch, self.paths.best_validation_checkpoint_path)
+            self._keep_if_best(trainer, float(end.logs[self.monitor]), epoch)
 
         logger.info(f"Saving latest checkpoint to {self.paths.latest_checkpoint_path}")
         self.save(trainer, epoch, self.paths.latest_checkpoint_path)
@@ -565,6 +619,32 @@ class Checkpoint(Callback):
         logger.info(f"Saving latest EMA checkpoint to {self.paths.ema_checkpoint_path}")
         self.save(trainer, epoch, self.paths.ema_checkpoint_path, for_inference=True)
 
+    def _keep_if_best(
+        self, trainer: "Trainer", score: float, epoch: int, *, mid_epoch: bool = False
+    ) -> None:
+        """Save the trainer as the best checkpoint if ``score`` is."""
+        if not (
+            math.isfinite(score)
+            and rank_score(score, self.mode) <= rank_score(self.best_score, self.mode)
+        ):
+            return
+        logger.info(
+            f"Validation checkpoint score ({score:.3f}) is no worse than the "
+            f"previous best score ({self.best_score:.3f})."
+        )
+        logger.info(
+            "Saving best validation checkpoint to "
+            f"{self.paths.best_validation_checkpoint_path}"
+        )
+        self.best_score = score
+        with trainer.eval_weights():
+            self.save(
+                trainer,
+                epoch,
+                self.paths.best_validation_checkpoint_path,
+                mid_epoch=mid_epoch,
+            )
+
     def save(
         self,
         trainer: "Trainer",
@@ -572,11 +652,14 @@ class Checkpoint(Callback):
         path: Path,
         *,
         for_inference: bool = False,
+        mid_epoch: bool = False,
     ) -> None:
         """Atomically write a checkpoint of ``trainer`` after ``epoch``.
 
         ``for_inference`` saves the EMA weights as the model's, without the
-        EMA's separate copy.
+        EMA's separate copy. ``mid_epoch`` marks a checkpoint saved partway
+        through the epoch after ``epoch``, which can be evaluated or
+        fine-tuned from but not resumed.
         """
         # The state aliases the live weights, so write it before restoring the
         # raw ones: copying would allocate another whole model.
@@ -593,6 +676,8 @@ class Checkpoint(Callback):
                 "best_validation_score": self.best_score,
                 "validation_checkpoint_identity": self.identity,
             }
+            if mid_epoch:
+                checkpoint["mid_epoch"] = True
             torch.save(checkpoint, tmp.name)
             os.replace(tmp.name, path)
 

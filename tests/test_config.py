@@ -860,6 +860,23 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
 
 
 @pytest.mark.parametrize(
+    "use_bfloat16,precision",
+    [(True, "bf16"), (False, "fp32"), ("false", "fp32"), ("true", "bf16")],
+)
+def test_use_bfloat16_is_a_deprecated_spelling_of_precision(use_bfloat16, precision):
+    with pytest.warns(FutureWarning, match="model.precision"):
+        config = SamudraConfig.model_validate({"use_bfloat16": use_bfloat16})
+    assert config.precision == precision
+    with pytest.warns(FutureWarning):
+        SamudraConfig.model_validate(
+            {"use_bfloat16": use_bfloat16, "precision": precision}
+        )
+    other = "fp32" if precision == "bf16" else "bf16"
+    with pytest.raises(ValidationError, match="set model.precision only"):
+        SamudraConfig.model_validate({"use_bfloat16": use_bfloat16, "precision": other})
+
+
+@pytest.mark.parametrize(
     "preset,expected",
     [
         ("samudra_mini_om4", SamudraMiniConfig),
@@ -954,3 +971,25 @@ def test_optimizer_config_builds_the_optimizer_it_describes():
         (0.9, 0.95),
         0.1,
     )
+
+
+def test_a_use_bfloat16_that_is_not_a_bool_is_an_error():
+    with pytest.raises(ValidationError, match="bool"):
+        SamudraConfig.model_validate({"use_bfloat16": "nonsense"})
+
+
+@pytest.mark.parametrize("from_cli", [False, True])
+def test_validation_every_updates_loads_from_yaml_and_the_command_line(
+    tmp_path, from_cli
+):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    args = ["--validation_every.updates", "10"] if from_cli else []
+    if not from_cli:
+        values["validation_every"] = {"updates": 10}
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(values))
+
+    cfg = TrainConfig.from_yaml_and_cli([str(path), *args])
+
+    assert (cfg.validation_every.epochs, cfg.validation_every.updates) == (None, 10)

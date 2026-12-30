@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798526323297,
+  "lastUpdate": 1798592967023,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15558,6 +15558,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 1.2818667041508591",
             "extra": "mean: 18.152397048800008 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "92d37fe9756f7ba97680218d035f6ac114448bd3",
+          "message": "Export the batch types and let plugins make their own registries (#1149)\n\nThis implements part of step 1 of the Extending Samudra design (#1144).\n`samudra` now exports the batch types an objective sees, `ModelBatch`\nand `TrainBatchOutput`. A plugin can make a registry of its own with\n`sam.new_registry`, from an abstract config base, and mypy accepts it\nwithout a `# type: ignore`. The plugin guide now shows how. Written by\nClaude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changed\n\n- **Public names.** `sam.ModelBatch` (from `samudra.datasets`),\n`sam.TrainBatchOutput` (from `samudra.objective`) and `sam.new_registry`\n(from `samudra.registry`) join the lazy export table in\n`samudra/__init__.py`. `samudra.registry.new_registry` still works.\n- **Typing of a registry's base.** `Registry.__init__` and\n`new_registry` used to take `base: type[C]`. Passing an abstract class\nthere is a mypy error (`type-abstract`, python/mypy#4717), so every\nlibrary registry carried a `# type: ignore[type-abstract]`. They now\ntake `base: Callable[..., C]`, which still infers `C`. At runtime they\ncheck that `base` is a pydantic config class and raise `TypeError` if it\nisn't. The eight ignores in `config.py` and `utils/schedule.py` are\ngone.\n- **Error messages name the right decorator.** When a type is unknown,\nor no types are registered, the registry's error message told the user\nto use `@samudra.register_<category>`. For a plugin's registry that\nfunction doesn't exist, and for the `data source` category the suggested\nname had a space in it. `new_registry` now takes an optional\n`decorator=` keyword. The library's registries pass their real\ndecorators (`samudra.register_data_source`, …). A registry made without\none says \"the <category> registry's `register` decorator\".\n- **Docs.** `docs/config.md` has a new section, \"A plugin's own\nregistry\". Its example has an abstract `PenaltyConfig`, `PENALTIES =\nsam.new_registry(...)`, two types registered with\n`@PENALTIES.register(...)`, and a registered loss whose `penalty` field\nis a slot, chosen by `type:` in YAML. The `samudra.registry` module\ndocstring and `new_registry` now have docstrings that point to this.\n\n### Compatibility\n\nNo config fields or presets change, and no schema changes. Messages for\nunknown types in the library's registries read as before, except for\ndata sources, which now name `samudra.register_data_source`.\n\n### Tests\n\n-\n`tests/test_registry.py::test_a_plugin_s_own_registry_picks_its_types_by_name`\ntakes the guide's Python block as written and loads it as a plugin\nthrough `plugins:`. It then checks three things. First, selecting\n`penalty` by a bare name or by `{type: huber, delta: 0.5}` works from a\ntrain YAML, inside another config's field. Second, the built loss gives\nthe expected Huber value. Third, an unknown name fails validation,\nnaming the registry's decorator. The file's fixture now also restores\nthe list of registries, since this test adds one.\n- `tests/test_public_names.py` checks that the new names are in\n`samudra.__all__` and that every public name loads.\n- `uvx pre-commit run --all-files` passes, mypy included.\n\n### Deferred\n\nNothing in this PR's scope. `BaseConfig` is still imported from\n`samudra.config_base`; the guide uses that path rather than a new\ntop-level export.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T00:41:47Z",
+          "tree_id": "538537f90c1ba3b151d9f23b8880d234ad981f61",
+          "url": "https://github.com/m2lines/Samudra/commit/92d37fe9756f7ba97680218d035f6ac114448bd3"
+        },
+        "date": 1798592964428,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.002804800502474,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002147161694702243",
+            "extra": "mean: 997.2030443999984 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33247510669606517,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00901824977321249",
+            "extra": "mean: 3.0077439780000077 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.057522563693612375,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15237681641602893",
+            "extra": "mean: 17.38448246720001 sec\nrounds: 5"
           }
         ]
       }

@@ -22,7 +22,7 @@ SCR=/ddn/scratch/nyu/$USER
 EXP_DIR=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 EXP_COMMIT=$(git -C "$EXP_DIR" rev-parse HEAD)
 # #1151's head when this test was written, and its merge-base with main.
-PR_COMMIT=${PR_COMMIT:-c445848fe806c940ee87748ae4a105a7d5576f38}
+PR_COMMIT=${PR_COMMIT:-7407936591822969745fb9f236cfe390572dc94e}
 BASE_COMMIT=${BASE_COMMIT:-d859ba825de466525d21281291d285625f66e3b4}
 BASE_DIR=$SCR/code/samudra-${BASE_COMMIT:0:9}
 TAG=${EXP_COMMIT:0:9}
@@ -75,9 +75,13 @@ $r-default-r2-$TAG:pr:default.yaml:ok \
 $r-metrics-r2-$TAG:pr:metrics.yaml:ok \
 $r-metricsfill-r2-$TAG:pr:metricsfill.yaml:ok"
 
+# Q3 and Q4 alone, to recheck correctness at a new #1151 head.
+correct="$r-metrics-r1-$TAG:pr:metrics.yaml:ok $r-omit-$TAG:pr:omit.yaml:fail"
+
 case $mode in
   preflight) submit "$p-$TAG" "$preflight" --time=00:45:00 ;;
   run) submit "$r-$TAG" "$run" --time=02:00:00 ;;
+  correct) submit "$r-correct-$TAG" "$correct" --time=00:45:00 ;;
   diag) submit "$r-diag-$TAG" "$diag" --time=01:30:00 ;;
   both)
     pre=$(submit "$p-$TAG" "$preflight" --time=00:45:00)

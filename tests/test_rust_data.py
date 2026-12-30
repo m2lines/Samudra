@@ -927,16 +927,15 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
     assert len(batch) == 1
 
 
-def test_rust_loader_validates_mid_epoch_while_training_is_paused(
-    flat_om4_source, tmp_path
-):
-    data_root = Path(cast(Any, flat_om4_source.reader).path).parent
+def test_rust_loader_validates_mid_epoch_while_training_is_paused(tmp_path):
+    # Large enough for the test config's two-level U-Net.
+    make_flat_om4_source(tmp_path, prefix="grid8-", lat_size=8, lon_size=8)
     config_path = Path(__file__).resolve().parent / "configs/train_default.yaml"
     config = TrainConfig.from_yaml_and_cli(
         [
             str(config_path),
             "--experiment.data_root",
-            str(data_root),
+            str(tmp_path),
             "--experiment.base_output_dir",
             str(tmp_path / "outputs"),
             "--backend",
@@ -951,9 +950,9 @@ def test_rust_loader_validates_mid_epoch_while_training_is_paused(
             val_time=Om4TimeConfig.model_validate(
                 {"start": "2000-02-15", "end": "2000-03-20"}
             ),
-            data_location=UnresolvedLocation(path="data.zarr"),
-            data_means_location=UnresolvedLocation(path="means.zarr"),
-            data_stds_location=UnresolvedLocation(path="stds.zarr"),
+            data_location=UnresolvedLocation(path="grid8-data.zarr"),
+            data_means_location=UnresolvedLocation(path="grid8-means.zarr"),
+            data_stds_location=UnresolvedLocation(path="grid8-stds.zarr"),
             prognostic_vars_key="thetao_1",
             boundary_vars_key="hfds",
         )

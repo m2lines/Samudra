@@ -77,8 +77,8 @@ One-step validation runs every epoch by default. `validation_every: {epochs: N}`
 ...), and `validation_every: {updates: N}` every N optimizer updates, mid-epoch, for runs whose epochs are long. Its
 metrics are then logged with the batch it follows, and the best checkpoint is chosen there. That checkpoint is marked
 as saved mid-epoch: evaluate or fine-tune from it, but resume training from the latest checkpoint. Updates after the
-last multiple of N, including at the end of the run, go unvalidated, and the validation's time is logged as
-`validation_seconds`, not added to `epoch_total_seconds`. Rollout validation keeps
+last multiple of N, including at the end of the run, go unvalidated. The validation's time is logged with that
+batch as `validation_seconds`, and, since it runs inside the epoch, it is also part of `epoch_total_seconds`. Rollout validation keeps
 its own `rollout_validation.frequency`. An architecture search reads validation every epoch, so it requires the
 default.
 

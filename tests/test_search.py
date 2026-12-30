@@ -1138,6 +1138,7 @@ def test_failed_probe_terminates_search_before_array(tmp_path, monkeypatch):
         "anchor_score",
         "horizon",
         "steps_forward",
+        "validation_every",
     ],
 )
 def test_search_rejects_incomparable_scores_before_launch(
@@ -1171,6 +1172,9 @@ def test_search_rejects_incomparable_scores_before_launch(
         # The report ranks the fixed anchor by the competitors' score.
         search_config.candidates[0].args[0] = "--validation_score=one_step_rmse"
         message = "Fixed anchor anchor scores"
+    elif problem == "validation_every":
+        search_config.candidates[1].args.append("--validation_every.epochs=2")
+        message = "reads one-step validation every epoch"
     elif problem == "steps_forward":
         search_config.candidates[1].args.append("--rollout_validation.steps_forward=7")
         message = "same validation score and rollout config"

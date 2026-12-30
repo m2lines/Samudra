@@ -1479,7 +1479,10 @@ class BaseModelConfig(BaseConfig, abc.ABC):
                 )
             data["target"] = _migrate_residual(data.pop("residual"))
         if "use_bfloat16" in data:
-            implied = "bf16" if data.pop("use_bfloat16") else "fp32"
+            # Parsed as the old bool field did, so "false" is false and an
+            # unrecognized value is an error.
+            old = pydantic.TypeAdapter(bool).validate_python(data.pop("use_bfloat16"))
+            implied = "bf16" if old else "fp32"
             if data.setdefault("precision", implied) != implied:
                 raise ValueError(
                     f"model.precision is {data['precision']!r} but its old "
@@ -2615,7 +2618,9 @@ class TrainConfig(TopLevelConfig):
     )
     rollout_validation: RolloutValidationConfig | None = None
     validation_every: ValidationEvery = Field(
-        default=ValidationEvery(epochs=1),
+        # A factory, not an instance: the settings loader merges an instance
+        # default into what the user gives, so {updates: N} would gain epochs: 1.
+        default_factory=lambda: ValidationEvery(epochs=1),
         description=(
             "How often one-step validation runs: ``{epochs: N}`` (every epoch "
             "by default) or ``{updates: N}`` optimizer updates, for runs whose "

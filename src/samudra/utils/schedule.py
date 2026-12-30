@@ -217,10 +217,10 @@ class CosineWithWarmupConfig(ScheduleConfig):
         self, optimizer: torch.optim.Optimizer, length: int
     ) -> torch.optim.lr_scheduler.LRScheduler:
         warmup = self.warmup
-        if warmup > length:
+        if warmup >= length:
             raise ValueError(
-                f"The warmup ({warmup} {self.interval}s) is longer than the "
-                f"schedule ({length} {self.interval}s)."
+                f"The warmup ({warmup} {self.interval}s) must be shorter than the "
+                f"schedule ({length} {self.interval}s), which cools down after it."
             )
         ramp = LinearRamp(optimizer, start_lr=self.warmup_lr, total_iters=warmup)
         cosine = torch.optim.lr_scheduler.CosineAnnealingLR(

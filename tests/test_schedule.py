@@ -228,3 +228,11 @@ def test_a_per_step_schedule_counts_its_length_and_warmup_in_updates():
 def test_a_warmup_is_counted_in_the_schedules_interval(fields):
     with pytest.raises(ValueError, match="warmup"):
         CosineWithWarmupConfig(**fields)
+
+
+@pytest.mark.parametrize("warmup", [10, 11])
+def test_a_warmup_must_leave_room_for_the_cooldown(warmup):
+    config = CosineWithWarmupConfig(interval="step", warmup_steps=warmup)
+    optimizer = torch.optim.SGD([torch.zeros(1)], lr=1.0)
+    with pytest.raises(ValueError, match="shorter than the schedule"):
+        config.build(optimizer, 10)

@@ -1556,9 +1556,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         overrides this to return its ``Emulator`` subclass, built with
         ``precision=self.precision``.
         """
-        return Emulator.for_data(
-            network, data, target=target, precision=self.precision
-        )
+        return Emulator.for_data(network, data, target=target, precision=self.precision)
 
     def build_network(
         self,

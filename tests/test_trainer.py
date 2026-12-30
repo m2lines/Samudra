@@ -1512,3 +1512,26 @@ def test_an_objective_reports_its_metrics_in_training_and_validation(
     # Validation keeps the logs checkpointing and the search read.
     assert "val/mean/loss" in epoch
     assert "val/reduced/normalized_rmse/channel_mean" in epoch
+
+
+class BadlyDeclared(Rollout):
+    metric_names = ("val/skill",)
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_a_bad_metric_declaration_fails_when_the_trainer_is_built(
+    trainer_pair: TrainPair,
+):
+    _, base = trainer_pair
+    with pytest.raises(ValueError, match="without '/'"):
+        Trainer(
+            base.model,
+            BadlyDeclared(cast(Rollout, base.objective).loss_fn),
+            base.data,
+            curriculum=Curriculum.constant(1, batch_size=2),
+        )

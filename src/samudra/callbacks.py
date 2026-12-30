@@ -36,16 +36,12 @@ from samudra.curriculum import TrainStage
 from samudra.data import OceanData
 from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
-from samudra.objective import (
-    TrainBatchOutput,
-    add_metric_logs,
-    declared_metric_names,
-    stack_metrics,
-)
+from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.distributed import all_reduce_mean, is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.metrics import add_metric_logs, stack_metrics
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -255,7 +251,7 @@ class Validation(Callback):
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
         objective_validate = getattr(trainer.objective, "validate", None)
-        metric_names = declared_metric_names(trainer.objective)
+        metric_names = trainer.metric_names
         # The objective's metrics, summed over this rank's batches.
         metric_sums = torch.zeros(len(metric_names), device=device)
         metric_batches = 0

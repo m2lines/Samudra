@@ -7,9 +7,10 @@ import torch
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
-from samudra.objective import Rollout, stack_metrics
+from samudra.objective import Rollout
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
+from samudra.utils.metrics import stack_metrics
 
 
 def squared_error(prediction, label, ctx):

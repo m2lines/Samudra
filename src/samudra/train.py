@@ -41,14 +41,7 @@ from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import (
-    Objective,
-    ObjectiveLoss,
-    TrainBatchOutput,
-    add_metric_logs,
-    declared_metric_names,
-    stack_metrics,
-)
+from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -63,6 +56,7 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
+from samudra.utils.metrics import add_metric_logs, declared_metric_names, stack_metrics
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
 from samudra.utils.wandb import WandBLogger
@@ -181,6 +175,8 @@ class Trainer:
         self.data_layout = data.layout.to(self.device)
         self.model = emulator.to(self.device)
         self.objective = objective
+        # Checked once, so a bad declaration fails here rather than mid-run.
+        self.metric_names = declared_metric_names(objective)
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -363,7 +359,7 @@ class Trainer:
         self.optimizer.zero_grad()
 
         # The objective's metrics, averaged over ranks, summed over batches.
-        metric_names = declared_metric_names(self.objective)
+        metric_names = self.metric_names
         epoch_metrics = torch.zeros(len(metric_names), device=self.device)
         epoch_batches = 0
 

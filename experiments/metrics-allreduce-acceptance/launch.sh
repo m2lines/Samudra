@@ -66,9 +66,19 @@ $r-default-r2-$TAG:pr:default.yaml:ok \
 $r-metrics-r2-$TAG:pr:metrics.yaml:ok \
 $r-omit-$TAG:pr:omit.yaml:fail"
 
+# Diagnosis for Q2: is the feature's step cost the trainer's or the test
+# objective's? metricsfill builds every metric without a host-to-device copy.
+diag="$r-default-r1-$TAG:pr:default.yaml:ok \
+$r-metrics-r1-$TAG:pr:metrics.yaml:ok \
+$r-metricsfill-r1-$TAG:pr:metricsfill.yaml:ok \
+$r-default-r2-$TAG:pr:default.yaml:ok \
+$r-metrics-r2-$TAG:pr:metrics.yaml:ok \
+$r-metricsfill-r2-$TAG:pr:metricsfill.yaml:ok"
+
 case $mode in
   preflight) submit "$p-$TAG" "$preflight" --time=00:45:00 ;;
   run) submit "$r-$TAG" "$run" --time=02:00:00 ;;
+  diag) submit "$r-diag-$TAG" "$diag" --time=01:30:00 ;;
   both)
     pre=$(submit "$p-$TAG" "$preflight" --time=00:45:00)
     main=$(submit "$r-$TAG" "$run" --time=02:00:00 \

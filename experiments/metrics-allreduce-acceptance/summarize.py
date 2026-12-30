@@ -156,9 +156,13 @@ def q1(runs: list[dict]) -> dict[str, Any]:
     return result
 
 
-def q2(runs: list[dict]) -> dict[str, Any]:
-    default, metrics = by_arm(runs, "default"), by_arm(runs, "metrics")
-    result: dict[str, Any] = {"question": "Q2 feature cost per step"}
+def q2(
+    runs: list[dict], arm: str = "metrics", baseline: str = "default"
+) -> dict[str, Any]:
+    default, metrics = by_arm(runs, baseline), by_arm(runs, arm)
+    result: dict[str, Any] = {
+        "question": f"Q2 feature cost per step ({arm} vs {baseline})"
+    }
     td, tm = timing(default), timing(metrics)
     if not (td and tm):
         result["pass"] = False
@@ -202,7 +206,7 @@ def _best_checkpoint(run: dict) -> dict[str, Any] | None:
 
 def q3(runs: list[dict]) -> dict[str, Any]:
     result: dict[str, Any] = {"question": "Q3 metrics correct under DDP"}
-    metrics = by_arm(runs, "metrics")
+    metrics = by_arm(runs, "metrics") + by_arm(runs, "metricsfill")
     if not metrics:
         result["pass"] = False
         return result
@@ -343,10 +347,21 @@ def main() -> int:
             f"(n={r['n train/batch/iter_time']}) "
             f"median since_last={'-' if sl is None else f'{1e3 * sl:.2f} ms'}"
         )
+    arms = {r["arm"] for r in runs}
     preflight = all("preflight" in r["name"] for r in runs)
-    results = (
-        [q3(runs), q4(runs)] if preflight else [q1(runs), q2(runs), q3(runs), q4(runs)]
-    )
+    results = []
+    if not preflight and {"base", "default"} <= arms:
+        results.append(q1(runs))
+    if not preflight and {"default", "metrics"} <= arms:
+        results.append(q2(runs))
+    if not preflight and {"default", "metricsfill"} <= arms:
+        results.append(q2(runs, "metricsfill"))
+    if not preflight and {"metricsfill", "metrics"} <= arms:
+        results.append(q2(runs, "metrics", "metricsfill"))
+    if arms & {"metrics", "metricsfill"}:
+        results.append(q3(runs))
+    if "omit" in arms:
+        results.append(q4(runs))
     print("\nResults:")
     for res in results:
         verdict = "PASS" if res["pass"] else "FAIL"

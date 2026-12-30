@@ -49,12 +49,23 @@ def _rank() -> int:
 class MetricsRollout(Rollout):
     metric_names: ClassVar[tuple[str, ...]] = ("const", "rank", "skill", "lpc_max")
 
+    def __init__(self, *args: Any, rank_from_host: bool = True, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.rank_from_host = rank_from_host
+
     def _metrics(
         self, loss: torch.Tensor, loss_per_channel: torch.Tensor
     ) -> dict[str, torch.Tensor]:
         return {
             "const": torch.tensor(CONSTANT),
-            "rank": torch.tensor(float(_rank()), device=loss.device),
+            # torch.tensor(x, device=cuda) copies from host memory, which waits
+            # for the stream: the forward pass must finish before the host can
+            # queue the backward. new_full fills on the device instead.
+            "rank": (
+                torch.tensor(float(_rank()), device=loss.device)
+                if self.rank_from_host
+                else loss.detach().new_full((), float(_rank()))
+            ),
             "skill": -loss.detach(),
             "lpc_max": loss_per_channel.detach().max(),
         }
@@ -102,13 +113,21 @@ class OmitRollout(MetricsRollout):
 
 @sam.register_objective("accept_metrics")
 class MetricsObjectiveConfig(RolloutObjectiveConfig):
-    """The rollout objective, reporting four test metrics and validating them."""
+    """The rollout objective, reporting four test metrics and validating them.
+
+    ``rank_from_host`` builds the ``rank`` metric with a host-to-device copy,
+    which blocks the host mid-step; without it, the metric is filled on the
+    device, so no metric waits on the GPU before the trainer's own sync.
+    """
+
+    rank_from_host: bool = True
 
     def build(self, loss: Any, data: Any) -> Rollout:
         return MetricsRollout(
             loss,
             detach_every=self.detach_every,
             delayed_loss_estimate=self.delayed_loss_estimate,
+            rank_from_host=self.rank_from_host,
         )
 
 

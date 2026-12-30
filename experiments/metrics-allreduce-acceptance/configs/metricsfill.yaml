@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# metrics.yaml, except that the objective fills its rank metric on the device
+# rather than copying it from the host, so no metric blocks the host before
+# the trainer's own per-step sync. Separates the objective's cost from the
+# trainer's.
+plugins: [steplog, objectives]
+debug: false
+disk_mode: true
+save_freq: 1000
+rollout_validation: null
+validation_score: { metric: val/skill, mode: max }
+objective: { type: accept_metrics, rank_from_host: false }
+epochs: 2
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: mse
+finetune: false
+resume_ckpt_path: null
+steps: 1
+preemptible: false
+backend: auto
+callbacks: [{ type: accept_step_log }]
+experiment:
+  name: accept-metrics-metricsfill
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb: { mode: online, project: default, group: metrics-allreduce-acceptance }
+data: !include data.yaml
+model: !include model.yaml

@@ -92,11 +92,11 @@ class OmitRollout(MetricsRollout):
         call, self._calls = self._calls, self._calls + 1
         if _rank() == self.omit_rank and call == self.omit_at_call:
             del out.metrics["const"]
-            print(
-                f"ACCEPT_OMIT rank={_rank()} call={call} wall={time.time():.3f}",
-                file=sys.stderr,
-                flush=True,
+            # Not print: samudra silences it on every rank but the first.
+            sys.stderr.write(
+                f"ACCEPT_OMIT rank={_rank()} call={call} wall={time.time():.3f}\n"
             )
+            sys.stderr.flush()
         return out
 
 

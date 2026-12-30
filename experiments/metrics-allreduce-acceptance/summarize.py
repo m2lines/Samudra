@@ -18,6 +18,7 @@ the ones README.md states.
 
 import argparse
 import csv
+import datetime
 import json
 import math
 import re
@@ -290,19 +291,32 @@ def q4(runs: list[dict]) -> dict[str, Any]:
     log = run["log"].read_text(errors="replace") if run["log"].exists() else ""
     m = re.search(r"ACCEPT_OMIT rank=(\d+) call=(\d+) wall=([\d.]+)", log)
     seconds = float(run["end"]) - float(m.group(3)) if m else None
+    # The first rank's logged failure, in UTC, is a second clock.
+    failed = re.search(
+        r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}) - ERROR - train - Training failed",
+        log,
+        re.MULTILINE,
+    )
+    seconds_from_error_log = None
+    if failed:
+        when = datetime.datetime.strptime(failed.group(1), "%Y-%m-%d %H:%M:%S,%f")
+        when = when.replace(tzinfo=datetime.UTC)
+        seconds_from_error_log = float(run["end"]) - when.timestamp()
     error = re.search(r"ValueError: (An objective must report[^\n]*)", log)
     result.update(
         rc=run["rc"],
         omitted=m.group(0) if m else None,
         seconds_to_exit=seconds,
+        seconds_from_logged_error_to_exit=seconds_from_error_log,
         bound_s=EXIT_BOUND_S,
         error=error.group(1) if error else None,
         torchrun_failure="ChildFailedError" in log,
         pass_=bool(
             run["rc"] != 0
             and run["rc"] < 124
-            and seconds is not None
-            and seconds <= EXIT_BOUND_S
+            and (elapsed := seconds if seconds is not None else seconds_from_error_log)
+            is not None
+            and elapsed <= EXIT_BOUND_S
             and error
         ),
     )

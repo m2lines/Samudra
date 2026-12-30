@@ -1400,9 +1400,7 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
 
 
 def test_validation_every_updates_runs_after_every_nth_update_in_training_mode():
-    validation = Validation(
-        cast(Any, None), cast(Any, None), every_epochs=None, every_updates=2
-    )
+    validation = Validation(cast(Any, None), cast(Any, None), every_updates=2)
     trainer = cast(Any, SimpleNamespace(train_progress=TrainProgress(), start_epoch=1))
     trainer.model = torch.nn.Linear(1, 1)
     ran = []
@@ -1448,9 +1446,13 @@ def test_updates_validation_selects_the_best_checkpoint_at_its_batch(monkeypatch
     trainer = cast(Any, SimpleNamespace(start_epoch=3))
     trainer.eval_weights = contextlib.nullcontext
     saved = []
-    checkpoint.save = (  # type: ignore[method-assign]
-        lambda trainer, epoch, path, **kwargs: saved.append((epoch, path))
-    )
+    marked = []
+
+    def save(trainer, epoch, path, *, mid_epoch=False, **kwargs):
+        saved.append((epoch, path))
+        marked.append(mid_epoch)
+
+    checkpoint.save = save  # type: ignore[method-assign]
     for loss in [2.0, None, 1.0, 3.0]:
         logs = {} if loss is None else {"val/mean/loss": loss}
         checkpoint.on_batch_end(trainer, cast(Any, SimpleNamespace(logs=logs)))
@@ -1458,6 +1460,7 @@ def test_updates_validation_selects_the_best_checkpoint_at_its_batch(monkeypatch
     # Each better score saves the weights after its update, as of the last
     # whole epoch; an epoch end without a score is not an error.
     assert saved == [(2, "best"), (2, "best")]
+    assert marked == [True, True]
     assert checkpoint.best_score == 1.0
     checkpoint.paths = cast(
         Any, SimpleNamespace(latest_checkpoint_path="latest", ema_checkpoint_path="ema")
@@ -1516,3 +1519,34 @@ def test_a_per_step_schedule_steps_after_each_update_and_spans_the_run(train_con
     assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(
         train_config.learning_rate / 10
     )
+
+
+def test_a_mid_epoch_checkpoint_fine_tunes_but_does_not_resume(checkpoint_trainer):
+    from samudra.utils.ema import EMA
+
+    checkpoint_trainer.ema = EMA()
+    saved = {**checkpoint_trainer.state_dict(), "epoch": 1, "mid_epoch": True}
+    with pytest.raises(ValueError, match="partway through an epoch"):
+        checkpoint_trainer.load_state_dict(saved)
+    checkpoint_trainer.load_state_dict(saved, finetune=True)
+
+
+@pytest.mark.parametrize(
+    "saved_interval,interval,resumes",
+    [("step", "step", True), ("step", "epoch", False), (None, "step", False)],
+)
+def test_resume_keeps_the_schedules_interval(
+    checkpoint_trainer, saved_interval, interval, resumes
+):
+    trainer = checkpoint_trainer
+    trainer.scheduler = torch.optim.lr_scheduler.ConstantLR(trainer.optimizer)
+    trainer._schedule_interval = saved_interval
+    saved = {**trainer.state_dict(), "epoch": 1}
+    if saved_interval is None:  # saved before schedules recorded it
+        del saved["scheduler_interval"]
+    trainer._schedule_interval = interval
+    if resumes:
+        trainer.load_state_dict(saved)
+    else:
+        with pytest.raises(ValueError, match="stepped per"):
+            trainer.load_state_dict(saved)

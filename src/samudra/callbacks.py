@@ -200,8 +200,9 @@ class Validation(Callback):
     loader, under the trainer's evaluation weights, and scores it with
     ``loss_fn`` and the validation aggregators on ``data``'s primary source.
 
-    It runs every ``every_epochs`` epochs (1-based: epochs 1, 1 + N, ...) and
-    adds to the epoch's logs, or instead every ``every_updates`` optimizer
+    It runs every ``every_epochs`` epochs (1-based: epochs 1, 1 + N, ...;
+    every epoch when neither is given) and adds to the epoch's logs, or
+    instead every ``every_updates`` optimizer
     updates, mid-epoch, adding to the logs of the batch whose update it
     follows; then training resumes in training mode. With ``log_images``, it
     adds images every ``image_every`` epochs (1-based: epochs 1, 1 +
@@ -217,11 +218,13 @@ class Validation(Callback):
         log_images: bool = False,
         image_every: int = 10,
         max_batches: int | None = None,
-        every_epochs: int | None = 1,
+        every_epochs: int | None = None,
         every_updates: int | None = None,
     ) -> None:
-        if (every_epochs is None) == (every_updates is None):
+        if every_epochs is not None and every_updates is not None:
             raise ValueError("Set one of every_epochs or every_updates")
+        if every_updates is None and every_epochs is None:
+            every_epochs = 1
         for name, every in (
             ("every_epochs", every_epochs),
             ("every_updates", every_updates),
@@ -506,7 +509,9 @@ class Checkpoint(Callback):
     logs hold ``monitor`` (validation that runs every so many optimizer
     updates puts it there, and then ``monitor_every`` is ``None``) is scored
     the same way, and saved as the best with the weights after that update;
-    its checkpoint records the last whole epoch.
+    its checkpoint records the last whole epoch and is marked ``mid_epoch``,
+    so it can be evaluated or fine-tuned from, but training can't resume
+    from it.
 
     A checkpoint holds the trainer's ``state_dict()``, the epoch, ``extra``
     (such as the W&B run a resumed run continues), and the best score so far
@@ -537,7 +542,10 @@ class Checkpoint(Callback):
         if self.monitor not in end.logs or not is_main_process():
             return
         self._keep_if_best(
-            trainer, float(end.logs[self.monitor]), trainer.start_epoch - 1
+            trainer,
+            float(end.logs[self.monitor]),
+            trainer.start_epoch - 1,
+            mid_epoch=True,
         )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
@@ -559,7 +567,9 @@ class Checkpoint(Callback):
         logger.info(f"Saving latest EMA checkpoint to {self.paths.ema_checkpoint_path}")
         self.save(trainer, epoch, self.paths.ema_checkpoint_path, for_inference=True)
 
-    def _keep_if_best(self, trainer: "Trainer", score: float, epoch: int) -> None:
+    def _keep_if_best(
+        self, trainer: "Trainer", score: float, epoch: int, *, mid_epoch: bool = False
+    ) -> None:
         """Save the trainer as the best checkpoint if ``score`` is."""
         if not (math.isfinite(score) and score <= self.best_score):
             return
@@ -573,7 +583,12 @@ class Checkpoint(Callback):
         )
         self.best_score = score
         with trainer.eval_weights():
-            self.save(trainer, epoch, self.paths.best_validation_checkpoint_path)
+            self.save(
+                trainer,
+                epoch,
+                self.paths.best_validation_checkpoint_path,
+                mid_epoch=mid_epoch,
+            )
 
     def save(
         self,
@@ -582,11 +597,14 @@ class Checkpoint(Callback):
         path: Path,
         *,
         for_inference: bool = False,
+        mid_epoch: bool = False,
     ) -> None:
         """Atomically write a checkpoint of ``trainer`` after ``epoch``.
 
         ``for_inference`` saves the EMA weights as the model's, without the
-        EMA's separate copy.
+        EMA's separate copy. ``mid_epoch`` marks a checkpoint saved partway
+        through the epoch after ``epoch``, which can be evaluated or
+        fine-tuned from but not resumed.
         """
         # The state aliases the live weights, so write it before restoring the
         # raw ones: copying would allocate another whole model.
@@ -603,6 +621,8 @@ class Checkpoint(Callback):
                 "best_validation_score": self.best_score,
                 "validation_checkpoint_identity": self.identity,
             }
+            if mid_epoch:
+                checkpoint["mid_epoch"] = True
             torch.save(checkpoint, tmp.name)
             os.replace(tmp.name, path)
 

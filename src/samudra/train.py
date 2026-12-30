@@ -284,6 +284,7 @@ class Trainer:
         self._trained = ObjectiveLoss(self.model, self.objective).to(self.device)
         self.optimizer = optimizer(self._trained.parameters())
         self.scheduler = schedule(self.optimizer) if schedule is not None else None
+        self._schedule_interval = schedule_interval
         # Whether the schedule steps after each optimizer update, not each epoch.
         self._schedule_per_update = (
             self.scheduler is not None and schedule_interval == "step"
@@ -650,6 +651,7 @@ class Trainer:
             state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
+            state["scheduler_interval"] = self._schedule_interval
         return state
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
@@ -676,6 +678,12 @@ class Trainer:
         if finetune:
             self._ema = self.ema.build(self.model)
             return
+        if checkpoint.get("mid_epoch"):
+            raise ValueError(
+                "This checkpoint was saved partway through an epoch, as the best "
+                "of validation every so many updates: evaluate or fine-tune from "
+                "it, or resume from the latest checkpoint"
+            )
 
         # Load EMA state
         model_ema_state_dict = checkpoint["ema"]
@@ -688,6 +696,15 @@ class Trainer:
 
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         if self.scheduler and "scheduler" in checkpoint:
+            # Checkpoints from before schedules could step per update stepped
+            # per epoch.
+            saved_interval = checkpoint.get("scheduler_interval", "epoch")
+            if saved_interval != self._schedule_interval:
+                raise ValueError(
+                    f"This checkpoint's schedule stepped per {saved_interval}, but "
+                    f"this run's steps per {self._schedule_interval}: resume with "
+                    f"scheduler.interval: {saved_interval}, or fine-tune instead"
+                )
             self.scheduler.load_state_dict(checkpoint["scheduler"])
         objective_state = checkpoint.get("loss_fn_state")
         if (load := getattr(self.objective, "load_state_dict", None)) is not None:

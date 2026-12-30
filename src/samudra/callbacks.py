@@ -8,9 +8,9 @@ The trainer calls every callback's hooks in list order, on every rank. A hook
 that should act once, such as writing a file, checks ``is_main_process()``;
 one that communicates between ranks must run on all of them.
 
-Order matters at the end of an epoch: validation callbacks add their metrics to
-``EpochEnd.logs``, so a ``Checkpoint`` that monitors one of them comes after
-them, and loggers come last.
+Order matters at the end of an epoch: validation callbacks, and any other
+callback, add their metrics to ``EpochEnd.logs``, so a ``Checkpoint`` that
+monitors one of them comes after them, and loggers come last.
 """
 
 import contextlib
@@ -38,7 +38,7 @@ from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.distributed import is_main_process
+from samudra.utils.distributed import all_reduce_mean, is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
@@ -46,6 +46,7 @@ from samudra.utils.rollout_validation import (
     should_log_validation_images,
     should_run_on_epoch_freq,
 )
+from samudra.utils.score import ScoreMode, rank_score, worst_score
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainBatchProgress
 from samudra.utils.training_summary import (
@@ -204,10 +205,13 @@ class Validation(Callback):
     every epoch when neither is given) and adds to the epoch's logs, or
     instead every ``every_updates`` optimizer
     updates, mid-epoch, adding to the logs of the batch whose update it
-    follows; then training resumes in training mode. With ``log_images``, it
-    adds images every ``image_every`` epochs (1-based: epochs 1, 1 +
-    image_every, ...), or with ``every_updates`` every ``image_every``
-    validations. ``max_batches`` caps the batches, for debugging.
+    follows; then training resumes in training mode. If the trainer's
+    objective defines ``validate``, it also runs on each batch, and its
+    metrics are logged as ``val/<name>``; see ``Objective``. With
+    ``log_images``, it adds images every ``image_every`` epochs (1-based:
+    epochs 1, 1 + image_every, ...), or with ``every_updates`` every
+    ``image_every`` validations. ``max_batches`` caps the batches, for
+    debugging.
     """
 
     def __init__(
@@ -300,6 +304,12 @@ class Validation(Callback):
         )
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
+        # The trainer checked these once: an objective that validates has
+        # declared metrics.
+        validates, declared = trainer.validates, trainer.metrics
+        # The objective's metrics, summed over this rank's batches.
+        metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
+        metric_batches = 0
 
         with torch.no_grad(), trainer.eval_weights():
             for batch_index, batch in enumerate(
@@ -310,9 +320,19 @@ class Validation(Callback):
                 output = validate_batch(trainer.model, batch, self.loss_fn)
                 aggregator.record_validation_batch(output)
                 metric_logger.update(loss=output.loss)
+                if validates is not None and declared is not None:
+                    metric_sums += declared.stack(
+                        validates.validate(trainer.model, batch), device
+                    )
+                    metric_batches += 1
 
         logger.info("Aggregating validation logs")
-        return aggregator.get_logs(label="val")
+        logs = dict(aggregator.get_logs(label="val"))
+        if validates is not None and declared is not None:
+            # Like the loss, a mean over batches, then over ranks.
+            means = all_reduce_mean(metric_sums / metric_batches)
+            declared.log(logs, "val", means)
+        return logs
 
 
 class RolloutValidation(Callback):
@@ -505,13 +525,14 @@ class Checkpoint(Callback):
     inference, and every ``save_every`` epochs a numbered copy. On every
     ``monitor_every``-th epoch, ``logs[monitor]`` must be present; when it is
     finite and no worse than the best so far, that epoch is also saved as the
-    best, with the EMA weights if training validates with them. A batch whose
-    logs hold ``monitor`` (validation that runs every so many optimizer
-    updates puts it there, and then ``monitor_every`` is ``None``) is scored
-    the same way, and saved as the best with the weights after that update;
-    its checkpoint records the last whole epoch and is marked ``mid_epoch``,
-    so it can be evaluated or fine-tuned from, but training can't resume
-    from it.
+    best, with the EMA weights if training validates with them. ``mode`` says
+    which scores are better: lower (``"min"``), higher (``"max"``), or nearer a
+    target (``TargetMode(target=...)``). A batch whose logs hold ``monitor``
+    (validation that runs every so many optimizer updates puts it there, and
+    then ``monitor_every`` is ``None``) is scored the same way, and saved as
+    the best with the weights after that update; its checkpoint records the
+    last whole epoch and is marked ``mid_epoch``, so it can be evaluated or
+    fine-tuned from, but training can't resume from it.
 
     A checkpoint holds the trainer's ``state_dict()``, the epoch, ``extra``
     (such as the W&B run a resumed run continues), and the best score so far
@@ -527,6 +548,7 @@ class Checkpoint(Callback):
         monitor: str,
         identity: dict[str, Any],
         monitor_every: int | None = 1,
+        mode: ScoreMode = "min",
         save_every: int,
         extra: Mapping[str, Any] | None = None,
     ) -> None:
@@ -534,9 +556,10 @@ class Checkpoint(Callback):
         self.monitor = monitor
         self.identity = identity
         self.monitor_every = monitor_every
+        self.mode = mode
         self.save_every = save_every
         self.extra = dict(extra or {})
-        self.best_score = float("inf")
+        self.best_score = worst_score(mode)
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
         if self.monitor not in end.logs or not is_main_process():
@@ -555,6 +578,12 @@ class Checkpoint(Callback):
         if self.monitor_every is not None and should_run_on_epoch_freq(
             epoch, self.monitor_every
         ):
+            if self.monitor not in end.logs:
+                raise KeyError(
+                    f"The checkpoint monitors {self.monitor!r}, which epoch {epoch} "
+                    "did not log. Check validation_score, and that the callback or "
+                    "objective that reports it runs before the checkpoint."
+                )
             self._keep_if_best(trainer, float(end.logs[self.monitor]), epoch)
 
         logger.info(f"Saving latest checkpoint to {self.paths.latest_checkpoint_path}")
@@ -571,10 +600,13 @@ class Checkpoint(Callback):
         self, trainer: "Trainer", score: float, epoch: int, *, mid_epoch: bool = False
     ) -> None:
         """Save the trainer as the best checkpoint if ``score`` is."""
-        if not (math.isfinite(score) and score <= self.best_score):
+        if not (
+            math.isfinite(score)
+            and rank_score(score, self.mode) <= rank_score(self.best_score, self.mode)
+        ):
             return
         logger.info(
-            f"Validation checkpoint score ({score:.3f}) is lower than "
+            f"Validation checkpoint score ({score:.3f}) is no worse than the "
             f"previous best score ({self.best_score:.3f})."
         )
         logger.info(
@@ -641,7 +673,7 @@ class Checkpoint(Callback):
         self.best_score = (
             checkpoint["best_validation_score"]
             if saved == self.identity
-            else float("inf")
+            else worst_score(self.mode)
         )
 
 

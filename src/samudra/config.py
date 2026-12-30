@@ -797,7 +797,14 @@ class DataConfig(BaseConfig):
             "validation and inference rollouts use the stored spacing."
         ),
     )
-    normalize_before_mask: bool = True
+    normalize_before_mask: bool = Field(
+        default=True,
+        description=(
+            "Fill land with masked_fill_value after normalizing, rather than "
+            "before. A model that predicts states (model.target: states) needs "
+            "true: it writes 0 on land in normalized units."
+        ),
+    )
     masked_fill_value: float = Field(
         default=0.0,
         description=(
@@ -1210,6 +1217,9 @@ class PaddingConfig(BaseConfig, abc.ABC):
 PADDINGS = new_registry(
     "padding",
     PaddingConfig,  # type: ignore[type-abstract]
+    # A mapping without a type, such as ``--model.pad.mode reflect`` makes
+    # from the command line, is the globe padding, as a mode alone is.
+    infer_type=lambda padding: "globe",
 )
 PC = TypeVar("PC", bound=PaddingConfig)
 
@@ -1230,7 +1240,7 @@ class GlobePaddingConfig(PaddingConfig):
     """A global latitude-longitude grid: ``mode`` in longitude, zeros in
     latitude (``samudra.models.GlobePadding``). Each mode alone is short for
     this type with that mode: ``pad: reflect`` is ``pad: {type: globe, mode:
-    reflect}``.
+    reflect}``, and so is ``pad: {mode: reflect}``, without a type.
     """
 
     mode: Literal["circular", "constant", "reflect", "replicate"] = Field(
@@ -1300,19 +1310,8 @@ class StatesConfig(TargetConfig):
     """The network predicts the next states themselves."""
 
     def configure_data(self, data: DataConfig) -> None:
-        """The emulator zeroes land in the network's output, so predicted
-        states have zeros on land: the data must too, or the network sees
-        different land values from the second step of a rollout on.
-        """
-        if data.masked_fill_value != 0:
-            raise ValueError(
-                f"data.masked_fill_value={data.masked_fill_value} needs "
-                "model.target: increments. A states target writes zeros on land, "
-                "where the data has the fill value, so from the second step on the "
-                "network would see land values it never saw in the data. Use "
-                "masked_fill_value: 0, or predict increments, which keep the "
-                "input's land values."
-            )
+        # When the config loads, before any data is read.
+        States.check_land(data)
 
     def build(self, data: "OceanData") -> Target:
         return States()
@@ -1404,9 +1403,25 @@ def _migrate_residual(residual: Any) -> Any:
 # that sets it to that default still loads, without it.
 _UNET_SETTINGS: dict[str, Any] = {
     "last_kernel_size": 3,
-    "pad": "circular",
+    "pad": GlobePaddingConfig(),
     "add_3d_coordinates": False,
 }
+
+
+def _is_old_unet_default(name: str, value: Any) -> bool:
+    """Whether ``value`` is the U-Net setting ``name``'s old default, however
+    it's spelled: ``"3"`` from the command line, or ``{type: globe}``.
+    """
+    default = _UNET_SETTINGS[name]
+    annotation: Any = type(default)
+    if name == "pad":
+        annotation = Annotated[
+            PADDINGS.annotation(), pydantic.BeforeValidator(_padding_mode_shorthand)
+        ]
+    try:
+        return pydantic.TypeAdapter(annotation).validate_python(value) == default
+    except pydantic.ValidationError:
+        return False
 
 
 class BaseModelConfig(BaseConfig, abc.ABC):
@@ -1451,12 +1466,12 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         # A training setting the training config reads as objective.detach_every
         # before the model validates; a config that doesn't train ignores it.
         data.pop("gradient_detach_interval", None)
-        for name, default in _UNET_SETTINGS.items():
+        for name in _UNET_SETTINGS:
             if name not in data or name in cls.model_fields:
                 continue
             # Saved run configs and presets spell out the default every model
             # once had; it means nothing to a model that doesn't read it.
-            if data[name] == default:
+            if _is_old_unet_default(name, data[name]):
                 del data[name]
                 continue
             readers = [n for n in MODELS.names() if name in MODELS[n].model_fields]
@@ -2059,12 +2074,15 @@ class GradientLossConfig(LossConfig):
     ) -> LossFnWithContext:
         # Longitude differences wrap as the model pads. A model without a
         # padding setting is on the global grid, which every model once
-        # padded circularly by default.
+        # padded circularly by default. A model may declare `pad` as a mode
+        # string of its own, checked as the globe padding checks its mode.
         pad = getattr(model, "pad", GlobePaddingConfig())
+        if isinstance(pad, str):
+            pad = GlobePaddingConfig.model_validate({"mode": pad})
         if not isinstance(pad, GlobePaddingConfig):
             raise ValueError(
                 "The gradient loss takes its longitude padding from a globe "
-                f"padding's mode; model.pad is of type {pad.type!r}"
+                f"padding's mode; model.pad is a {type(pad).__name__}"
             )
         return GradientLoss(
             loss_fn=loss_fn_from_metric(self.metric),

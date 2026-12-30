@@ -875,10 +875,19 @@ def test_presets_with_the_old_unet_settings_infer_their_model(preset, expected):
 def test_a_unet_setting_a_model_does_not_read_fails_unless_the_old_default():
     with pytest.raises(ValidationError, match="doesn't read it"):
         SamudraMiniConfig.model_validate({"last_kernel_size": 5})
+    # The old default however spelled: from the command line, or as saved now.
+    SamudraMiniConfig.model_validate(
+        {
+            "last_kernel_size": "3",
+            "add_3d_coordinates": "false",
+            "pad": {"mode": "circular"},
+        }
+    )
 
 
-def test_a_padding_mode_alone_is_the_globe_padding_with_that_mode():
-    config = SamudraConfig.model_validate({"pad": "reflect"})
+@pytest.mark.parametrize("pad", ["reflect", {"mode": "reflect"}])
+def test_a_padding_mode_alone_is_the_globe_padding_with_that_mode(pad):
+    config = SamudraConfig.model_validate({"pad": pad})
     assert config.pad == GlobePaddingConfig(mode="reflect")
 
 
@@ -889,7 +898,7 @@ def test_a_nonzero_land_fill_needs_an_increments_target(target):
     values["data"]["masked_fill_value"] = -1.0
     values["model"] = {**values["model"], "target": target}
     if target == "states":
-        with pytest.raises(ValidationError, match="writes zeros on land"):
+        with pytest.raises(ValidationError, match="writes 0 on land"):
             TrainConfig.model_validate(values)
     else:
         TrainConfig.model_validate(values)

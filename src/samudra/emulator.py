@@ -124,8 +124,11 @@ class Emulator(torch.nn.Module):
         network should take ``data.in_channels`` and return
         ``data.out_channels``. ``target`` says what the network predicts:
         states by default, or ``Increments.for_data(data)`` for increments on
-        the newest input. The emulator doesn't keep ``data``.
+        the newest input. The emulator doesn't keep ``data``. It fails if the
+        target doesn't suit the data's land values (``Target.check_land``).
         """
+        target = States() if target is None else target
+        target.check_land(data)
         return cls(
             network,
             out_channels=data.out_channels,

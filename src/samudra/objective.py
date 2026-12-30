@@ -5,7 +5,7 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
 
@@ -69,15 +69,11 @@ class Objective(Protocol):
     ``metric_names``, a tuple of strings without ``/`` (an objective that
     subclasses ``Objective`` inherits the empty default), and ``loss`` returns
     a 0-d tensor for every one of them on every batch, in
-    ``TrainBatchOutput.metrics``. It may also define ``validate(emulator,
-    batch) -> dict[str, Tensor]``, which returns the same names, as 0-d
-    tensors, for each validation batch; the one-step validation calls it
-    under the evaluation weights and without gradients, alongside the
-    one-step loss and RMSE. A missing, undeclared or non-scalar metric is an
-    error. Like the loss, a metric is averaged over ranks and then over
-    batches, and logged as ``train/batch/<name>``, over the epoch as
-    ``train/mean/<name>``, and from ``validate`` as ``val/<name>``. Objectives
-    without metrics leave out ``validate``.
+    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
+    is an error. Like the loss, a metric is averaged over ranks and then over
+    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
+    ``train/mean/<name>``. An objective that also reports metrics in
+    validation implements :class:`Validates`.
     """
 
     @property
@@ -93,6 +89,26 @@ class Objective(Protocol):
     def window(self, stage: TrainStage) -> Window: ...
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
+
+
+@runtime_checkable
+class Validates(Protocol):
+    """An objective that also reports its metrics in validation.
+
+    The one-step validation calls ``validate`` for each validation batch,
+    under the evaluation weights and without gradients, alongside the one-step
+    loss and RMSE. It returns the objective's ``metric_names``, each as a 0-d
+    tensor, which are averaged over batches and ranks and logged as
+    ``val/<name>``. An objective that defines ``validate`` must declare the
+    names it returns; the trainer checks this when it is built.
+    """
+
+    @property
+    def metric_names(self) -> tuple[str, ...]: ...
+
+    def validate(
+        self, emulator: Emulator, batch: ModelBatch
+    ) -> dict[str, torch.Tensor]: ...
 
 
 class Rollout:

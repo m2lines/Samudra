@@ -41,7 +41,6 @@ from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.distributed import all_reduce_mean, is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
-from samudra.utils.metrics import add_metric_logs, stack_metrics
 from samudra.utils.rollout_validation import (
     RolloutValidationSpec,
     should_log_validation_images,
@@ -250,10 +249,11 @@ class Validation(Callback):
         )
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
-        objective_validate = getattr(trainer.objective, "validate", None)
-        metric_names = trainer.metric_names
+        # The trainer checked these once: an objective that validates has
+        # declared metrics.
+        validates, declared = trainer.validates, trainer.metrics
         # The objective's metrics, summed over this rank's batches.
-        metric_sums = torch.zeros(len(metric_names), device=device)
+        metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
         metric_batches = 0
 
         with torch.no_grad(), trainer.eval_weights():
@@ -265,20 +265,18 @@ class Validation(Callback):
                 output = validate_batch(trainer.model, batch, self.loss_fn)
                 aggregator.record_validation_batch(output)
                 metric_logger.update(loss=output.loss)
-                if objective_validate is not None:
-                    metric_sums += stack_metrics(
-                        metric_names,
-                        objective_validate(trainer.model, batch),
-                        device,
+                if validates is not None and declared is not None:
+                    metric_sums += declared.stack(
+                        validates.validate(trainer.model, batch), device
                     )
                     metric_batches += 1
 
         logger.info("Aggregating validation logs")
         logs = dict(aggregator.get_logs(label="val"))
-        if objective_validate is not None and metric_names:
+        if validates is not None and declared is not None:
             # Like the loss, a mean over batches, then over ranks.
             means = all_reduce_mean(metric_sums / metric_batches)
-            add_metric_logs(logs, "val", metric_names, means)
+            declared.log(logs, "val", means)
         return logs
 
 

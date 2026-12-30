@@ -36,14 +36,15 @@ you can use to reproduce the run by passing to train e.g. `uv run -m samudra.tra
 
 ## Extending Samudra
 
-Code outside Samudra can add a type of data source, model, target, loss, objective, optimizer, learning-rate schedule
-or callback, and a config picks it by name with `type:`:
+Code outside Samudra can add a type of data source, model, target, padding, loss, objective, optimizer, learning-rate
+schedule or callback, and a config picks it by name with `type:`:
 
 | Config field | Register with | Subclass | `build` takes | and returns |
 | --- | --- | --- | --- | --- |
 | `data.sources`, a list | `sam.register_data_source` | `BaseDataSourceConfig` | the data root and the loader's source backend | the source's splits |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
+| `model.pad` | `sam.register_padding` | `PaddingConfig` | nothing | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
 | `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
@@ -88,7 +89,9 @@ The rest of this section uses models as the example; every kind of type works th
 
 `model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
 model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config
-class. Its `build` method gets the run's data and returns the emulator:
+class. Its `build` method gets the run's data and returns the emulator. The stock `build` makes the network with
+`build_network`, and the target from `target`, and passes both to `build_emulator`, which returns a plain `Emulator`.
+A model whose emulator predicts differently overrides `build_emulator` to return its own `Emulator` subclass:
 
 ```python
 import torch
@@ -98,16 +101,10 @@ from samudra.config import SamudraConfig
 
 
 class Gained(sam.Emulator):
-    """Another emulator's network and target, with its output scaled by a
-    trained gain."""
+    """Samudra's network, with its output scaled by a trained gain."""
 
-    def __init__(self, inner: sam.Emulator, gain: float) -> None:
-        super().__init__(
-            inner.network,
-            out_channels=inner.out_channels,
-            input_steps=inner.input_steps,
-            target=inner.target,
-        )
+    def __init__(self, network, *, gain: float, **kwargs) -> None:
+        super().__init__(network, **kwargs)
         self.gain = torch.nn.Parameter(torch.tensor(gain))
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -119,11 +116,20 @@ class Gained(sam.Emulator):
 class GainedConfig(SamudraConfig):
     gain: float = 1.0
 
-    def build(self, data: sam.OceanData) -> sam.Emulator:
-        return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
+    def build_emulator(self, network, *, data, target) -> sam.Emulator:
+        return Gained(
+            network,
+            gain=self.gain,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            target=target,
+        )
 ```
 
-Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, …). The decorator adds the `type` field, so the
+A model with a network of its own subclasses `BaseModelConfig` and implements `build_network`, which returns any
+`torch.nn.Module`. A model that builds its emulator some other way overrides `build` itself.
+
+Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, `pad`, …). The decorator adds the `type` field, so the
 YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
 
 ```yaml
@@ -163,6 +169,15 @@ The decorator runs when its module is imported, in one of three ways:
 Registering a name that's taken raises an error naming the module that took it. Pass `replace=True` to replace it on
 purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
 registered names.
+
+Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
+`add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written
+when every model had them still load: a model that doesn't read one ignores it at its old default (`3`, `circular`,
+`false`) and rejects any other value.
+
+`pad` takes a registered padding type, so a grid's topology reaches every block of the network: `pad: {type: globe,
+mode: circular}`, or a padding a plugin registers with `sam.register_padding`. A longitude mode alone (`circular`,
+`constant`, `reflect` or `replicate`) is short for the globe padding with that mode.
 
 A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
 Samudra's. To rerun it, install those packages.

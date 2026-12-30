@@ -44,6 +44,7 @@ _OBJECTS = {
     "register_model": "samudra.config",
     "register_objective": "samudra.config",
     "register_optimizer": "samudra.config",
+    "register_padding": "samudra.config",
     "register_target": "samudra.config",
     "register_schedule": "samudra.utils.schedule",
 }
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
         register_model,
         register_objective,
         register_optimizer,
+        register_padding,
         register_target,
     )
     from samudra.constants import RolloutStep

@@ -13,7 +13,7 @@ import torch.utils._pytree as pytree
 from torch import nn
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
-from samudra.models import CoreBlock, UNetBackbone, UNetFeatures, Upsample
+from samudra.models import CoreBlock, Samudra, UNetBackbone, UNetFeatures, Upsample
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
 
@@ -171,6 +171,7 @@ def test_a_network_is_its_head_after_its_unet_after_its_embedding():
         input_steps=1,
         grid_sizes=[(16, 32)],
     )
+    assert isinstance(network, Samudra)
     network.eval()
     prognostic, boundary = torch.randn(2, 2, 16, 32), torch.randn(2, 1, 16, 32)
     with torch.no_grad():

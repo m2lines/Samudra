@@ -114,6 +114,22 @@ class OpenBoundaries(sam.models.Padding):
 block = sam.models.ConvNeXtBlock(in_channels=64, out_channels=64, pad=OpenBoundaries())
 ```
 
+To pick it from a config, register a padding config that builds it; `model.pad` then reaches every block:
+
+```python
+from samudra.config import PaddingConfig
+
+@sam.register_padding("open")
+class OpenBoundariesConfig(PaddingConfig):
+    def build(self):
+        return OpenBoundaries()
+```
+
+```yaml
+model:
+  pad: {type: open}
+```
+
 **A gated update.** `branch` is the block's update without its input, so a model
 can decide how much of it to apply, cell by cell:
 

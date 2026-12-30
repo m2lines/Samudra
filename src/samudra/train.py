@@ -54,8 +54,8 @@ from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
     is_main_process,
-    same_on_every_rank,
     set_seed,
+    sum_over_ranks,
 )
 from samudra.utils.ema import EMA, EMATracker
 from samudra.utils.logging import (
@@ -197,12 +197,13 @@ class Trainer:
     The schedule steps after each epoch, or with ``schedule_interval="step"``
     after each optimizer update.
     ``grad_clip`` is the largest norm of all the gradients together, which an
-    update scales larger ones down to; a non-finite norm stops training.
-    ``None`` turns the clip off, for an objective that clips its own way. An
-    objective that implements ``GatesUpdates`` (``samudra.objective``) sees
-    each update's gradients before the clip, and may clip them and skip the
-    update; a skipped update leaves the weights, the EMA, a per-update schedule
-    and the count of updates as they were.
+    update scales larger ones down to. ``None`` turns the clip off, for an
+    objective that clips its own way. Either way, applying gradients that
+    aren't finite stops training. An objective that implements
+    ``GatesUpdates`` (``samudra.objective``) sees each update's gradients
+    before the clip, and may clip them and skip the update; a skipped update
+    leaves the weights, the optimizer's state, the EMA and the count of
+    updates as they were, and steps a per-update schedule.
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``;
@@ -515,9 +516,7 @@ class Trainer:
                 self.num_batches_seen += 1
 
                 if should_step:
-                    applied = self._update()
-                    batch_progress.optimizer_stepped = applied
-                    batch_progress.update_skipped = not applied
+                    batch_progress.update = "applied" if self._update() else "skipped"
 
             lr = (
                 self.optimizer.param_groups[-1]["lr"]
@@ -609,15 +608,26 @@ class Trainer:
 
     def _update(self) -> bool:
         """Apply the accumulated gradients, unless the objective's gate skips
-        them; returns whether they were applied. Either way they are cleared.
+        them; returns whether they were applied. Either way they are cleared,
+        and a per-update schedule steps.
         """
-        if self.gates is not None and not self._gate():
+        if self.gates is not None and not self._gate(self.gates):
             self.optimizer.zero_grad()
+            if self._schedule_per_update:
+                with warnings.catch_warnings():
+                    # A skip before the first applied update steps the schedule
+                    # before the optimizer, as intended.
+                    warnings.filterwarnings(
+                        "ignore", "Detected call of `lr_scheduler.step\\(\\)` before"
+                    )
+                    self.scheduler.step()  # type: ignore[union-attr]
             return False
         if self.grad_clip is not None:
             torch.nn.utils.clip_grad_norm_(
                 self._trained.parameters(), self.grad_clip, error_if_nonfinite=True
             )
+        else:
+            self._check_finite_gradients()
         self.optimizer.step()
         self.optimizer.zero_grad()
         self._ema(model=self.model)
@@ -625,22 +635,43 @@ class Trainer:
             self.scheduler.step()  # type: ignore[union-attr]
         return True
 
-    def _gate(self) -> bool:
-        """The objective's decision to apply this update, the same on every rank."""
-        assert self.gates is not None
-        apply = self.gates.before_update(self.model, self.optimizer)
-        if not isinstance(apply, bool):
-            raise TypeError(
-                f"{type(self.objective).__name__}.before_update returned "
-                f"{apply!r}; it must return a bool, whether to apply the update"
-            )
-        if not same_on_every_rank(apply, self.device):
+    def _check_finite_gradients(self) -> None:
+        """Stop on gradients that aren't finite, as the norm clip would."""
+        grads = [p.grad for p in self._trained.parameters() if p.grad is not None]
+        norm = torch.nn.utils.get_total_norm(grads)
+        if not torch.isfinite(norm):
             raise RuntimeError(
-                f"{type(self.objective).__name__}.before_update decided differently "
-                "on different ranks, which would leave their weights apart. Base "
-                "the decision on values that are the same on every rank: the "
-                "gradients are averaged already, but reduce anything rank-local, "
-                "such as the loss, across ranks first (all_reduce_mean)."
+                f"The gradients' total norm is {norm.item()}, so the update can't "
+                "be applied. An objective that gates updates can skip it instead."
+            )
+
+    def _gate(self, gates: GatesUpdates) -> bool:
+        """The objective's decision to apply this update, the same on every rank.
+
+        Every rank adds its vote to one all-reduce: 1 to apply, 0 to skip, and
+        more than the world size for an answer that isn't a bool, so a bad
+        answer on one rank raises on all of them rather than leaving the
+        others waiting.
+        """
+        apply = gates.before_update(self.model, self.optimizer)
+        valid = isinstance(apply, bool)
+        world_size = self.world_size
+        votes = sum_over_ranks(int(apply) if valid else world_size + 1, self.device)
+        name = type(self.objective).__name__
+        if votes > world_size:
+            returned = repr(apply) if not valid else "something else on another rank"
+            raise TypeError(
+                f"{name}.before_update returned {returned}; it must return a "
+                "bool, whether to apply the update"
+            )
+        if votes not in (0, world_size):
+            raise RuntimeError(
+                f"{name}.before_update decided differently on different ranks "
+                f"({votes} of {world_size} applied the update), which would leave "
+                "their weights apart. Base the decision on values that are the "
+                "same on every rank: the gradients are averaged already, but "
+                "reduce anything rank-local, such as the loss, across ranks first "
+                "(all_reduce_mean)."
             )
         return apply
 

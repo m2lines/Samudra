@@ -88,9 +88,10 @@ drop-path or idle experts. It costs a pass over the autograd graph each step, so
 ## Gradient clipping and skipped updates
 
 Before each update, the trainer scales the gradients down so that their norm, over all parameters together, is at most
-`grad_clip` (1.0 by default); a non-finite norm stops training. An objective can also clip the gradients its own way,
-such as each parameter group to its own norm, and skip an update, after a loss spike say; see
+`grad_clip` (1.0 by default). An objective can also clip the gradients its own way, such as each parameter group to its
+own norm, and skip an update, after a loss spike say; see
 [Updates](concepts/architecture.md#updates-and-how-an-objective-can-gate-them). Such an objective usually runs with
-`grad_clip: null`, which turns the global clip off.
+`grad_clip: null`, which turns the global clip off. Applying gradients that aren't finite stops training either way; an
+objective can skip such an update instead.
 
 ::: samudra.train

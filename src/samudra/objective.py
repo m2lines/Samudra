@@ -133,25 +133,32 @@ class GatesUpdates(Protocol):
     norm, say) and returns whether to apply the update, as a ``bool``.
 
     When it returns ``False``, the trainer drops the gradients and leaves
-    the weights, the EMA, a schedule that steps per update, and the count of
-    updates as they were; the batch reports ``optimizer_stepped = False``. A
-    skipped update never reaches the norm clip, so a gate can skip gradients
-    that aren't finite, which the clip would stop training on. To clip only
-    its own way, pass ``grad_clip=None`` to the trainer.
+    the weights, the optimizer's state, the EMA and the count of updates as
+    they were; the batch reports ``update == "skipped"``. A schedule that
+    steps per update still steps, so the learning rate follows the data
+    seen, as one that steps per epoch does. The gate runs before the norm
+    clip, so it can skip gradients that aren't finite; an applied update
+    with non-finite gradients stops training, with or without the clip. To
+    clip only its own way, pass ``grad_clip=None`` to the trainer.
 
     Every rank must return the same answer. The gradients are already
     averaged, but anything else a rule reads, such as the loss, is the rank's
     own: reduce it across ranks first (``all_reduce_mean`` in
     ``samudra.utils.distributed``). On several ranks the trainer compares the
     answers, with one all-reduce per update, and raises on every rank if they
-    differ.
+    differ or if one isn't a ``bool``.
 
     The loss of each micro-batch reaches the objective in its own ``loss``,
-    so a rule that reads it records it there, detached: ``after_batch`` runs
-    after the update. Running statistics, such as a loss average that a
-    spike is measured against, belong in the objective's ``state_dict`` and
-    ``load_state_dict``, which checkpoints save and restore, so a resumed run
-    picks up where it stopped.
+    so a rule that reads it records it there, detached. ``after_batch`` runs
+    after every micro-batch, whether or not its update is applied: for the
+    update's last micro-batch it runs after ``before_update``, and for the
+    others before it. State it updates there, such as a dynamic loss's
+    channel weights, sees a skipped spike too, unless the objective guards
+    it, for example by updating it only after an applied update. Running
+    statistics, such as a loss average that a spike is measured against,
+    belong in the objective's ``state_dict`` and ``load_state_dict``, which
+    checkpoints save and restore, so a resumed run picks up where it
+    stopped.
     """
 
     def before_update(

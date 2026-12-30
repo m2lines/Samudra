@@ -149,16 +149,14 @@ def all_reduce_mean(x):
     return x
 
 
-def same_on_every_rank(flag: bool, device: torch.device | str) -> bool:
-    """Whether every rank passed the same ``flag``; every rank gets the same answer.
+def sum_over_ranks(value: int, device: torch.device | str) -> int:
+    """The sum of every rank's ``value``; every rank gets the same answer.
 
-    It all-reduces one integer, the number of ranks whose ``flag`` is true, on
-    ``device`` (a GPU under NCCL), so every rank must call it. On one process it
-    is ``True`` without communicating.
+    It all-reduces one integer on ``device`` (a GPU under NCCL), so every rank
+    must call it. On one process it returns ``value`` without communicating.
     """
-    world_size = get_world_size()
-    if world_size == 1:
-        return True
-    count = torch.tensor(int(flag), device=device)
-    dist.all_reduce(count)
-    return int(count.item()) in (0, world_size)
+    if get_world_size() == 1:
+        return value
+    total = torch.tensor(value, device=device)
+    dist.all_reduce(total)
+    return int(total.item())

@@ -105,41 +105,52 @@ the stage changes.
 #### Updates, and how an objective can gate them
 
 An *update* is one step of the optimizer. The trainer runs the objective's
-`loss` forward and backward on the stage's `gradient_accumulation_steps` micro-batches,
-summing their gradients; with several GPUs, the last backward also averages
-the gradients across them. Then it applies the update:
+`loss` forward and backward on the stage's `gradient_accumulation_steps`
+micro-batches, summing their gradients; with several GPUs, the last backward
+also averages the gradients across them. Then it applies the update:
 
 1. If the objective implements the `GatesUpdates` protocol, the trainer calls
    its `before_update(emulator, optimizer)`. It may change the gradients in
    place (clip each parameter group to its own norm, say) and returns whether
    to apply the update.
-2. The trainer clips all the gradients together to the norm `grad_clip`,
-   unless `grad_clip` is `None`. A non-finite norm stops training.
+2. The trainer clips all the gradients together to the norm `grad_clip`. With
+   `grad_clip` set to `None` it doesn't clip. Either way, gradients that aren't
+   finite stop training.
 3. The optimizer steps, and the trainer updates the exponential moving average
-   (EMA) of the weights, steps a learning-rate schedule whose `interval` is
-   `step`, and counts the update.
+   (EMA) of the weights and counts the update.
+
+A learning-rate schedule whose `interval` is `step` then steps.
 
 When `before_update` returns `False`, the trainer drops the gradients and
-skips steps 2 and 3: the weights, the EMA, the schedule and the count of
-updates stay as they were. The batch's progress says the optimizer didn't
-step, so validation every N updates counts only applied ones, and the
-cumulative `progress/updates_skipped` counts the rest. A per-update schedule
-spans the updates the run would make with none skipped, so a run that skips
-some ends before the schedule's last rate.
+skips steps 2 and 3: the weights, the optimizer's state, the EMA and the count
+of updates stay as they were. The schedule still steps, so the learning rate
+follows the data seen, as a schedule that steps per epoch does. Because the
+gate comes before step 2, it can skip gradients that aren't finite rather than
+stop training. The batch's progress records the skip (`update == "skipped"`),
+so validation every N updates counts only applied ones, and the cumulative
+`progress/updates_skipped` counts the rest.
+
+The objective's `after_batch` runs after every micro-batch, whether or not
+its update is applied: after `before_update` for the update's last
+micro-batch, and before it for the others. State that `after_batch` updates,
+such as the dynamic loss's channel weights, therefore sees a skipped spike
+unless the objective guards it.
 
 Each GPU runs its own copy of the loop, so every copy must decide alike or
 their weights drift apart. The gradients are averaged already, but the loss an
 objective sees is its own GPU's: reduce it across GPUs before deciding. With
 more than one GPU, the trainer compares the decisions with one all-reduce of a
-single integer per update, and raises on every GPU if they differ. It does so
-only for an objective that gates; other objectives' loops have no extra
-communication.
+single integer per update, and raises on every GPU if they differ or if one
+isn't a `bool`. It does so only for an objective that gates; other objectives'
+loops have no extra communication.
 
 A rule that keeps running statistics, such as the average loss a spike is
 measured against, keeps them in the objective's `state_dict` and
 `load_state_dict`, which checkpoints save and restore, so a resumed run picks
 up where it stopped. This objective clips each parameter group to its own
-norm and skips an update whose loss is more than five times its running mean:
+norm, and skips an update whose loss isn't finite or is more than five times
+its running mean. It refreshes a dynamic loss's channel weights only after an
+applied update, from its last micro-batch:
 
 ```python
 import torch
@@ -149,11 +160,12 @@ from samudra.utils.distributed import all_reduce_mean
 
 
 class SkipSpikes(sam.objective.Rollout):
-    def __init__(self, loss_fn, factor=5.0):
-        super().__init__(loss_fn)
+    def __init__(self, loss_fn, factor=5.0, **kwargs):
+        super().__init__(loss_fn, **kwargs)
         self.factor = factor
         self.mean = torch.tensor(float("nan"))  # before the first update
         self.losses = []
+        self.applied = None  # the update's decision, until after_batch reads it
 
     def loss(self, emulator, batch):
         output = super().loss(emulator, batch)
@@ -164,12 +176,22 @@ class SkipSpikes(sam.objective.Rollout):
         # The mean over this update's micro-batches and every GPU.
         loss = all_reduce_mean(torch.stack(self.losses).mean()).cpu()
         self.losses.clear()
-        if loss > self.factor * self.mean:
-            return False
-        self.mean = loss if self.mean.isnan() else 0.9 * self.mean + 0.1 * loss
-        for group in optimizer.param_groups:
-            torch.nn.utils.clip_grad_norm_(group["params"], 1.0)
-        return True
+        finite = bool(torch.isfinite(loss))
+        spike = bool(loss > self.factor * self.mean)  # False before a mean
+        self.applied = finite and not spike
+        if self.applied:
+            self.mean = loss if self.mean.isnan() else 0.9 * self.mean + 0.1 * loss
+            for group in optimizer.param_groups:
+                torch.nn.utils.clip_grad_norm_(
+                    group["params"], 1.0, error_if_nonfinite=True
+                )
+        return self.applied
+
+    def after_batch(self, emulator, batch, output):
+        # Only the update's last micro-batch comes after before_update.
+        if self.applied:
+            super().after_batch(emulator, batch, output)
+        self.applied = None
 
     def state_dict(self):
         return {"loss": super().state_dict(), "mean": self.mean}
@@ -182,9 +204,8 @@ class SkipSpikes(sam.objective.Rollout):
 Train it with `grad_clip=None` (`grad_clip: null` in YAML), so the global
 clip doesn't also scale the gradients it clipped. A rule for real runs would
 also bound how many updates in a row it skips, since a loss that stays high
-never lowers the mean it is compared with. It records each loss in
-`loss`, rather than in `after_batch`, because `after_batch` runs after the
-update.
+never lowers the mean it is compared with. It records each loss in `loss`,
+because `after_batch` comes too late for the update's last micro-batch.
 
 ### Stepper
 

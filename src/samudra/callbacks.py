@@ -244,7 +244,7 @@ class Validation(Callback):
         self.every_updates = every_updates
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
-        if self.every_updates is None or not end.progress.optimizer_stepped:
+        if self.every_updates is None or end.progress.update != "applied":
             return
         updates = trainer.train_progress.optimizer_steps
         if updates % self.every_updates:
@@ -763,7 +763,7 @@ class SearchStatus(Callback):
         if trainer.num_batches_seen == 1:
             write_search_worker_status(self.output_dir, "first_batch", **status)
         if (
-            end.progress.optimizer_stepped
+            end.progress.update == "applied"
             and trainer.train_progress.optimizer_steps == 1
         ):
             write_search_worker_status(self.output_dir, "optimizer_step", **status)

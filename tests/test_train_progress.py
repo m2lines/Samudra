@@ -101,7 +101,7 @@ def test_train_progress_batch_context_records_elapsed_progress(monkeypatch):
     with progress.batch(
         batch, world_size=2, device=torch.device("cpu")
     ) as batch_progress:
-        batch_progress.optimizer_stepped = True
+        batch_progress.update = "applied"
 
     assert batch_progress.batch_seconds == 2.5
     assert progress.sample_windows_seen == 2

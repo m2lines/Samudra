@@ -179,14 +179,39 @@ def _worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-class _RankGate(Rollout):
-    """Applies updates on rank 0 only: a rule that read a rank-local value."""
+class _ScriptedGate(Rollout):
+    """Answers each update as scripted for this rank."""
+
+    def __init__(self, answers):
+        super().__init__(mse)
+        self.answers = list(answers)
 
     def before_update(self, emulator, optimizer):
-        return dist.get_rank() == 0
+        return self.answers.pop(0)
 
 
-def _disagreeing_worker(rank, rendezvous):
+def _gated_trainer(rank, answers):
+    data = OceanData(
+        DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
+        CpuDataLoadingConfig(),
+        input_steps=1,
+        output_steps=1,
+    )
+    trainer = Trainer(
+        Emulator(_Scale(False), out_channels=1, input_steps=1),
+        _ScriptedGate(answers),
+        data,
+        curriculum=Curriculum.constant(1, 1),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+    trainer.stage = trainer.curriculum.stage_at(1)
+    trainer.num_batches_seen = 1  # Skip the extra torchinfo forward.
+    trainer.train_loader = cast(TrainBatchLoader, [_batch(rank, 1) for _ in answers])
+    trainer._objective_loss = DistributedDataParallel(trainer._trained)
+    return trainer
+
+
+def _gating_worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo",
@@ -196,38 +221,28 @@ def _disagreeing_worker(rank, rendezvous):
         timeout=timedelta(seconds=60),
     )
     try:
+        # The ranks agree to apply, then to skip, then disagree: the agreed
+        # decisions go through, and the third stops every rank.
         with MultitonScope():
-            data = OceanData(
-                DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
-                CpuDataLoadingConfig(),
-                input_steps=1,
-                output_steps=1,
-            )
-            trainer = Trainer(
-                Emulator(_Scale(False), out_channels=1, input_steps=1),
-                _RankGate(mse),
-                data,
-                curriculum=Curriculum.constant(1, 1),
-                optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
-            )
-            trainer.stage = trainer.curriculum.stage_at(1)
-            trainer.num_batches_seen = 1  # Skip the extra torchinfo forward.
-            trainer.train_loader = cast(TrainBatchLoader, [_batch(rank, 1)])
-            trainer._objective_loss = DistributedDataParallel(trainer._trained)
-            with (
-                patch.object(torch.optim.SGD, "step") as step,
-                pytest.raises(RuntimeError, match="decided differently on different"),
-            ):
+            trainer = _gated_trainer(rank, [True, False, rank == 0])
+            with pytest.raises(RuntimeError, match="decided differently"):
                 trainer.train_one_epoch(1)
-            step.assert_not_called()
+        progress = trainer.train_progress
+        assert (progress.optimizer_steps, progress.updates_skipped) == (1, 1)
+
+        # An answer that isn't a bool, on one rank, raises on both.
+        with MultitonScope():
+            trainer = _gated_trainer(rank, [True if rank == 0 else None])
+            with pytest.raises(TypeError, match="must return a bool"):
+                trainer.train_one_epoch(1)
     finally:
         dist.destroy_process_group()
 
 
-def test_ranks_that_gate_an_update_differently_fail_on_every_rank(tmp_path):
-    # Each worker fails unless its own rank raises.
+def test_ranks_apply_agreed_gate_decisions_and_fail_together_otherwise(tmp_path):
+    # Each worker fails unless its own rank behaves as expected.
     mp.spawn(
-        _disagreeing_worker,
+        _gating_worker,
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
         join=True,

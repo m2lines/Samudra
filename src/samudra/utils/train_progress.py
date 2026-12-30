@@ -6,11 +6,16 @@ import contextlib
 import dataclasses
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
 from samudra.datasets import ModelBatch
+
+#: How a training batch ended: before an update was due (accumulating
+#: gradients), with an update applied, or with one due that the objective
+#: skipped (see ``samudra.objective.GatesUpdates``).
+UpdateOutcome = Literal["not_due", "applied", "skipped"]
 
 
 @dataclasses.dataclass
@@ -33,9 +38,9 @@ class TrainBatchProgress:
     levels or rollout steps. Output grid dimensions describe the spatial grid of
     each predicted/target field.
 
-    ``optimizer_stepped`` says whether the batch ended with an optimizer update,
-    and ``update_skipped`` whether it ended where one was due but the
-    objective skipped it (see ``samudra.objective.GatesUpdates``).
+    ``update`` says how the batch ended (see ``UpdateOutcome``): an optimizer
+    update ``"applied"`` or ``"skipped"``, or ``"not_due"`` while gradients
+    accumulate.
 
     ``TrainProgress`` accumulates the per-batch counts, optimizer update count,
     skipped updates, and summed batch wall time across workers. CUDA training synchronizes before
@@ -51,8 +56,7 @@ class TrainBatchProgress:
     input_grid_lon: int
     output_grid_lat: int
     output_grid_lon: int
-    optimizer_stepped: bool = False
-    update_skipped: bool = False
+    update: UpdateOutcome = "not_due"
     batch_seconds: float = 0.0
 
     @classmethod
@@ -142,9 +146,9 @@ class TrainProgress:
         self.model_examples_seen += batch.model_examples
         self.output_grid_cells_seen += batch.output_grid_cells
         self.target_values_seen += batch.target_values
-        if batch.optimizer_stepped:
+        if batch.update == "applied":
             self.optimizer_steps += 1
-        if batch.update_skipped:
+        elif batch.update == "skipped":
             self.updates_skipped += 1
         self.gpu_seconds += batch.batch_seconds * world_size
 

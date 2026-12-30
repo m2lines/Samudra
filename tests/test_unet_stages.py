@@ -5,6 +5,7 @@
 """The U-Net's stages: what code that changes a U-Net can rely on."""
 
 import dataclasses
+from typing import Any, cast
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from torch import nn
 from samudra.config import SamudraConfig, UNetBackboneConfig
 from samudra.emulator import Emulator
 from samudra.models import CoreBlock, UNetBackbone, UNetFeatures, Upsample
+from samudra.models.samudra import samudra2
 from samudra.utils.ctx import BatchGrid
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
@@ -206,3 +208,9 @@ def test_a_bf16_samudra_runs_its_unet_in_bfloat16_and_its_head_in_float32():
         )
 
     assert dtypes == {"unet": torch.bfloat16, "decoder": torch.float32}
+
+
+@pytest.mark.parametrize("setting", ["precision", "use_bfloat16"])
+def test_samudra2_refuses_a_precision_that_belongs_to_the_emulator(setting):
+    with pytest.raises(ValueError, match="Emulator.for_data"):
+        samudra2(cast(Any, None), **{setting: "bf16"})

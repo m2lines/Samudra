@@ -121,6 +121,12 @@ def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
     """
     from samudra.config import SamudraConfig
 
+    for setting in ("precision", "use_bfloat16"):
+        if setting in overrides:
+            raise ValueError(
+                f"{setting} belongs to the emulator, not the network: pass "
+                "precision='bf16' to Emulator.for_data"
+            )
     config = SamudraConfig.model_validate({**SAMUDRA2, **overrides})
     if config.target.type != "states":
         raise ValueError(

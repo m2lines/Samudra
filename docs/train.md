@@ -52,4 +52,33 @@ A stage whose `from_epoch` is after `epochs` never runs; loading such a config w
 Older configs wrote the curriculum as parallel lists, `steps: [1, 4]` with `step_transition: [20]`. They still load,
 with a `FutureWarning`, and mean the same as `steps: [{length: 1}, {length: 4, from_epoch: 20}]`.
 
+## Precision
+
+`model.precision: bf16` runs the network in bfloat16 mixed precision, under `torch.autocast`. The emulator applies it
+around every step, so training, validation, `forecast` and `samudra eval` all run the network as it was trained. A
+module can opt out locally: Samudra's output convolution always runs in float32. Code that calls the network itself,
+outside the emulator's steps, enters `emulator.autocast()` to match. The default is `fp32`, except for `samudra_multi`
+and `samudra_mini`, whose flash attention needs `bf16`. Older configs set `use_bfloat16: true`; it still loads, with a
+`FutureWarning`, as `precision: bf16`.
+
+## Schedules, validation and several GPUs
+
+A learning-rate schedule steps once per epoch, or with `interval: step` once per optimizer update; its lengths count
+in the same unit. A per-update schedule spans the updates the run will make, which the trainer counts from the
+curriculum's batch sizes and gradient accumulation. Every built-in schedule works with several parameter groups, each
+from its own learning rate:
+
+```yaml
+scheduler: {type: cosine_with_warmup, interval: step, warmup_steps: 500}
+```
+
+One-step validation runs every epoch by default. `validation_every: {epochs: N}` runs it every N epochs (1, 1 + N,
+...), and `validation_every: {updates: N}` every N optimizer updates, mid-epoch, for runs whose epochs are long. Its
+metrics are then logged with the batch it follows, and the best checkpoint is chosen there. Rollout validation keeps
+its own `rollout_validation.frequency`. An architecture search reads validation every epoch, so it requires the
+default.
+
+On several GPUs, `ddp: {find_unused_parameters: true}` lets some parameters get no gradient on a step, as with
+drop-path or idle experts. It costs a pass over the autograd graph each step, so it is off by default.
+
 ::: samudra.train

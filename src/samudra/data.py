@@ -209,20 +209,13 @@ class OceanData:
         """
         train_windows = self.training_windows(window)
         val_windows = self.validation_windows(window.inputs)
-        train_sampler: Sampler
+        train_sampler = self._train_sampler(
+            train_windows, batch_size=batch_size, seed=seed, distributed=distributed
+        )
         val_sampler: Sampler
         if distributed is not None:
             assert distributed.world_size is not None
             assert distributed.rank is not None
-            train_sampler = DistributedEquivalenceGroupBatchSampler(
-                datasets=train_windows,
-                batch_size=batch_size,
-                num_replicas=distributed.world_size,
-                rank=distributed.rank,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = DistributedEquivalenceGroupBatchSampler(
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -234,13 +227,6 @@ class OceanData:
             )
             worker_seed = seed + 2 * distributed.rank
         else:
-            train_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
-                datasets=train_windows,
-                batch_size=batch_size,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -258,6 +244,54 @@ class OceanData:
             ),
             train_sampler=train_sampler,
             val_sampler=val_sampler,
+        )
+
+    def train_batches(
+        self,
+        window: Window,
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None" = None,
+    ) -> int:
+        """How many training batches of ``window`` each rank's loader gives an
+        epoch, without building the loader.
+        """
+        return len(
+            self._train_sampler(
+                self.training_windows(window),
+                batch_size=batch_size,
+                seed=seed,
+                distributed=distributed,
+            )
+        )
+
+    @staticmethod
+    def _train_sampler(
+        train_windows: list[TrainingWindows],
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None",
+    ) -> Sampler:
+        if distributed is not None:
+            assert distributed.world_size is not None
+            assert distributed.rank is not None
+            return DistributedEquivalenceGroupBatchSampler(
+                datasets=train_windows,
+                batch_size=batch_size,
+                num_replicas=distributed.world_size,
+                rank=distributed.rank,
+                shuffle=True,
+                drop_last=True,
+                seed=seed,
+            )
+        return EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
+            datasets=train_windows,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=True,
+            seed=seed,
         )
 
 

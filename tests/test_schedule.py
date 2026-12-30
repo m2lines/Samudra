@@ -9,20 +9,33 @@ from samudra.utils.schedule import (
     CosineSchedulerConfig,
     CosineWithTailSchedulerConfig,
     CosineWithWarmupConfig,
+    LinearCooldownSchedulerConfig,
 )
 
 
-def simulate_lr_history(scheduler_config, initial_lr, epochs):
-    optimizer = torch.optim.SGD([torch.zeros(1)], lr=initial_lr)
-    scheduler = scheduler_config.build(optimizer, epochs=epochs)
-    lr_history = []
-    # Need to call step after optimizer.step() to avoid warnings
-    # For testing, we'll simulate optimizer steps
-    for epoch in range(epochs):
-        lr_history.append(optimizer.param_groups[0]["lr"])
-        optimizer.step()  # Simulate optimizer step
+def no_updates(epochs):
+    raise AssertionError("an epoch schedule doesn't count updates")
+
+
+def lr_histories(scheduler_config, initial_lrs, epochs):
+    """Each parameter group's learning rate at each of ``epochs`` steps."""
+    optimizer = torch.optim.SGD(
+        [{"params": [torch.zeros(1)], "lr": lr} for lr in initial_lrs]
+    )
+    scheduler = scheduler_config.build(
+        optimizer, scheduler_config.length(epochs, no_updates)
+    )
+    histories: list[list[float]] = [[] for _ in initial_lrs]
+    for _ in range(epochs):
+        for history, group in zip(histories, optimizer.param_groups, strict=True):
+            history.append(group["lr"])
+        optimizer.step()
         scheduler.step()
-    return lr_history
+    return histories
+
+
+def simulate_lr_history(scheduler_config, initial_lr, epochs):
+    return lr_histories(scheduler_config, [initial_lr], epochs)[0]
 
 
 def test_cosine_with_tail_holds_constant_lr():
@@ -110,13 +123,13 @@ def test_cosine_resume_preserves_full_search_horizon():
     parameter = torch.nn.Parameter(torch.tensor(0.0))
     first_optimizer = torch.optim.SGD([parameter], lr=1e-3)
     config = CosineSchedulerConfig(target_epochs=3)
-    first = config.build(first_optimizer, epochs=1)
+    first = config.build(first_optimizer, config.length(1, no_updates))
     first_optimizer.step()
     first.step()
 
     resumed_parameter = torch.nn.Parameter(torch.tensor(0.0))
     resumed_optimizer = torch.optim.SGD([resumed_parameter], lr=1e-3)
-    resumed = config.build(resumed_optimizer, epochs=3)
+    resumed = config.build(resumed_optimizer, config.length(3, no_updates))
     resumed.load_state_dict(first.state_dict())
 
     assert resumed.state_dict()["T_max"] == 3
@@ -153,8 +166,6 @@ def test_cosine_with_warmup():
 
 
 def test_linear_cooldown_reaches_final_rate():
-    from samudra.utils.schedule import LinearCooldownSchedulerConfig
-
     parameter = torch.nn.Parameter(torch.ones(()))
     optimizer = torch.optim.SGD([parameter], lr=1.0)
     config = LinearCooldownSchedulerConfig(final_lr=0.1)
@@ -169,8 +180,51 @@ def test_linear_cooldown_reaches_final_rate():
 
 
 def test_linear_cooldown_rejects_increasing_rate():
-    from samudra.utils.schedule import LinearCooldownSchedulerConfig
-
     optimizer = torch.optim.SGD([torch.nn.Parameter(torch.ones(()))], lr=0.1)
     with pytest.raises(ValueError, match="must not exceed"):
         LinearCooldownSchedulerConfig(final_lr=0.2).build(optimizer, 5)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        CosineSchedulerConfig(),
+        CosineWithTailSchedulerConfig(tail_lr=1e-4, tail_epochs=3),
+        CosineWithWarmupConfig(warmup_lr=1e-5, warmup_epochs=3),
+        LinearCooldownSchedulerConfig(final_lr=1e-4),
+    ],
+    ids=lambda config: config.type,
+)
+def test_each_parameter_group_follows_the_schedule_from_its_own_rate(config):
+    together = lr_histories(config, [0.1, 0.01], 10)
+    alone = [lr_histories(config, [lr], 10)[0] for lr in (0.1, 0.01)]
+    for group, expected in zip(together, alone, strict=True):
+        assert group == pytest.approx(expected)
+
+
+def test_a_per_step_schedule_counts_its_length_and_warmup_in_updates():
+    config = CosineWithWarmupConfig(interval="step", warmup_lr=0.0, warmup_steps=4)
+    length = config.length(2, updates_through=lambda epochs: 5 * epochs)
+    assert length == 10
+    optimizer = torch.optim.SGD([torch.zeros(1)], lr=1.0)
+    scheduler = config.build(optimizer, length)
+    rates = []
+    for _ in range(length):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert rates[:5] == pytest.approx([0.0, 0.25, 0.5, 0.75, 1.0])
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"interval": "step"},
+        {"interval": "step", "warmup_steps": 4, "warmup_epochs": 2},
+        {"warmup_steps": 4},
+    ],
+)
+def test_a_warmup_is_counted_in_the_schedules_interval(fields):
+    with pytest.raises(ValueError, match="warmup"):
+        CosineWithWarmupConfig(**fields)

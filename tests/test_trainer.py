@@ -1397,3 +1397,122 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
     # The optimizer-step probe a search runs ends a batch without an epoch.
     end = SimpleNamespace(logs={"train/batch/loss": 1.0})
     ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))
+
+
+def test_validation_every_updates_runs_after_every_nth_update_in_training_mode():
+    validation = Validation(
+        cast(Any, None), cast(Any, None), every_epochs=None, every_updates=2
+    )
+    trainer = cast(Any, SimpleNamespace(train_progress=TrainProgress(), start_epoch=1))
+    trainer.model = torch.nn.Linear(1, 1)
+    ran = []
+
+    def validate(trainer, epoch, *, images):
+        trainer.model.eval()
+        ran.append(trainer.train_progress.optimizer_steps)
+        return {"val/mean/loss": 0.0}
+
+    validation.validate = validate  # type: ignore[method-assign,assignment]
+    logged = []
+    # Updates 1, 1 (accumulating), 2, 3, 3 (accumulating), 4.
+    for stepped in [True, False, True, True, False, True]:
+        trainer.train_progress.optimizer_steps += stepped
+        end = SimpleNamespace(
+            progress=SimpleNamespace(optimizer_stepped=stepped), logs={}
+        )
+        validation.on_batch_end(trainer, cast(Any, end))
+        logged.append("val/mean/loss" in end.logs)
+        assert trainer.model.training
+    validation.on_epoch_end(trainer, EpochEnd(1, {}, {}))
+
+    assert ran == [2, 4]
+    assert logged == [False, False, True, False, False, True]
+
+
+def test_updates_validation_selects_the_best_checkpoint_at_its_batch(monkeypatch):
+    import contextlib
+
+    from samudra.config import ValidationEvery
+
+    monkeypatch.setattr("samudra.callbacks.is_main_process", lambda: True)
+    monitor, every, identity = checkpoint_monitor(
+        "validation_loss", None, ValidationEvery(updates=2)
+    )
+    checkpoint = Checkpoint(
+        cast(Any, SimpleNamespace(best_validation_checkpoint_path="best")),
+        monitor=monitor,
+        identity=identity,
+        monitor_every=every,
+        save_every=100,
+    )
+    trainer = cast(Any, SimpleNamespace(start_epoch=3))
+    trainer.eval_weights = contextlib.nullcontext
+    saved = []
+    checkpoint.save = (  # type: ignore[method-assign]
+        lambda trainer, epoch, path, **kwargs: saved.append((epoch, path))
+    )
+    for loss in [2.0, None, 1.0, 3.0]:
+        logs = {} if loss is None else {"val/mean/loss": loss}
+        checkpoint.on_batch_end(trainer, cast(Any, SimpleNamespace(logs=logs)))
+
+    # Each better score saves the weights after its update, as of the last
+    # whole epoch; an epoch end without a score is not an error.
+    assert saved == [(2, "best"), (2, "best")]
+    assert checkpoint.best_score == 1.0
+    checkpoint.paths = cast(
+        Any, SimpleNamespace(latest_checkpoint_path="latest", ema_checkpoint_path="ema")
+    )
+    checkpoint.on_epoch_end(trainer, EpochEnd(3, {}, {}))
+    assert [path for _, path in saved[2:]] == ["latest", "ema"]
+
+
+def test_find_unused_parameters_reaches_distributed_data_parallel(monkeypatch):
+    from samudra.config import DistributedConfig
+
+    seen = {}
+
+    def ddp(module, **kwargs):
+        seen.update(kwargs)
+        return module
+
+    monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", ddp)
+    Trainer(
+        Emulator(torch.nn.Linear(1, 1), out_channels=1, input_steps=1),
+        cast(Any, StatelessObjective()),
+        cast(Any, SimpleNamespace(layout=TEST_DATA_LAYOUT)),
+        curriculum=Curriculum.constant(length=1, batch_size=1),
+        distributed=DistributedConfig(gpu=0),
+        find_unused_parameters=True,
+    )
+
+    assert seen["find_unused_parameters"] is True
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_a_per_step_schedule_steps_after_each_update_and_spans_the_run(train_config):
+    from samudra.utils.schedule import LinearCooldownSchedulerConfig
+
+    # A debug epoch trains 4 batches: 2 updates of 2 accumulated batches each.
+    train_config.debug = True
+    train_config.epochs = 2
+    train_config.gradient_accumulation_steps = 2
+    train_config.data.loading.num_workers = 0
+    train_config.scheduler = LinearCooldownSchedulerConfig(
+        final_lr=train_config.learning_rate / 10, interval="step"
+    )
+    with MultitonScope():
+        trainer = build_trainer(train_config)
+        trainer.fit()
+
+    assert trainer.train_progress.optimizer_steps == 4
+    assert trainer.scheduler is not None
+    assert trainer.scheduler.last_epoch == 4
+    # The cooldown reaches its final rate exactly at the run's last update.
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(
+        train_config.learning_rate / 10
+    )

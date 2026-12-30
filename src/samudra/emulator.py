@@ -4,10 +4,11 @@
 
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
+import contextlib
 import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, final
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, final, get_args
 
 import cftime
 import numpy as np
@@ -32,6 +33,10 @@ logger = logging.getLogger(__name__)
 # the emulator existed, stored the network's weights at the top level of the
 # model's state; `migrate_checkpoint` reads it.
 CHECKPOINT_FORMAT = 1
+
+#: The precision an emulator runs its network in: float32, or bfloat16 mixed
+#: precision under autocast.
+Precision = Literal["fp32", "bf16"]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,7 +74,15 @@ class Emulator(torch.nn.Module):
     the network unchanged. A network doesn't mask land, add a residual or roll
     out.
 
-    The emulator does those. A rollout begins from ``start``, and each
+    The emulator does those, and sets the network's precision: with
+    ``precision="bf16"``, ``step`` runs ``predict`` under ``autocast()``, so
+    training, validation and forecasts all run the network in bfloat16 mixed
+    precision. A module inside the network can opt out locally with
+    ``torch.autocast(..., enabled=False)``, as Samudra's output convolution
+    does. Code that calls ``network`` itself, outside ``step``, runs it under
+    ``autocast()`` to match.
+
+     A rollout begins from ``start``, and each
     ``step`` calls ``predict``, zeroes land in its output, turns the output
     into states through the target (``States`` by default, or ``Increments``
     on the newest input; see ``samudra.targets``) and advances the rollout
@@ -101,14 +114,20 @@ class Emulator(torch.nn.Module):
         out_channels: int,
         input_steps: int,
         target: Target | None = None,
+        precision: Precision = "fp32",
     ) -> None:
         super().__init__()
         if input_steps < 1:
             raise ValueError(f"input_steps must be positive, got {input_steps}")
+        if precision not in get_args(Precision):
+            raise ValueError(
+                f"precision must be one of {get_args(Precision)}, got {precision!r}"
+            )
         self.network = network
         self.out_channels = out_channels
         self.input_steps = input_steps
         self.target: Target = States() if target is None else target
+        self.precision: Precision = precision
 
     @classmethod
     def for_data(
@@ -117,6 +136,7 @@ class Emulator(torch.nn.Module):
         data: "OceanData",
         *,
         target: Target | None = None,
+        precision: Precision = "fp32",
     ) -> "Emulator":
         """An emulator of ``network`` that fits ``data``'s variables and steps.
 
@@ -124,13 +144,15 @@ class Emulator(torch.nn.Module):
         network should take ``data.in_channels`` and return
         ``data.out_channels``. ``target`` says what the network predicts:
         states by default, or ``Increments.for_data(data)`` for increments on
-        the newest input. The emulator doesn't keep ``data``.
+        the newest input. ``precision`` is ``"fp32"`` or ``"bf16"``; see
+        ``autocast``. The emulator doesn't keep ``data``.
         """
         return cls(
             network,
             out_channels=data.out_channels,
             input_steps=data.input_steps,
             target=target,
+            precision=precision,
         )
 
     @property
@@ -143,6 +165,20 @@ class Emulator(torch.nn.Module):
         for tensor in itertools.chain(self.parameters(), self.buffers()):
             return tensor.device
         return torch.device("cpu")
+
+    def autocast(self) -> contextlib.AbstractContextManager[Any]:
+        """A context that runs the network in the emulator's precision.
+
+        For ``precision="bf16"`` it is ``torch.autocast`` to bfloat16 on the
+        emulator's device; for ``"fp32"`` it does nothing, so an autocast the
+        caller entered still applies. ``step`` runs ``predict`` inside it. An
+        objective that calls ``network`` directly (a diffusion objective's
+        denoising loss, say) enters it too, so the network trains in the
+        precision it predicts in.
+        """
+        if self.precision == "fp32":
+            return contextlib.nullcontext()
+        return torch.autocast(self.device.type, dtype=torch.bfloat16)
 
     def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
         """The state a rollout begins from, given its input history.
@@ -165,7 +201,8 @@ class Emulator(torch.nn.Module):
         it is. ``inputs`` pass through to the network, which raises a
         ``TypeError`` for any it doesn't take. ``step`` masks land in the
         output and decodes it, so an override returns raw output: an emulator
-        with no memory returns ``output, state.memory``.
+        with no memory returns ``output, state.memory``. ``step`` calls it
+        under ``autocast()``, in the emulator's precision.
         """
         return self.network(state.history, forcing, ctx, **inputs), state.memory
 
@@ -185,8 +222,13 @@ class Emulator(torch.nn.Module):
         zero: zero for ``States``, the newest input's land value for
         ``Increments``. Losses and forecasts mask land themselves. Every
         rollout calls this; subclasses override ``predict`` instead.
+
+        ``predict`` runs under ``autocast()``, so an override runs in the
+        emulator's precision too; the land mask and the target's decoding run
+        outside it, in the output's dtype.
         """
-        predicted = self.predict(state, forcing, ctx, **inputs)
+        with self.autocast():
+            predicted = self.predict(state, forcing, ctx, **inputs)
         if not (isinstance(predicted, tuple) and len(predicted) == 2):
             raise TypeError(
                 f"{type(self).__name__}.predict returned "

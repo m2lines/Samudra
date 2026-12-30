@@ -12,7 +12,6 @@ from samudra.constants import Boundary, GridSize, Prognostic
 from samudra.models.modules.padding import Padding, as_padding
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import autocast
 
 if TYPE_CHECKING:
     from samudra.data import OceanData
@@ -23,6 +22,8 @@ class Samudra(nn.Module):
 
     Implements the Samudra (and Samudra 2) network architecture for
     single-scale ocean emulation. Wrap it in an ``Emulator`` to roll it out.
+    The emulator sets its precision (``Emulator.autocast``); the output
+    convolution always runs in float32.
     """
 
     def __init__(
@@ -35,7 +36,6 @@ class Samudra(nn.Module):
         pos_channels: int,
         add_3d_coordinates: nn.Module | None,
         grid_size: GridSize,
-        use_bfloat16: bool,
     ):
         super().__init__()
         if last_kernel_size % 2 == 0:
@@ -53,23 +53,10 @@ class Samudra(nn.Module):
         self.unet = unet
         self.decoder = nn.Conv2d(unet.out_channels, out_channels, last_kernel_size)
 
-        self.use_bfloat16 = use_bfloat16
-
     def forward(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
     ) -> Prognostic:
-        fts = self.embed(prognostic, boundary, ctx)
-        with self.autocast():
-            fts = self.unet(fts)
-        return self.head(fts)
-
-    def autocast(self) -> torch.autocast:
-        """The precision the network runs its U-Net in: bfloat16 if configured.
-
-        ``forward`` runs ``unet`` inside it; code that calls the U-Net's stages
-        itself (``unet.encode``, ``unet.decode``) should too.
-        """
-        return autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16)
+        return self.head(self.unet(self.embed(prognostic, boundary, ctx)))
 
     def embed(
         self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
@@ -80,23 +67,25 @@ class Samudra(nn.Module):
         # Samudra is a single-scale model; fuse prognostic + boundary into
         # the single channel-stacked input its backbone expects.
         fts = torch.cat((prognostic, boundary), dim=1)
-        with self.autocast():
-            if self.positional_params is not None:
-                pos = self.positional_params.unsqueeze(0).expand(
-                    fts.shape[0], -1, -1, -1
-                )
-                fts = torch.cat([fts, pos], dim=1)
+        if self.positional_params is not None:
+            pos = self.positional_params.unsqueeze(0).expand(fts.shape[0], -1, -1, -1)
+            fts = torch.cat([fts, pos], dim=1)
 
-            if self.add_3d_coordinates is not None:
-                fts = self.add_3d_coordinates(fts, ctx.input_resolution_cpu)
+        if self.add_3d_coordinates is not None:
+            fts = self.add_3d_coordinates(fts, ctx.input_resolution_cpu)
         return fts
 
     def head(self, fts: torch.Tensor) -> Prognostic:
-        """The output convolution, in float32, from the U-Net's output."""
-        fts = self.padding(fts, self.N_pad)
-        # TODO(jder): would be nice to keep inputs in bfloat16 and
-        # have the convolution use float32 internally & in output dtype.
-        return self.decoder(fts.to(torch.float32))
+        """The output convolution, in float32, from the U-Net's output.
+
+        It opts out of any autocast around the network, so a bfloat16 model
+        still writes its output at full precision.
+        """
+        with torch.autocast(fts.device.type, enabled=False):
+            fts = self.padding(fts, self.N_pad)
+            # TODO(jder): would be nice to keep inputs in bfloat16 and
+            # have the convolution use float32 internally & in output dtype.
+            return self.decoder(fts.to(torch.float32))
 
 
 # Samudra 2's architecture, as in the samudra_om4_v2 preset's model.yaml.

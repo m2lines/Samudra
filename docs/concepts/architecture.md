@@ -115,9 +115,11 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 
 `samudra.train` orchestrates the full training process. `Trainer(emulator, objective, data, *, curriculum, optimizer, schedule, ema, grad_clip, callbacks, ...)` holds the loop and the state that is part of the math, and `trainer.fit(epochs)` trains. `Trainer.from_config(cfg)` builds one from a training config, and `Trainer.from_yaml(path, overrides)` from a YAML file or packaged preset such as `samudra_om4/train.yaml`. Both do the setup a run needs outside the loop (output directories, seeds, the backend, the W&B run, and resuming or fine-tuning from a checkpoint), and `trainer.fit()` then trains for the config's epochs.
 
-- Builds the optimizer and learning rate scheduler from the functions it is given
+- Builds the optimizer and learning rate scheduler from the functions it is given, and steps the schedule after each
+  epoch or each optimizer update
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
-- Runs validation and checkpointing as callbacks at the end of each epoch
+- Runs validation and checkpointing as callbacks at the end of each epoch, or one-step validation every so many
+  optimizer updates
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption
 - Applies EMA (Exponential Moving Average) to model weights

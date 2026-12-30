@@ -20,7 +20,6 @@ from samudra.models.modules import (
 )
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import autocast
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -50,7 +49,6 @@ class SamudraMulti(nn.Module):
         processor: UNetBackbone,
         decoder: PerceiverDecoder,
         checkpointing: "Checkpointing | None",
-        use_bfloat16: bool,
     ):
         super().__init__()
 
@@ -58,7 +56,6 @@ class SamudraMulti(nn.Module):
         self.encoder = encoder
         self.processor = processor
         self.decoder = decoder
-        self.use_bfloat16 = use_bfloat16
 
         if checkpointing == "all":
             apply_activation_checkpointing(
@@ -74,15 +71,13 @@ class SamudraMulti(nn.Module):
         # input.  The dual-perceiver encoder that fuses them at the token level
         # (enabling cross-resolution) lands in a follow-up PR.
         fts = torch.cat((prognostic, boundary), dim=1)
-        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
-            if self.maybe_add_3d_coordinates is not None:
-                fts = self.maybe_add_3d_coordinates(fts, ctx.input_resolution_cpu)
-            fts = self.encoder(fts, ctx.input_resolution_cpu)
-            fts = self.processor(fts)
+        if self.maybe_add_3d_coordinates is not None:
+            fts = self.maybe_add_3d_coordinates(fts, ctx.input_resolution_cpu)
+        fts = self.encoder(fts, ctx.input_resolution_cpu)
+        fts = self.processor(fts)
+        fts = self.decoder(fts, ctx.output_resolution_cpu)
 
-            fts = self.decoder(fts, ctx.output_resolution_cpu)
-
-        # Convert back to float32
+        # The emulator's autocast (precision: bf16) leaves this in bfloat16.
         fts = fts.to(torch.float32)
 
         return fts

@@ -13,7 +13,9 @@ import torch.utils._pytree as pytree
 from torch import nn
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
+from samudra.emulator import Emulator
 from samudra.models import CoreBlock, UNetBackbone, UNetFeatures, Upsample
+from samudra.utils.ctx import BatchGrid
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
 
@@ -175,7 +177,32 @@ def test_a_network_is_its_head_after_its_unet_after_its_embedding():
     prognostic, boundary = torch.randn(2, 2, 16, 32), torch.randn(2, 1, 16, 32)
     with torch.no_grad():
         fts = network.embed(prognostic, boundary, None)  # type: ignore[arg-type]
-        with network.autocast():
-            fts = network.unet(fts)
-        composed = network.head(fts)
+        composed = network.head(network.unet(fts))
         assert torch.equal(composed, network(prognostic, boundary, None))  # type: ignore[arg-type]
+
+
+def test_a_bf16_samudra_runs_its_unet_in_bfloat16_and_its_head_in_float32():
+    network = SamudraConfig(unet=CONFIG).build_network(
+        prog_channels=2,
+        boundary_channels=1,
+        out_channels=2,
+        input_steps=1,
+        grid_sizes=[(16, 32)],
+    )
+    emulator = Emulator(network, out_channels=2, input_steps=1, precision="bf16")
+    dtypes: dict[str, torch.dtype] = {}
+    for name in ("unet", "decoder"):
+        getattr(network, name).register_forward_hook(
+            lambda module, args, out, name=name: dtypes.__setitem__(name, out.dtype)
+        )
+    grid = (torch.zeros(16), torch.zeros(32))
+    ctx = BatchGrid(torch.ones(2, 16, 32, dtype=torch.bool), grid, grid)
+
+    with torch.no_grad():
+        emulator.step(
+            emulator.start(torch.randn(1, 2, 16, 32), ctx),
+            torch.randn(1, 1, 16, 32),
+            ctx,
+        )
+
+    assert dtypes == {"unet": torch.bfloat16, "decoder": torch.float32}

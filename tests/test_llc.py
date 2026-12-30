@@ -138,7 +138,7 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
     )
     values["experiment"]["wandb"]["mode"] = "disabled"
     values["model"]["unet"].update(ch_width=[2, 2], dilation=[1, 1], n_layers=[1, 1])
-    values["model"].update(use_bfloat16=False, checkpointing=None)
+    values["model"].update(precision="fp32", checkpointing=None)
     values["data"].update(
         input_steps=2,
         output_steps=1,

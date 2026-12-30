@@ -856,6 +856,20 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     assert target == StatesConfig()
 
 
+@pytest.mark.parametrize("use_bfloat16,precision", [(True, "bf16"), (False, "fp32")])
+def test_use_bfloat16_is_a_deprecated_spelling_of_precision(use_bfloat16, precision):
+    with pytest.warns(FutureWarning, match="model.precision"):
+        config = SamudraConfig.model_validate({"use_bfloat16": use_bfloat16})
+    assert config.precision == precision
+    with pytest.warns(FutureWarning):
+        SamudraConfig.model_validate(
+            {"use_bfloat16": use_bfloat16, "precision": precision}
+        )
+    other = "fp32" if precision == "bf16" else "bf16"
+    with pytest.raises(ValidationError, match="set model.precision only"):
+        SamudraConfig.model_validate({"use_bfloat16": use_bfloat16, "precision": other})
+
+
 def test_the_old_data_stride_setting_is_data_strides(tmp_path):
     with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
         values = yaml.safe_load(f)

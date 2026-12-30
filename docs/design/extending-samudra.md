@@ -1067,9 +1067,13 @@ that use them. The rest only adds to public types.
    plugins (1.7).
 2. The public rollout parts and the reference recipe (1.2), and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
-3. The ensemble shape: generators and members on the batch axis (1.5).
+3. The ensemble shape: generators and members on the batch axis (1.5). A state that only
+   `start(members=M)` makes carries M, so `repeat` and `loss_coordinates` can't disagree about it
+   (see "Invariants in types" below).
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
-   This touches `data/` too.
+   This touches `data/` too. Each `Variables` view returns indices typed by its layout (a
+   prediction's index is not a forcing index), so indexing a tensor with another layout's index is a
+   type error rather than a silent wrong channel.
 5. Time intervals, declared step inputs, forcing over the predicted interval, the optional label,
    and origins, including the Rust loader's step inputs (2.4); then correctors (2.6), which use
    them.
@@ -1080,6 +1084,21 @@ that use them. The rest only adds to public types.
 9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5); parameter groups
    by name (1.6); and, when the observation task moves onto the library, `step.observations`
    (2.4), a sampler that can be chosen, and fine-tunes that say what they keep (3.2).
+
+### Invariants in types
+
+Where a component checks something about an object it is given, the check runs once, where the
+object enters, and returns a value of a type that only the check makes; the code after it works
+with that type and doesn't check again. This is the typestate pattern ("make illegal states
+unrepresentable"). The first use is the objective's metrics (1.3, #1151): the trainer turns an
+objective's `metric_names` into `DeclaredMetrics`, which holds only valid names, or `None`, which
+is what keeps the default loop free of a collective; an objective that reports metrics in
+validation implements a `Validates` protocol, checked once when the trainer is built. Steps 3 and 4
+use the same pattern for ensemble members and channel indices. The other optional members of an
+objective (`after_batch`, `state_dict`) move to the same form in a follow-up. Two places where it
+isn't worth it yet: normalized and physical tensor types, because every torch operation returns a
+plain `Tensor` and drops them, and checkpoint types, because a checkpoint comes from disk and the
+check where it loads is all there is.
 
 ## A design-space check
 

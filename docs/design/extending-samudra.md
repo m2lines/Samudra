@@ -115,6 +115,7 @@ settings are small, and every new network would otherwise repeat them.
 | `TrainConfig` recognizes a dynamic loss (one that reweights channels by their recent error) by its class | error persistence (multiscale loss) | a plugin loss that wraps `DynamicLoss` slips past the check that rejects `validation_loss` scoring |
 | `after_batch` runs after every micro-batch, without saying whether the optimizer stepped | JEPA | the teacher update guesses from cleared gradients, and refuses gradient accumulation |
 | An objective gets no epoch or seed | replay, JEPA | carry a schedule through curriculum stages; keep a seed of its own |
+| An update can't be skipped, or clipped one parameter group at a time | a multiscale LLC4320 model | train in loops of its own, beside the trainer |
 | Objective state is saved from rank 0 only | replay | each rank's buffer is lost on resume |
 | `ModelBatch`, `TrainBatchOutput` and `_advance_history` aren't public | LSTM, error persistence, replay | import from internal modules |
 | Mixed precision is a `type: samudra` field | Otter | the network reimplements autocast |
@@ -125,8 +126,9 @@ settings are small, and every new network would otherwise repeat them.
 | Losses have no ensemble axis; an objective gets its loss as an opaque callable | CRPS | the CRPS loss has two entry points, and the objective checks its type |
 
 Two claims didn't hold up against `main`. A callback can already tell when the optimizer stepped
-(`BatchEnd.progress.optimizer_stepped`); only the objective's `after_batch` can't. And gradient
-clipping is already a setting (`grad_clip`). A third gap is not one: an objective that needs the
+(`BatchEnd.progress.optimizer_stepped`); only the objective's `after_batch` can't. And clipping to
+one gradient norm is already a setting (`grad_clip`); clipping each parameter group separately, or
+skipping an update, is not (1.8). A third gap is not one: an objective that needs the
 rank can call `torch.distributed.get_rank()`, as any PyTorch code does.
 
 ### Proposal
@@ -509,6 +511,17 @@ class LearnedGaussianConfig(LikelihoodConfig):
   atmosphere emulator would need. A loop written from the recipe (1.2) can call an atmosphere
   model between steps, but feeding that model's output back as forcing needs a coupling interface;
   it waits for that fine-tune.
+**1.8 An objective may gate each update.** A later port, of a multiscale LLC4320 model, clips the
+gradients of its fine, coarse and bridging parameters separately, and skips an update after a loss
+spike. Only the trainer knows to leave the weights, the EMA, a per-step schedule and the update count
+alone when an update is skipped, so this is a seam in the trainer, but the rule belongs to the
+objective: it needs the loss, which the objective sees in `after_batch`, and its running statistics
+must survive a resume, which the objective's `state_dict` already gives. An objective that
+implements an optional `GatesUpdates` protocol gets `before_update(emulator, optimizer) -> bool`
+once the gradients are accumulated and averaged across GPUs. It clips in place and returns whether
+to apply the update. The trainer checks for the protocol once, when it is built, and compares the
+decision across GPUs, raising if they disagree. `grad_clip` becomes `float | None`, so an objective
+that clips each group can turn off the global norm.
 
 ## Category 2: the library has no model of the ocean it emulates
 
@@ -891,6 +904,7 @@ calls and with a second read of every replayed row.
 | The loader's samplers can't be chosen | replay | read replayed rows twice, synchronously, inside the training step |
 | A split is one interval; normalization comes from the released statistics | JEPA | can't hold a decade out, or fit anomalies on the training years |
 | An epoch is every window | JEPA | rescale epochs by hand |
+| A batch must be a `ModelBatch` | a multiscale LLC4320 model (a step over two grids) | train in loops of its own, beside the trainer |
 
 **3.1 Proposed now:** a public `OceanData.read(window, origins, device, start=None)`, which reads
 the windows that `origins` names, each from its own window dataset. With the batch's `origins`
@@ -952,6 +966,13 @@ data:
 ```
 
 </details>
+**3.3 A loader may yield its own batch type.** A step over two grids doesn't fit a `ModelBatch`, and
+growing `ModelBatch` for every such case would make it every model's batch. Instead the trainer
+needs only what it reads from a batch: a `TrainBatch` protocol with `load_stats` and
+`progress(world_size)`, which `ModelBatch` implements. Loaders and objectives are generic over the
+batch type, and the trainer takes a small data protocol rather than `OceanData` itself, so a type
+checker sees whether a loader and an objective agree on their batch. A built-in part that needs a
+`ModelBatch`, such as rollout validation, says so when the trainer is built.
 
 ## Category 4: running experiments with a trained model
 
@@ -1064,7 +1085,8 @@ that use them. The rest only adds to public types.
 1. The public batch types (1.4), `build_emulator`, the U-Net fields' move and registered padding
    (1.1), metrics with declared names, `validation_score` with a direction, and the callback order
    (1.3), precision on the emulator and the trainer settings (1.6), and public registries for
-   plugins (1.7).
+   plugins (1.7). Then two gaps a later port found: a loader's own batch type (3.3), and an
+   objective that gates updates (1.8).
 2. The public rollout parts and the reference recipe (1.2), and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
 3. The ensemble shape: generators and members on the batch axis (1.5). A state that only
@@ -1092,8 +1114,10 @@ object enters, and returns a value of a type that only the check makes; the code
 with that type and doesn't check again. This is the typestate pattern ("make illegal states
 unrepresentable"). The first use is the objective's metrics (1.3, #1151): the trainer turns an
 objective's `metric_names` into `DeclaredMetrics`, which holds only valid names, or `None`, which
-is what keeps the default loop free of a collective; an objective that reports metrics in
-validation implements a `Validates` protocol, checked once when the trainer is built. Steps 3 and 4
+is what keeps the default loop free of a collective. An objective that reports metrics implements
+a `ReportsMetrics` protocol, and one that also reports them in validation implements `Validates`,
+which extends it; both are checked once, when the trainer is built. A loader's own batch type
+(3.3) and an objective that gates updates (1.8) follow the same form. Steps 3 and 4
 use the same pattern for ensemble members and channel indices. The other optional members of an
 objective (`after_batch`, `state_dict`) move to the same form in a follow-up. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798592973253,
+  "lastUpdate": 1798593321736,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15603,6 +15603,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.15237681641602893",
             "extra": "mean: 17.38448246720001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fomobot640@gmail.com",
+            "name": "fomo-bot",
+            "username": "fomo-bot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "299bce301a69454da44af96f6e77efbc2630e9fb",
+          "message": "Keep Numba prereleases out of the data property workflows (#1146)\n\nCodex excluded Numba prereleases from the two workflows that install the\ndata property test environment with uv. This keeps the nightly soak and\nmutation gate on compatible releases while allowing NumPy and Numba to\nupdate.\n\n<details>\n<summary>Failure and validation</summary>\n\nIn the [December 28\nsoak](https://github.com/m2lines/Samudra/actions/runs/52377273658) at\n`501dddd0`, uv 0.14.0 resolved Numba 0.63.0b1 with NumPy 2.6.0.\nImporting xgcm loaded Numba code that references the removed\n`np.row_stack`. Both\n[Python](https://github.com/m2lines/Samudra/actions/runs/52377273658/job/162008413307)\nand\n[PyArrow](https://github.com/m2lines/Samudra/actions/runs/52377273658/job/162008413198)\ncampaigns stopped during collection. The [data mutation\ngate](https://github.com/m2lines/Samudra/actions/runs/52377273658/job/162008573350)\nfailed on its first control.\n\nI reproduced the import failure on ARM64 with Python 3.12. With\n`--prerelease-package numba=disallow`, both the Linux x86_64 dry run and\nlocal CPU Torch install resolved Numba 0.68.1 with NumPy 2.5.5. The\nchange leaves the other packages' prerelease policies and all test\nsettings intact.\n\n- `uv pip check` and staged pre-commit checks passed.\n- Both storage backends collected 26 tests. A local campaign with 10\nexamples per property on each backend yielded 21 passed, 5 skipped and 2\nexpected failures per backend.\n- All three data mutation controls passed locally. PR CI runs the full\nmutation gate. The next scheduled soak after merge will verify the\n1,000-example campaigns.\n\n</details>",
+          "timestamp": "2026-12-30T00:50:29Z",
+          "tree_id": "d0c001d6b134fc8e1a4c7f0dc35d7c2a3b973806",
+          "url": "https://github.com/m2lines/Samudra/commit/299bce301a69454da44af96f6e77efbc2630e9fb"
+        },
+        "date": 1798593319303,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0188301288832076,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0008221076137591602",
+            "extra": "mean: 981.5178915999979 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3403079226321562,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009752013466563639",
+            "extra": "mean: 2.9385151902000075 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05726778257928283,
+            "unit": "iter/sec",
+            "range": "stddev: 0.27209853752241875",
+            "extra": "mean: 17.461825042999997 sec\nrounds: 5"
           }
         ]
       }

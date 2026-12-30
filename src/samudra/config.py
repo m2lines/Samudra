@@ -1860,6 +1860,13 @@ def checkpoint_monitor(
     if isinstance(validation_score, ValidationScoreConfig):
         metric = validation_score.metric
         identity = {"metric": metric, "mode": describe_mode(validation_score.mode)}
+        if metric.startswith("train/batch/"):
+            raise ValueError(
+                f"validation_score {metric!r} is logged per batch, and checkpoints "
+                "are chosen once an epoch: use the epoch mean, "
+                f"{'train/mean/' + metric.removeprefix('train/batch/')!r}, or a "
+                "val/ metric"
+            )
         if not metric.startswith(ROLLOUT_VALIDATION_PREFIX):
             return ScoreMonitor(metric, 1, identity, validation_score.mode)
         if rollout_validation is None:
@@ -2433,8 +2440,11 @@ class TrainConfig(TopLevelConfig):
     callbacks: list[CallbackSlot] = Field(
         default=[],
         description=(
-            "Callbacks to run after Samudra's own, each picked by ``type``; "
-            "register one with ``samudra.register_callback``."
+            "Extra callbacks, each picked by ``type``; register one with "
+            "``samudra.register_callback``. They run after Samudra's own "
+            "validation callbacks and before ``Checkpoint`` and ``WandBLogging``, "
+            "so the metrics they add are logged and can select checkpoints; one "
+            "that raises at the end of an epoch stops that epoch's checkpoint."
         ),
     )
 

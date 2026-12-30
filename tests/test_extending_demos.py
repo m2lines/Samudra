@@ -185,7 +185,7 @@ class NoisyConv(TinyConv):
         return super().forward(torch.cat([prognostic, noise], 1), boundary, ctx)
 
 
-class EnsembleCRPS(sam.objective.Objective):
+class EnsembleCRPS:
     """Roll out ``members`` members per sample and score them with CRPS."""
 
     def __init__(self, members=4, noise_channels=2):
@@ -265,7 +265,7 @@ class FlowEmulator(sam.Emulator):
         return x, state.memory
 
 
-class FlowMatching(sam.objective.Objective):
+class FlowMatching:
     """Regress the velocity on ``target - noise`` at a random flow time."""
 
     def window(self, stage):

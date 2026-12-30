@@ -207,13 +207,12 @@ def loss(self, emulator, batch):
         loss_per_channel = loss_per_channel + self.loss_fn(            # what it's compared against
             *emulator.loss_coordinates(state, prediction, step.label, batch.ctx))
         state = next_state                                             # what the next step takes
-    return TrainBatchOutput(                                           # how comparisons combine
-        loss_per_channel.mean(), metrics={"loss_per_channel": loss_per_channel})
+    return TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)  # how comparisons combine
 ```
 
-The per-channel losses add up over steps, and the loss is their mean over channels, as today. The
-per-channel losses are a named metric like any other (1.3), which the dynamic loss reads to update
-its weights.
+The per-channel losses add up over steps, and the loss is their mean over channels, as today. They
+stay a field of `TrainBatchOutput`, which the dynamic loss reads to update its weights; any other
+number the objective reports goes in its metrics (1.3).
 
 Each variant the ports and their successors need is then a small edit to this recipe, in a class of
 their own:
@@ -244,8 +243,7 @@ class ScheduledSampling(sam.Rollout):
                 history = emulator.advance_history(state.history, truth)                # changed
                 next_state = next_state.replace(history=history)                        # changed
             state = next_state
-        return sam.TrainBatchOutput(
-            loss_per_channel.mean(), metrics={"loss_per_channel": loss_per_channel})
+        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
 
 # Error persistence: the comparison uses the label plus the error carried so far,
 #     error = sam.newest(state.history, batch.ctx) - state.repeat(sam.newest(batch[index].prognostic, batch.ctx))
@@ -296,15 +294,15 @@ would put a training concern into the emulator's inference interface.
 **1.3 An objective reports named metrics, in training and in validation.** Metrics are the one
 channel by which an objective's numbers reach the logs and checkpoint selection:
 
-- `TrainBatchOutput` becomes the loss plus `metrics: dict[str, Tensor]`. Metrics hold every named
-  term in the loss (1.2), and anything else the objective wants logged. A metric may be a vector:
-  today's `loss_per_channel` field becomes the rollout objective's `loss_per_channel` metric, logged
-  per channel under the names it has today, and read from there by the dynamic loss.
-- An objective declares its metric names up front (`metric_names`), so every rank reduces the same
-  keys in the same order. A metric a batch has no value for (an SST term on a batch without SST
-  observations) contributes a sum of 0 and a count of 0, and the logged value is the summed total
-  over the summed count, not a mean of rank means. Without this, ranks whose batches differ would
-  hang in the reduction.
+- `TrainBatchOutput` keeps the loss and `loss_per_channel`, which are logged and reduced as today,
+  and gains `metrics: dict[str, Tensor]`. Metrics hold every named term in the loss (1.2), and
+  anything else the objective wants logged. Each is a scalar.
+- An objective declares its metric names up front (`metric_names`) and reports every one on every
+  batch, so every rank reduces the same keys in the same order, in one `all_reduce` per step (none
+  for an objective that declares none). Ranks that disagree would hang in the reduction, so a
+  missing, undeclared or non-scalar metric is an error. Vector metrics, and metrics a batch may
+  have no value for (an SST term on a batch without SST observations, which would need a sum and a
+  count per metric), are additions for when a task needs them.
 - An optional `Objective.validate(emulator, batch) -> dict[str, Tensor]` adds to today's one-step
   validation, which keeps logging `val/mean/loss` and the one-step RMSE that checkpointing and the
   search runner read. The diffusion objective adds its cheap denoising loss; an ensemble objective
@@ -1204,9 +1202,13 @@ These have no design yet. Each is recorded so that decisions made now don't clos
 
 Settled when this note was accepted, on 2026-12-29:
 
-1. **Per-channel losses become a named metric** (1.3). `TrainBatchOutput` keeps the loss and gains
-   `metrics`; its `loss_per_channel` field becomes the rollout objective's `loss_per_channel`
-   metric. This changes a public type, so it lands before the freeze.
+1. **Per-channel losses stay a field; other metrics are declared scalars** (1.3).
+   `TrainBatchOutput` keeps `loss` and `loss_per_channel` and gains `metrics`. This was first
+   decided the other way, with the per-channel losses as one vector metric among others; the
+   implementation (#1151) showed that general vector metrics need a reducer that agrees on sizes
+   and counts across ranks, for a generality no task needs yet. Scalar metrics, reported on every
+   batch, reduce in one `all_reduce`, and either restriction can be lifted later without breaking
+   anything.
 2. **Ensemble members live on the batch axis** (1.5), each window's members together. A member axis
    of its own is reconsidered only if this shape causes a measured performance problem.
 3. **`Geometry` lands in `samudra` first** (2.2), reading what the stores already hold. The `data/`

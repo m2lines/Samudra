@@ -58,7 +58,8 @@ with a `FutureWarning`, and mean the same as `steps: [{length: 1}, {length: 4, f
 around every step, so training, validation, `forecast` and `samudra eval` all run the network as it was trained. A
 module can opt out locally: Samudra's output convolution always runs in float32. Code that calls the network itself,
 outside the emulator's steps, enters `emulator.autocast()` to match. The default is `fp32`, except for `samudra_multi`
-and `samudra_mini`, whose flash attention needs `bf16`. Older configs set `use_bfloat16: true`; it still loads, with a
+and `samudra_mini`, whose flash attention needs `bf16`. Autocast takes its device from the model's weights, so a `bf16`
+model also runs in bfloat16 on Apple's MPS, where the networks' own autocast used to leave it in float32. Older configs set `use_bfloat16: true`; it still loads, with a
 `FutureWarning`, as `precision: bf16`.
 
 ## Schedules, validation and several GPUs
@@ -74,7 +75,10 @@ scheduler: {type: cosine_with_warmup, interval: step, warmup_steps: 500}
 
 One-step validation runs every epoch by default. `validation_every: {epochs: N}` runs it every N epochs (1, 1 + N,
 ...), and `validation_every: {updates: N}` every N optimizer updates, mid-epoch, for runs whose epochs are long. Its
-metrics are then logged with the batch it follows, and the best checkpoint is chosen there. Rollout validation keeps
+metrics are then logged with the batch it follows, and the best checkpoint is chosen there. That checkpoint is marked
+as saved mid-epoch: evaluate or fine-tune from it, but resume training from the latest checkpoint. Updates after the
+last multiple of N, including at the end of the run, go unvalidated, and the validation's time is logged as
+`validation_seconds`, not added to `epoch_total_seconds`. Rollout validation keeps
 its own `rollout_validation.frequency`. An architecture search reads validation every epoch, so it requires the
 default.
 

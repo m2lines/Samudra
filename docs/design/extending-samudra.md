@@ -6,8 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Extending Samudra: what ten experiment ports asked of the library
 
-**Status:** proposal, for review. It builds on the [library RFC](library-rfc.md) and the type
-registries (#1126, #1127, #1128, #1132).
+**Status:** accepted on 2026-12-29, with the decisions at the end of this note. It builds on the
+[library RFC](library-rfc.md) and the type registries (#1126, #1127, #1128, #1132).
 
 Sketches in the collapsed sections use the proposed names. They show the shape of the code, not
 finished code.
@@ -207,11 +207,13 @@ def loss(self, emulator, batch):
         loss_per_channel = loss_per_channel + self.loss_fn(            # what it's compared against
             *emulator.loss_coordinates(state, prediction, step.label, batch.ctx))
         state = next_state                                             # what the next step takes
-    return TrainBatchOutput(loss_per_channel.mean(), loss_per_channel) # how comparisons combine
+    return TrainBatchOutput(                                           # how comparisons combine
+        loss_per_channel.mean(), metrics={"loss_per_channel": loss_per_channel})
 ```
 
-The per-channel losses add up over steps, and the loss is their mean over channels, as today; the
-dynamic loss reads `loss_per_channel` to update its weights.
+The per-channel losses add up over steps, and the loss is their mean over channels, as today. The
+per-channel losses are a named metric like any other (1.3), which the dynamic loss reads to update
+its weights.
 
 Each variant the ports and their successors need is then a small edit to this recipe, in a class of
 their own:
@@ -242,7 +244,8 @@ class ScheduledSampling(sam.Rollout):
                 history = emulator.advance_history(state.history, truth)                # changed
                 next_state = next_state.replace(history=history)                        # changed
             state = next_state
-        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
+        return sam.TrainBatchOutput(
+            loss_per_channel.mean(), metrics={"loss_per_channel": loss_per_channel})
 
 # Error persistence: the comparison uses the label plus the error carried so far,
 #     error = sam.newest(state.history, batch.ctx) - state.repeat(sam.newest(batch[index].prognostic, batch.ctx))
@@ -293,8 +296,10 @@ would put a training concern into the emulator's inference interface.
 **1.3 An objective reports named metrics, in training and in validation.** Metrics are the one
 channel by which an objective's numbers reach the logs and checkpoint selection:
 
-- `TrainBatchOutput` gains `metrics: dict[str, Tensor]`. It holds every named term in the loss
-  (1.2), and anything else the objective wants logged.
+- `TrainBatchOutput` becomes the loss plus `metrics: dict[str, Tensor]`. Metrics hold every named
+  term in the loss (1.2), and anything else the objective wants logged. A metric may be a vector:
+  today's `loss_per_channel` field becomes the rollout objective's `loss_per_channel` metric, logged
+  per channel under the names it has today, and read from there by the dynamic loss.
 - An objective declares its metric names up front (`metric_names`), so every rank reduces the same
   keys in the same order. A metric a batch has no value for (an SST term on a batch without SST
   observations) contributes a sum of 0 and a count of 0, and the logged value is the summed total
@@ -407,7 +412,7 @@ The API that follows:
   spread-to-error ratio and the CRPS. These can land after the freeze.
 
 Splitting one window's members across GPUs is then splitting the batch axis, plus a gather inside
-the loss; review question 2 asks whether that is enough.
+the loss (decision 2).
 
 <details>
 <summary>Sketch: an ensemble on the batch axis</summary>
@@ -811,6 +816,12 @@ It takes the same arguments as `predict`, plus the prediction, so `step`'s signa
 change, and it never sees the label. It declares the step inputs it needs, such as the interval
 (2.4). Correctors run in training as well as in forecasts, so gradients flow through them.
 
+**Correctors see physical units,** as `fme`'s do. A correction is physics (a budget, a freezing
+point, a conservation law), and every one so far would otherwise convert each channel it touches.
+When a model has correctors, `step` converts the prediction, the input state and the forcing to
+physical units once, runs the correctors in order, and converts the result back; with no
+correctors, nothing is converted.
+
 **Land stays masked once, before the target, as today.** `step` becomes network → land mask →
 target → correctors. The mask is the original correction, and correctors generalize it to
 adjustments that need the decoded state, the forcing and the interval. Making the mask a corrector
@@ -826,15 +837,15 @@ already set, and leaves it alone.
 
 The main use is enforcing budgets: heat, salt and carbon inventories that change only through
 surface fluxes. Each budget is a corrector that projects the predicted state onto states whose
-inventory change matches the integrated flux, using `ctx.geometry.integral` (2.2), physical units
-(2.3), and the interval and the forcing over it (2.4). Explicit carbonate chemistry, gas exchange
-and an age tracer's clock are correctors of the same shape. `fme` calls this concept a corrector,
-and offers an ocean heat content correction. A budget correction is only meaningful over a closed
-domain: on a regional tile, heat also moves through the tile's edges, so budget correctors apply to
-windows that cover the whole ocean and are an error on tiles. The heat closure port (#1141) becomes
-a corrector plugin. The corrector itself is not much shorter than its emulator subclass; the gain is
-that correctors stack, and that most of that port's code, its geometry and step lengths, goes away
-with 2.2–2.4.
+inventory change matches the integrated flux, using `ctx.geometry.integral` (2.2), the physical
+units it receives, and the interval and the forcing over it (2.4). Explicit carbonate chemistry, gas
+exchange and an age tracer's clock are correctors of the same shape. `fme` calls this concept a
+corrector, and offers an ocean heat content correction. A budget correction is only meaningful over
+a closed domain: on a regional tile, heat also moves through the tile's edges, so budget correctors
+apply to windows that cover the whole ocean and are an error on tiles. The heat closure port (#1141)
+becomes a corrector plugin. The corrector itself is not much shorter than its emulator subclass; the
+gain is that correctors stack, and that most of that port's code, its geometry and step lengths,
+goes away with 2.2–2.4.
 
 <details>
 <summary>Sketch: a heat-budget corrector</summary>
@@ -845,19 +856,19 @@ class HeatBudget(sam.Corrector):
     inputs = ("interval", "forcing_over_step")
 
     def forward(self, prediction, state, forcing, ctx, *, interval, forcing_over_step):
+        # Everything arrives in physical units.
         v = ctx.variables
         th, levels = v.prediction.indices("thetao"), v.prediction.levels_of("thetao")
-        T0 = ctx.normalizer.to_physical(sam.newest(state.history, ctx)[:, th], th)  # °C
-        T1 = ctx.normalizer.to_physical(prediction[:, th], th)
-        hf = v.forcing.index("hfds")
-        q = ctx.normalizer.to_physical(forcing_over_step[:, hf], hf)   # W m-2, into the ocean
+        T0 = sam.newest(state.history, ctx)[:, th]               # °C
+        T1 = prediction[:, th]
+        q = forcing_over_step[:, v.forcing.index("hfds")]        # W m-2, into the ocean
         seconds = (interval.end - interval.start).total_seconds()
 
         heat_in = seconds * ctx.geometry.integral(q, over="area") / RHO0_CP          # K m^3
         excess = heat_in - ctx.geometry.integral(T1 - T0, over="volume", levels=levels)
         dT = excess / ctx.geometry.volume(levels=levels)          # one uniform shift, in K
         T1 = torch.where(ctx.geometry.wet_at(levels), T1 + dT[:, None, None, None], T1)  # ocean only
-        return ctx.normalizer.replace(prediction, th, T1)
+        return prediction.index_copy(1, th, T1)                   # still physical; step converts back
 
 # A uniform additive shift, rather than a factor on temperature in °C, which would blow up where
 # the mean temperature is near 0 °C and push water below freezing colder when heat is added.
@@ -1188,15 +1199,19 @@ These have no design yet. Each is recorded so that decisions made now don't clos
   exchange itself (each GPU copying a border of its neighbours' cells) is out of scope.
   PhysicsNeMo's `ShardTensor` provides domain-parallel convolutions, norms and pooling.
 
-## Questions for review
+## Decisions
 
-1. Should per-channel losses become named metrics (1.3), replacing `loss_per_channel` in
-   `TrainBatchOutput`? The dynamic loss and the logs read them today, and the recipe (1.2) keeps
-   them until this is decided.
-2. Is "members on the batch axis, each window's members together" (1.5) the right ensemble shape,
-   given that members may be split across GPUs? The alternative is a member axis of its own,
-   which every network and loss would then see.
-3. Should `Geometry` and the data changes behind it (2.2) land in `samudra` and `data/` together, or
-   `samudra` first, reading what the stores already hold?
-4. Should correctors (2.6) work in normalized units and convert through the normalizer when they
-   need physical ones, or always see physical units as `fme`'s do?
+Settled when this note was accepted, on 2026-12-29:
+
+1. **Per-channel losses become a named metric** (1.3). `TrainBatchOutput` keeps the loss and gains
+   `metrics`; its `loss_per_channel` field becomes the rollout objective's `loss_per_channel`
+   metric. This changes a public type, so it lands before the freeze.
+2. **Ensemble members live on the batch axis** (1.5), each window's members together. A member axis
+   of its own is reconsidered only if this shape causes a measured performance problem.
+3. **`Geometry` lands in `samudra` first** (2.2), reading what the stores already hold. The `data/`
+   changes behind it follow.
+4. **Correctors see physical units** (2.6), as `fme`'s do.
+5. **The rollout loop stays a recipe built from public parts** (1.2), not a `transition` hook. A
+   hook can be added after the freeze without breaking anything; one frozen now could not be
+   removed. If the held-out experiments repeat the same edit to the recipe, that is the evidence
+   for adding it.

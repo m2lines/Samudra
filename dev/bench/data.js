@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798612842884,
+  "lastUpdate": 1798657851484,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -15693,6 +15693,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.24762093302563104",
             "extra": "mean: 17.571506741400004 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fomobot640@gmail.com",
+            "name": "fomo-bot",
+            "username": "fomo-bot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "c881f41c1d5f08ef1f08da4a0e9981344d61dcc6",
+          "message": "Include the plugin configuration guide in PhysicsNeMo test images (#1156)\n\nCodex added the configuration guide to the PhysicsNeMo test image. The\nbuild now runs the registry example test so it catches a missing guide\nbefore publishing either architecture.\n\n<details>\n<summary>Failure and validation</summary>\n\nThe plugin registry test added in #1149 executes the example from\n`docs/config.md`. Collection succeeds because the test reads the file at\nruntime. The image only shipped the quickstart page, so the test raised\n`FileNotFoundError` for `/workspace/docs/config.md`.\n\nThis failed on\n[92d37fe9](https://github.com/m2lines/Samudra/actions/runs/52650608918),\n[299bce30](https://github.com/m2lines/Samudra/actions/runs/52651467613)\nand\n[0bbab513](https://github.com/m2lines/Samudra/actions/runs/52695173617)\nin both the\n[ARM64](https://github.com/m2lines/Samudra/actions/runs/52695173617/job/163081948830)\nand\n[amd64](https://github.com/m2lines/Samudra/actions/runs/52695173617/job/163088352533)\nCPU jobs. The new copy uses the existing sources stage, keeping the\nfinal image layer count unchanged.\n\nI built the ARM64 image locally (115 layers). Collection found 1,262\ntests and all 20 build checks passed. I also reran the previously\nfailing test inside the finished image with no checkout mounted and it\npassed. The build selects the guide test because the entire registry\nmodule includes a CUDA case. Pre-commit and independent code review\npassed.\n\nThe host is ARM64. Full amd64 and ARM64 container jobs still need\nverification on main after merge.\n</details>",
+          "timestamp": "2026-12-30T18:44:53Z",
+          "tree_id": "77f1c4c3bfdf4a20d4213ddc7be1e692b98b2685",
+          "url": "https://github.com/m2lines/Samudra/commit/c881f41c1d5f08ef1f08da4a0e9981344d61dcc6"
+        },
+        "date": 1798657848999,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.012852827287455,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0031222732381932104",
+            "extra": "mean: 987.3102715999948 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33306615749834206,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011429172612368824",
+            "extra": "mean: 3.0024065113999994 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05744855216195829,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11768100380572437",
+            "extra": "mean: 17.406879065999988 sec\nrounds: 5"
           }
         ]
       }

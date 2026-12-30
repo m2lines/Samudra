@@ -28,6 +28,7 @@ from samudra.config import (
     TrainConfig,
 )
 from samudra.constants import build_om4_layout
+from samudra.data import Loaders, OceanData
 from samudra.datasets import TorchTrainDataset
 from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 from samudra.native_reader import NativeOm4Reader, PhysicalVariable, build_om4_reader
@@ -861,12 +862,13 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
         trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
+    assert isinstance(trainer.data, OceanData)
     assert trainer.data.bundle.inference_source is None
     assert isinstance(trainer.train_loader, NativeBatchLoader)
     assert isinstance(trainer.val_loader, NativeBatchLoader)
     assert not hasattr(trainer.train_loader, "_dataloader")
     assert len(trainer.train_loader._batch_readers) == 2
-    assert trainer.loaders is not None
+    assert isinstance(trainer.loaders, Loaders)
     for batch_indices in trainer.loaders.train_sampler:
         trainer.train_loader._resolve_batch(batch_indices)
     for batch_indices in trainer.loaders.val_sampler:

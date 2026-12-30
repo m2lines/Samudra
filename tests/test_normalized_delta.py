@@ -23,6 +23,7 @@ import yaml
 from pydantic import ValidationError
 
 from samudra.config import IncrementsConfig, LlcDataSourceConfig, TrainConfig
+from samudra.data import OceanData
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, migrate_checkpoint
 from samudra.objective import Rollout
@@ -344,6 +345,7 @@ def scaled_head_config(
     train_config.data.loading.num_workers = 0
     with MultitonScope():
         probe = build_trainer(train_config)
+        assert isinstance(probe.data, OceanData)
         channels = probe.data.layout.prognostic_var_names
         stds = probe.data.primary_source.statistics(channels).std
     tau = np.linspace(0.01, 0.1, len(channels))

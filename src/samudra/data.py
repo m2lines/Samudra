@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 
 from samudra.constants import DataLayout
-from samudra.datasets import InferenceDataset, TrainBatchLoader, TrainingWindows
+from samudra.datasets import (
+    InferenceDataset,
+    ModelBatch,
+    TrainBatch,
+    TrainBatchLoader,
+    TrainingWindows,
+)
 from samudra.objective import Window
 from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
 from samudra.utils.samplers import (
@@ -43,18 +49,66 @@ class LoaderBackend(Protocol):
         device: torch.device,
         *,
         seed: int,
-    ) -> TrainBatchLoader: ...
+    ) -> TrainBatchLoader[ModelBatch]: ...
 
 
 Sampler = EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
+
+
+class StageLoaders[B: TrainBatch](Protocol):
+    """The loaders the trainer uses for one curriculum stage: ``train`` and
+    ``val`` yield batches of type ``B``.
+
+    The trainer trains on ``train``. It doesn't read ``val`` itself; it hands
+    it to the callbacks, as ``Trainer.val_loader``, for validation.
+    """
+
+    @property
+    def train(self) -> TrainBatchLoader[B]: ...
+
+    @property
+    def val(self) -> TrainBatchLoader[B]: ...
+
+    def set_epoch(self, epoch: int) -> None:
+        """Reshuffle for ``epoch``, the same way on every rank."""
+        ...
+
+    def close(self) -> None: ...
+
+
+class TrainData[B: TrainBatch](Protocol):
+    """What the trainer needs of its data: the layout of its variables, and
+    loaders of batches of type ``B`` for each curriculum stage.
+
+    ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can be
+    another, of its own ``TrainBatch`` type, paired with an objective that
+    reads that type. ``loaders`` builds the stage's loaders for samples of
+    ``window``, in batches of ``batch_size`` (``val_batch_size`` for
+    validation), on ``device``. With ``distributed``, each rank gets its own
+    share.
+    """
+
+    @property
+    def layout(self) -> DataLayout: ...
+
+    def loaders(
+        self,
+        window: Window,
+        *,
+        batch_size: int,
+        val_batch_size: int,
+        device: torch.device,
+        seed: int,
+        distributed: "DistributedConfig | None" = None,
+    ) -> StageLoaders[B]: ...
 
 
 @dataclasses.dataclass
 class Loaders:
     """The training and validation loaders for one curriculum stage."""
 
-    train: TrainBatchLoader
-    val: TrainBatchLoader
+    train: TrainBatchLoader[ModelBatch]
+    val: TrainBatchLoader[ModelBatch]
     train_sampler: Sampler
     val_sampler: Sampler
 

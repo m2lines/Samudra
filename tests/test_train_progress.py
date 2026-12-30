@@ -6,7 +6,7 @@ import torch
 
 from samudra.datasets import ModelBatch
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.train_progress import TrainBatchProgress, TrainProgress
+from samudra.utils.train_progress import TrainProgress
 
 
 def make_model_batch(
@@ -52,7 +52,7 @@ def test_train_batch_progress_counts_global_training_units():
         num_model_steps=num_model_steps,
     )
 
-    progress = TrainBatchProgress.from_model_batch(batch, world_size)
+    progress = batch.progress(world_size)
 
     assert progress.sample_windows == batch_size * world_size
     assert progress.model_examples == batch_size * world_size * num_model_steps
@@ -77,7 +77,7 @@ def test_train_batch_progress_counts_global_training_units():
 
 def test_train_batch_progress_throughput_metrics_use_batch_seconds():
     batch = make_model_batch(batch_size=1, output_channels=1, output_grid=(2, 3))
-    progress = TrainBatchProgress.from_model_batch(batch, world_size=2)
+    progress = batch.progress(world_size=2)
     progress.batch_seconds = 0.5
 
     metrics = progress.to_throughput_metrics()

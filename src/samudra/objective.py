@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import torch
 
 from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
+from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 
@@ -47,8 +47,12 @@ class Window:
             raise ValueError(f"a window needs at least one step, got {self.steps}")
 
 
-class Objective(Protocol):
-    """Turns an emulator and a batch into a loss to minimize.
+class Objective[B: TrainBatch](Protocol):
+    """Turns an emulator and a batch of type ``B`` into a loss to minimize.
+
+    ``B`` is the batch type the objective reads: a ``ModelBatch``, as the
+    library's data yields, or a data loader's own ``TrainBatch``. A trainer
+    type-checks only when its objective and its data agree on it.
 
     ``window`` tells the data side what each sample must hold during a stage
     of the curriculum (a rollout ``length``, and whatever else a stage
@@ -65,7 +69,7 @@ class Objective(Protocol):
 
     def window(self, stage: TrainStage) -> Window: ...
 
-    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
+    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput: ...
 
 
 class Rollout:
@@ -181,17 +185,17 @@ class Rollout:
         load_state_dict(state)
 
 
-class ObjectiveLoss(torch.nn.Module):
+class ObjectiveLoss[B: TrainBatch](torch.nn.Module):
     """An objective's loss as a module's forward, for DDP to wrap.
 
     DDP synchronizes gradients only for work done inside its own forward, so
     the trainer gives it this module rather than the emulator.
     """
 
-    def __init__(self, emulator: Emulator, objective: Objective) -> None:
+    def __init__(self, emulator: Emulator, objective: Objective[B]) -> None:
         super().__init__()
         self.emulator = emulator
         self.objective = objective
 
-    def forward(self, batch: ModelBatch) -> TrainBatchOutput:
+    def forward(self, batch: B) -> TrainBatchOutput:
         return self.objective.loss(self.emulator, batch)

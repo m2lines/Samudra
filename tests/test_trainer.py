@@ -525,6 +525,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     _, trainer = trainer_pair
 
     data = trainer.data
+    assert isinstance(data, OceanData)
     source = data.primary_source
     resolution = source.resolution
     wet = source.masks.prognostic_for_steps(data.output_steps)
@@ -535,8 +536,8 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
         boundary_var_names=data.layout.boundary_var_names,
         input_steps=data.input_steps,
         output_steps=data.output_steps,
-        normalize_before_mask=trainer.data.normalize_before_mask,
-        masked_fill_value=trainer.data.masked_fill_value,
+        normalize_before_mask=data.normalize_before_mask,
+        masked_fill_value=data.masked_fill_value,
         long_rollout=True,
     )
     prog, boundary, _label = dataset[0]
@@ -815,12 +816,14 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         assert len(trainer.train_loader._datasets) == 2
         assert len(trainer.val_loader._datasets) == 1
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
-        assert val_dataset.sources[0].grid_size == trainer.data.primary_source.grid_size
+        data = trainer.data
+        assert isinstance(data, OceanData)
+        assert val_dataset.sources[0].grid_size == data.primary_source.grid_size
 
-        trainer.model = Persistence(len(trainer.data.layout.prognostic_var_names))
+        trainer.model = Persistence(len(data.layout.prognostic_var_names))
         trainer.eval_with_ema = False
         loss_fn = cast(Rollout, trainer.objective).loss_fn
-        val_logs = Validation(trainer.data, loss_fn).validate(trainer, 1)
+        val_logs = Validation(data, loss_fn).validate(trainer, 1)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in val_logs)
 
@@ -853,6 +856,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer.model = Persistence(n_prog)
         trainer.eval_with_ema = False
         loss_fn = cast(Rollout, trainer.objective).loss_fn
+        assert isinstance(trainer.data, OceanData)
         validation_logs = Validation(trainer.data, loss_fn).validate(trainer, 2)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in validation_logs)
@@ -877,6 +881,7 @@ def test_data_loaders_enable_persistent_workers_on_positive_num_workers(
         assert context.get_start_method() == "spawn"
     assert trainer.train_loader._host_loader.persistent_workers is True
     assert trainer.val_loader._host_loader.persistent_workers is True
+    assert isinstance(trainer.data, OceanData)
     assert trainer.data.bundle.inference_source is None
 
 
@@ -1120,6 +1125,7 @@ def test_rollout_day_horizon_starts_at_newest_input(
     with MultitonScope():
         trainer = build_trainer(train_config)
         data = trainer.data
+        assert isinstance(data, OceanData)
         times = data.validation_source.time
         assert times.size == 6  # Five-day records.
         if time_type == "numpy":
@@ -1312,6 +1318,7 @@ def test_a_stateless_objective_checkpoints_without_objective_state(
 def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPair):
     _, trainer = trainer_pair
     data = trainer.data
+    assert isinstance(data, OceanData)
     loaders = data.loaders(
         Window(steps=2, inputs=("time",)),
         batch_size=2,

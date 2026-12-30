@@ -38,8 +38,8 @@ from samudra.callbacks import (
 )
 from samudra.config import RolloutValidationConfig, TrainConfig
 from samudra.curriculum import Curriculum, TrainStage
-from samudra.data import Loaders, OceanData
-from samudra.datasets import TrainBatchLoader
+from samudra.data import StageLoaders, TrainData
+from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
 from samudra.utils.distributed import (
@@ -158,7 +158,7 @@ ScheduleFactory = Callable[
 ]
 
 
-class Trainer:
+class Trainer[B: TrainBatch]:
     """Trains an emulator on an objective: the loop, and the state that is part
     of the math.
 
@@ -175,6 +175,13 @@ class Trainer:
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``.
+
+    ``B`` is the type of the batches the data's loaders yield and the objective
+    reads: a ``ModelBatch`` for the library's data and objectives, or a
+    loader's own ``TrainBatch``. A trainer type-checks only when the objective
+    and the data agree on it, so an objective can't be handed batches it can't
+    read. Callbacks that need ``ModelBatch``es, such as ``Validation``, say so
+    when the trainer is built.
     """
 
     model: Emulator
@@ -182,8 +189,8 @@ class Trainer:
     def __init__(
         self,
         emulator: Emulator,
-        objective: Objective,
-        data: OceanData,
+        objective: Objective[B],
+        data: TrainData[B],
         *,
         curriculum: Curriculum,
         optimizer: OptimizerFactory = torch.optim.Adam,
@@ -251,12 +258,15 @@ class Trainer:
         # The curriculum stage the data loaders were built for, and its loaders;
         # see init_data_loaders.
         self.stage: TrainStage | None = None
-        self.loaders: Loaders | None = None
-        self.train_loader: TrainBatchLoader
-        self.val_loader: TrainBatchLoader
+        self.loaders: StageLoaders[B] | None = None
+        self.train_loader: TrainBatchLoader[B]
+        self.val_loader: TrainBatchLoader[B]
+
+        for callback in self.callbacks:
+            callback.on_init(self)
 
     @staticmethod
-    def from_config(cfg: TrainConfig) -> "Trainer":
+    def from_config(cfg: TrainConfig) -> "Trainer[ModelBatch]":
         """The trainer a training config describes; see ``build_trainer``.
 
         It is set up to run as ``samudra train`` does, including resuming or
@@ -266,7 +276,9 @@ class Trainer:
         return build_trainer(cfg)
 
     @staticmethod
-    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+    def from_yaml(
+        path: str | os.PathLike, overrides: Sequence[str] = ()
+    ) -> "Trainer[ModelBatch]":
         """The trainer a YAML training config describes; see ``from_config``.
 
         ``path`` is a YAML file or the name of a packaged preset, such as
@@ -422,7 +434,10 @@ class Trainer:
 
             if self.num_batches_seen == 0:
                 get_model_summary(
-                    self.model, batch, debug=logger.isEnabledFor(logging.DEBUG)
+                    self.model,
+                    # Only a ModelBatch is known to fit emulator.step.
+                    batch if isinstance(batch, ModelBatch) else None,
+                    debug=logger.isEnabledFor(logging.DEBUG),
                 )
 
             with self.train_progress.batch(
@@ -677,7 +692,7 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
-def build_trainer(cfg: TrainConfig) -> Trainer:
+def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
     Besides building the emulator, objective, data and callbacks, this does what

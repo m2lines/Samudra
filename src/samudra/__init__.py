@@ -33,12 +33,18 @@ _OBJECTS = {
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "LoadStats": "samudra.utils.data",
     "ModelBatch": "samudra.datasets",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
+    "StageLoaders": "samudra.data",
     "StepContext": "samudra.utils.ctx",
+    "TrainBatch": "samudra.datasets",
+    "TrainBatchLoader": "samudra.datasets",
     "TrainBatchOutput": "samudra.objective",
+    "TrainBatchProgress": "samudra.utils.train_progress",
+    "TrainData": "samudra.data",
     "Trainer": "samudra.train",
     "new_registry": "samudra.registry",
     "register_callback": "samudra.config",
@@ -101,12 +107,14 @@ if TYPE_CHECKING:
     )
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
-    from samudra.data import OceanData
-    from samudra.datasets import ModelBatch
+    from samudra.data import OceanData, StageLoaders, TrainData
+    from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
     from samudra.emulator import Emulator, RolloutState
     from samudra.objective import TrainBatchOutput
     from samudra.registry import new_registry
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
+    from samudra.utils.data import LoadStats
     from samudra.utils.ema import EMA
     from samudra.utils.schedule import register_schedule
+    from samudra.utils.train_progress import TrainBatchProgress

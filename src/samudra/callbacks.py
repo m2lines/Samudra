@@ -34,7 +34,7 @@ from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scal
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.curriculum import TrainStage
 from samudra.data import OceanData
-from samudra.datasets import ModelBatch
+from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
@@ -66,12 +66,14 @@ logger = logging.getLogger(__name__)
 class BatchEnd:
     """A training batch, once its gradients are accumulated.
 
-    ``logs`` holds the batch's metrics, averaged across ranks, as they are sent
-    to W&B. ``progress`` says how much data the batch held, how long it took
-    and whether the optimizer stepped after it.
+    ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
+    library's data, or a loader's own ``TrainBatch``. ``logs`` holds the
+    batch's metrics, averaged across ranks, as they are sent to W&B.
+    ``progress`` says how much data the batch held, how long it took and
+    whether the optimizer stepped after it.
     """
 
-    batch: ModelBatch
+    batch: TrainBatch
     output: TrainBatchOutput
     progress: TrainBatchProgress
     logs: dict[str, Any]
@@ -93,7 +95,15 @@ class EpochEnd:
 
 
 class Callback:
-    """Observes training. Every hook does nothing until a subclass overrides it."""
+    """Observes training. Every hook does nothing until a subclass overrides it.
+
+    ``on_init`` runs once, at the end of the trainer's construction. A callback
+    that can't work with a trainer (with its data, say) raises there, so the
+    mistake shows where the trainer is built rather than partway through a run.
+    """
+
+    def on_init(self, trainer: "Trainer") -> None:
+        pass
 
     def on_fit_start(self, trainer: "Trainer") -> None:
         pass
@@ -202,6 +212,10 @@ class Validation(Callback):
     With ``log_images``, it adds images every ``image_every`` epochs (1-based:
     epochs 1, 1 + image_every, ...). ``max_batches`` caps the batches, for
     debugging.
+
+    It reads ``ModelBatch``es, so it needs a trainer whose data is an
+    ``OceanData``; another trainer's data is an error when the trainer is
+    built. Validate a loader's own batch type with a callback of your own.
     """
 
     def __init__(
@@ -218,6 +232,14 @@ class Validation(Callback):
         self.log_images = log_images
         self.image_every = image_every
         self.max_batches = max_batches
+
+    def on_init(self, trainer: "Trainer") -> None:
+        if not isinstance(trainer.data, OceanData):
+            raise TypeError(
+                "Validation scores ModelBatches from an OceanData's validation "
+                f"loader, but this trainer's data is a {type(trainer.data).__name__}. "
+                "Validate its batches with a callback of your own."
+            )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
         start = time.perf_counter()

@@ -103,9 +103,28 @@ the stage changes.
 A data source config (`samudra.config`) opens a Zarr store and its normalization statistics, puts them in canonical channel form (`thetao_0` … `thetao_18`, `zos`, and so on), and returns a `CanonicalSource` (`samudra.utils.data`) for each time split. From there:
 
 - `TrainingWindows` (`samudra.datasets`) indexes the rollout windows a training sample needs. A loading backend (`cpu`, `gpu`, or `rust` for the Rust loader) turns them into `ModelBatch` objects, normalized and masked by `BatchPreprocessor`.
-- `OceanData` (`samudra.data`) is what the trainer sees: the sources, their layout, and the training and validation loaders for an objective's window.
+- `OceanData` (`samudra.data`) is the data the trainer sees in a configured run: the sources, their layout, and the training and validation loaders for an objective's window.
 - `InferenceDataset` serves long evaluation rollouts. It supports a single resolution.
 - Published data covers 2°, 1°, 1/2°, and 1/4° (see [Data](../data.md)).
+
+#### Batches of one's own
+
+The trainer doesn't need `OceanData` or `ModelBatch` themselves, only a few protocols (structural types: any class
+with the right attributes and methods fits, without subclassing):
+
+- A *training batch* (`TrainBatch`) has `load_stats`, how long it took to load, and `progress(world_size)`, how much
+  data it holds, for the `progress/*` metrics. `ModelBatch` is one.
+- A *batch loader* (`TrainBatchLoader[B]`) iterates over batches of type `B`, has a length, and can be reshuffled and
+  closed.
+- *Training data* (`TrainData[B]`) has a `layout` and builds a curriculum stage's train and validation loaders of
+  `B` (`StageLoaders[B]`) from an objective's window. `OceanData` is `TrainData[ModelBatch]`.
+
+So a step that a `ModelBatch` can't hold, such as a step over two grids, can be a batch type of its own, with training
+data that yields it and an objective (`Objective[B]`) that reads it. `Trainer` is generic in the batch type, and mypy
+accepts `Trainer(emulator, objective, data)` only when the objective and the data agree on it. The trainer passes the
+batch to the objective and the callbacks as it is. The one-step `Validation` callback reads `ModelBatch`es from an
+`OceanData`, so with other data it raises when the trainer is built; such a run validates with a callback of its own.
+The model summary traces the network only on a `ModelBatch`; for another batch it lists the parameters.
 
 ### Configuration
 
@@ -117,6 +136,8 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 
 - Builds the optimizer and learning rate scheduler from the functions it is given
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Trains on `ModelBatch`es, or on a loader's own batch type paired with an objective that reads it (see
+  [Batches of one's own](#batches-of-ones-own))
 - Runs validation and checkpointing as callbacks at the end of each epoch
 - Supports distributed training via PyTorch DDP and SLURM
 - Saves checkpoints (model state, optimizer, epoch) for resumption

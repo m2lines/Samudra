@@ -6,11 +6,13 @@ import contextlib
 import dataclasses
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from samudra.datasets import ModelBatch
+if TYPE_CHECKING:
+    # Only for annotations: samudra.datasets imports TrainBatchProgress.
+    from samudra.datasets import TrainBatch
 
 
 @dataclasses.dataclass
@@ -37,6 +39,9 @@ class TrainBatchProgress:
     and summed batch wall time across workers. CUDA training synchronizes before
     reading batch wall time so ``progress/gpu_seconds`` and throughput metrics
     include queued GPU work.
+
+    A batch counts itself: see ``TrainBatch.progress``, and
+    ``ModelBatch.progress`` for a ``ModelBatch``.
     """
 
     sample_windows: int
@@ -49,36 +54,6 @@ class TrainBatchProgress:
     output_grid_lon: int
     optimizer_stepped: bool = False
     batch_seconds: float = 0.0
-
-    @classmethod
-    def from_model_batch(
-        cls, batch: ModelBatch, world_size: int
-    ) -> "TrainBatchProgress":
-        label = batch.get_label(0)
-        (
-            local_batch_size,
-            output_channels,
-            output_grid_lat,
-            output_grid_lon,
-        ) = label.shape
-        input_grid_lat = batch.ctx.input_resolution_cpu[0].shape[0]
-        input_grid_lon = batch.ctx.input_resolution_cpu[1].shape[0]
-
-        sample_windows = local_batch_size * world_size
-        model_examples = sample_windows * len(batch)
-        output_grid_cells = model_examples * output_grid_lat * output_grid_lon
-        target_values = output_grid_cells * output_channels
-
-        return cls(
-            sample_windows=sample_windows,
-            model_examples=model_examples,
-            output_grid_cells=output_grid_cells,
-            target_values=target_values,
-            input_grid_lat=input_grid_lat,
-            input_grid_lon=input_grid_lon,
-            output_grid_lat=output_grid_lat,
-            output_grid_lon=output_grid_lon,
-        )
 
     def to_metrics(self) -> dict[str, int]:
         return {
@@ -119,9 +94,9 @@ class TrainProgress:
 
     @contextlib.contextmanager
     def batch(
-        self, batch: ModelBatch, *, world_size: int, device: torch.device
+        self, batch: "TrainBatch", *, world_size: int, device: torch.device
     ) -> Iterator[TrainBatchProgress]:
-        batch_progress = TrainBatchProgress.from_model_batch(batch, world_size)
+        batch_progress = batch.progress(world_size)
         _synchronize_cuda_if_needed(device)
         batch_start_time = time.perf_counter()
 

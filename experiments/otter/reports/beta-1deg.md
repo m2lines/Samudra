@@ -54,9 +54,10 @@ flowchart LR
 | Base + fine-tune time on 4 B200 GPUs | 5.4 h + 12.2 h | 5.8 h + 17.8 h | 4.0 h + 10.8 h | (from an earlier experiment) |
 
 Everything else is shared: OM4 v2026-09 at 1° with the `thermo_dynamic_all` variables, two input states, training on
-1975 to September 2013 and validating on October 2013 to October 2014, batch 4 per GPU on 4 GPUs, an EMA of the weights
-with decay 0.999, gradient clipping at 1.0, and the same target: each step predicts the change from the newest input,
-scaled per channel by the typical size of a 5-day change (`increments` scaled by `increment_rms`).
+1975 to September 2013 and validating on October 2013 to October 2014, 4 B200 GPUs, an EMA of the weights with decay
+0.999, gradient clipping at 1.0, and the same target: each step predicts the change from the newest input,
+scaled per channel by the typical size of a 5-day change (`increments` scaled by `increment_rms`). The batch size is
+not shared; see [the next section](#how-otter-and-samudra-2-differ).
 
 The patch-3 arm reproduces Otter's own token grids and depth at a third of the FLOPs. Patch 2 keeps 2 × 2 cells per
 token, which matters along coastlines. Both set drop-path to 0, since the trainer couldn't yet run blocks that skip
@@ -65,6 +66,86 @@ and Samudra 2 has no date input either (the forcing carries the seasonal cycle).
 
 The fourth column is the control from an earlier experiment. The Otter runs used `mse`, while that control used
 `legacy_mse`, so Samudra 2 was rerun with `mse` to compare like with like. The third column is that rerun.
+
+## How Otter and Samudra 2 differ
+
+"Samudra 2" and "Otter" each name several models, and the two runs compared here differ in more than the network.
+This section lists every difference, so the results can be read in context.
+
+### Which models the names mean
+
+| Name in this report | What it is | Full-depth `thetao` RMSE, 2015–2022 |
+| --- | --- | --- |
+| **Published Samudra 2** | The checkpoint from Dheeshjith et al. (`samudra2-paper` on OSN), trained on the older `om4_onedeg_v3` store. It takes two states and predicts the next **two** (10 days per call), as full normalized states, not changes. Loss: a variance-weighted MSE whose channel weights adapt during training (`dynamic`, capped at 20). Rollouts of 4 calls (8 steps, 40 days) for 70 epochs, with no fine-tune. | 0.230 |
+| **Samudra 2 control** (`legacy_mse`) | The same ConvNeXt U-Net, retrained on OM4 v2026-09 in an earlier experiment with the recipe described below. It takes two states and predicts **one** step's change, scaled per channel (the Δ-norm 2→1 recipe). Its loss averages over every cell, land included. | 0.188 |
+| **Samudra 2** (`mse`), the comparison here | That control rerun with `mse`, which averages over wet cells only, as the Otter runs do. | 0.190 |
+| **Published Otter** | An atmosphere model trained on ERA5 at 1.5° in 6-hour steps. Width 2304, 16 heads, 1, 4, 1, 4 and 1 Swin blocks over five stages, plus a date embedding. Trained with Muon in fp16 on a latitude-weighted RMSE: one-step first, then rollouts of 4 to 12 steps. | — |
+| **Otter, patch 2**, the comparison here | The port in this folder, sized to about Samudra 2's parameters and FLOPs. It takes the Samudra 2 control's data, target and loss, but keeps Otter's optimizer and bf16 precision. | 0.206 |
+| **Otter, patch 3** | Otter's own token grids and depth, at width 512. | 0.284 |
+
+The rest of this section compares the two rows marked as the comparison here.
+
+### The networks
+
+Both are U-Nets: they process the ocean at several resolutions, halving the grid on the way down and doubling it on
+the way up, with skip connections between matching levels. They differ in what one layer does and in which
+resolutions they work at.
+
+| | Otter, patch 2 | Samudra 2 |
+| --- | --- | --- |
+| Basic layer | Self-attention within windows of tokens, then a SwiGLU feed-forward layer (a Swin block is two of each, the second with its windows shifted by half) | A ConvNeXt-style block: two full 3 × 3 dilated convolutions that double the channels, each followed by BatchNorm and an activation, then a 1 × 1 projection, added back to the block's input |
+| Finest grid a layer works on | **2°.** A 2 × 2 strided convolution turns each 2 × 2 patch of 1° cells into a token, and a 2 × 2 transposed convolution and a 3 × 3 convolution map tokens back to cells. Nothing else touches the 1° grid. | **1°.** A full block runs at 1° on the way down and on the way up. |
+| Levels and widths | 2° and 4°, width 720 at both | 1°, 2°, 4°, 8° and about 16° at the middle, widths 280, 380, 480, 520 and 520 |
+| Blocks | 1 Swin block at 2° down, 4 at 4°, 1 at 2° up: 12 attention layers in all | 1 block per level down and up, plus the middle block: 9 in all |
+| Reach of one block | Each attention layer sees a window of 15 × 15 tokens, 30° at 2° and 60° at 4°. The block's second, shifted layer reaches half a window beyond that. | Two 3 × 3 convolutions with dilation 1, 2, 4, 8 and 8 by level: about 5° at 1°, 18° at 2°, 68° at 4°, 264° at 8°, and the whole globe at the middle |
+| Knows where it is | Yes: Fourier features of each token's latitude and longitude are added to it | No: a convolution treats every place alike, so location reaches it only through the inputs and land mask |
+| Land | Attention skips tokens with no ocean cell | Land cells are filled with 0 and convolved like ocean |
+| Poles | Blocks attention between the Arctic and Antarctic rows that a shifted window wraps together | Circular padding in longitude, like Otter |
+| Normalization, activation | LayerNorm, SwiGLU (expansion 8/3) | BatchNorm, GELU capped at 10 |
+| Dropout | 0.1 after attention and in the feed-forward layers | None |
+| Parameters, forward FLOPs per step | 80.9 M, 1.37 T | 83.9 M, 1.44 T |
+| Precision | bf16 autocast | fp32 |
+| Training time per base epoch on 4 B200 GPUs | 4.6 min | 3.4 min |
+
+Three differences stand out as possible causes of the results:
+
+- **Otter knows where it is; Samudra 2 doesn't.** Position features let Otter learn place-specific behavior, which
+  could help one-step forecasts. They could also let errors grow in ways a translation-invariant convolution can't.
+- **Otter never works at 1°.** Its finest layers see 2° tokens, while Samudra 2 runs full blocks at 1°. That may
+  matter along coasts and for narrow currents, and those are where its errors grow most: upper-ocean currents and
+  sea surface height.
+- **Dropout.** Otter trains with dropout 0.1 and runs without it, so its long rollouts run a slightly different
+  network from the one trained. Samudra 2 has no dropout.
+
+### Training
+
+| | Otter, patch 2 | Samudra 2 |
+| --- | --- | --- |
+| Base: data, target, loss, rollout length, epochs, checkpoint selection | Same: OM4 v2026-09 at 1°, scaled increments, `mse` over wet cells, 8-step rollouts, 70 epochs, lowest 1-year rollout RMSE | Same |
+| Base: samples per update | **16** (4 per GPU × 4 GPUs) | **32** (4 per GPU × 4 GPUs × 2 accumulated batches) |
+| Base: updates per epoch | about twice Samudra 2's | — |
+| Optimizer | Muon (momentum 0.95) on the 2-D weight matrices (attention, feed-forward and position layers); AdamW (β 0.9, 0.95) on convolutions, norms and biases. Muon's step is scaled so one learning rate serves both. | Adam (β 0.9, 0.999) |
+| Weight decay | 0.1, on every parameter | 0 |
+| Base learning rate | Peak 3e-4: linear warmup from 3e-5 over 3 epochs, then cosine decay | Peak 6e-4: cosine decay from the first epoch |
+| Gradient clipping, EMA | Global norm 1.0, EMA decay 0.999 | Same |
+| Fine-tune | 36 epochs from the base run's EMA weights with a fresh optimizer; rollouts lengthening 12, 16, 24, 32, 48, 64 steps every 6 epochs; 32 samples per update (2 per GPU × 4 GPUs × 4 accumulated); constant learning rate 1e-5; EMA decay 0.99 | Same, except the optimizer (Adam, no weight decay) |
+
+The fine-tunes match except for the optimizer. Samudra 2's `cosine_with_tail` schedule runs from 1e-5 to a tail of
+1e-5, so it is constant too. The base runs differ in four ways at once: optimizer, weight decay, learning rate
+schedule and batch size.
+
+### What to try next
+
+Each of these would remove one difference:
+
+| To test | Change | What it would tell us |
+| --- | --- | --- |
+| Is the recipe or the network behind the results? | Train Otter with Samudra 2's recipe: Adam, lr 6e-4 with cosine decay, no weight decay, 32 samples per update, fp32 or bf16 | Whether the short-term gain survives without Muon, and whether the long-term loss goes away |
+| The same, from the other side | Train Samudra 2 with Otter's recipe: Muon + AdamW, weight decay 0.1, warmup, 16 samples per update, bf16 | Whether the recipe alone gives Samudra 2 the short-term gain |
+| Does position knowledge hurt long rollouts? | Otter with `position_scales: 0` | Whether location features trade long-term stability for short-term skill |
+| Does working at 1° matter? | The `samudra_swin` arm in this folder: Samudra 2's U-Net with Swin blocks added at 2° and 4° | Whether attention helps when the network also has 1° convolutions |
+| Dropout | Otter with `dropout: 0` | Whether the train/eval mismatch adds rollout error |
+| Long-horizon selection | Select checkpoints on a longer validation rollout | Whether a better 8-year checkpoint already exists in these runs |
 
 ## How it was scored
 
@@ -214,9 +295,10 @@ the gap.
 
 - **One seed each.** The thermodynamic gap at 8 years (6–9%) is two to three times the run-to-run noise we have
   measured, and the year-by-year pairing excludes zero, but a second seed would firm it up.
-- **The network isn't the only difference.** Otter trained with its own optimizer (Muon + AdamW, weight decay 0.1)
-  and in bf16; Samudra 2 with Adam in fp32. Either could contribute to both the short-term gain and the long-term
-  loss.
+- **The network isn't the only difference.** Otter trained with its own optimizer (Muon + AdamW, weight decay 0.1),
+  half the batch per update in its base run, a warmup and in bf16; Samudra 2 with Adam in fp32. Any of these could
+  contribute to both the short-term gain and the long-term loss. [How Otter and Samudra 2
+  differ](#how-otter-and-samudra-2-differ) lists them all.
 - **The lead-time table comes from one forecast start.** The one-step validation loss, over many starts, supports the
   short-term advantage, but the lead-time numbers beyond one step rest on a single initial state.
 - **Checkpoints were selected by 1-year rollout RMSE.** On that metric the two are tied after fine-tuning (0.268
@@ -224,13 +306,13 @@ the gap.
 
 ## What it suggests
 
-- For short-term forecasts, Otter's architecture is the better one here, by a wide margin: 19% in one-step loss.
+- For short-term forecasts, Otter's network and recipe together are better here, by a wide margin: 19% in one-step
+  loss. Which of the two is responsible is open.
 - The long-term loss looks like a problem of where features go, not of conservation or drift. Things to try:
   longer fine-tuning rollouts, a longer rollout in checkpoint selection, or an ensemble or probabilistic objective,
   which rewards variability placed with the right uncertainty rather than penalizing it twice.
-- To separate the network from the training recipe: train Otter with Samudra 2's optimizer and precision, or
-  Samudra 2 with Muon and bf16. The `samudra_swin` arm in this folder, Samudra 2's U-Net with Swin blocks at two
-  levels, is another way in, and wasn't run.
+- The table in [What to try next](#what-to-try-next) lists one run per difference. The first two, swapping the
+  recipes, would say the most.
 
 ## Runs and provenance
 

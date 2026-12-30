@@ -820,7 +820,8 @@ change, and it never sees the label. It declares the step inputs it needs, such 
 point, a conservation law), and every one so far would otherwise convert each channel it touches.
 When a model has correctors, `step` converts the prediction, the input state and the forcing to
 physical units once, runs the correctors in order, and converts the result back; with no
-correctors, nothing is converted.
+correctors, nothing is converted. A state's memory (a network's latent, 1.2) passes through
+unchanged, since it has no physical units.
 
 **Land stays masked once, before the target, as today.** `step` becomes network → land mask →
 target → correctors. The mask is the original correction, and correctors generalize it to

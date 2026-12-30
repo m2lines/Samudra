@@ -2,11 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
-from samudra.objective import Rollout
+from samudra.objective import MetricReducer, Rollout, metric_means, pack_metrics
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
 
@@ -60,7 +61,7 @@ def test_two_input_one_output_rollout_feeds_predictions_into_the_history():
 
     output = Rollout(squared_error).loss(emulator, batch)
 
-    assert output.loss_per_channel.tolist() == [0.0]
+    assert output.metrics["loss_per_channel"].tolist() == [0.0]
 
 
 def test_detach_every_step_leaves_only_the_first_step_on_the_initial_state():
@@ -167,3 +168,31 @@ def test_rollout_passes_each_step_its_own_inputs():
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]
+
+
+def test_metrics_average_elementwise_over_the_ranks_that_report_them():
+    names = ("scalar", "vector", "never")
+    sizes = {"scalar": 1, "vector": 2}
+    rank_0 = pack_metrics(
+        names,
+        sizes,
+        {"scalar": torch.tensor([1.0]), "vector": torch.tensor([1.0, 2.0])},
+        {"scalar": 1, "vector": 1},
+        "cpu",
+    )
+    rank_1 = pack_metrics(
+        names, sizes, {"scalar": torch.tensor([3.0])}, {"scalar": 1}, "cpu"
+    )
+
+    # An all_reduce sums the packed tensors across ranks.
+    means = metric_means(names, sizes, rank_0 + rank_1)
+
+    assert {name: mean.tolist() for name, mean in means.items()} == {
+        "scalar": [2.0],
+        "vector": [1.0, 2.0],
+    }
+
+
+def test_an_undeclared_metric_fails():
+    with pytest.raises(ValueError, match="not in the objective's metric_names"):
+        MetricReducer(("a",), "cpu").add({"b": torch.tensor(1.0)})

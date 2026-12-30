@@ -12,7 +12,6 @@ See the original repository at: https://github.com/ai2cm/ace/tree/39133c18524cda
 import torch
 
 from samudra.aggregator.inference import InferenceEvaluatorAggregator
-from samudra.aggregator.train import TrainAggregator
 from samudra.aggregator.validate import ValidateAggregator
 from samudra.aggregator.validate.map import MapAggregator
 from samudra.aggregator.validate.reduced import MeanAggregator
@@ -23,10 +22,6 @@ from samudra.utils.data import BatchPreprocessor
 
 
 class Aggregator:
-    @staticmethod
-    def get_train_aggregator(data_layout: DataLayout) -> TrainAggregator:
-        return TrainAggregator(data_layout)
-
     @staticmethod
     def get_validation_aggregator(
         metadata: dict[str, dict[str, str]],

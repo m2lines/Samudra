@@ -78,11 +78,23 @@ set `validation_score: one_step_rmse` and
 `rollout_validation: null`. Rollout selection currently requires a single data
 source. When resuming, changing the selection metric or configured horizon resets
 the saved best score so incompatible scores are not compared. The checkpoint's
-`best_validation_score` stores the selected score. Search minimizes this score by default
-as `best_validation_score`. The multi-source preset uses `one_step_rmse`, a
+`best_validation_score` stores the selected score, and search ranks runs by it.
+The multi-source preset uses `one_step_rmse`, a
 normalized, area-weighted score independent of dynamic training loss weights.
 `validation_score: validation_loss` is available only with a fixed loss.
 `validation_loss` continues to report single-step loss.
+
+These three names each stand for a metric to minimize. `validation_score` can
+also name any logged metric with the direction that is better, for example a
+metric an objective reports in validation:
+
+```yaml
+validation_score: {metric: val/crps, mode: min}   # or max, or {target: 1}
+```
+
+`mode: max` keeps the highest score, and `mode: {target: 1}` the one nearest 1.
+A metric under `rollout_val/` is compared on rollout validation epochs, and other
+metrics every epoch, so the metric must be logged then.
 
 ### Data Paths
 

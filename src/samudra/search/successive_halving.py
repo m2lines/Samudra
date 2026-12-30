@@ -19,7 +19,7 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from samudra.config import SearchRunConfig, TrainConfig
+from samudra.config import SearchRunConfig, TrainConfig, checkpoint_monitor
 from samudra.search.artifacts import ArtifactPublisher, atomic_local_parquet
 from samudra.search.config import (
     CandidateConfig,
@@ -35,6 +35,7 @@ from samudra.utils.atomic import atomic_path
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import handle_logging, handle_warnings
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
+from samudra.utils.score import ScoreMode, describe_mode, parse_mode, rank_score
 from samudra.utils.training_summary import (
     SEARCH_WORKER_STATUS_NAME,
     TRAINING_SUMMARY_NAME,
@@ -197,21 +198,23 @@ class SuccessiveHalving:
             for candidate in self.config.candidates
         ]
         identities = []
+        monitors = []
         for candidate, train_config in resolved_candidates:
-            if train_config.validation_score == "rollout_rmse":
-                rollout = train_config.rollout_validation
-                assert rollout is not None
-                if any(
-                    not should_run_on_epoch_freq(epoch, rollout.frequency)
-                    for epoch in self.rungs
-                ):
-                    raise ValueError(
-                        f"Candidate {candidate.name}: rollout validation must run at every rung endpoint"
-                    )
+            monitor = checkpoint_monitor(
+                train_config.validation_score, train_config.rollout_validation
+            )
+            if monitor.needs_rollout_validation and any(
+                not should_run_on_epoch_freq(epoch, monitor.every)
+                for epoch in self.rungs
+            ):
+                raise ValueError(
+                    f"Candidate {candidate.name}: rollout validation must run at every rung endpoint"
+                )
             if not candidate.fixed:
                 identities.append(
                     (train_config.validation_score, train_config.rollout_validation)
                 )
+                monitors.append(monitor)
         if any(identity != identities[0] for identity in identities[1:]):
             raise ValueError(
                 "Competing candidates must use the same validation score and rollout config"
@@ -239,6 +242,10 @@ class SuccessiveHalving:
             "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
             "status": "prepared",
             "provenance": provenance,
+            "score": {
+                "metric": monitors[0].metric,
+                "mode": describe_mode(monitors[0].mode),
+            },
             "anchors": {"candidates": anchors, "results": []},
             "rungs": [
                 {
@@ -303,6 +310,14 @@ class SuccessiveHalving:
         ] != list(range(len(self.rungs))):
             raise ValueError("Search state rungs do not match its configuration")
         return state.model_dump(mode="json", exclude_none=True)
+
+    @staticmethod
+    def score_mode(state: dict[str, Any]) -> ScoreMode:
+        """Which way ``best_validation_score`` is better in this search.
+
+        Searches recorded before scores had a mode minimized it.
+        """
+        return parse_mode(state.get("score", {}).get("mode", "min"))
 
     def write_state(self, state: dict[str, Any]) -> None:
         validated = SearchState.model_validate(state)
@@ -672,7 +687,11 @@ class SuccessiveHalving:
             self._write_report(state)
             self.publish(state)
             raise ValueError(f"No candidate completed rung {rung}")
-        ranked = eligible.sort_values("best_validation_score", ascending=True)
+        mode = self.score_mode(state)
+        ranked = eligible.sort_values(
+            "best_validation_score",
+            key=lambda scores: scores.map(lambda value: rank_score(value, mode)),
+        )
         keep = min(
             len(ranked),
             max(

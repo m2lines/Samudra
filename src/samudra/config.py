@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
+import dataclasses
 import datetime
 import warnings
 from collections.abc import Callable, Iterable
@@ -107,6 +108,7 @@ from samudra.utils.loss import (
 )
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
 from samudra.utils.schedule import ScheduleSlot
+from samudra.utils.score import ScoreMode, describe_mode
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
@@ -1771,6 +1773,98 @@ class RolloutValidationConfig(BaseConfig):
         return days
 
 
+#: The validation scores a name stands for: each is a metric to minimize.
+ValidationScoreName = Literal["validation_loss", "one_step_rmse", "rollout_rmse"]
+
+#: Rollout validation logs its metrics under this prefix.
+ROLLOUT_VALIDATION_PREFIX = "rollout_val/"
+
+
+class ValidationScoreConfig(BaseConfig):
+    """A logged metric that selects the best checkpoint, and which way is better.
+
+    ``metric`` is a key of the epoch's logs, such as ``val/mean/loss``,
+    ``rollout_val/360d/normalized_rmse/channel_mean`` or a metric an objective
+    reports, ``val/<name>``. ``mode`` is ``min``, ``max``, or ``{target: t}``
+    to keep the value nearest ``t``.
+    """
+
+    metric: str = Field(min_length=1)
+    mode: ScoreMode = "min"
+
+
+@dataclasses.dataclass(frozen=True)
+class ScoreMonitor:
+    """What a checkpoint monitors for a ``validation_score``.
+
+    ``metric`` is the log key of the score, ``every`` how often (in epochs) it
+    is logged, ``mode`` which way is better, and ``identity`` what a resumed
+    run compares to keep its best score.
+    """
+
+    metric: str
+    every: int
+    identity: dict[str, Any]
+    mode: ScoreMode = "min"
+
+    @property
+    def needs_rollout_validation(self) -> bool:
+        """Whether rollout validation logs the score."""
+        return self.metric.startswith(ROLLOUT_VALIDATION_PREFIX)
+
+
+def checkpoint_monitor(
+    validation_score: ValidationScoreName | ValidationScoreConfig,
+    rollout_validation: "RolloutValidationConfig | None",
+) -> ScoreMonitor:
+    """What a checkpoint monitors for ``validation_score``.
+
+    The names are shorthands for a metric to minimize. ``rollout_rmse`` is the
+    longest configured rollout horizon's RMSE, and is logged as often as
+    rollout validation runs; so is any metric under ``rollout_val/``. Other
+    metrics are compared every epoch.
+    """
+    if isinstance(validation_score, ValidationScoreConfig):
+        metric = validation_score.metric
+        identity = {"metric": metric, "mode": describe_mode(validation_score.mode)}
+        if not metric.startswith(ROLLOUT_VALIDATION_PREFIX):
+            return ScoreMonitor(metric, 1, identity, validation_score.mode)
+        if rollout_validation is None:
+            raise ValueError(
+                f"validation_score {metric!r} is logged by rollout validation, "
+                "which needs rollout_validation"
+            )
+        return ScoreMonitor(
+            metric, rollout_validation.frequency, identity, validation_score.mode
+        )
+
+    identity = {"metric": validation_score}
+    match validation_score, rollout_validation:
+        case "validation_loss", _:
+            return ScoreMonitor("val/mean/loss", 1, identity)
+        case "one_step_rmse", _:
+            return ScoreMonitor("val/reduced/normalized_rmse/channel_mean", 1, identity)
+        case "rollout_rmse", None:
+            raise ValueError(
+                "rollout_rmse checkpoint selection requires rollout_validation"
+            )
+        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
+            label = f"rollout_val/{max(days)}d"
+            # "origin" separates these scores from ones saved when day horizons were
+            # measured from the oldest input state and so covered fewer leads.
+            identity["horizon"] = {"days": max(days), "origin": "newest_input"}
+        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
+            label = "rollout_val"
+            identity["horizon"] = {"model_steps": model_steps}
+        case _:
+            raise ValueError(f"Unknown validation_score {validation_score!r}")
+    return ScoreMonitor(
+        f"{label}/normalized_rmse/channel_mean",
+        rollout_validation.frequency,
+        identity,
+    )
+
+
 # See backend.py for how these are turned into concrete devices
 TrainBackendConfig = Literal["cpu", "cuda", "nccl", "auto"]
 
@@ -2224,17 +2318,19 @@ class TrainConfig(TopLevelConfig):
         ),
     )
     rollout_validation: RolloutValidationConfig | None = None
-    validation_score: Literal["validation_loss", "one_step_rmse", "rollout_rmse"] = (
-        Field(
-            default="validation_loss",
-            description=(
-                "Score for checkpoint selection and search. one_step_rmse uses normalized, "
-                "area-weighted RMSE averaged over channels and validation samples. "
-                "rollout_rmse uses normalized, "
-                "area-weighted RMSE averaged over channels and time at the longest "
-                "configured rollout horizon. Only rollout epochs can update it."
-            ),
-        )
+    validation_score: ValidationScoreName | ValidationScoreConfig = Field(
+        default="validation_loss",
+        description=(
+            "Score for checkpoint selection and search: any logged metric with a "
+            "direction, {metric: <log key>, mode: min | max | {target: <value>}}, "
+            "or a name for a metric to minimize. validation_loss is val/mean/loss. "
+            "one_step_rmse uses normalized, "
+            "area-weighted RMSE averaged over channels and validation samples. "
+            "rollout_rmse uses normalized, "
+            "area-weighted RMSE averaged over channels and time at the longest "
+            "configured rollout horizon. A metric under rollout_val/ is compared "
+            "only on rollout epochs."
+        ),
     )
 
     epochs: int = 120
@@ -2426,21 +2522,20 @@ class TrainConfig(TopLevelConfig):
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:
-        if self.validation_score == "validation_loss" and isinstance(
+        monitor = checkpoint_monitor(self.validation_score, self.rollout_validation)
+        if monitor.metric == "val/mean/loss" and isinstance(
             self.loss, DynamicLossConfig
         ):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
         self.model.target.configure_data(self.data)
-        if self.validation_score == "rollout_rmse":
-            if self.rollout_validation is None:
-                raise ValueError(
-                    "rollout_rmse checkpoint selection requires rollout_validation"
-                )
+        if monitor.needs_rollout_validation:
+            assert self.rollout_validation is not None, "checkpoint_monitor checks"
             if len(self.data.sources) != 1:
                 raise ValueError(
-                    "rollout_rmse checkpoint selection requires a single data source"
+                    "rollout validation checkpoint selection requires a single "
+                    "data source"
                 )
             search = self.experiment.search
             if search is not None and not should_run_on_epoch_freq(

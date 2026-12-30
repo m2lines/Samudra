@@ -188,6 +188,8 @@ class NoisyConv(TinyConv):
 class EnsembleCRPS:
     """Roll out ``members`` members per sample and score them with CRPS."""
 
+    metric_names = (sam.objective.LOSS_PER_CHANNEL,)
+
     def __init__(self, members=4, noise_channels=2):
         self.members = members
         self.noise_channels = noise_channels
@@ -213,7 +215,9 @@ class EnsembleCRPS:
             ensemble = y.unflatten(0, (-1, self.members))
             per_step.append(almost_fair_crps(ensemble, step.label, batch.ctx))
         total = torch.stack(per_step).sum(dim=0)
-        return sam.objective.TrainBatchOutput(total.mean(), total)
+        return sam.objective.TrainBatchOutput(
+            total.mean(), {sam.objective.LOSS_PER_CHANNEL: total}
+        )
 
 
 def noise_device(state):
@@ -268,6 +272,8 @@ class FlowEmulator(sam.Emulator):
 class FlowMatching:
     """Regress the velocity on ``target - noise`` at a random flow time."""
 
+    metric_names = (sam.objective.LOSS_PER_CHANNEL,)
+
     def window(self, stage):
         return sam.objective.Window(steps=1)
 
@@ -279,7 +285,9 @@ class FlowMatching:
         x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
         v = emulator.velocity(x_t, t, first.prognostic, first.forcing, batch.ctx)
         per_channel = sam.losses.mse(v, target - noise, batch.ctx)
-        return sam.objective.TrainBatchOutput(per_channel.mean(), per_channel)
+        return sam.objective.TrainBatchOutput(
+            per_channel.mean(), {sam.objective.LOSS_PER_CHANNEL: per_channel}
+        )
 
 
 def test_flow_matching_trains_and_samples_increments(data):

@@ -19,7 +19,6 @@ import dask
 import torch
 import torch.nn as nn
 
-from samudra.aggregator import Aggregator
 from samudra.aggregator.loss import (
     get_channel_loss_dict,
     get_depth_loss_dict,
@@ -36,12 +35,20 @@ from samudra.callbacks import (
     Validation,
     WandBLogging,
 )
-from samudra.config import RolloutValidationConfig, TrainConfig
+from samudra.config import TrainConfig, checkpoint_monitor
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
+from samudra.objective import (
+    LOSS_PER_CHANNEL,
+    MetricReducer,
+    Objective,
+    ObjectiveLoss,
+    TrainBatchOutput,
+    add_metric_logs,
+    declared_metric_names,
+)
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -117,41 +124,6 @@ def _no_sync(module: nn.parallel.DistributedDataParallel) -> Iterator[None]:
             module.require_forward_param_sync = forward_sync
 
 
-def checkpoint_monitor(
-    validation_score: str, rollout_validation: RolloutValidationConfig | None
-) -> tuple[str, int, dict[str, Any]]:
-    """What a checkpoint monitors for ``validation_score``.
-
-    Returns the log key of the score, how often (in epochs) it is computed, and
-    the identity that a resumed run compares to keep its best score.
-    """
-    identity: dict[str, Any] = {"metric": validation_score}
-    match validation_score, rollout_validation:
-        case "validation_loss", _:
-            return "val/mean/loss", 1, identity
-        case "one_step_rmse", _:
-            return "val/reduced/normalized_rmse/channel_mean", 1, identity
-        case "rollout_rmse", None:
-            raise ValueError(
-                "rollout_rmse checkpoint selection requires rollout_validation"
-            )
-        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
-            label = f"rollout_val/{max(days)}d"
-            # "origin" separates these scores from ones saved when day horizons were
-            # measured from the oldest input state and so covered fewer leads.
-            identity["horizon"] = {"days": max(days), "origin": "newest_input"}
-        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
-            label = "rollout_val"
-            identity["horizon"] = {"model_steps": model_steps}
-        case _:
-            raise ValueError(f"Unknown validation_score {validation_score!r}")
-    return (
-        f"{label}/normalized_rmse/channel_mean",
-        rollout_validation.frequency,
-        identity,
-    )
-
-
 OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
@@ -207,6 +179,8 @@ class Trainer:
 
         self.data = data
         self.data_layout = data.layout.to(self.device)
+        # Metric means come back on the CPU, so their logs index with this.
+        self._cpu_data_layout = data.layout.to(torch.device("cpu"))
         self.model = emulator.to(self.device)
         self.objective = objective
         self.curriculum = curriculum
@@ -373,7 +347,6 @@ class Trainer:
 
     def train_one_epoch(self, epoch, *, max_optimizer_steps: int | None = None):
         self.model.train(True)
-        train_aggregator = Aggregator.get_train_aggregator(self.data_layout)
         metric_logger = MetricLogger(delimiter="  ")
         metric_logger.add_meter("lr", SmoothedValue(window_size=1, fmt="{value:.6f}"))
         header = f"Training Epoch: [{epoch}]"
@@ -389,6 +362,12 @@ class Trainer:
         # Ensure gradients are zeroed at the start of the epoch so we don't
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
+
+        # The objective's metrics, summed over ranks and the epoch's batches.
+        metric_names = declared_metric_names(self.objective)
+        metrics_reducer = MetricReducer(metric_names, self.device)
+        epoch_loss = torch.zeros((), device=self.device)
+        epoch_batches = 0
 
         # Calculate how many batches will be in the final incomplete accumulation cycle (if any)
         remaining_batches = total_batches % accumulation
@@ -443,7 +422,8 @@ class Trainer:
                     else:
                         scaled_loss.backward()
 
-                train_aggregator.record_batch(batch_output)
+                epoch_loss += batch_output.loss.detach()
+                epoch_batches += 1
 
                 self.num_batches_seen += 1
 
@@ -467,9 +447,6 @@ class Trainer:
             with torch.no_grad():
                 # Reduce losses
                 loss_value_reduce = all_reduce_mean(batch_output.loss.detach())
-                loss_per_channel_reduce = all_reduce_mean(
-                    batch_output.loss_per_channel.detach()
-                )
                 metrics = {
                     "train/batch/loss": loss_value_reduce,
                     "train/batch/lr": lr,
@@ -477,21 +454,6 @@ class Trainer:
                     **batch_progress.to_metrics(),
                     **self.train_progress.to_metrics(),
                     **batch_progress.to_throughput_metrics(),
-                    **get_channel_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
-                    **get_depth_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
-                    **get_variable_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
                     "train/batch/data_load_time": metric_logger.meters[
                         "data_load_time"
                     ].value,
@@ -499,6 +461,11 @@ class Trainer:
                         "data_wait_time"
                     ].value,
                 }
+                # Skipped without metrics, so a run without them adds no
+                # collective. An undeclared key still fails in add.
+                if metric_names or batch_output.metrics:
+                    metrics_reducer.add(batch_output.metrics)
+                    self._log_metrics(metrics, "train/batch", metrics_reducer.reduce())
 
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
@@ -527,7 +494,34 @@ class Trainer:
             self.scheduler.step()
 
         logger.info(f"Aggregating train logs")
-        return train_aggregator.get_logs()
+        logs: dict[str, Any] = {
+            "train/mean/loss": float(all_reduce_mean(epoch_loss / epoch_batches))
+        }
+        if metric_names:
+            self._log_metrics(logs, "train/mean", metrics_reducer.means())
+        return logs
+
+    def _log_metrics(
+        self, logs: dict[str, Any], prefix: str, means: dict[str, torch.Tensor]
+    ) -> None:
+        """Add the objective's metrics to ``logs``: the per-channel loss by
+        channel, depth and variable, and each scalar as ``<prefix>/<name>``.
+        """
+        if (loss_per_channel := means.pop(LOSS_PER_CHANNEL, None)) is not None:
+            for loss_dict in (
+                get_channel_loss_dict,
+                get_depth_loss_dict,
+                get_variable_loss_dict,
+            ):
+                logs.update(
+                    (key, float(value))
+                    for key, value in loss_dict(
+                        label="train",
+                        loss_per_channel=loss_per_channel,
+                        data_layout=self._cpu_data_layout,
+                    ).items()
+                )
+        add_metric_logs(logs, prefix, means)
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's
@@ -744,16 +738,16 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
             step=0,
         )
 
-    # Run in list order, on every rank. Validation adds the metrics the
-    # checkpoint monitors, and the loggers report what the others added.
-    monitor, monitor_every, identity = checkpoint_monitor(
-        cfg.validation_score, cfg.rollout_validation
-    )
+    # Run in list order, on every rank. Validation and the config's callbacks
+    # add metrics, which the checkpoint can monitor, and the loggers report
+    # what the others added.
+    monitor = checkpoint_monitor(cfg.validation_score, cfg.rollout_validation)
     checkpoint = Checkpoint(
         ckpt_paths,
-        monitor=monitor,
-        identity=identity,
-        monitor_every=monitor_every,
+        monitor=monitor.metric,
+        identity=monitor.identity,
+        monitor_every=monitor.every,
+        mode=monitor.mode,
         save_every=cfg.save_freq,
         extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
     )
@@ -778,6 +772,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
                 steps_forward=rollout.steps_forward,
             )
         )
+    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
     callbacks.append(checkpoint)
     if cfg.experiment.search is not None:
         callbacks.append(
@@ -793,7 +788,6 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         WandBLogging(wandb_logger),
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
-    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
 
     trainer = Trainer(
         emulator,

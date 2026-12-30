@@ -55,8 +55,9 @@ A name alone is short for that type with its default fields: `loss: mae` means `
 channels; the Python loaders (`loading.type: cpu` or `gpu`) read any source, and the Rust loader reads only sources
 whose class sets `native_readable`, as OM4 and CM4 do, which a config checks when it loads. Samudra's own types
 register the same way; `samudra plugins`
-lists them. Callbacks listed under `callbacks` run after Samudra's own; Samudra registers none, since its own are set
-by other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
+lists them. Callbacks listed under `callbacks` run after validation and before the checkpoint and the loggers, so the
+metrics they add to an epoch's logs are logged and can be the `validation_score`; Samudra registers none, since its own
+are set by other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
 does to log its weights.
 
 For example, an optimizer:

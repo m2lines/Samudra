@@ -96,6 +96,13 @@ drop-path to 0 rather than Otter's 0.1, because the trainer's DDP can't run bloc
 library gaps). `otter_moe.yaml` swaps SwiGLU for Otter's mixture of experts. It isn't one of the arms: at Otter's
 expert sizes it has 449 M parameters, and it runs on one GPU only.
 
+## Results at 1°
+
+Trained at 1° on Empire AI Beta with Samudra 2's data and base-plus-fine-tune recipe, Otter (patch 2) forecasts
+better than Samudra 2 in the short term and worse over long rollouts. Its one-step validation loss is 19% lower,
+and its 8-year RMSE is 8–31% higher, depending on the variable. The full write-up is
+[reports/beta-1deg.md](reports/beta-1deg.md).
+
 ## Running it
 
 The model types are a plugin. `configs/train.yaml` and `configs/eval.yaml` list it under `plugins:`, so run with

@@ -164,7 +164,10 @@ class MetricLogger:
     def __str__(self):
         loss_str = []
         for name, meter in self.meters.items():
-            loss_str.append(f"{name}: {str(meter)}")
+            # A meter with no values yet, such as the load time of batches that
+            # don't know it, has nothing to show.
+            if meter.count:
+                loss_str.append(f"{name}: {str(meter)}")
         return self.delimiter.join(loss_str)
 
     def add_meter(self, name, meter):

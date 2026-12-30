@@ -61,6 +61,11 @@ class StageLoaders[B: TrainBatch](Protocol):
 
     The trainer trains on ``train``. It doesn't read ``val`` itself; it hands
     it to the callbacks, as ``Trainer.val_loader``, for validation.
+
+    Under distributed data parallel (DDP), every rank must yield the same
+    number of batches in an epoch, since each optimizer step waits for every
+    rank's gradients, and ``set_epoch`` must reshuffle the same way on every
+    rank, so that the ranks' shares of the data stay disjoint.
     """
 
     @property
@@ -76,16 +81,31 @@ class StageLoaders[B: TrainBatch](Protocol):
     def close(self) -> None: ...
 
 
-class TrainData[B: TrainBatch](Protocol):
+class TrainerData[B: TrainBatch](Protocol):
     """What the trainer needs of its data: the layout of its variables, and
     loaders of batches of type ``B`` for each curriculum stage.
 
-    ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can be
-    another, of its own ``TrainBatch`` type, paired with an objective that
-    reads that type. ``loaders`` builds the stage's loaders for samples of
+    ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can
+    be another, of its own ``TrainBatch`` type, paired with an objective that
+    reads that type. It is a protocol: a class with these members is one,
+    without subclassing.
+
+    ``layout`` sets the per-channel loss logging: the trainer logs the
+    objective's ``loss_per_channel`` under each of
+    ``layout.prognostic_var_names`` (``train/loss/channel/<name>_loss``, and
+    by depth and by variable), indexing it by position. So a custom
+    objective's ``loss_per_channel`` must follow ``layout``: one value per
+    prognostic channel, in that order, for each output step (see
+    ``TrainBatchOutput``).
+
+    ``loaders`` builds a stage's loaders (see ``StageLoaders``) for samples of
     ``window``, in batches of ``batch_size`` (``val_batch_size`` for
-    validation), on ``device``. With ``distributed``, each rank gets its own
-    share.
+    validation), on ``device``. ``seed`` is the trainer's seed, the same on
+    every rank: shuffle with it, so that a run with the same seed sees the same
+    batches, and every rank shuffles alike. ``distributed`` is the trainer's
+    DDP configuration, or ``None`` on a single process; with it, give each rank
+    its own share of the data (``distributed.rank`` of
+    ``distributed.world_size``).
     """
 
     @property
@@ -99,7 +119,7 @@ class TrainData[B: TrainBatch](Protocol):
         val_batch_size: int,
         device: torch.device,
         seed: int,
-        distributed: "DistributedConfig | None" = None,
+        distributed: "DistributedConfig | None",
     ) -> StageLoaders[B]: ...
 
 

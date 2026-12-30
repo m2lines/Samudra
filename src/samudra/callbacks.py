@@ -97,13 +97,10 @@ class EpochEnd:
 class Callback:
     """Observes training. Every hook does nothing until a subclass overrides it.
 
-    ``on_init`` runs once, at the end of the trainer's construction. A callback
-    that can't work with a trainer (with its data, say) raises there, so the
-    mistake shows where the trainer is built rather than partway through a run.
+    ``on_fit_start`` runs before any data is loaded, so a callback that can't
+    work with a trainer (with its data, say) can raise there rather than
+    partway through a run.
     """
-
-    def on_init(self, trainer: "Trainer") -> None:
-        pass
 
     def on_fit_start(self, trainer: "Trainer") -> None:
         pass
@@ -213,9 +210,11 @@ class Validation(Callback):
     epochs 1, 1 + image_every, ...). ``max_batches`` caps the batches, for
     debugging.
 
-    It reads ``ModelBatch``es, so it needs a trainer whose data is an
-    ``OceanData``; another trainer's data is an error when the trainer is
-    built. Validate a loader's own batch type with a callback of your own.
+    It scores the trainer's validation batches with ``data``'s grid,
+    statistics and layout, so ``data`` must be the data the trainer trains on,
+    the same object. A fit with other data, including a loader's own batch
+    type, stops before it loads any; validate such a run with a callback of
+    your own.
     """
 
     def __init__(
@@ -233,12 +232,14 @@ class Validation(Callback):
         self.image_every = image_every
         self.max_batches = max_batches
 
-    def on_init(self, trainer: "Trainer") -> None:
-        if not isinstance(trainer.data, OceanData):
-            raise TypeError(
-                "Validation scores ModelBatches from an OceanData's validation "
-                f"loader, but this trainer's data is a {type(trainer.data).__name__}. "
-                "Validate its batches with a callback of your own."
+    def on_fit_start(self, trainer: "Trainer") -> None:
+        if trainer.data is not self.data:
+            raise ValueError(
+                "Validation scores the trainer's validation batches with its own "
+                "data's grid and statistics, but the trainer trains on other data "
+                f"(a {type(trainer.data).__name__}). Pass Validation the data "
+                "object the trainer was built with; for a loader's own batch "
+                "type, validate with a callback of your own."
             )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
@@ -661,7 +662,8 @@ class SearchStatus(Callback):
             "batches_seen": trainer.num_batches_seen,
             "optimizer_steps": trainer.train_progress.optimizer_steps,
             "loss": float(end.logs["train/batch/loss"]),
-            "data_load_seconds": end.logs["train/batch/data_load_time"],
+            # None for a batch that doesn't know its load time.
+            "data_load_seconds": end.logs.get("train/batch/data_load_time"),
             "data_wait_seconds": end.logs["train/batch/data_wait_time"],
             "batch_seconds": end.progress.batch_seconds,
         }

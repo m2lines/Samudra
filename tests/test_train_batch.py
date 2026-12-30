@@ -19,20 +19,20 @@ import pytest
 import torch
 
 from samudra import (
+    BatchCounts,
+    Callback,
     Emulator,
-    LoadStats,
     OceanData,
     TrainBatchOutput,
-    TrainBatchProgress,
     Trainer,
 )
-from samudra.callbacks import Validation
+from samudra.callbacks import BatchEnd, Validation
 from samudra.config import CpuDataLoadingConfig, DistributedConfig
 from samudra.constants import DataLayout
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
-from samudra.utils.data import DataBundle
+from samudra.utils.data import DataBundle, LoadStats
 from tests.conftest import TEST_DATA_LAYOUT
 
 CHANNELS = len(TEST_DATA_LAYOUT.prognostic_var_names)
@@ -47,18 +47,14 @@ class TwoGrids:
     coarse: torch.Tensor
     load_stats: LoadStats | None = None
 
-    def progress(self, world_size: int) -> TrainBatchProgress:
+    def counts(self, world_size: int) -> BatchCounts:
         samples = self.fine.shape[0] * world_size
         cells = samples * (self.fine[0, 0].numel() + self.coarse[0, 0].numel())
-        return TrainBatchProgress(
+        return BatchCounts(
             sample_windows=samples,
             model_examples=samples,
             output_grid_cells=cells,
             target_values=cells * CHANNELS,
-            input_grid_lat=FINE[0],
-            input_grid_lon=FINE[1],
-            output_grid_lat=FINE[0],
-            output_grid_lon=FINE[1],
         )
 
 
@@ -93,8 +89,11 @@ class TwoGridLoaders:
 
 @dataclasses.dataclass
 class TwoGridData:
-    """Three batches an epoch, of random fields on both grids."""
+    """Random fields on both grids, one batch an epoch for each of
+    ``load_times``, which says how long each took to load, if known.
+    """
 
+    load_times: tuple[float | None, ...] = (0.0, 0.0, 0.0)
     layout: DataLayout = TEST_DATA_LAYOUT
 
     def loaders(
@@ -105,17 +104,19 @@ class TwoGridData:
         val_batch_size: int,
         device: torch.device,
         seed: int,
-        distributed: DistributedConfig | None = None,
+        distributed: DistributedConfig | None,
     ) -> TwoGridLoaders:
         generator = torch.Generator().manual_seed(seed)
 
-        def batch() -> TwoGrids:
+        def batch(seconds: float | None) -> TwoGrids:
             fine = torch.randn(batch_size, CHANNELS, *FINE, generator=generator)
             coarse = torch.randn(batch_size, CHANNELS, *COARSE, generator=generator)
-            return TwoGrids(fine, coarse, LoadStats(0.0))
+            stats = None if seconds is None else LoadStats(seconds)
+            return TwoGrids(fine, coarse, stats)
 
         return TwoGridLoaders(
-            TwoGridLoader([batch() for _ in range(3)]), TwoGridLoader([])
+            TwoGridLoader([batch(seconds) for seconds in self.load_times]),
+            TwoGridLoader([]),
         )
 
 
@@ -143,11 +144,13 @@ class DoubleOnBothGrids:
         return TrainBatchOutput(loss, loss.detach().expand(CHANNELS))
 
 
-def two_grid_trainer(**settings) -> Trainer[TwoGrids]:
+def two_grid_trainer(
+    data: TwoGridData = TwoGridData(), **settings
+) -> Trainer[TwoGrids]:
     return Trainer(
         Emulator(Scale(), out_channels=CHANNELS, input_steps=1),
         DoubleOnBothGrids(),
-        TwoGridData(),
+        data,
         curriculum=Curriculum.constant(1, batch_size=2),
         optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
         **settings,
@@ -171,15 +174,36 @@ def test_fit_trains_on_a_loaders_own_batches():
     assert trainer.train_progress.output_grid_cells_seen == 3 * cells_per_batch
 
 
-def test_validation_of_model_batches_is_refused_when_the_trainer_is_built():
+class LoadTimes(Callback):
+    def __init__(self) -> None:
+        self.logged: list[float | None] = []
+
+    def on_batch_end(self, trainer: Trainer, end: BatchEnd) -> None:
+        self.logged.append(end.logs.get("train/batch/data_load_time"))
+
+
+def test_a_batch_without_load_stats_logs_no_load_time():
+    record = LoadTimes()
+    trainer = two_grid_trainer(TwoGridData((None, 0.5, None)), callbacks=[record])
+
+    trainer.fit(1)
+
+    # The last batch doesn't repeat the one before's.
+    assert record.logged == [None, 0.5, None]
+
+
+def test_validation_on_other_data_stops_the_fit_before_any_training():
     ocean = OceanData(
         DataBundle([], [], None, TEST_DATA_LAYOUT),
         CpuDataLoadingConfig(),
         input_steps=1,
         output_steps=1,
     )
-    with pytest.raises(TypeError, match="Validation scores ModelBatches"):
-        two_grid_trainer(callbacks=[Validation(ocean, mse)])
+    trainer = two_grid_trainer(callbacks=[Validation(ocean, mse)])
+
+    with pytest.raises(ValueError, match="Pass Validation the data object"):
+        trainer.fit(1)
+    assert trainer.num_batches_seen == 0
 
 
 def _a_mismatched_objective_does_not_type_check() -> None:

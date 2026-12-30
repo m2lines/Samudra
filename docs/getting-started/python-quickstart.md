@@ -85,8 +85,8 @@ forecast.thetao.isel(time=-1, lev=0).plot()
 - **Samudra 2's loss.** `sam.losses.DynamicLoss` weights each channel so it
   contributes about equally.
 - **Your own callbacks.** Subclass `sam.Callback` and override any of
-  `on_init` (to check the trainer when it is built), `on_fit_start`,
-  `on_epoch_start`, `on_batch_end`, `on_epoch_end` and `on_fit_end`.
+  `on_fit_start`, `on_epoch_start`, `on_batch_end`, `on_epoch_end` and
+  `on_fit_end`.
 - **Your own batches.** Data that yields a batch type of its own (a step over
   two grids, say) trains with an objective that reads it; see
   [Batches of one's own](../concepts/architecture.md#batches-of-ones-own).

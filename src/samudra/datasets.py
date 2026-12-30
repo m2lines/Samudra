@@ -33,7 +33,7 @@ from samudra.utils.data import (
 )
 from samudra.utils.device import using_gpu
 from samudra.utils.logging import elapsed
-from samudra.utils.train_progress import TrainBatchProgress
+from samudra.utils.train_progress import BatchCounts
 
 logger = logging.getLogger(__name__)
 
@@ -373,31 +373,26 @@ class ModelBatch:
             for tensor in step.tensors():
                 tensor.record_stream(stream)
 
-    def progress(self, world_size: int) -> TrainBatchProgress:
-        """How much data this batch holds, counted over ``world_size`` ranks.
+    def counts(self, world_size: int) -> BatchCounts:
+        """How much data this batch holds, summed over ``world_size`` ranks.
 
         Every step's label is one model example for each sample, on the
-        output grid; the input grid is the grid of the first step's inputs.
+        output grid; the input grid is the grid of the steps' inputs.
         """
-        label = self.get_label(0)
-        (
-            local_batch_size,
-            output_channels,
-            output_grid_lat,
-            output_grid_lon,
-        ) = label.shape
+        local_batch_size, output_channels, *output_grid = self.get_label(0).shape
         sample_windows = local_batch_size * world_size
         model_examples = sample_windows * len(self)
-        output_grid_cells = model_examples * output_grid_lat * output_grid_lon
-        return TrainBatchProgress(
+        output_grid_cells = model_examples * output_grid[0] * output_grid[1]
+        return BatchCounts(
             sample_windows=sample_windows,
             model_examples=model_examples,
             output_grid_cells=output_grid_cells,
             target_values=output_grid_cells * output_channels,
-            input_grid_lat=self.ctx.input_resolution_cpu[0].shape[0],
-            input_grid_lon=self.ctx.input_resolution_cpu[1].shape[0],
-            output_grid_lat=output_grid_lat,
-            output_grid_lon=output_grid_lon,
+            input_grid=(
+                self.ctx.input_resolution_cpu[0].shape[0],
+                self.ctx.input_resolution_cpu[1].shape[0],
+            ),
+            output_grid=(output_grid[0], output_grid[1]),
         )
 
 
@@ -409,15 +404,19 @@ class TrainBatch(Protocol):
     an objective that reads that type. The trainer passes the batch to the
     objective and the callbacks as it is, and needs only two things of it:
 
-    - ``load_stats``, how long the batch took to load, or ``None`` if unknown;
-    - ``progress(world_size)``, how much data it holds across ``world_size``
-      ranks, for the ``progress/*`` metrics (see ``TrainBatchProgress``).
+    - ``load_stats``, how long the batch took to load, or ``None`` if unknown,
+      in which case the batch's logs leave out ``train/batch/data_load_time``;
+    - ``counts(world_size)``, how much data it holds summed over
+      ``world_size`` ranks, for the ``progress/*`` metrics (see
+      ``BatchCounts``).
+
+    It is a protocol: a class with these members is one, without subclassing.
     """
 
     @property
     def load_stats(self) -> LoadStats | None: ...
 
-    def progress(self, world_size: int) -> TrainBatchProgress: ...
+    def counts(self, world_size: int) -> BatchCounts: ...
 
 
 class TrainBatchLoader[B: TrainBatch](Protocol):

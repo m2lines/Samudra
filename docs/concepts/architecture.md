@@ -110,21 +110,25 @@ A data source config (`samudra.config`) opens a Zarr store and its normalization
 #### Batches of one's own
 
 The trainer doesn't need `OceanData` or `ModelBatch` themselves, only a few protocols (structural types: any class
-with the right attributes and methods fits, without subclassing):
+with the right attributes and methods fits, without subclassing or importing them):
 
-- A *training batch* (`TrainBatch`) has `load_stats`, how long it took to load, and `progress(world_size)`, how much
-  data it holds, for the `progress/*` metrics. `ModelBatch` is one.
-- A *batch loader* (`TrainBatchLoader[B]`) iterates over batches of type `B`, has a length, and can be reshuffled and
-  closed.
-- *Training data* (`TrainData[B]`) has a `layout` and builds a curriculum stage's train and validation loaders of
-  `B` (`StageLoaders[B]`) from an objective's window. `OceanData` is `TrainData[ModelBatch]`.
+- A *training batch* (`samudra.datasets.TrainBatch`) has `load_stats`, how long it took to load (or `None`), and
+  `counts(world_size)`, how much data it holds, as a `sam.BatchCounts`, for the `progress/*` metrics. `ModelBatch` is
+  one.
+- A *batch loader* (`samudra.datasets.TrainBatchLoader[B]`) iterates over batches of type `B`, has a length, and can
+  be reshuffled and closed.
+- *Trainer data* (`samudra.data.TrainerData[B]`) has a `layout` and builds a curriculum stage's train and validation
+  loaders of `B` (`StageLoaders[B]`) from an objective's window. `OceanData` is `TrainerData[ModelBatch]`. The
+  layout sets the per-channel loss logging, so an objective's `loss_per_channel` must follow it.
 
-So a step that a `ModelBatch` can't hold, such as a step over two grids, can be a batch type of its own, with training
-data that yields it and an objective (`Objective[B]`) that reads it. `Trainer` is generic in the batch type, and mypy
-accepts `Trainer(emulator, objective, data)` only when the objective and the data agree on it. The trainer passes the
-batch to the objective and the callbacks as it is. The one-step `Validation` callback reads `ModelBatch`es from an
-`OceanData`, so with other data it raises when the trainer is built; such a run validates with a callback of its own.
-The model summary traces the network only on a `ModelBatch`; for another batch it lists the parameters.
+So a step that a `ModelBatch` can't hold, such as a step over two grids, can be a batch type of its own, with trainer
+data that yields it and an objective (`Objective[B]`) that reads it. `Trainer` is generic in the batch type. When the
+objective's `loss` and the loader's `__iter__` are annotated, mypy accepts `Trainer(emulator, objective, data)` only
+if the objective and the data agree on it; an unannotated method or a bare `Objective` reads as `Any` and isn't
+checked. The trainer passes the batch to the objective and the callbacks as it is. The one-step `Validation` callback
+scores the trainer's validation batches with its own `OceanData`, so it must be given the data the trainer was built
+with; otherwise `fit` stops before it loads any data. A run on its own batch type validates with a callback of its
+own. The model summary traces the network only on a `ModelBatch`; for another batch it lists the parameters.
 
 ### Configuration
 

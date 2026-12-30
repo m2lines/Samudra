@@ -15,57 +15,66 @@ if TYPE_CHECKING:
     from samudra.datasets import TrainBatch
 
 
-@dataclasses.dataclass
-class TrainBatchProgress:
-    """Comparable progress and timing for one global train-loader batch.
+@dataclasses.dataclass(frozen=True)
+class BatchCounts:
+    """How much data one training batch holds, summed over every rank.
 
-    Counts are global across distributed workers so the resulting ``progress/*``
-    metrics can be used as W&B x-axes when comparing runs with different batch
-    sizes, GPU counts, gradient accumulation, or grid resolutions.
+    A batch reports these itself (``TrainBatch.counts``), and they become the
+    ``progress/*`` metrics. Being global across distributed workers, they can be
+    used as W&B x-axes when comparing runs with different batch sizes, GPU
+    counts, gradient accumulation, or grid resolutions.
 
     A sample window is one dataset item from the train loader. A model example
     is one supervised autoregressive training step within that window, so a
     multi-step rollout contributes multiple model examples per sample window.
-    Output grid cells are model examples multiplied by output-grid latitude and
-    longitude cells. Target values are output grid cells multiplied by output
-    channels.
+    Output grid cells are the grid cells predicted, summed over model examples,
+    and target values are those cells times the channels predicted at each.
 
-    Input grid dimensions describe the spatial grid of the tensors presented to
-    the model at each autoregressive step. They are not a count of input time
-    levels or rollout steps. Output grid dimensions describe the spatial grid of
-    each predicted/target field.
-
-    ``TrainProgress`` accumulates the per-batch counts, optimizer update count,
-    and summed batch wall time across workers. CUDA training synchronizes before
-    reading batch wall time so ``progress/gpu_seconds`` and throughput metrics
-    include queued GPU work.
-
-    A batch counts itself: see ``TrainBatch.progress``, and
-    ``ModelBatch.progress`` for a ``ModelBatch``.
+    ``input_grid`` and ``output_grid`` are the ``(lat, lon)`` sizes of the grid
+    the model reads and the grid it predicts, logged as
+    ``progress/input_grid_lat`` and so on, for a batch that has one of each. A
+    batch over several grids leaves them out.
     """
 
     sample_windows: int
     model_examples: int
     output_grid_cells: int
     target_values: int
-    input_grid_lat: int
-    input_grid_lon: int
-    output_grid_lat: int
-    output_grid_lon: int
-    optimizer_stepped: bool = False
-    batch_seconds: float = 0.0
+    input_grid: tuple[int, int] | None = None
+    output_grid: tuple[int, int] | None = None
 
     def to_metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             "progress/batch_sample_windows": self.sample_windows,
             "progress/batch_model_examples": self.model_examples,
             "progress/batch_output_grid_cells": self.output_grid_cells,
             "progress/batch_target_values": self.target_values,
-            "progress/input_grid_lat": self.input_grid_lat,
-            "progress/input_grid_lon": self.input_grid_lon,
-            "progress/output_grid_lat": self.output_grid_lat,
-            "progress/output_grid_lon": self.output_grid_lon,
         }
+        for name, grid in (("input", self.input_grid), ("output", self.output_grid)):
+            if grid is not None:
+                metrics[f"progress/{name}_grid_lat"] = grid[0]
+                metrics[f"progress/{name}_grid_lon"] = grid[1]
+        return metrics
+
+
+@dataclasses.dataclass
+class TrainBatchProgress:
+    """One global train-loader batch's counts, timing, and whether the
+    optimizer stepped after it.
+
+    The trainer fills in ``batch_seconds`` and ``optimizer_stepped``; the
+    counts come from the batch. ``TrainProgress`` accumulates them across
+    batches and workers. CUDA training synchronizes before reading batch wall
+    time so ``progress/gpu_seconds`` and throughput metrics include queued GPU
+    work.
+    """
+
+    counts: BatchCounts
+    optimizer_stepped: bool = False
+    batch_seconds: float = 0.0
+
+    def to_metrics(self) -> dict[str, int]:
+        return self.counts.to_metrics()
 
     def to_throughput_metrics(self) -> dict[str, float]:
         """Compute global per-batch throughput metrics when timing is available."""
@@ -73,10 +82,10 @@ class TrainBatchProgress:
             return {}
         return {
             "throughput/model_examples_per_second": (
-                self.model_examples / self.batch_seconds
+                self.counts.model_examples / self.batch_seconds
             ),
             "throughput/output_grid_cells_per_second": (
-                self.output_grid_cells / self.batch_seconds
+                self.counts.output_grid_cells / self.batch_seconds
             ),
         }
 
@@ -96,7 +105,7 @@ class TrainProgress:
     def batch(
         self, batch: "TrainBatch", *, world_size: int, device: torch.device
     ) -> Iterator[TrainBatchProgress]:
-        batch_progress = batch.progress(world_size)
+        batch_progress = TrainBatchProgress(batch.counts(world_size))
         _synchronize_cuda_if_needed(device)
         batch_start_time = time.perf_counter()
 
@@ -107,10 +116,11 @@ class TrainProgress:
         self.update(batch_progress, world_size=world_size)
 
     def update(self, batch: TrainBatchProgress, *, world_size: int) -> None:
-        self.sample_windows_seen += batch.sample_windows
-        self.model_examples_seen += batch.model_examples
-        self.output_grid_cells_seen += batch.output_grid_cells
-        self.target_values_seen += batch.target_values
+        counts = batch.counts
+        self.sample_windows_seen += counts.sample_windows
+        self.model_examples_seen += counts.model_examples
+        self.output_grid_cells_seen += counts.output_grid_cells
+        self.target_values_seen += counts.target_values
         if batch.optimizer_stepped:
             self.optimizer_steps += 1
         self.gpu_seconds += batch.batch_seconds * world_size

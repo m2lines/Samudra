@@ -51,8 +51,11 @@ class Objective[B: TrainBatch](Protocol):
     """Turns an emulator and a batch of type ``B`` into a loss to minimize.
 
     ``B`` is the batch type the objective reads: a ``ModelBatch``, as the
-    library's data yields, or a data loader's own ``TrainBatch``. A trainer
-    type-checks only when its objective and its data agree on it.
+    library's data yields, or a data loader's own ``TrainBatch``. A type
+    checker infers it from the annotation of ``loss``'s ``batch``, and accepts
+    a trainer only if the objective and the data agree on it. An unannotated
+    ``loss``, or a bare ``Objective``, reads as ``Any`` and pairs with any
+    data unchecked.
 
     ``window`` tells the data side what each sample must hold during a stage
     of the curriculum (a rollout ``length``, and whatever else a stage

@@ -38,7 +38,7 @@ from samudra.callbacks import (
 )
 from samudra.config import RolloutValidationConfig, TrainConfig
 from samudra.curriculum import Curriculum, TrainStage
-from samudra.data import StageLoaders, TrainData
+from samudra.data import StageLoaders, TrainerData
 from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
@@ -178,10 +178,12 @@ class Trainer[B: TrainBatch]:
 
     ``B`` is the type of the batches the data's loaders yield and the objective
     reads: a ``ModelBatch`` for the library's data and objectives, or a
-    loader's own ``TrainBatch``. A trainer type-checks only when the objective
-    and the data agree on it, so an objective can't be handed batches it can't
-    read. Callbacks that need ``ModelBatch``es, such as ``Validation``, say so
-    when the trainer is built.
+    loader's own ``TrainBatch``. When the objective's ``loss`` and the loaders'
+    ``__iter__`` are annotated, a type checker accepts the trainer only if they
+    agree on it. An unannotated method or a bare ``Objective`` reads as
+    ``Any`` and isn't checked. ``Validation`` reads ``ModelBatch``es from its
+    own ``OceanData``, and refuses to start a fit whose trainer trains on other
+    data.
     """
 
     model: Emulator
@@ -190,7 +192,7 @@ class Trainer[B: TrainBatch]:
         self,
         emulator: Emulator,
         objective: Objective[B],
-        data: TrainData[B],
+        data: TrainerData[B],
         *,
         curriculum: Curriculum,
         optimizer: OptimizerFactory = torch.optim.Adam,
@@ -261,9 +263,6 @@ class Trainer[B: TrainBatch]:
         self.loaders: StageLoaders[B] | None = None
         self.train_loader: TrainBatchLoader[B]
         self.val_loader: TrainBatchLoader[B]
-
-        for callback in self.callbacks:
-            callback.on_init(self)
 
     @staticmethod
     def from_config(cfg: TrainConfig) -> "Trainer[ModelBatch]":
@@ -507,13 +506,14 @@ class Trainer[B: TrainBatch]:
                         loss_per_channel=loss_per_channel_reduce,
                         data_layout=self.data_layout,
                     ),
-                    "train/batch/data_load_time": metric_logger.meters[
-                        "data_load_time"
-                    ].value,
                     "train/batch/data_wait_time": metric_logger.meters[
                         "data_wait_time"
                     ].value,
                 }
+                # A batch that doesn't know its load time logs none, rather
+                # than repeating an earlier batch's.
+                if (load_stats := batch.load_stats) is not None:
+                    metrics["train/batch/data_load_time"] = load_stats.load_time_seconds
 
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value

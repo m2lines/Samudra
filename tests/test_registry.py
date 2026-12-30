@@ -105,6 +105,7 @@ def register_gained(name: str = "gained", **kwargs: Any) -> type[SamudraConfig]:
                 out_channels=data.out_channels,
                 input_steps=data.input_steps,
                 target=target,
+                precision=self.precision,
             )
 
     return GainedConfig
@@ -236,6 +237,37 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     # The checkpoint and the logger see the metrics a config's callbacks add.
     order = [type(c) for c in trainer.callbacks]
     assert order.index(Writes) < order.index(Checkpoint) < order.index(WandBLogging)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_an_emulator_built_without_the_model_s_precision_fails(train_config):
+    @sam.register_model("fp32_only")
+    class Fp32OnlyConfig(SamudraConfig):
+        def build_emulator(self, network, *, data, target):
+            return Gained(
+                network,
+                gain=1.0,
+                out_channels=data.out_channels,
+                input_steps=data.input_steps,
+                target=target,
+            )
+
+    cfg = TrainConfig.model_validate(
+        {
+            **train_config.model_dump(),
+            "model": {
+                **train_config.model.model_dump(),
+                "type": "fp32_only",
+                "precision": "bf16",
+            },
+        }
+    )
+    with MultitonScope(), pytest.raises(ValueError, match="precision=self.precision"):
+        build_trainer(cfg)
 
 
 @pytest.mark.parametrize(

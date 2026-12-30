@@ -204,8 +204,15 @@ class SuccessiveHalving:
             monitor = checkpoint_monitor(
                 train_config.validation_score, train_config.rollout_validation
             )
-            if monitor.needs_rollout_validation and any(
-                not should_run_on_epoch_freq(epoch, monitor.every)
+            if train_config.validation_every.epochs != 1:
+                raise ValueError(
+                    f"Candidate {candidate.name}: an architecture search reads "
+                    "one-step validation every epoch, so leave validation_every at "
+                    "{epochs: 1}"
+                )
+            rollout_every = monitor.every if monitor.needs_rollout_validation else None
+            if rollout_every is not None and any(
+                not should_run_on_epoch_freq(epoch, rollout_every)
                 for epoch in self.rungs
             ):
                 raise ValueError(

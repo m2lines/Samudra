@@ -15,7 +15,6 @@ from samudra.constants import Boundary, Prognostic
 from samudra.models.modules import Attention, FeedForward, PerceiverIO
 from samudra.models.modules.augment_input import make_3d_coordinate_grid
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import autocast
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -61,7 +60,6 @@ class SamudraMini(nn.Module):
         query_chunk_size: int | None,
         perceiver_io: nn.Module,
         checkpointing: "Checkpointing | None",
-        use_bfloat16: bool,
     ) -> None:
         super().__init__()
         if query_chunk_size is not None and query_chunk_size <= 0:
@@ -78,7 +76,6 @@ class SamudraMini(nn.Module):
         )
         self.perceiver_io = perceiver_io
         self.query_chunk_size = query_chunk_size
-        self.use_bfloat16 = use_bfloat16
 
         if checkpointing == "all":
             apply_activation_checkpointing(
@@ -116,22 +113,22 @@ class SamudraMini(nn.Module):
                 f"tensor has {(H, W)} but resolution has {(len(lat), len(lon))}."
             )
 
-        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
-            # Pixel tokens: one token per (lat, lon), channels are token features.
-            tokens = rearrange(fts, "b c h w -> b (h w) c")
+        # Pixel tokens: one token per (lat, lon), channels are token features.
+        tokens = rearrange(fts, "b c h w -> b (h w) c")
 
-            coords = make_3d_coordinate_grid(lat, lon).to(
-                device=fts.device, dtype=fts.dtype
-            )
-            coords = rearrange(coords, "d h w -> (h w) d")
+        coords = make_3d_coordinate_grid(lat, lon).to(
+            device=fts.device, dtype=fts.dtype
+        )
+        coords = rearrange(coords, "d h w -> (h w) d")
 
-            data_tokens = self.input_embed(tokens) + self.data_coordinate_embed(
-                coords
-            ).unsqueeze(0).expand(B, -1, -1)
-            query_tokens = self.query_coordinate_embed(coords)
+        data_tokens = self.input_embed(tokens) + self.data_coordinate_embed(
+            coords
+        ).unsqueeze(0).expand(B, -1, -1)
+        query_tokens = self.query_coordinate_embed(coords)
 
-            out = self._decode(data_tokens, query_tokens)
+        out = self._decode(data_tokens, query_tokens)
 
+        # The emulator's autocast (precision: bf16) leaves this in bfloat16.
         out = out.to(torch.float32)
         out = rearrange(out, "b (h w) c -> b c h w", h=H, w=W)
         return out

@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from samudra.callbacks import Callback
     from samudra.data import OceanData
     from samudra.data_backend import TrainingSourceBackend
-    from samudra.datasets import TrainBatchLoader, TrainingWindows
+    from samudra.datasets import ModelBatch, TrainBatchLoader, TrainingWindows
     from samudra.utils.profiler import Profiler
     from samudra.utils.samplers import BatchSchedule
 
@@ -508,7 +508,7 @@ class CpuDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.train_data_loader import build_torch_batch_loader
 
         return build_torch_batch_loader(
@@ -542,7 +542,7 @@ class GpuDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.train_data_loader import build_torch_batch_loader
 
         return build_torch_batch_loader(
@@ -586,7 +586,7 @@ class RustDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 
         if requested := sorted({name for w in windows for name in w.inputs}):
@@ -2290,7 +2290,9 @@ class ObjectiveConfig(BaseConfig, abc.ABC):
     type: str = Field(default="", description="The objective type.")
 
     @abc.abstractmethod
-    def build(self, loss: LossFnWithContext, data: "OceanData") -> Objective:
+    def build(
+        self, loss: LossFnWithContext, data: "OceanData"
+    ) -> "Objective[ModelBatch]":
         """The objective, from the loss the config's ``loss`` builds."""
 
 
@@ -2335,7 +2337,9 @@ class RolloutObjectiveConfig(ObjectiveConfig):
         ),
     )
 
-    def build(self, loss: LossFnWithContext, data: "OceanData") -> Objective:
+    def build(
+        self, loss: LossFnWithContext, data: "OceanData"
+    ) -> "Objective[ModelBatch]":
         return Rollout(
             loss,
             detach_every=self.detach_every,

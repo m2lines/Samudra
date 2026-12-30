@@ -52,7 +52,7 @@ def test_train_batch_progress_counts_global_training_units():
         num_model_steps=num_model_steps,
     )
 
-    progress = TrainBatchProgress.from_model_batch(batch, world_size)
+    progress = batch.counts(world_size)
 
     assert progress.sample_windows == batch_size * world_size
     assert progress.model_examples == batch_size * world_size * num_model_steps
@@ -69,15 +69,13 @@ def test_train_batch_progress_counts_global_training_units():
         * output_grid[0]
         * output_grid[1]
     )
-    assert progress.input_grid_lat == input_grid[0]
-    assert progress.input_grid_lon == input_grid[1]
-    assert progress.output_grid_lat == output_grid[0]
-    assert progress.output_grid_lon == output_grid[1]
+    assert progress.input_grid == input_grid
+    assert progress.output_grid == output_grid
 
 
 def test_train_batch_progress_throughput_metrics_use_batch_seconds():
     batch = make_model_batch(batch_size=1, output_channels=1, output_grid=(2, 3))
-    progress = TrainBatchProgress.from_model_batch(batch, world_size=2)
+    progress = TrainBatchProgress(batch.counts(world_size=2))
     progress.batch_seconds = 0.5
 
     metrics = progress.to_throughput_metrics()

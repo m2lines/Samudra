@@ -34,7 +34,7 @@ from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scal
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.curriculum import TrainStage
 from samudra.data import OceanData
-from samudra.datasets import ModelBatch
+from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
@@ -67,12 +67,14 @@ logger = logging.getLogger(__name__)
 class BatchEnd:
     """A training batch, once its gradients are accumulated.
 
-    ``logs`` holds the batch's metrics, averaged across ranks, as they are sent
-    to W&B. ``progress`` says how much data the batch held, how long it took
-    and whether the optimizer stepped after it.
+    ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
+    library's data, or a loader's own ``TrainBatch``. ``logs`` holds the
+    batch's metrics, averaged across ranks, as they are sent to W&B.
+    ``progress`` says how much data the batch held, how long it took and
+    whether the optimizer stepped after it.
     """
 
-    batch: ModelBatch
+    batch: TrainBatch
     output: TrainBatchOutput
     progress: TrainBatchProgress
     logs: dict[str, Any]
@@ -94,7 +96,12 @@ class EpochEnd:
 
 
 class Callback:
-    """Observes training. Every hook does nothing until a subclass overrides it."""
+    """Observes training. Every hook does nothing until a subclass overrides it.
+
+    ``on_fit_start`` runs before any data is loaded, so a callback that can't
+    work with a trainer (with its data, say) can raise there rather than
+    partway through a run.
+    """
 
     def on_fit_start(self, trainer: "Trainer") -> None:
         pass
@@ -212,6 +219,12 @@ class Validation(Callback):
     epochs 1, 1 + image_every, ...), or with ``every_updates`` every
     ``image_every`` validations. ``max_batches`` caps the batches, for
     debugging.
+
+    It scores the trainer's validation batches with ``data``'s grid,
+    statistics and layout, so ``data`` must be the data the trainer trains on,
+    the same object. A fit with other data, including a loader's own batch
+    type, stops before it loads any; validate such a run with a callback of
+    your own.
     """
 
     def __init__(
@@ -265,6 +278,16 @@ class Validation(Callback):
         )
         end.logs.update(logs)
         end.logs["validation_seconds"] = time.perf_counter() - start
+
+    def on_fit_start(self, trainer: "Trainer") -> None:
+        if trainer.data is not self.data:
+            raise ValueError(
+                "Validation scores the trainer's validation batches with its own "
+                "data's grid and statistics, but the trainer trains on other data "
+                f"(a {type(trainer.data).__name__}). Pass Validation the data "
+                "object the trainer was built with; for a loader's own batch "
+                "type, validate with a callback of your own."
+            )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
         if self.every_epochs is None or not should_run_on_epoch_freq(
@@ -756,7 +779,8 @@ class SearchStatus(Callback):
             "batches_seen": trainer.num_batches_seen,
             "optimizer_steps": trainer.train_progress.optimizer_steps,
             "loss": float(end.logs["train/batch/loss"]),
-            "data_load_seconds": end.logs["train/batch/data_load_time"],
+            # None for a batch that doesn't know its load time.
+            "data_load_seconds": end.logs.get("train/batch/data_load_time"),
             "data_wait_seconds": end.logs["train/batch/data_wait_time"],
             "batch_seconds": end.progress.batch_seconds,
         }

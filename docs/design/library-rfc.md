@@ -355,16 +355,23 @@ data side what each training sample must hold at each stage of the curriculum, b
 rollout needs 4 steps of labels:
 
 ```python
-class Objective(Protocol):
+class Objective[B: TrainBatch](Protocol):
     def window(self, stage: TrainStage) -> Window:
         """What each sample holds at this curriculum stage: Window(steps, inputs)."""
 
-    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
+    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput:
         """A scalar to minimize, plus a per-channel breakdown for logging."""
 
     # Optional, for objectives with state: after_batch(emulator, batch, output),
     # state_dict(), load_state_dict(state).
 ```
+
+**The batch type is the objective's and the data's to agree on.** `B` is a `ModelBatch` with the
+library's data. A data loader may yield its own batch type instead (a step over two grids, say):
+anything with `load_stats` and `counts(world_size) -> BatchCounts` is a `TrainBatch`. The trainer
+takes `data: TrainerData[B]`, a protocol with `layout` and `loaders(window, ...)` that `OceanData`
+satisfies, and `Trainer[B]` type-checks only when an annotated objective and annotated data agree
+on `B`.
 
 **A batch is a list of named steps.** `batch[0]` is the first step, `batch.steps` all of them, and
 `batch.ctx` the step context. Each `RolloutStep` has `prognostic` (the input history), `forcing`,
@@ -516,9 +523,15 @@ class Callback:
     def on_fit_start(self, trainer): ...
     def on_epoch_start(self, trainer, epoch): ...
     def on_batch_end(self, trainer, end: BatchEnd): ...   # batch, output, progress, logs
+                                                          # (batch: the loader's TrainBatch)
     def on_epoch_end(self, trainer, end: EpochEnd): ...   # epoch, train_logs, logs
     def on_fit_end(self, trainer): ...
 ```
+
+A callback that can't work with a trainer raises in `on_fit_start`, which sees the final callback
+list and runs before any data loads. One-step `Validation` does: it must be given the data the
+trainer trains on, the same object, since it scores the trainer's validation batches with that
+data's grid and statistics.
 
 **Callbacks run in list order, on every rank.** At the end of an epoch, validation callbacks add
 their metrics to `end.logs`, a later `Checkpoint(monitor=...)` reads its score from them, and the

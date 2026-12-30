@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
-from samudra.config import LOSSES, DynamicLossConfig
+from samudra.config import (
+    LOSSES,
+    BaseModelConfig,
+    DynamicLossConfig,
+    GradientLossConfig,
+)
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.loss import loss_fn_from_metric
 
@@ -99,3 +105,20 @@ def test_config_builds_plain_and_dynamic_variants(metric, dynamic):
     expected = torch.tensor([4.0, 4.0 if metric == "mse" else 2.0])
     torch.testing.assert_close(actual, expected)
     assert DynamicLossConfig().metric == "mse"
+
+
+def test_gradient_loss_wraps_longitude_as_a_model_s_own_pad_mode_says():
+    class OwnPad(BaseModelConfig):
+        pad: str = "constant"
+
+    data: Any = SimpleNamespace(layout=SimpleNamespace(prognostic_var_names=("a",)))
+    config = GradientLossConfig(alpha=1.0)
+    fn = config.build(data, OwnPad(), torch.device("cpu"))
+    pred = torch.ones(1, 1, 1, 2)
+    # MAE 1, plus the x-gradient's L1 at the zero-padded east edge: (0 + 1/2) / 2.
+    actual = fn(
+        pred, torch.zeros_like(pred), grid(torch.ones(1, 1, 2, dtype=torch.bool))
+    )
+    torch.testing.assert_close(actual, torch.tensor([1.25]))
+    with pytest.raises(ValidationError, match="circular"):
+        config.build(data, OwnPad(pad="circulr"), torch.device("cpu"))

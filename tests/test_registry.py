@@ -18,6 +18,7 @@ from typing import Annotated, Any, cast
 
 import pytest
 import torch
+import torch.nn.functional as F
 import yaml
 from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
 
@@ -37,6 +38,7 @@ from samudra.config import (
     MSELossConfig,
     Om4DataSourceConfig,
     OptimizerConfig,
+    PaddingConfig,
     RolloutObjectiveConfig,
     SamudraConfig,
     SamudraMiniConfig,
@@ -46,6 +48,7 @@ from samudra.config import (
 )
 from samudra.config_base import TopLevelConfig
 from samudra.emulator import Emulator
+from samudra.models import Padding
 from samudra.objective import Rollout
 from samudra.targets import States
 from samudra.train import build_trainer
@@ -79,15 +82,10 @@ def registrations():
 
 
 class Gained(Emulator):
-    """An emulator built in code: the stock one, its output scaled by a weight."""
+    """An emulator of its own: its network's output scaled by a weight."""
 
-    def __init__(self, configured: Emulator, gain: float) -> None:
-        super().__init__(
-            configured.network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
+    def __init__(self, network: torch.nn.Module, *, gain: float, **kwargs: Any) -> None:
+        super().__init__(network, **kwargs)
         self.gain = torch.nn.Parameter(torch.tensor(gain))
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -100,8 +98,14 @@ def register_gained(name: str = "gained", **kwargs: Any) -> type[SamudraConfig]:
     class GainedConfig(SamudraConfig):
         gain: float = 1.0
 
-        def build(self, data: sam.OceanData) -> Emulator:
-            return Gained(super().build(data), self.gain)
+        def build_emulator(self, network, *, data, target):
+            return Gained(
+                network,
+                gain=self.gain,
+                out_channels=data.out_channels,
+                input_steps=data.input_steps,
+                target=target,
+            )
 
     return GainedConfig
 
@@ -535,6 +539,32 @@ def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):
 
     cfg = TrainConfig.from_yaml(write_config(tmp_path, model={"type": "own_build"}))
     assert cfg.model.build(cast(Any, None)) == "built"
+
+
+def test_a_registered_padding_reaches_every_block_and_reloads_as_saved():
+    class OpenBoundaries(Padding):
+        def forward(self, x, n):
+            return F.pad(x, (n, n, n, n), mode="replicate") if n else x
+
+    @sam.register_padding("open")
+    class OpenConfig(PaddingConfig):
+        def build(self):
+            return OpenBoundaries()
+
+    config = SamudraConfig.model_validate(
+        {"unet": {"ch_width": [2], "dilation": [1], "n_layers": [1]}, "pad": "open"}
+    )
+    network = config.build_network(
+        prog_channels=1,
+        boundary_channels=1,
+        out_channels=1,
+        input_steps=1,
+        grid_sizes=[(4, 8)],
+    )
+
+    paddings = [m for m in network.modules() if isinstance(m, Padding)]
+    assert paddings and all(isinstance(m, OpenBoundaries) for m in paddings)
+    assert SamudraConfig.model_validate(config.model_dump()) == config
 
 
 def test_a_slot_keeps_its_field_settings_when_types_are_added():

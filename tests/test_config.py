@@ -20,6 +20,7 @@ from samudra.config import (
     CpuDataLoadingConfig,
     DataConfig,
     EvalConfig,
+    GlobePaddingConfig,
     GpuDataLoadingConfig,
     IncrementsConfig,
     JulianDate,
@@ -30,6 +31,8 @@ from samudra.config import (
     RolloutValidationConfig,
     RustDataLoadingConfig,
     SamudraConfig,
+    SamudraMiniConfig,
+    SamudraMultiConfig,
     StatesConfig,
     TrainConfig,
 )
@@ -854,6 +857,51 @@ def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
     # Saved run configs spell out the old default.
     target = SamudraConfig.model_validate({"pred_residuals": False}).target
     assert target == StatesConfig()
+
+
+@pytest.mark.parametrize(
+    "preset,expected",
+    [
+        ("samudra_mini_om4", SamudraMiniConfig),
+        ("samudra_multi_om4", SamudraMultiConfig),
+    ],
+)
+def test_presets_with_the_old_unet_settings_infer_their_model(preset, expected):
+    # The presets set `last_kernel_size: 3` and `pad: circular`, and no type.
+    cfg = TrainConfig.from_yaml_and_cli([f"{preset}/train.yaml"])
+    assert type(cfg.model) is expected
+
+
+def test_a_unet_setting_a_model_does_not_read_fails_unless_the_old_default():
+    with pytest.raises(ValidationError, match="doesn't read it"):
+        SamudraMiniConfig.model_validate({"last_kernel_size": 5})
+    # The old default however spelled: from the command line, or as saved now.
+    SamudraMiniConfig.model_validate(
+        {
+            "last_kernel_size": "3",
+            "add_3d_coordinates": "false",
+            "pad": {"mode": "circular"},
+        }
+    )
+
+
+@pytest.mark.parametrize("pad", ["reflect", {"mode": "reflect"}])
+def test_a_padding_mode_alone_is_the_globe_padding_with_that_mode(pad):
+    config = SamudraConfig.model_validate({"pad": pad})
+    assert config.pad == GlobePaddingConfig(mode="reflect")
+
+
+@pytest.mark.parametrize("target", ["states", "increments"])
+def test_a_nonzero_land_fill_needs_an_increments_target(target):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    values["data"]["masked_fill_value"] = -1.0
+    values["model"] = {**values["model"], "target": target}
+    if target == "states":
+        with pytest.raises(ValidationError, match="writes 0 on land"):
+            TrainConfig.model_validate(values)
+    else:
+        TrainConfig.model_validate(values)
 
 
 def test_the_old_data_stride_setting_is_data_strides(tmp_path):

@@ -4,12 +4,13 @@
 
 # 1° OM4 v2026-09 as the residual 2→1 control (Samudra 2's 1° recipe) reads it:
 # two input states, one five-day output per call, through the Rust loader.
-# Copied from experiments/lstm-vs-samudra2/configs/data.yaml. data_root must be
-# the staged copy with hfds_anomalies stored and OM4_increment_rms.zarr linked in.
+# Adapted from experiments/lstm-vs-samudra2/configs/data.yaml, without
+# hfds_anomalies: main's Rust loader rejects derived boundary variables. One
+# forcing channel fewer barely changes the network's compute.
 sources:
   - type: om4
     prognostic_vars_key: thermo_dynamic_all
-    boundary_vars_key: tau_hfds_hfds_anom
+    boundary_vars_key: tau_hfds
     train_time:
       start: "1975-01-03"
       end: "2013-09-30"

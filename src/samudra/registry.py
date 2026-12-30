@@ -301,6 +301,10 @@ def new_registry(
     ``@REGISTRY.register(name)``. A plugin makes a registry for parts of its
     own that vary, as Samudra does for models and losses.
     """
+    if any(registry.category == category for registry in _REGISTRIES):
+        raise ValueError(
+            f"A registry for {category!r} already exists; pick another category name."
+        )
     registry = Registry(category, base, infer_type=infer_type, decorator=decorator)
     _REGISTRIES.append(registry)
     return registry
@@ -410,6 +414,7 @@ def _loading_from(source: Source) -> Iterator[None]:
     global _loading
     previous, _loading = _loading, source
     before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
+    registries_before = len(_REGISTRIES)
     registering = dict(_registering)
     try:
         yield
@@ -420,6 +425,7 @@ def _loading_from(source: Source) -> Iterator[None]:
         for module in set(_registering) - set(registering):
             if module.partition(".")[0] != "samudra":
                 sys.modules.pop(module, None)
+        del _REGISTRIES[registries_before:]  # registries the plugin made
         for registry, entries in before:
             registry._entries = entries
         _registering.clear()

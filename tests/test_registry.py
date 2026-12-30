@@ -377,6 +377,9 @@ def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
     assert "penalty registry's `register` decorator" in str(error.value)
     with pytest.raises(TypeError):
         sam.new_registry("not_a_config", cast(Any, lambda: None))  # mypy rejects it too
+    with pytest.raises(ValueError, match="already exists"):
+        existing = registry.registries()[0]
+        sam.new_registry(existing.category, existing.base)
 
 
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(
@@ -503,16 +506,25 @@ def test_a_plugin_that_fails_partway_registers_nothing(tmp_path, monkeypatch):
     )
     write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
     module = tmp_path / "samudra_test_plugin_partway.py"
-    fixed = "import samudra_test_plugin_middle\n" + module.read_text()
+    fixed = (
+        "import samudra_test_plugin_middle\n"
+        + module.read_text()
+        + "\nfrom samudra.config_base import BaseConfig\n"
+        + "\nclass PartConfig(BaseConfig):\n    type: str = ''\n"
+        + "\nPARTS = sam.new_registry('samudra_test_part', PartConfig)\n"
+    )
     module.write_text(fixed + "\nraise RuntimeError('typo')\n")
+    categories = lambda: [r.category for r in registry.registries()]  # noqa: E731
 
     with pytest.raises(RuntimeError, match="typo"):
         registry.import_plugins(["samudra_test_plugin_partway"])
     assert "partway" not in MODELS and "helper" not in MODELS
+    assert "samudra_test_part" not in categories()
 
     module.write_text(fixed)
     registry.import_plugins(["samudra_test_plugin_partway"])
     assert "partway" in MODELS and "helper" in MODELS
+    assert categories().count("samudra_test_part") == 1
 
 
 def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):

@@ -1502,6 +1502,7 @@ def test_an_objective_reports_its_metrics_in_training_and_validation(
     trainer_pair: TrainPair,
 ):
     _, base = trainer_pair
+    assert isinstance(base.data, OceanData)
     loss_fn = cast(Rollout, base.objective).loss_fn
     recorder = LogRecorder()
     trainer = Trainer(

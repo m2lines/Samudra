@@ -87,6 +87,13 @@ class ReportsMetrics(Protocol):
     ``metric_names = ("skill",)``: the protocol reads it as a property, so a
     type checker accepts the narrower tuple type. The trainer checks the
     declaration once, when it is built.
+
+    Return each metric as a tensor already on the training device, built from
+    tensors there (``loss.new_tensor(c)``, ``loss.detach().neg()``), or as a
+    CPU tensor, which the trainer moves after the step. Building one with
+    ``torch.tensor(x, device="cuda")`` inside ``loss`` copies from the host
+    mid-step, which stalls the GPU's queue: on a 1° model that cost about 2 ms
+    a step, 1.5%.
     """
 
     @property

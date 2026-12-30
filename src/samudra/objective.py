@@ -15,25 +15,20 @@ from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 
-#: The metric that holds a loss broken down by channel: one value per channel,
-#: ``output_steps × prognostic channels``, time-major, summed over the rollout's
-#: steps. The trainer logs it by channel, depth and variable, and the dynamic
-#: loss reads it.
-LOSS_PER_CHANNEL = "loss_per_channel"
-
 
 @dataclasses.dataclass(frozen=True)
 class TrainBatchOutput:
     """What an objective's ``loss`` returns for one batch.
 
-    ``loss`` is the scalar the trainer backpropagates. ``metrics`` holds named
-    tensors to log, such as each term of the loss, and
-    ``"loss_per_channel"`` (``LOSS_PER_CHANNEL``), the loss broken down by
-    channel. Every key must be one of the objective's ``metric_names``; a
-    declared name may be left out of a batch that has no value for it.
+    ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
+    breaks it down for logging and for the dynamic loss's weights: one value
+    per channel, ``output_steps × prognostic channels``, time-major.
+    ``metrics`` holds other named scalars to log, such as each term of the
+    loss: one 0-d tensor for each of the objective's ``metric_names``.
     """
 
     loss: torch.Tensor
+    loss_per_channel: torch.Tensor
     metrics: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
@@ -72,20 +67,17 @@ class Objective(Protocol):
     save and restore it. Objectives with no state leave all three out.
 
     An objective that reports metrics declares their names in
-    ``metric_names``, a tuple of strings without ``/``. ``loss`` puts values
-    for them in ``TrainBatchOutput.metrics``. It may also define
-    ``validate(emulator, batch) -> dict[str, Tensor]``, which the one-step
-    validation calls on each validation batch, under the evaluation weights
-    and without gradients, alongside the one-step loss and RMSE. Either may
-    leave out a name it has no value for. Every rank reduces the declared names
-    in the same order (see ``MetricReducer``): a value is the sum over batches
-    and ranks, elementwise, divided by how many there were, and a name with no
-    values is left out. The trainer logs a scalar metric as
-    ``train/batch/<name>``, over the epoch as ``train/mean/<name>``, and from
-    ``validate`` as ``val/<name>``; it logs ``loss_per_channel`` by channel,
-    depth and variable, and other metrics with more than one value not at all.
-    A metric keeps its number of values for the whole run. Objectives without
-    metrics leave out both.
+    ``metric_names``, a tuple of strings without ``/``, and ``loss`` returns
+    a 0-d tensor for every one of them on every batch, in
+    ``TrainBatchOutput.metrics``. It may also define ``validate(emulator,
+    batch) -> dict[str, Tensor]``, which returns the same names, as 0-d
+    tensors, for each validation batch; the one-step validation calls it
+    under the evaluation weights and without gradients, alongside the
+    one-step loss and RMSE. A missing, undeclared or non-scalar metric is an
+    error. Like the loss, a metric is averaged over ranks and then over
+    batches, and logged as ``train/batch/<name>``, over the epoch as
+    ``train/mean/<name>``, and from ``validate`` as ``val/<name>``. Objectives
+    without metrics leave out both.
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -110,164 +102,40 @@ def declared_metric_names(objective: object) -> tuple[str, ...]:
     return names
 
 
-def pack_metrics(
-    names: Sequence[str],
-    sizes: Mapping[str, int],
-    sums: Mapping[str, torch.Tensor],
-    counts: Mapping[str, int],
-    device: torch.device | str,
+def stack_metrics(
+    names: Sequence[str], metrics: Mapping[str, torch.Tensor]
 ) -> torch.Tensor:
-    """Metrics' sums and counts as one flat tensor, in the order of ``names``.
+    """The values of ``names`` in ``metrics``, in that order, as one tensor.
 
-    The first ``len(names)`` entries are each name's count, how many values
-    were summed; then come the sums of each name with a size in ``sizes``,
-    flattened. A name missing from ``sums`` has a count of 0 and zero sums.
-    Packed tensors with the same ``sizes`` add, across batches or (with one
-    ``all_reduce``) across ranks, and ``metric_means`` turns them into means.
-    A sum whose size isn't the one in ``sizes`` is an error.
+    Every rank stacks the same names in the same order, so one collective
+    reduces them all. A name missing from ``metrics``, a key ``names`` doesn't
+    declare, or a value that isn't a 0-d tensor is an error.
     """
-    values = []
-    for name in names:
-        value = sums.get(name)
-        size = sizes.get(name)
-        if value is not None and value.numel() != size:
-            raise ValueError(
-                f"Metric {name!r} has {value.numel()} values here and {size} on "
-                "another rank or in another batch: a metric keeps its number of "
-                "values for the whole run"
-            )
-        if size is not None:
-            values.append(torch.zeros(size, device=device) if value is None else value)
-    count_values = [float(counts.get(name, 0)) for name in names]
-    return torch.cat([torch.tensor(count_values, device=device), *values])
-
-
-def metric_means(
-    names: Sequence[str], sizes: Mapping[str, int], packed: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    """Each name's sums over its count, from ``pack_metrics``' layout, on the CPU.
-
-    A name whose count is 0 had no values and is left out. Each mean is flat,
-    with one entry per value.
-    """
-    packed = packed.cpu()  # one transfer from the device
-    counts = packed[: len(names)]
-    means = {}
-    offset = len(names)
-    for index, name in enumerate(names):
-        if (size := sizes.get(name)) is None:
-            continue
-        if counts[index] > 0:
-            means[name] = packed[offset : offset + size] / counts[index]
-        offset += size
-    return means
-
-
-class MetricReducer:
-    """Sums an objective's metrics over batches and ranks.
-
-    ``add`` sums a batch's metrics on this rank. ``reduce`` sums what was added
-    since the last ``reduce`` across ranks, and returns each name's mean over
-    the values reported; ``means`` gives them over everything reduced so far.
-    Every rank must call ``reduce`` together. Each packs every declared name,
-    reported or not, so ranks whose batches differ still reduce tensors of one
-    layout, in one ``all_reduce``. Until every name's size is known, ``reduce``
-    first agrees on the sizes in a second, smaller one.
-    """
-
-    def __init__(self, names: Sequence[str], device: torch.device | str) -> None:
-        self.names = tuple(names)
-        self.device = device
-        self.sizes: dict[str, int] = {}
-        self._added: dict[str, torch.Tensor] = {}
-        self._added_counts: dict[str, int] = {}
-        self._sums: dict[str, torch.Tensor] = {}
-        self._counts = torch.zeros(len(self.names), device=device)
-
-    def add(self, metrics: Mapping[str, torch.Tensor]) -> None:
-        """Sum one batch's metrics on this rank."""
-        if undeclared := sorted(metrics.keys() - set(self.names)):
-            raise ValueError(
-                f"Metrics {undeclared} are not in the objective's metric_names "
-                f"{self.names}: declare every metric the objective reports"
-            )
-        for name, value in metrics.items():
-            value = value.detach().reshape(-1).to(self.device, torch.float32)
-            if (added := self._added.get(name)) is not None:
-                if added.numel() != value.numel():
-                    raise ValueError(
-                        f"Metric {name!r} had {added.numel()} values and now has "
-                        f"{value.numel()}: a metric keeps its number of values "
-                        "for the whole run"
-                    )
-                value = added + value
-            self._added[name] = value
-            self._added_counts[name] = self._added_counts.get(name, 0) + 1
-
-    def reduce(self) -> dict[str, torch.Tensor]:
-        """The means of what was added since the last ``reduce``, over all ranks."""
-        if len(self.sizes) < len(self.names):
-            self._agree_sizes()
-        packed = pack_metrics(
-            self.names, self.sizes, self._added, self._added_counts, self.device
+    if (reported := set(metrics)) != set(names):
+        raise ValueError(
+            f"An objective must report exactly its metric_names {tuple(names)} "
+            f"on every batch; missing {sorted(set(names) - reported)}, "
+            f"undeclared {sorted(reported - set(names))}"
         )
-        self._added, self._added_counts = {}, {}
-        if _distributed():
-            torch.distributed.all_reduce(packed)
-        self._counts += packed[: len(self.names)]
-        offset = len(self.names)
-        for name in self.names:
-            if (size := self.sizes.get(name)) is None:
-                continue
-            self._sums[name] = self._sums[name] + packed[offset : offset + size]
-            offset += size
-        return metric_means(self.names, self.sizes, packed)
-
-    def means(self) -> dict[str, torch.Tensor]:
-        """Each name's mean over everything reduced so far."""
-        packed = torch.cat(
-            [self._counts, *(self._sums[n] for n in self.names if n in self.sizes)]
-        )
-        return metric_means(self.names, self.sizes, packed)
-
-    def _agree_sizes(self) -> None:
-        local = [
-            self._added[name].numel() if name in self._added else 0
-            for name in self.names
-        ]
-        agreed = torch.tensor(local, device=self.device)
-        if _distributed():
-            torch.distributed.all_reduce(agreed, op=torch.distributed.ReduceOp.MAX)
-        for name, size in zip(self.names, agreed.tolist(), strict=True):
-            # pack_metrics fails if this rank's size differs.
-            if size and name not in self.sizes:
-                self.sizes[name] = size
-                self._sums[name] = torch.zeros(size, device=self.device)
-
-
-def _distributed() -> bool:
-    return (
-        torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-        and torch.distributed.get_world_size() > 1
-    )
+    if shaped := {
+        name: tuple(metrics[name].shape) for name in names if metrics[name].dim()
+    }:
+        raise ValueError(f"Metrics must be 0-d tensors, got shapes {shaped}")
+    return torch.stack([metrics[name].detach().float() for name in names])
 
 
 def add_metric_logs(
-    logs: dict[str, Any], prefix: str, means: Mapping[str, torch.Tensor]
+    logs: dict[str, Any], prefix: str, names: Sequence[str], values: torch.Tensor
 ) -> None:
-    """Add each scalar metric in ``means`` to ``logs`` as ``<prefix>/<name>``.
-
-    Metrics with more than one value are left out. A key already in ``logs``
-    is an error rather than overwritten.
+    """Add ``values``, stacked in the order of ``names``, to ``logs`` as
+    ``<prefix>/<name>``, as floats. A key already in ``logs`` is an error
+    rather than overwritten.
     """
-    for name, mean in means.items():
-        if mean.numel() != 1:
-            continue
+    for name, value in zip(names, values.tolist(), strict=True):
         key = f"{prefix}/{name}"
         if key in logs:
             raise ValueError(f"Metric {name!r} would overwrite the log {key!r}")
-        logs[key] = float(mean)
+        logs[key] = value
 
 
 class Rollout:
@@ -285,7 +153,7 @@ class Rollout:
     a fresh one-step prediction.
     """
 
-    metric_names: ClassVar[tuple[str, ...]] = (LOSS_PER_CHANNEL,)
+    metric_names: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -322,9 +190,7 @@ class Rollout:
             loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
             state = next_state
 
-        return TrainBatchOutput(
-            torch.mean(loss_per_channel), {LOSS_PER_CHANNEL: loss_per_channel}
-        )
+        return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
 
     def after_batch(
         self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
@@ -336,7 +202,7 @@ class Rollout:
             # Use the already-computed per-channel loss from the training
             # rollout to update DynamicLoss scales, avoiding a second forward
             # pass.  This introduces a delayed estimate but is more efficient.
-            loss_per_channel = output.metrics[LOSS_PER_CHANNEL]
+            loss_per_channel = output.loss_per_channel
             # Undo the dynamic scaling to recover the raw per-channel loss.
             if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
                 per_channel_scale = get_scales()

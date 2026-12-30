@@ -5,6 +5,7 @@
 import abc
 import dataclasses
 import datetime
+import re
 import warnings
 from collections.abc import Callable, Iterable
 from functools import cached_property, partial
@@ -1813,6 +1814,38 @@ class ScoreMonitor:
         return self.metric.startswith(ROLLOUT_VALIDATION_PREFIX)
 
 
+def _rollout_metric_horizon(
+    metric: str, rollout_validation: "RolloutValidationConfig"
+) -> dict[str, Any]:
+    """The horizon a ``rollout_val/`` metric scores, checked against the config.
+
+    With ``days``, rollout validation logs each horizon under
+    ``rollout_val/<days>d/``; otherwise under ``rollout_val/`` alone.
+    """
+    horizon = metric.removeprefix(ROLLOUT_VALIDATION_PREFIX).split("/")[0]
+    if rollout_validation.days:
+        valid = [
+            f"{ROLLOUT_VALIDATION_PREFIX}{days}d/" for days in rollout_validation.days
+        ]
+        days = next(
+            (days for days in rollout_validation.days if horizon == f"{days}d"), None
+        )
+        if days is None or "/" not in metric.removeprefix(ROLLOUT_VALIDATION_PREFIX):
+            raise ValueError(
+                f"validation_score {metric!r} names no configured rollout horizon: "
+                f"with rollout_validation.days, its metrics start with one of {valid}"
+            )
+        # "origin" as the rollout_rmse shorthand records it.
+        return {"days": days, "origin": "newest_input"}
+    if re.fullmatch(r"\d+d", horizon):
+        raise ValueError(
+            f"validation_score {metric!r} names a day horizon, but "
+            "rollout_validation has no days: its metrics start with "
+            f"{ROLLOUT_VALIDATION_PREFIX!r} and no horizon"
+        )
+    return {"model_steps": rollout_validation.model_steps}
+
+
 def checkpoint_monitor(
     validation_score: ValidationScoreName | ValidationScoreConfig,
     rollout_validation: "RolloutValidationConfig | None",
@@ -1834,6 +1867,7 @@ def checkpoint_monitor(
                 f"validation_score {metric!r} is logged by rollout validation, "
                 "which needs rollout_validation"
             )
+        identity["horizon"] = _rollout_metric_horizon(metric, rollout_validation)
         return ScoreMonitor(
             metric, rollout_validation.frequency, identity, validation_score.mode
         )

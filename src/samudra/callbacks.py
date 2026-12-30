@@ -37,14 +37,13 @@ from samudra.data import OceanData
 from samudra.datasets import ModelBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import (
-    LOSS_PER_CHANNEL,
-    MetricReducer,
     TrainBatchOutput,
     add_metric_logs,
     declared_metric_names,
+    stack_metrics,
 )
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.distributed import is_main_process
+from samudra.utils.distributed import all_reduce_mean, is_main_process
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
@@ -133,11 +132,9 @@ class LossScales(Callback):
             loss_scale_per_channel = self.loss_fn.loss_scale_per_channel()
             # Reshape from time-major channels to [input_step, variable] and
             # average along the history dimension.
-            loss_per_channel = (
-                end.output.metrics[LOSS_PER_CHANNEL]
-                .reshape(-1, loss_scale_per_channel.shape[0])
-                .mean(dim=0)
-            )
+            loss_per_channel = end.output.loss_per_channel.reshape(
+                -1, loss_scale_per_channel.shape[0]
+            ).mean(dim=0)
 
             unscaled_loss_per_channel = loss_per_channel / loss_scale_per_channel
             unscaled_loss = torch.mean(unscaled_loss_per_channel)
@@ -209,8 +206,7 @@ class Validation(Callback):
     loader, under the trainer's evaluation weights, and scores it with
     ``loss_fn`` and the validation aggregators on ``data``'s primary source.
     If the trainer's objective defines ``validate``, it also runs on each
-    batch, and its scalar metrics are logged as ``val/<name>``; see
-    ``Objective``.
+    batch, and its metrics are logged as ``val/<name>``; see ``Objective``.
     With ``log_images``, it adds images every ``image_every`` epochs (1-based:
     epochs 1, 1 + image_every, ...). ``max_batches`` caps the batches, for
     debugging.
@@ -259,7 +255,10 @@ class Validation(Callback):
         metric_logger = MetricLogger(delimiter="  ")
         header = f"One-Step Validation Epoch: [{epoch}]"
         objective_validate = getattr(trainer.objective, "validate", None)
-        reducer = MetricReducer(declared_metric_names(trainer.objective), device)
+        metric_names = declared_metric_names(trainer.objective)
+        # The objective's metrics, summed over this rank's batches.
+        metric_sums = torch.zeros(len(metric_names), device=device)
+        metric_batches = 0
 
         with torch.no_grad(), trainer.eval_weights():
             for batch_index, batch in enumerate(
@@ -271,12 +270,17 @@ class Validation(Callback):
                 aggregator.record_validation_batch(output)
                 metric_logger.update(loss=output.loss)
                 if objective_validate is not None:
-                    reducer.add(objective_validate(trainer.model, batch))
+                    metric_sums += stack_metrics(
+                        metric_names, objective_validate(trainer.model, batch)
+                    )
+                    metric_batches += 1
 
         logger.info("Aggregating validation logs")
         logs = dict(aggregator.get_logs(label="val"))
-        if objective_validate is not None and reducer.names:
-            add_metric_logs(logs, "val", reducer.reduce())
+        if objective_validate is not None and metric_names:
+            # Like the loss, a mean over batches, then over ranks.
+            means = all_reduce_mean(metric_sums / metric_batches)
+            add_metric_logs(logs, "val", metric_names, means)
         return logs
 
 

@@ -362,6 +362,16 @@ class SuccessiveHalving:
             raise ValueError(f"Refusing to overwrite {output}")
         args = [candidate.config, *candidate.args]
         train_config = TrainConfig.from_yaml_and_cli(args)
+        if not anchor and (score := state.get("score")) is not None:
+            monitor = checkpoint_monitor(
+                train_config.validation_score, train_config.rollout_validation
+            )
+            resolved = {"metric": monitor.metric, "mode": describe_mode(monitor.mode)}
+            if resolved != score:
+                raise ValueError(
+                    f"Candidate {name} scores {resolved}, but this search ranks "
+                    f"{score}: its config changed since the search started"
+                )
         train_config.epochs = self.rungs[rung]
         if (
             train_config.scheduler is not None

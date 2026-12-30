@@ -85,10 +85,11 @@ loss training minimizes. `Rollout` rolls the emulator out over the batch's
 steps, sums the per-step losses, and cuts the gradient every `detach_every`
 steps. It also refreshes the dynamic loss's channel weights after each batch.
 
-An objective can report named metrics, such as each term of its loss. It
-declares their names in `metric_names`, returns values in
-`TrainBatchOutput.metrics`, and may add a `validate(emulator, batch)` that
-one-step validation calls on each batch. They are logged as
+An objective can report named scalar metrics, such as each term of its loss.
+It declares their names in `metric_names` and returns a 0-d tensor for each in
+`TrainBatchOutput.metrics` on every batch. It may add a
+`validate(emulator, batch)`, returning the same names, that one-step
+validation calls on each batch. They are logged as
 `train/batch/<name>`, `train/mean/<name>` and `val/<name>`, and any of them can
 be the `validation_score` that selects checkpoints.
 

@@ -11,16 +11,14 @@ from samudra.aggregator.loss import (
     get_variable_loss_dict,
 )
 from samudra.constants import DataLayout
+from samudra.objective import TrainBatchOutput
 from samudra.utils.distributed import all_reduce_mean
 from samudra.utils.output import ValBatchOutput
 from samudra.utils.wandb import Metrics
 
 
 class TrainAggregator:
-    """Aggregates the loss and per-channel loss of one-step batches for an epoch.
-
-    The trainer reduces its own loss and metrics; validation builds on this.
-    """
+    """Aggregates train statistics for an epoch."""
 
     def __init__(self, data_layout: DataLayout):
         self.data_layout = data_layout
@@ -29,7 +27,7 @@ class TrainAggregator:
         self._loss_per_channel = torch.tensor(torch.nan)
 
     @torch.no_grad()
-    def record_batch(self, batch: ValBatchOutput):
+    def record_batch(self, batch: TrainBatchOutput | ValBatchOutput):
         if self._n_batches == 0:
             self._loss = batch.loss
             self._loss_per_channel = batch.loss_per_channel

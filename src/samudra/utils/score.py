@@ -12,6 +12,8 @@ and report the raw score while ranking by its mode.
 import math
 from typing import Any, Literal
 
+from pydantic import Field
+
 from samudra.config_base import BaseConfig
 
 
@@ -20,7 +22,7 @@ class TargetMode(BaseConfig):
     ratio that should be near 1.
     """
 
-    target: float
+    target: float = Field(allow_inf_nan=False)
 
 
 #: ``min`` keeps the lowest score, ``max`` the highest, and ``{target: t}`` the

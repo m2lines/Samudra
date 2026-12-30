@@ -1035,6 +1035,35 @@ def test_checkpoint_keeps_the_best_score_for_its_mode(mode, best_epochs, monkeyp
     assert checkpoint.best_score == [1.0, 3.0, 2.0][best_epochs[-1] - 1]
 
 
+def test_a_named_rollout_metric_resets_its_best_when_its_horizon_changes():
+    from samudra.config import RolloutValidationConfig
+
+    score = ValidationScoreConfig(metric="rollout_val/normalized_rmse/channel_mean")
+    before = checkpoint_for(score, RolloutValidationConfig(model_steps=20))
+    after = checkpoint_for(score, RolloutValidationConfig(model_steps=10))
+
+    after.restore(
+        {
+            "best_validation_score": 2.5,
+            "validation_checkpoint_identity": before.identity,
+        }
+    )
+
+    assert after.best_score == float("inf")
+
+
+def test_a_named_rollout_metric_must_be_a_configured_horizon():
+    from samudra.config import RolloutValidationConfig
+
+    with pytest.raises(ValueError, match="rollout_val/90d/"):
+        checkpoint_monitor(
+            ValidationScoreConfig(
+                metric="rollout_val/30d/normalized_rmse/channel_mean"
+            ),
+            RolloutValidationConfig(days=[90]),
+        )
+
+
 @pytest.mark.parametrize(
     "saved_identity,expected",
     [
@@ -1376,8 +1405,6 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
 class WeightedRollout(torch.nn.Module):
     """A rollout whose loss carries a learned scale, as learned loss weights do."""
 
-    metric_names = Rollout.metric_names
-
     def __init__(self, loss_fn):
         super().__init__()
         self.rollout = Rollout(loss_fn)
@@ -1389,7 +1416,8 @@ class WeightedRollout(torch.nn.Module):
     def loss(self, emulator, batch):
         output = self.rollout.loss(emulator, batch)
         return TrainBatchOutput(
-            output.loss * self.log_scale.exp() - self.log_scale, output.metrics
+            output.loss * self.log_scale.exp() - self.log_scale,
+            output.loss_per_channel,
         )
 
 
@@ -1428,17 +1456,16 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
 
 
 class ReportingRollout(Rollout):
-    """A rollout that reports one metric in training and another in validation."""
+    """A rollout that reports a metric in training and in validation."""
 
-    metric_names = (*Rollout.metric_names, "in_training", "in_validation")
+    metric_names = ("skill",)
 
     def loss(self, emulator, batch):
         output = super().loss(emulator, batch)
-        metrics = {**output.metrics, "in_training": torch.tensor(2.0)}
-        return dataclasses.replace(output, metrics=metrics)
+        return dataclasses.replace(output, metrics={"skill": torch.tensor(2.0)})
 
     def validate(self, emulator, batch):
-        return {"in_validation": torch.tensor(5.0)}
+        return {"skill": torch.tensor(5.0)}
 
 
 class LogRecorder(Callback):
@@ -1479,17 +1506,9 @@ def test_an_objective_reports_its_metrics_in_training_and_validation(
 
     (batch,) = recorder.batch_logs
     (epoch,) = recorder.epoch_logs
-    assert batch["train/batch/in_training"] == 2.0
-    assert epoch["train/mean/in_training"] == 2.0
-    assert epoch["val/in_validation"] == 5.0
+    assert batch["train/batch/skill"] == 2.0
+    assert epoch["train/mean/skill"] == 2.0
+    assert epoch["val/skill"] == 5.0
     # Validation keeps the logs checkpointing and the search read.
     assert "val/mean/loss" in epoch
     assert "val/reduced/normalized_rmse/channel_mean" in epoch
-    # A name with no values is left out rather than logged as 0 or NaN.
-    assert "train/batch/in_validation" not in batch
-    assert "train/mean/in_validation" not in epoch
-    # The per-channel loss is logged by variable, as before, not as one metric.
-    variable = trainer.data_layout.variables[0]
-    assert f"train/loss/variable/{variable}_loss" in batch
-    assert f"train/loss/variable/{variable}_loss" in epoch
-    assert "train/mean/loss_per_channel" not in epoch

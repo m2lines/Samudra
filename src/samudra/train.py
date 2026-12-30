@@ -19,6 +19,7 @@ import dask
 import torch
 import torch.nn as nn
 
+from samudra.aggregator import Aggregator
 from samudra.aggregator.loss import (
     get_channel_loss_dict,
     get_depth_loss_dict,
@@ -41,13 +42,12 @@ from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import (
-    LOSS_PER_CHANNEL,
-    MetricReducer,
     Objective,
     ObjectiveLoss,
     TrainBatchOutput,
     add_metric_logs,
     declared_metric_names,
+    stack_metrics,
 )
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -179,8 +179,6 @@ class Trainer:
 
         self.data = data
         self.data_layout = data.layout.to(self.device)
-        # Metric means come back on the CPU, so their logs index with this.
-        self._cpu_data_layout = data.layout.to(torch.device("cpu"))
         self.model = emulator.to(self.device)
         self.objective = objective
         self.curriculum = curriculum
@@ -347,6 +345,7 @@ class Trainer:
 
     def train_one_epoch(self, epoch, *, max_optimizer_steps: int | None = None):
         self.model.train(True)
+        train_aggregator = Aggregator.get_train_aggregator(self.data_layout)
         metric_logger = MetricLogger(delimiter="  ")
         metric_logger.add_meter("lr", SmoothedValue(window_size=1, fmt="{value:.6f}"))
         header = f"Training Epoch: [{epoch}]"
@@ -363,10 +362,9 @@ class Trainer:
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
 
-        # The objective's metrics, summed over ranks and the epoch's batches.
+        # The objective's metrics, averaged over ranks, summed over batches.
         metric_names = declared_metric_names(self.objective)
-        metrics_reducer = MetricReducer(metric_names, self.device)
-        epoch_loss = torch.zeros((), device=self.device)
+        epoch_metrics = torch.zeros(len(metric_names), device=self.device)
         epoch_batches = 0
 
         # Calculate how many batches will be in the final incomplete accumulation cycle (if any)
@@ -422,8 +420,7 @@ class Trainer:
                     else:
                         scaled_loss.backward()
 
-                epoch_loss += batch_output.loss.detach()
-                epoch_batches += 1
+                train_aggregator.record_batch(batch_output)
 
                 self.num_batches_seen += 1
 
@@ -447,6 +444,9 @@ class Trainer:
             with torch.no_grad():
                 # Reduce losses
                 loss_value_reduce = all_reduce_mean(batch_output.loss.detach())
+                loss_per_channel_reduce = all_reduce_mean(
+                    batch_output.loss_per_channel.detach()
+                )
                 metrics = {
                     "train/batch/loss": loss_value_reduce,
                     "train/batch/lr": lr,
@@ -454,6 +454,21 @@ class Trainer:
                     **batch_progress.to_metrics(),
                     **self.train_progress.to_metrics(),
                     **batch_progress.to_throughput_metrics(),
+                    **get_channel_loss_dict(
+                        label="train",
+                        loss_per_channel=loss_per_channel_reduce,
+                        data_layout=self.data_layout,
+                    ),
+                    **get_depth_loss_dict(
+                        label="train",
+                        loss_per_channel=loss_per_channel_reduce,
+                        data_layout=self.data_layout,
+                    ),
+                    **get_variable_loss_dict(
+                        label="train",
+                        loss_per_channel=loss_per_channel_reduce,
+                        data_layout=self.data_layout,
+                    ),
                     "train/batch/data_load_time": metric_logger.meters[
                         "data_load_time"
                     ].value,
@@ -461,14 +476,18 @@ class Trainer:
                         "data_wait_time"
                     ].value,
                 }
-                # Skipped without metrics, so a run without them adds no
-                # collective. An undeclared key still fails in add.
-                if metric_names or batch_output.metrics:
-                    metrics_reducer.add(batch_output.metrics)
-                    self._log_metrics(metrics, "train/batch", metrics_reducer.reduce())
 
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
+
+            # The default objective reports none, so its loop adds no collective.
+            if metric_names or batch_output.metrics:
+                batch_metrics = all_reduce_mean(
+                    stack_metrics(metric_names, batch_output.metrics)
+                )
+                epoch_metrics += batch_metrics
+                epoch_batches += 1
+                add_metric_logs(metrics, "train/batch", metric_names, batch_metrics)
 
             batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
             for callback in self.callbacks:
@@ -494,34 +513,12 @@ class Trainer:
             self.scheduler.step()
 
         logger.info(f"Aggregating train logs")
-        logs: dict[str, Any] = {
-            "train/mean/loss": float(all_reduce_mean(epoch_loss / epoch_batches))
-        }
+        logs = dict(train_aggregator.get_logs())
         if metric_names:
-            self._log_metrics(logs, "train/mean", metrics_reducer.means())
+            add_metric_logs(
+                logs, "train/mean", metric_names, epoch_metrics / epoch_batches
+            )
         return logs
-
-    def _log_metrics(
-        self, logs: dict[str, Any], prefix: str, means: dict[str, torch.Tensor]
-    ) -> None:
-        """Add the objective's metrics to ``logs``: the per-channel loss by
-        channel, depth and variable, and each scalar as ``<prefix>/<name>``.
-        """
-        if (loss_per_channel := means.pop(LOSS_PER_CHANNEL, None)) is not None:
-            for loss_dict in (
-                get_channel_loss_dict,
-                get_depth_loss_dict,
-                get_variable_loss_dict,
-            ):
-                logs.update(
-                    (key, float(value))
-                    for key, value in loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel,
-                        data_layout=self._cpu_data_layout,
-                    ).items()
-                )
-        add_metric_logs(logs, prefix, means)
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's

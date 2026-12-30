@@ -87,9 +87,11 @@ steps. It also refreshes the dynamic loss's channel weights after each batch.
 
 An objective can report named scalar metrics, such as each term of its loss.
 It declares their names in `metric_names` and returns a 0-d tensor for each in
-`TrainBatchOutput.metrics` on every batch. It may add a
-`validate(emulator, batch)`, returning the same names, that one-step
-validation calls on each batch. They are logged as
+`TrainBatchOutput.metrics` on every batch. To report them in validation too,
+it implements the `Validates` protocol: a `validate(emulator, batch)` that
+returns the same names, which one-step validation calls on each batch. The
+trainer checks the declaration once, when it is built, so a bad one fails
+before any data loads. They are logged as
 `train/batch/<name>`, `train/mean/<name>` and `val/<name>`, and any of them can
 be the `validation_score` that selects checkpoints.
 

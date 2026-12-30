@@ -201,8 +201,8 @@ class Trainer:
     ``None`` turns the clip off, for an objective that clips its own way. An
     objective that implements ``GatesUpdates`` (``samudra.objective``) sees
     each update's gradients before the clip, and may clip them and skip the
-    update; a skipped update changes neither the weights, the EMA, a per-update
-    schedule nor the count of updates.
+    update; a skipped update leaves the weights, the EMA, a per-update schedule
+    and the count of updates as they were.
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``;

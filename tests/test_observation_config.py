@@ -119,6 +119,7 @@ def test_scientific_identity_ignores_stop_controls_but_tracks_recipe(tmp_path):
         {"main_updates": 0},
         {"post_training_learning_rate": 1e-8},
         {"scheduler": {"type": "linear_cooldown", "final_lr": 0.1}},
+        {"scheduler": {"type": "cosine", "target_epochs": 3}},
         {"batch_size": 2},
         {"adam_betas": (0.9, 1.0)},
         # Caches that the configured loading or forcing mode would never read.

@@ -161,6 +161,11 @@ class ObservationTrainConfig(TopLevelConfig):
                 self.post_training_learning_rate or self.learning_rate,
             ),
         ):
+            if scheduler is not None and scheduler.target_epochs is not None:
+                raise ValueError(
+                    "An observation schedule spans its phase's updates; "
+                    "scheduler.target_epochs doesn't apply"
+                )
             if (
                 isinstance(scheduler, LinearCooldownSchedulerConfig)
                 and scheduler.final_lr > rate

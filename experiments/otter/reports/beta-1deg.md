@@ -4,13 +4,48 @@ SPDX-FileCopyrightText: 2026 Samudra Authors
 SPDX-License-Identifier: CC-BY-4.0
 -->
 
-# Otter at 1°: better short-term forecasts, worse long rollouts
+# Porting Otter to the ocean: better short-term forecasts, worse long rollouts
 
-We trained the Otter port in this folder (a Swin transformer shaped as a U-Net; see the [README](../README.md)) at
-1° on OM4, with the same data and the same base-plus-fine-tune recipe as Samudra 2, and scored both on an 8-year
-forecast. These are single-seed results from Empire AI Beta, run on 2026-12-29 and 2026-12-30.
+By Alex Merose and Claude (Opus 5.5). Runs on Empire AI Beta, 2026-12-29 and 2026-12-30.
 
-**In short:**
+> **Early result.** This is a work-in-progress comparison. It isn't a published result, and it isn't an evaluation
+> of the published Otter model. It uses our own port of Otter's network (in this folder), one training run per
+> model, and a training recipe tuned over many experiments for Samudra 2 but not for Otter. We'll update it as the
+> fair-comparison runs in [What to try next](#what-to-try-next) come in.
+
+## Why this experiment
+
+Climate projections run ocean models over centuries of simulated time, and a high-resolution physics model can need
+months of supercomputer time to do it. A machine-learning *emulator* learns to imitate such a model. Given the
+ocean's state today and the forcing at its surface, it predicts the state a few days later, then feeds its own
+prediction back in to keep going. That autoregressive loop is called a *rollout*. Done well, an emulator runs
+thousands of times faster than the model it imitates. The hard part isn't one good step: it's staying accurate and
+physically plausible over thousands of steps, because each step's small error becomes the next step's input.
+
+**Samudra** is an ocean emulator ([Dheeshjith et al. 2025](https://arxiv.org/abs/2412.03795)). It learns from OM4,
+the ocean–sea-ice simulation of NOAA's Geophysical Fluid Dynamics Laboratory, run with the observed atmosphere of
+1958–2022. Every 5-day step, it predicts temperature, salinity and the eastward and northward currents at 19 depths,
+plus sea surface height. Its inputs are the two previous states and the wind stress and heat flux at the surface.
+[Samudra 2](https://m2lines.github.io/Samudra/samudra2/), its successor, uses a ConvNeXt U-Net: a convolutional
+network that processes the ocean at several resolutions.
+
+**Otter** is a recent atmosphere emulator from Richard Turner's group at Cambridge
+([Diaconu et al. 2026](https://arxiv.org/abs/2606.26421); code at
+[cambridge-mlg/otter](https://github.com/cambridge-mlg/otter)). It forecasts global weather competitively at medium
+range and trains in about three days on one GPU. Its network is a Swin transformer shaped as a U-Net: it cuts the
+globe into patches, and each patch attends to the others within a window around it.
+
+Weather emulation has largely moved to transformers. Whether that carries over to the ocean is an open question. The
+ocean changes more slowly than the atmosphere and is broken up by coastlines. An ocean emulator also has to stay
+stable for years, not the ten days a weather forecast needs. Otter is a good test case because it trains on about
+Samudra's budget. So we asked: **with the same data, target, loss and training schedule, how does Otter's network
+do on the ocean?**
+
+We ported Otter's network into Samudra's library and sized it to Samudra 2's parameter count and compute. We trained
+both on the same OM4 data at 1°, had each forecast eight years (2015–2022) from a single start, and scored the
+forecasts against the simulation. Throughout, "Otter" means our port, trained as described here.
+
+## Results at a glance
 
 - **Short term, Otter is better.** Its one-step validation loss, over every start date in the validation years, is
   19% lower than Samudra 2's (0.373 against 0.458). In the one 8-year forecast, its temperature and salinity errors
@@ -23,12 +58,6 @@ forecast. These are single-seed results from Empire AI Beta, run on 2026-12-29 a
   and RMSE penalizes variability that is out of place more than it penalizes smoothness.
 - **Otter's own token grid (patch 3) is clearly worse** than patch 2 on every measure.
 - **The choice between the two MSE losses doesn't matter.** Samudra 2 scores within 1–2% with either.
-
-## The question
-
-Can a different network family beat Samudra 2's ConvNeXt U-Net at the same budget? Otter is a recent
-atmosphere model that trains in about the compute Samudra trains in. This run asks how its architecture does on the
-ocean, with the same data, target and training schedule as Samudra 2, judged by the same scorecard.
 
 ## What was compared
 
@@ -136,16 +165,17 @@ schedule and batch size.
 
 ### What to try next
 
-Each of these would remove one difference:
+Each of these would remove one difference. The recipe swap is a 2 × 2 design: both networks with both recipes. The rules in [Rules for a fair comparison](#rules-for-a-fair-comparison) apply to all of them.
 
-| To test | Change | What it would tell us |
-| --- | --- | --- |
-| Is the recipe or the network behind the results? | Train Otter with Samudra 2's recipe: Adam, lr 6e-4 with cosine decay, no weight decay, 32 samples per update, fp32 or bf16 | Whether the short-term gain survives without Muon, and whether the long-term loss goes away |
-| The same, from the other side | Train Samudra 2 with Otter's recipe: Muon + AdamW, weight decay 0.1, warmup, 16 samples per update, bf16 | Whether the recipe alone gives Samudra 2 the short-term gain |
-| Does position knowledge hurt long rollouts? | Otter with `position_scales: 0` | Whether location features trade long-term stability for short-term skill |
-| Does working at 1° matter? | The `samudra_swin` arm in this folder: Samudra 2's U-Net with Swin blocks added at 2° and 4° | Whether attention helps when the network also has 1° convolutions |
-| Dropout | Otter with `dropout: 0` | Whether the train/eval mismatch adds rollout error |
-| Long-horizon selection | Select checkpoints on a longer validation rollout | Whether a better 8-year checkpoint already exists in these runs |
+| To test | Change | Applies to | What it would tell us |
+| --- | --- | --- | --- |
+| Is the recipe or the network behind the results? | Train Otter with Samudra 2's recipe: Adam, lr 6e-4 with cosine decay, no weight decay, 32 samples per update, fp32 or bf16 | Otter | Whether the short-term gain survives without Muon, and whether the long-term loss goes away |
+| The same, from the other side | Train Samudra 2 with Otter's recipe: Muon + AdamW, weight decay 0.1, warmup, 16 samples per update, bf16 | Samudra 2 | Whether the recipe alone gives Samudra 2 the short-term gain |
+| Does position knowledge hurt long rollouts? | Otter with `position_scales: 0` | Otter | Whether location features trade long-term stability for short-term skill |
+| Does working at 1° matter? | The `samudra_swin` arm in this folder: Samudra 2's U-Net with Swin blocks added at 2° and 4° | A third network | Whether attention helps when the network also has 1° convolutions |
+| Dropout | Otter with `dropout: 0` | Otter | Whether the train/eval mismatch adds rollout error |
+| Long-horizon selection | Select checkpoints on a longer validation rollout | Both | Whether a better 8-year checkpoint already exists in these runs |
+| Fine-tune length | Fine-tune both for longer, until the validation score stops improving | Both | Whether Otter's still-falling fine-tune score closes the gap |
 
 ## How it was scored
 
@@ -176,36 +206,56 @@ the same `mse` loss, so their validation losses are directly comparable.
 
 The 1-year rollout score is a mean over channels of normalized RMSE, the metric each run selected checkpoints by.
 
-In the 8-year forecast, Otter p2's RMSE relative to Samudra 2 (`mse`) by lead time:
+In the 8-year forecast, each model's RMSE against OM4 by lead time, as Otter p2 / Samudra 2 / persistence. Persistence
+keeps the ocean as it was on the start date:
 
-| Lead | `thetao` full depth | `thetao` upper | `so` full depth | `uo` upper | `zos` |
-| --- | --- | --- | --- | --- | --- |
-| 5 days | −10% | −10% | −12% | −6% | 0% |
-| 6 days to 1 month | −10% | −11% | −12% | −3% | −6% |
-| 1 to 3 months | −5% | −6% | −9% | +6% | −6% |
-| 3 months to 1 year | −4% | −6% | −7% | +7% | −6% |
+| Lead | `thetao` full depth (°C) | `so` full depth (psu) | `uo` upper (m s⁻¹) | `zos` (m) |
+| --- | --- | --- | --- | --- |
+| 5 days | 0.0311 / 0.0345 / 0.0543 | 0.00635 / 0.00723 / 0.00964 | 0.0116 / 0.0124 / 0.02 | 0.022 / 0.022 / 0.0254 |
+| 6 days to 1 month | 0.0605 / 0.0674 / 0.149 | 0.0118 / 0.0133 / 0.023 | 0.0189 / 0.0194 / 0.0411 | 0.0248 / 0.0264 / 0.0404 |
+| 1 to 3 months | 0.0953 / 0.1 / 0.328 | 0.017 / 0.0187 / 0.0426 | 0.0287 / 0.0271 / 0.0616 | 0.0296 / 0.0314 / 0.0654 |
+| 3 months to 1 year | 0.132 / 0.138 / 0.396 | 0.0227 / 0.0245 / 0.0576 | 0.036 / 0.0336 / 0.0712 | 0.0369 / 0.0393 / 0.0819 |
 
-Otter's advantage is largest in the first month and in temperature and salinity. Its upper-ocean currents fall
-behind after the first month.
+Both beat persistence at every lead. Otter is closer to the truth in the first month, by about 10% in temperature and
+salinity. Its upper-ocean currents fall behind Samudra 2's after the first month.
 
 ### Long term: Otter's error grows faster
 
 8-year RMSE, 2015–2022 (lower is better; in brackets, a 95% calendar-year bootstrap interval):
 
-| | Otter, patch 2 | Samudra 2 (`mse`) | Otter vs Samudra 2 | Otter, patch 3 | Samudra 2 (`legacy_mse`) |
+| | Otter, patch 2 | Samudra 2 (`mse`) | Climatology | Otter, patch 3 | Samudra 2 (`legacy_mse`) |
 | --- | --- | --- | --- | --- | --- |
-| `thetao` full depth (°C) | 0.206 [0.176, 0.234] | 0.190 [0.172, 0.205] | +9% | 0.284 | 0.188 |
-| `thetao` upper (°C) | 0.497 | 0.456 | +9% | 0.683 | 0.453 |
-| `so` full depth (psu) | 0.036 | 0.033 | +8% | 0.048 | 0.033 |
-| `uo` upper (m s⁻¹) | 0.041 | 0.035 | +16% | 0.048 | 0.035 |
-| `vo` upper (m s⁻¹) | 0.038 | 0.032 | +18% | 0.046 | 0.032 |
-| `uo`, `vo` deep | | | about 0% | | |
-| `zos` (m) | 0.060 | 0.046 | +31% | 0.084 | 0.044 |
+| `thetao` full depth (°C) | 0.206 [0.176, 0.234] | 0.190 [0.172, 0.205] | 0.257 | 0.284 | 0.188 |
+| `thetao` upper (°C) | 0.497 | 0.456 | 0.624 | 0.683 | 0.453 |
+| `so` full depth (psu) | 0.036 | 0.033 | 0.042 | 0.048 | 0.033 |
+| `uo` upper (m s⁻¹) | 0.041 | 0.035 | 0.048 | 0.048 | 0.035 |
+| `vo` upper (m s⁻¹) | 0.038 | 0.032 | 0.045 | 0.046 | 0.032 |
+| `uo`, `vo` deep | 0.0092, 0.0097 | 0.0092, 0.0097 | | | |
+| `zos` (m) | 0.060 | 0.046 | 0.056 | 0.084 | 0.044 |
 
-Published Samudra 2 scores 0.230 °C on full-depth `thetao`, so all but patch 3 beat it.
+Climatology forecasts the average state for each day of the year. Otter p2's sea surface height is further from the
+truth than climatology's. Published Samudra 2 scores 0.230 °C on full-depth `thetao`, so all but patch 3 beat it.
 
-The intervals overlap because the years differ from each other far more than the models do. Pairing the models year
-by year removes that. Otter p2's RMSE relative to Samudra 2 (`mse`), by calendar year:
+The intervals overlap because the years differ from each other far more than the models do. Each model's RMSE against OM4
+in each calendar year:
+
+| | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `thetao` full depth (°C), Otter p2 | 0.136 | 0.162 | 0.176 | 0.192 | 0.209 | 0.225 | 0.246 | 0.27 |
+| `thetao` full depth (°C), Samudra 2 | 0.141 | 0.167 | 0.177 | 0.187 | 0.195 | 0.204 | 0.212 | 0.222 |
+| `thetao` full depth (°C), climatology | 0.264 | 0.259 | 0.236 | 0.248 | 0.249 | 0.254 | 0.264 | 0.282 |
+| `so` full depth (psu), Otter p2 | 0.0233 | 0.0287 | 0.0313 | 0.0334 | 0.0363 | 0.0392 | 0.0426 | 0.0467 |
+| `so` full depth (psu), Samudra 2 | 0.025 | 0.0296 | 0.0311 | 0.0326 | 0.0341 | 0.0358 | 0.0369 | 0.0384 |
+| `so` full depth (psu), climatology | 0.0408 | 0.0425 | 0.0409 | 0.0409 | 0.0418 | 0.0432 | 0.0435 | 0.0456 |
+| `uo` upper (m s⁻¹), Otter p2 | 0.0366 | 0.0387 | 0.0402 | 0.04 | 0.0418 | 0.042 | 0.0422 | 0.0449 |
+| `uo` upper (m s⁻¹), Samudra 2 | 0.0339 | 0.0351 | 0.0355 | 0.0349 | 0.0356 | 0.0355 | 0.0348 | 0.0356 |
+| `uo` upper (m s⁻¹), climatology | 0.049 | 0.0488 | 0.0463 | 0.0465 | 0.0465 | 0.0476 | 0.0479 | 0.0476 |
+| `zos` (m), Otter p2 | 0.0377 | 0.0434 | 0.0483 | 0.0536 | 0.0604 | 0.067 | 0.074 | 0.083 |
+| `zos` (m), Samudra 2 | 0.0399 | 0.0439 | 0.0452 | 0.0462 | 0.0473 | 0.0482 | 0.0482 | 0.049 |
+| `zos` (m), climatology | 0.0601 | 0.059 | 0.0525 | 0.0537 | 0.0538 | 0.0537 | 0.056 | 0.0592 |
+
+Pairing the models year by year removes the year-to-year variation. Otter p2's RMSE relative to Samudra 2's, by
+calendar year:
 
 | | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 | Mean [95%] |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -291,6 +341,102 @@ included) scores within 1–2% on every row, which is inside the run-to-run nois
 temperature and salinity). The loss difference between the Otter runs and the earlier control explains none of
 the gap.
 
+## Why did one do better?
+
+Asking why splits into two questions. First, is something wrong on our side, a mistake that makes the comparison
+unfair? Second, if not, which real difference between the models explains the results?
+
+### Possible mistakes
+
+| Possible mistake | Status | Evidence |
+| --- | --- | --- |
+| The two predict different targets | Ruled out | Both predict the 5-day change scaled by `increment_rms`: `target: {type: increments, scale: increment_rms}` in Otter's run config, `residual: {scale: increment_rms}` in Samudra 2's. (Published Otter predicts an unscaled change, and published Samudra 2 the full state; neither of those is in this comparison.) |
+| Different data, forcing or split | Ruled out | Same store and normalization statistics, the same forcing (`tau_hfds_hfds_anom`), training on 1975 – Sept 2013, validating on Oct 2013 – Oct 2014 |
+| Different loss | Ruled out | Both `mse` over wet cells. The `legacy_mse` variant of Samudra 2 scores within 1–2%. |
+| Dropout left on during the forecast | Ruled out | The forecast calls `model.eval()` before rolling out |
+| Checkpoint selection favors one | Ruled out | The same criterion for both, on which they tie (0.268 against 0.266) |
+| bf16 at forecast time adds error at every step | Ruled out | Re-forecasting Otter in fp32 (job 266476, scored by 266477) changes every scorecard row by less than 0.4%, and every lead time by less than 0.05% |
+| Otter's fine-tune stopped early | Possible | Its 1-year validation score was still falling at the last epoch (0.2698 → 0.2677 over the last 5), while Samudra 2's had flattened (0.2663 → 0.2662). The fixed 36-epoch budget may short-change Otter. |
+| Unequal tuning | Possible, in Samudra 2's favor | Samudra 2's recipe has been tuned on this data over many experiments. Otter's comes from its atmosphere paper and wasn't tuned for the ocean. |
+| Noise | Unlikely for the main gap | One seed each, but run-to-run noise is 2–3%, against a 6–9% gap in temperature and salinity and 16–31% in currents and sea surface height |
+
+### What the evidence says about real differences
+
+Four facts need explaining:
+
+1. Otter is better at one step (19% lower loss) and over the first months.
+2. Its error grows faster. Its surface currents fall behind after a month, and its sea surface height falls
+   furthest behind by year 8.
+3. It keeps more variability than Samudra 2, and in the deep ocean more than the truth: anomaly variance ratios of
+   1.10 for deep temperature and 1.41 for deep salinity.
+4. Its extremes are further from the truth: warmer maxima and more water too cold to exist.
+
+| Hypothesis | For | Against or missing | Test |
+| --- | --- | --- | --- |
+| **The recipe fits one step better, not long rollouts better.** Muon, weight decay and twice the updates per epoch fit the one-step target more closely. | The one-step gain is large. In both base runs the 1-year rollout score bottoms out mid-training (Otter near epoch 40 at 0.283, Samudra 2 near epoch 35 at 0.268) and then worsens while the one-step loss keeps falling, so a better one-step fit isn't a better rollout. | Nothing separates recipe from network yet | Swap the recipes |
+| **Otter adds variability the ocean doesn't have.** Small errors that a smoother model damps grow instead. | Deep variance ratios above 1. The double penalty alone would leave the ratio at or below 1, so part of Otter's long-term error is spurious variability, not just sharpness. Fact 4 fits too. | Which scales carry it | Spectra from the standard figure suite (running); dropout 0 and no-position ablations |
+| **Working only at 2° and coarser hurts small-scale dynamics.** | Its errors are worst where fine scales matter: currents, behind from the first year, and sea surface height. Near coasts its 2022 surface-current error is 43% above Samudra 2's, against 25% in the open ocean. | Otherwise the extra error isn't where fine scales are. In 2022 its surface temperature error is 1% above Samudra 2's near coasts but 17% above in the open ocean, and in the 10% most variable cells it is 4% below. | Error by region (done, see below); the `samudra_swin` arm |
+| **Its patch grid leaves seams that grow during the rollout.** Each 2 × 2 patch becomes a token, and tokens become cells again through a stride-2 transposed convolution. | Its forecasts carry structure locked to the patch grid that OM4 and Samudra 2 don't have (see below), growing from mild in 2015 to strong in 2022, and strongest in the deep ocean where its variance exceeds the truth's. Patch 3, much the worse model, has the strongest seams. | How much of the 8-year RMSE the seams account for | Smooth both models' forecasts the same way at the 2-cell scale and compare how much each improves; Otter with overlapping patches or a smoothing layer after the transposed convolution |
+| **Knowing its position lets errors grow in place.** | None yet | No direct evidence | Otter without position features |
+
+### Where the error is
+
+Each model's RMSE against OM4 by region, in the first and last forecast years. Coastal cells are those within two
+cells of land (14% of the ocean's area). The most variable cells are the 10% with the largest standard deviation in
+OM4 over the forecast, which include the western boundary currents. Values are Otter p2 / Samudra 2.
+
+| Field | Year | Coastal | Open ocean | Most variable 10% | Tropics (\|lat\| < 15°) | Mid-latitudes (15–45°) | High latitudes (> 45°) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Surface temperature (°C) | 2015 | 0.512 / 0.65 | 0.338 / 0.412 | 0.601 / 0.734 | 0.316 / 0.427 | 0.387 / 0.473 | 0.379 / 0.441 |
+| Surface temperature (°C) | 2022 | 1.14 / 1.13 | 0.744 / 0.639 | 1.17 / 1.22 | 0.663 / 0.657 | 0.868 / 0.761 | 0.846 / 0.732 |
+| Surface salinity (psu) | 2015 | 0.36 / 0.401 | 0.114 / 0.129 | 0.498 / 0.549 | 0.187 / 0.21 | 0.129 / 0.15 | 0.208 / 0.226 |
+| Surface salinity (psu) | 2022 | 0.513 / 0.464 | 0.238 / 0.15 | 0.624 / 0.626 | 0.262 / 0.237 | 0.273 / 0.196 | 0.344 / 0.242 |
+| Surface eastward current (m/s) | 2015 | 0.0561 / 0.0595 | 0.0663 / 0.065 | 0.122 / 0.123 | 0.0868 / 0.0912 | 0.0533 / 0.0492 | 0.0558 / 0.0514 |
+| Surface eastward current (m/s) | 2022 | 0.0824 / 0.0576 | 0.0821 / 0.0659 | 0.129 / 0.119 | 0.0965 / 0.0886 | 0.0744 / 0.0533 | 0.0783 / 0.0518 |
+| Sea surface height (m) | 2015 | 0.0466 / 0.0549 | 0.0361 / 0.037 | 0.0814 / 0.077 | 0.0244 / 0.0291 | 0.0366 / 0.0367 | 0.0493 / 0.0527 |
+| Sea surface height (m) | 2022 | 0.113 / 0.0637 | 0.0773 / 0.0463 | 0.119 / 0.0864 | 0.0676 / 0.0349 | 0.0796 / 0.0485 | 0.101 / 0.061 |
+
+In 2015 Otter is closer to the truth almost everywhere. By 2022 it is further from the truth, mostly in the quiet
+open ocean at mid and high latitudes. In the most variable cells it stays about as close as Samudra 2 for temperature,
+salinity and currents; sea surface height is the exception.
+
+### Seams at the patch boundaries
+
+If a network leaves seams at its patch boundaries, neighbouring cells across a boundary differ more, or less, than
+neighbours inside a patch. We compare the ratio of the two mean squared differences. For a field with no structure
+tied to the patch grid, the ratio is set by the field itself, so OM4's ratio is the reference, and Samudra 2, which
+has no patches, should match it. Along longitude, over each year's 73 forecast states:
+
+| Field | Year | OM4 | Samudra 2 | Otter p2 | OM4, 3 × 3 grid | Otter p3, 3 × 3 grid |
+| --- | --- | --- | --- | --- | --- | --- |
+| Surface temperature | 2015 | 0.97 | 1.01 | **1.12** | 1.06 | **1.54** |
+| Surface temperature | 2022 | 0.98 | 1.03 | **0.90** | 1.04 | **1.56** |
+| Sea surface height | 2015 | 0.98 | 0.98 | **1.06** | 0.97 | **1.15** |
+| Sea surface height | 2022 | 0.97 | 0.96 | **0.80** | 0.96 | **1.39** |
+| Surface eastward current | 2015 | 1.03 | 1.01 | **1.10** | 1.03 | **1.21** |
+| Surface eastward current | 2022 | 1.02 | 1.02 | **0.91** | 1.02 | **1.16** |
+| Deep temperature (level 15) | 2015 | 0.99 | 0.99 | **1.00** | 1.19 | **1.19** |
+| Deep temperature (level 15) | 2022 | 0.99 | 0.99 | **1.21** | 1.18 | **1.56** |
+
+Samudra 2 matches OM4 everywhere. Otter p2 departs from it a little in 2015 and more in 2022. By 2022, in the deep
+ocean, differences across patch boundaries are larger than OM4's: seams. At the surface, differences inside patches
+are larger: a checkerboard within each patch. Patch 3 has strong seams at its 3 × 3 boundaries at the surface from the
+first year, and in the deep ocean by 2022. We measured two years only, so we can't say how steadily this grows.
+
+## Rules for a fair comparison
+
+Every follow-up should keep the comparison fair to both models:
+
+- **Change one thing, on one side,** and say which model it is expected to help. A change that would help any model,
+  such as a longer fine-tune or selection on longer rollouts, goes to both.
+- **Hold everything else fixed:** data, split, target, loss, selection criterion, and epochs or GPU-hours (say which).
+- **Give each model the same tuning budget,** judged on validation data only.
+- **Keep 2015–2022 as a test set.** Choose between variants on the validation year (Oct 2013 – Oct 2014), score
+  only the finalists on the 8-year test, and report how many variants were scored there. The results above have
+  already been used to form hypotheses, so a follow-up that is tuned against them overstates its gain.
+- **Use two or more seeds** for any claimed difference smaller than about 10%.
+- **Report every scorecard row,** not just the ones that favor a change.
+
 ## Caveats
 
 - **One seed each.** The thermodynamic gap at 8 years (6–9%) is two to three times the run-to-run noise we have
@@ -328,3 +474,12 @@ GPUs; W&B group `otter-1deg`. The scorecards are in [beta-1deg-scorecards/](beta
 
 A scoring job exits with an error when the plausibility gate fails, so Slurm lists all three as failed; each wrote
 its scorecard. Training used about 70 GPU-hours for Otter p2, 94 for p3 and 59 for the Samudra 2 rerun.
+
+## References
+
+- Diaconu, C., Scholz, J., Shysheya, A., Markou, S., Mukhopadhyay, P., Cranmer, M., and Turner, R. E. (2026). Otter
+  Weather: Skillful and Computationally Efficient Medium-Range Weather Forecasting.
+  [arXiv:2606.26421](https://arxiv.org/abs/2606.26421). Code and weights:
+  [cambridge-mlg/otter](https://github.com/cambridge-mlg/otter) (MIT licence).
+- Dheeshjith, S., et al. (2025). Samudra: An AI global ocean emulator for climate. *Geophysical Research Letters*.
+  [arXiv:2412.03795](https://arxiv.org/abs/2412.03795).

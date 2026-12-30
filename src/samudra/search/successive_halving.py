@@ -199,6 +199,7 @@ class SuccessiveHalving:
         ]
         identities = []
         monitors = []
+        anchor_scores = []
         for candidate, train_config in resolved_candidates:
             monitor = checkpoint_monitor(
                 train_config.validation_score, train_config.rollout_validation
@@ -210,7 +211,11 @@ class SuccessiveHalving:
                 raise ValueError(
                     f"Candidate {candidate.name}: rollout validation must run at every rung endpoint"
                 )
-            if not candidate.fixed:
+            if candidate.fixed:
+                anchor_scores.append(
+                    (candidate.name, monitor.metric, describe_mode(monitor.mode))
+                )
+            else:
                 identities.append(
                     (train_config.validation_score, train_config.rollout_validation)
                 )
@@ -219,6 +224,18 @@ class SuccessiveHalving:
             raise ValueError(
                 "Competing candidates must use the same validation score and rollout config"
             )
+        # The report ranks fixed anchors with the competitors, by the
+        # competitors' score, so an anchor scored another way would rank wrongly.
+        ranked = (monitors[0].metric, describe_mode(monitors[0].mode))
+        for name, metric, mode in anchor_scores:
+            if (metric, mode) != ranked:
+                raise ValueError(
+                    f"Fixed anchor {name} scores {{'metric': {metric!r}, 'mode': "
+                    f"{mode!r}}}, but the competitors rank by {{'metric': "
+                    f"{ranked[0]!r}, 'mode': {ranked[1]!r}}}: an anchor is ranked "
+                    "with them, so it must use the same validation_score metric "
+                    "and mode"
+                )
         self.search_dir.mkdir(parents=True)
         if code_layer_metadata is not None:
             _atomic_json(self.search_dir / "code-layer.json", code_layer_metadata)
@@ -362,7 +379,7 @@ class SuccessiveHalving:
             raise ValueError(f"Refusing to overwrite {output}")
         args = [candidate.config, *candidate.args]
         train_config = TrainConfig.from_yaml_and_cli(args)
-        if not anchor and (score := state.get("score")) is not None:
+        if (score := state.get("score")) is not None:
             monitor = checkpoint_monitor(
                 train_config.validation_score, train_config.rollout_validation
             )

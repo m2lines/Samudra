@@ -65,26 +65,9 @@ class Objective(Protocol):
     ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
     save and restore it. Objectives with no state leave all three out.
 
-    An objective that reports metrics declares their names in
-    ``metric_names``, a tuple of strings without ``/`` (an objective that
-    subclasses ``Objective`` inherits the empty default), and ``loss`` returns
-    a 0-d tensor for every one of them on every batch, in
-    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
-    is an error. Like the loss, a metric is averaged over ranks and then over
-    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
-    ``train/mean/<name>``. An objective that also reports metrics in
-    validation implements :class:`Validates`.
+    An objective that reports metrics implements :class:`ReportsMetrics`, and
+    one that also reports them in validation implements :class:`Validates`.
     """
-
-    @property
-    def metric_names(self) -> tuple[str, ...]:
-        """The names of the metrics ``loss`` reports; none by default.
-
-        A property here, so an objective declares it as a plain class attribute
-        (``metric_names = ("skill",)``) and type checkers accept the narrower
-        tuple type.
-        """
-        return ()
 
     def window(self, stage: TrainStage) -> Window: ...
 
@@ -92,19 +75,36 @@ class Objective(Protocol):
 
 
 @runtime_checkable
-class Validates(Protocol):
+class ReportsMetrics(Protocol):
+    """An objective that reports named scalar metrics.
+
+    ``metric_names`` is a tuple of names without ``/``, and ``loss`` returns a
+    0-d tensor for every one of them on every batch, in
+    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
+    is an error. Like the loss, a metric is averaged over ranks and then over
+    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
+    ``train/mean/<name>``. Declare it as a plain class attribute,
+    ``metric_names = ("skill",)``: the protocol reads it as a property, so a
+    type checker accepts the narrower tuple type. The trainer checks the
+    declaration once, when it is built.
+    """
+
+    @property
+    def metric_names(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class Validates(ReportsMetrics, Protocol):
     """An objective that also reports its metrics in validation.
 
     The one-step validation calls ``validate`` for each validation batch,
     under the evaluation weights and without gradients, alongside the one-step
     loss and RMSE. It returns the objective's ``metric_names``, each as a 0-d
     tensor, which are averaged over batches and ranks and logged as
-    ``val/<name>``. An objective that defines ``validate`` must declare the
-    names it returns; the trainer checks this when it is built.
+    ``val/<name>``. It returns the names it declares as a
+    :class:`ReportsMetrics`, so an objective can't validate metrics it
+    doesn't declare.
     """
-
-    @property
-    def metric_names(self) -> tuple[str, ...]: ...
 
     def validate(
         self, emulator: Emulator, batch: ModelBatch

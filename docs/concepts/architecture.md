@@ -92,8 +92,9 @@ it implements the `Validates` protocol: a `validate(emulator, batch)` that
 returns the same names, which one-step validation calls on each batch. The
 trainer checks the declaration once, when it is built, so a bad one fails
 before any data loads. They are logged as
-`train/batch/<name>`, `train/mean/<name>` and `val/<name>`, and any of them can
-be the `validation_score` that selects checkpoints.
+`train/batch/<name>`, `train/mean/<name>` and `val/<name>`. Checkpoints are
+chosen once an epoch, so the `validation_score` that selects them can be
+`train/mean/<name>` or `val/<name>`, not a per-batch metric.
 
 The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
 batch size and gradient accumulation for each epoch. The objective's

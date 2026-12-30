@@ -1130,7 +1130,15 @@ def test_failed_probe_terminates_search_before_array(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "problem", ["schedule", "metric_schedule", "score", "horizon", "steps_forward"]
+    "problem",
+    [
+        "schedule",
+        "metric_schedule",
+        "score",
+        "anchor_score",
+        "horizon",
+        "steps_forward",
+    ],
 )
 def test_search_rejects_incomparable_scores_before_launch(
     tmp_path, monkeypatch, problem
@@ -1159,6 +1167,10 @@ def test_search_rejects_incomparable_scores_before_launch(
     elif problem == "score":
         search_config.candidates[1].args[0] = "--validation_score=one_step_rmse"
         message = "same validation score and rollout config"
+    elif problem == "anchor_score":
+        # The report ranks the fixed anchor by the competitors' score.
+        search_config.candidates[0].args[0] = "--validation_score=one_step_rmse"
+        message = "Fixed anchor anchor scores"
     elif problem == "steps_forward":
         search_config.candidates[1].args.append("--rollout_validation.steps_forward=7")
         message = "same validation score and rollout config"

@@ -18,6 +18,8 @@ from typing import Any
 
 import torch
 
+from samudra.objective import ReportsMetrics
+
 
 @dataclasses.dataclass(frozen=True)
 class DeclaredMetrics:
@@ -82,9 +84,11 @@ class DeclaredMetrics:
 
 def declare(objective: object) -> DeclaredMetrics | None:
     """The metrics ``objective`` declares, checked, or ``None`` if it declares
-    none.
+    none (it isn't a ``ReportsMetrics``, or its ``metric_names`` is empty).
     """
-    names = getattr(objective, "metric_names", ())
+    if not isinstance(objective, ReportsMetrics):
+        return None
+    names = objective.metric_names
     if names == ():
         return None
     try:

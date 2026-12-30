@@ -22,7 +22,7 @@ SCR=/ddn/scratch/nyu/$USER
 EXP_DIR=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 EXP_COMMIT=$(git -C "$EXP_DIR" rev-parse HEAD)
 # #1151's head when this test was written, and its merge-base with main.
-PR_COMMIT=${PR_COMMIT:-8887ab7f0e4269e7863ce8ff4bdbdb5a082d981b}
+PR_COMMIT=${PR_COMMIT:-c445848fe806c940ee87748ae4a105a7d5576f38}
 BASE_COMMIT=${BASE_COMMIT:-d859ba825de466525d21281291d285625f66e3b4}
 BASE_DIR=$SCR/code/samudra-${BASE_COMMIT:0:9}
 TAG=${EXP_COMMIT:0:9}

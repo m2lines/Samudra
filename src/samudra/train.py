@@ -36,12 +36,12 @@ from samudra.callbacks import (
     Validation,
     WandBLogging,
 )
-from samudra.config import RolloutValidationConfig, TrainConfig
+from samudra.config import TrainConfig, checkpoint_monitor
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
-from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput
+from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput, Validates
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
@@ -56,6 +56,7 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
+from samudra.utils.metrics import DeclaredMetrics, declare
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
 from samudra.utils.wandb import WandBLogger
@@ -117,41 +118,6 @@ def _no_sync(module: nn.parallel.DistributedDataParallel) -> Iterator[None]:
             module.require_forward_param_sync = forward_sync
 
 
-def checkpoint_monitor(
-    validation_score: str, rollout_validation: RolloutValidationConfig | None
-) -> tuple[str, int, dict[str, Any]]:
-    """What a checkpoint monitors for ``validation_score``.
-
-    Returns the log key of the score, how often (in epochs) it is computed, and
-    the identity that a resumed run compares to keep its best score.
-    """
-    identity: dict[str, Any] = {"metric": validation_score}
-    match validation_score, rollout_validation:
-        case "validation_loss", _:
-            return "val/mean/loss", 1, identity
-        case "one_step_rmse", _:
-            return "val/reduced/normalized_rmse/channel_mean", 1, identity
-        case "rollout_rmse", None:
-            raise ValueError(
-                "rollout_rmse checkpoint selection requires rollout_validation"
-            )
-        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
-            label = f"rollout_val/{max(days)}d"
-            # "origin" separates these scores from ones saved when day horizons were
-            # measured from the oldest input state and so covered fewer leads.
-            identity["horizon"] = {"days": max(days), "origin": "newest_input"}
-        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
-            label = "rollout_val"
-            identity["horizon"] = {"model_steps": model_steps}
-        case _:
-            raise ValueError(f"Unknown validation_score {validation_score!r}")
-    return (
-        f"{label}/normalized_rmse/channel_mean",
-        rollout_validation.frequency,
-        identity,
-    )
-
-
 OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
@@ -209,6 +175,17 @@ class Trainer:
         self.data_layout = data.layout.to(self.device)
         self.model = emulator.to(self.device)
         self.objective = objective
+        # Checked once, so a bad declaration fails here rather than mid-run.
+        # None means the objective reports no metrics, and so no collective.
+        self.metrics: DeclaredMetrics | None = declare(objective)
+        self.validates: Validates | None = (
+            objective if isinstance(objective, Validates) else None
+        )
+        if self.validates is not None and self.metrics is None:
+            raise ValueError(
+                f"{type(objective).__name__} defines validate but declares no "
+                "metric_names; declare the names validate returns"
+            )
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -390,6 +367,13 @@ class Trainer:
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
 
+        # The objective's metrics, averaged over ranks, summed over batches.
+        declared = self.metrics
+        epoch_metrics = torch.zeros(
+            len(declared.names) if declared else 0, device=self.device
+        )
+        epoch_batches = 0
+
         # Calculate how many batches will be in the final incomplete accumulation cycle (if any)
         remaining_batches = total_batches % accumulation
         final_cycle_start = (
@@ -503,6 +487,20 @@ class Trainer:
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
 
+            # The default objective declares none, so its loop adds no collective.
+            if declared is not None:
+                batch_metrics = all_reduce_mean(
+                    declared.stack(batch_output.metrics, self.device)
+                )
+                epoch_metrics += batch_metrics
+                epoch_batches += 1
+                declared.log(metrics, "train/batch", batch_metrics)
+            elif batch_output.metrics:
+                raise ValueError(
+                    f"{type(self.objective).__name__} reported metrics "
+                    f"{sorted(batch_output.metrics)} but declares no metric_names"
+                )
+
             batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
             for callback in self.callbacks:
                 callback.on_batch_end(self, batch_end)
@@ -527,7 +525,10 @@ class Trainer:
             self.scheduler.step()
 
         logger.info(f"Aggregating train logs")
-        return train_aggregator.get_logs()
+        logs = dict(train_aggregator.get_logs())
+        if declared is not None:
+            declared.log(logs, "train/mean", epoch_metrics / epoch_batches)
+        return logs
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's
@@ -744,16 +745,16 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
             step=0,
         )
 
-    # Run in list order, on every rank. Validation adds the metrics the
-    # checkpoint monitors, and the loggers report what the others added.
-    monitor, monitor_every, identity = checkpoint_monitor(
-        cfg.validation_score, cfg.rollout_validation
-    )
+    # Run in list order, on every rank. Validation and the config's callbacks
+    # add metrics, which the checkpoint can monitor, and the loggers report
+    # what the others added.
+    monitor = checkpoint_monitor(cfg.validation_score, cfg.rollout_validation)
     checkpoint = Checkpoint(
         ckpt_paths,
-        monitor=monitor,
-        identity=identity,
-        monitor_every=monitor_every,
+        monitor=monitor.metric,
+        identity=monitor.identity,
+        monitor_every=monitor.every,
+        mode=monitor.mode,
         save_every=cfg.save_freq,
         extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
     )
@@ -778,6 +779,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
                 steps_forward=rollout.steps_forward,
             )
         )
+    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
     callbacks.append(checkpoint)
     if cfg.experiment.search is not None:
         callbacks.append(
@@ -793,7 +795,6 @@ def build_trainer(cfg: TrainConfig) -> Trainer:
         WandBLogging(wandb_logger),
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
-    callbacks += [c.build(data, cfg.experiment.output_dir) for c in cfg.callbacks]
 
     trainer = Trainer(
         emulator,

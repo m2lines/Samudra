@@ -19,7 +19,7 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from samudra.config import SearchRunConfig, TrainConfig
+from samudra.config import SearchRunConfig, TrainConfig, checkpoint_monitor
 from samudra.search.artifacts import ArtifactPublisher, atomic_local_parquet
 from samudra.search.config import (
     CandidateConfig,
@@ -35,6 +35,7 @@ from samudra.utils.atomic import atomic_path
 from samudra.utils.distributed import is_main_process
 from samudra.utils.logging import handle_logging, handle_warnings
 from samudra.utils.rollout_validation import should_run_on_epoch_freq
+from samudra.utils.score import ScoreMode, describe_mode, parse_mode, rank_score
 from samudra.utils.training_summary import (
     SEARCH_WORKER_STATUS_NAME,
     TRAINING_SUMMARY_NAME,
@@ -197,25 +198,44 @@ class SuccessiveHalving:
             for candidate in self.config.candidates
         ]
         identities = []
+        monitors = []
+        anchor_scores = []
         for candidate, train_config in resolved_candidates:
-            if train_config.validation_score == "rollout_rmse":
-                rollout = train_config.rollout_validation
-                assert rollout is not None
-                if any(
-                    not should_run_on_epoch_freq(epoch, rollout.frequency)
-                    for epoch in self.rungs
-                ):
-                    raise ValueError(
-                        f"Candidate {candidate.name}: rollout validation must run at every rung endpoint"
-                    )
-            if not candidate.fixed:
+            monitor = checkpoint_monitor(
+                train_config.validation_score, train_config.rollout_validation
+            )
+            if monitor.needs_rollout_validation and any(
+                not should_run_on_epoch_freq(epoch, monitor.every)
+                for epoch in self.rungs
+            ):
+                raise ValueError(
+                    f"Candidate {candidate.name}: rollout validation must run at every rung endpoint"
+                )
+            if candidate.fixed:
+                anchor_scores.append(
+                    (candidate.name, monitor.metric, describe_mode(monitor.mode))
+                )
+            else:
                 identities.append(
                     (train_config.validation_score, train_config.rollout_validation)
                 )
+                monitors.append(monitor)
         if any(identity != identities[0] for identity in identities[1:]):
             raise ValueError(
                 "Competing candidates must use the same validation score and rollout config"
             )
+        # The report ranks fixed anchors with the competitors, by the
+        # competitors' score, so an anchor scored another way would rank wrongly.
+        ranked = (monitors[0].metric, describe_mode(monitors[0].mode))
+        for name, metric, mode in anchor_scores:
+            if (metric, mode) != ranked:
+                raise ValueError(
+                    f"Fixed anchor {name} scores {{'metric': {metric!r}, 'mode': "
+                    f"{mode!r}}}, but the competitors rank by {{'metric': "
+                    f"{ranked[0]!r}, 'mode': {ranked[1]!r}}}: an anchor is ranked "
+                    "with them, so it must use the same validation_score metric "
+                    "and mode"
+                )
         self.search_dir.mkdir(parents=True)
         if code_layer_metadata is not None:
             _atomic_json(self.search_dir / "code-layer.json", code_layer_metadata)
@@ -239,6 +259,10 @@ class SuccessiveHalving:
             "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
             "status": "prepared",
             "provenance": provenance,
+            "score": {
+                "metric": monitors[0].metric,
+                "mode": describe_mode(monitors[0].mode),
+            },
             "anchors": {"candidates": anchors, "results": []},
             "rungs": [
                 {
@@ -304,6 +328,14 @@ class SuccessiveHalving:
             raise ValueError("Search state rungs do not match its configuration")
         return state.model_dump(mode="json", exclude_none=True)
 
+    @staticmethod
+    def score_mode(state: dict[str, Any]) -> ScoreMode:
+        """Which way ``best_validation_score`` is better in this search.
+
+        Searches recorded before scores had a mode minimized it.
+        """
+        return parse_mode(state.get("score", {}).get("mode", "min"))
+
     def write_state(self, state: dict[str, Any]) -> None:
         validated = SearchState.model_validate(state)
         _atomic_json(
@@ -347,6 +379,16 @@ class SuccessiveHalving:
             raise ValueError(f"Refusing to overwrite {output}")
         args = [candidate.config, *candidate.args]
         train_config = TrainConfig.from_yaml_and_cli(args)
+        if (score := state.get("score")) is not None:
+            monitor = checkpoint_monitor(
+                train_config.validation_score, train_config.rollout_validation
+            )
+            resolved = {"metric": monitor.metric, "mode": describe_mode(monitor.mode)}
+            if resolved != score:
+                raise ValueError(
+                    f"Candidate {name} scores {resolved}, but this search ranks "
+                    f"{score}: its config changed since the search started"
+                )
         train_config.epochs = self.rungs[rung]
         if (
             train_config.scheduler is not None
@@ -672,7 +714,11 @@ class SuccessiveHalving:
             self._write_report(state)
             self.publish(state)
             raise ValueError(f"No candidate completed rung {rung}")
-        ranked = eligible.sort_values("best_validation_score", ascending=True)
+        mode = self.score_mode(state)
+        ranked = eligible.sort_values(
+            "best_validation_score",
+            key=lambda scores: scores.map(lambda value: rank_score(value, mode)),
+        )
         keep = min(
             len(ranked),
             max(

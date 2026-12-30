@@ -24,7 +24,7 @@ from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
 
 import samudra as sam
 from samudra import registry
-from samudra.callbacks import Callback
+from samudra.callbacks import Callback, Checkpoint, WandBLogging
 from samudra.cli import main
 from samudra.config import (
     MODELS,
@@ -233,6 +233,9 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     assert trainer.objective.detach_every == 2
     (writes,) = [c for c in trainer.callbacks if isinstance(c, Writes)]
     assert writes.output_dir == cfg.experiment.output_dir
+    # The checkpoint and the logger see the metrics a config's callbacks add.
+    order = [type(c) for c in trainer.callbacks]
+    assert order.index(Writes) < order.index(Checkpoint) < order.index(WandBLogging)
 
 
 @pytest.mark.parametrize(

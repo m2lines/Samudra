@@ -707,6 +707,36 @@ def test_successive_halving_promotes_with_dataframe_and_reports_metrics(
     assert "`b`, `c`" in markdown
 
 
+@pytest.mark.parametrize(
+    "mode,promoted,described",
+    [
+        ("max", ["a", "c"], "(max of `val/skill`)"),
+        ({"target": 0.22}, ["c", "a"], "(nearest 0.22 of `val/skill`)"),
+    ],
+)
+def test_promotion_ranks_by_the_score_mode(
+    tmp_path, monkeypatch, mode, promoted, described
+):
+    search = config(tmp_path).build()
+    search.search_dir.mkdir(parents=True)
+    search.config_path.write_text("test", encoding="utf-8")
+    state = search_state(search)
+    state["score"] = {"metric": "val/skill", "mode": mode}
+    state["rungs"][0]["candidates"] = ["a", "b", "c"]
+    search.write_state(state)
+    for name, score in {"a": 0.3, "b": 0.1, "c": 0.2}.items():
+        write_result(search, name, 0, score)
+    monkeypatch.setattr(search.executor, "submit_rung", lambda *args: None)
+
+    search.advance(0)
+
+    assert search.read_state()["rungs"][0]["promoted"] == promoted
+    markdown = (search.search_dir / "analysis/report.md").read_text(encoding="utf-8")
+    assert described in markdown
+    # The report ranks by the mode too, and shows the raw scores.
+    assert f"| 1 | `{promoted[0]}` | 0 | 1 | " in markdown
+
+
 def test_local_executor_runs_tasks_then_advances(tmp_path, monkeypatch):
     search = config(tmp_path).build()
     search.search_dir.mkdir(parents=True)
@@ -1099,7 +1129,17 @@ def test_failed_probe_terminates_search_before_array(tmp_path, monkeypatch):
     assert updated["rungs"][0]["probe"]["status"] == "failed"
 
 
-@pytest.mark.parametrize("problem", ["schedule", "score", "horizon", "steps_forward"])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "schedule",
+        "metric_schedule",
+        "score",
+        "anchor_score",
+        "horizon",
+        "steps_forward",
+    ],
+)
 def test_search_rejects_incomparable_scores_before_launch(
     tmp_path, monkeypatch, problem
 ):
@@ -1115,9 +1155,22 @@ def test_search_rejects_incomparable_scores_before_launch(
     if problem == "schedule":
         search_config.candidates[1].args[-1] = "--rollout_validation.frequency=4"
         message = "every rung endpoint"
+    elif problem == "metric_schedule":
+        # A metric named under rollout_val/ needs rollout validation as rollout_rmse does.
+        for candidate in search_config.candidates:
+            candidate.args[0] = (
+                "--validation_score="
+                '{"metric": "rollout_val/90d/normalized_rmse/channel_mean"}'
+            )
+        search_config.candidates[1].args[-1] = "--rollout_validation.frequency=4"
+        message = "every rung endpoint"
     elif problem == "score":
         search_config.candidates[1].args[0] = "--validation_score=one_step_rmse"
         message = "same validation score and rollout config"
+    elif problem == "anchor_score":
+        # The report ranks the fixed anchor by the competitors' score.
+        search_config.candidates[0].args[0] = "--validation_score=one_step_rmse"
+        message = "Fixed anchor anchor scores"
     elif problem == "steps_forward":
         search_config.candidates[1].args.append("--rollout_validation.steps_forward=7")
         message = "same validation score and rollout config"

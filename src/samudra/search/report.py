@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from samudra.utils.atomic import atomic_path
+from samudra.utils.score import ScoreMode, TargetMode, rank_score
 
 if TYPE_CHECKING:
     from samudra.search.successive_halving import SuccessiveHalving
@@ -30,6 +31,27 @@ def _markdown(value: Any) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
+def _describe(state: dict[str, Any], mode: ScoreMode) -> str:
+    """The score's direction, and the metric it holds if the state records it."""
+    direction = (
+        f"nearest {_markdown(mode.target)}" if isinstance(mode, TargetMode) else mode
+    )
+    if (metric := state.get("score", {}).get("metric")) is None:
+        return direction
+    return f"{direction} of `{_markdown(metric)}`"
+
+
+def _goal(mode: ScoreMode) -> str:
+    match mode:
+        case "min":
+            return "minimizes"
+        case "max":
+            return "maximizes"
+        case TargetMode(target=target):
+            return f"keeps nearest {_markdown(target)}"
+    raise ValueError(f"Unknown score mode {mode!r}")
+
+
 def write_search_report(search: SuccessiveHalving, state: dict[str, Any]) -> Path:
     """Atomically write a compact account of outcomes and rung progression."""
     rows = search.result_rows(state)
@@ -38,11 +60,9 @@ def write_search_report(search: SuccessiveHalving, state: dict[str, Any]) -> Pat
         candidate = str(row["candidate"])
         if candidate not in latest or int(row["rung"]) > int(latest[candidate]["rung"]):
             latest[candidate] = row
+    mode = search.score_mode(state)
     eligible = [row for row in latest.values() if row.get("eligible")]
-    eligible.sort(
-        key=lambda row: float(row["best_validation_score"]),
-        reverse=False,
-    )
+    eligible.sort(key=lambda row: rank_score(float(row["best_validation_score"]), mode))
     failures = [row for row in latest.values() if not row.get("eligible")]
     final_rung = len(search.rungs) - 1
     finalists = [row for row in eligible if int(row["rung"]) == final_rung]
@@ -57,7 +77,7 @@ def write_search_report(search: SuccessiveHalving, state: dict[str, Any]) -> Pat
         "",
         f"- Search run: `{search.run_id}`",
         f"- Status: **{_markdown(state.get('status'))}**",
-        "- Score: `best_validation_score` (min)",
+        f"- Score: `best_validation_score` ({_describe(state, mode)})",
         _code_line(state.get("provenance", {})),
         f"- Created: {_markdown(state.get('created_at'))}",
         "",
@@ -165,7 +185,7 @@ def write_search_report(search: SuccessiveHalving, state: dict[str, Any]) -> Pat
             "",
             "## Interpretation",
             "",
-            "Promotion minimizes best_validation_score at each cumulative "
+            f"Promotion {_goal(mode)} best_validation_score at each cumulative "
             "epoch budget. Use [`results.parquet`](../results.parquet) for "
             "rung-level comparisons and [`epochs.parquet`](../epochs.parquet) "
             "for learning curves, timing, and metric breakdowns. Short-budget "

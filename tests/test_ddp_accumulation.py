@@ -179,5 +179,60 @@ def _worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
+class _RankGate(Rollout):
+    """Applies updates on rank 0 only: a rule that read a rank-local value."""
+
+    def before_update(self, emulator, optimizer):
+        return dist.get_rank() == 0
+
+
+def _disagreeing_worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        with MultitonScope():
+            data = OceanData(
+                DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
+                CpuDataLoadingConfig(),
+                input_steps=1,
+                output_steps=1,
+            )
+            trainer = Trainer(
+                Emulator(_Scale(False), out_channels=1, input_steps=1),
+                _RankGate(mse),
+                data,
+                curriculum=Curriculum.constant(1, 1),
+                optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+            )
+            trainer.stage = trainer.curriculum.stage_at(1)
+            trainer.num_batches_seen = 1  # Skip the extra torchinfo forward.
+            trainer.train_loader = cast(TrainBatchLoader, [_batch(rank, 1)])
+            trainer._objective_loss = DistributedDataParallel(trainer._trained)
+            with (
+                patch.object(torch.optim.SGD, "step") as step,
+                pytest.raises(RuntimeError, match="decided differently on different"),
+            ):
+                trainer.train_one_epoch(1)
+            step.assert_not_called()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ranks_that_gate_an_update_differently_fail_on_every_rank(tmp_path):
+    # Each worker fails unless its own rank raises.
+    mp.spawn(
+        _disagreeing_worker,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
 def test_ddp_reduces_gradients_only_at_optimizer_steps(tmp_path):
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)

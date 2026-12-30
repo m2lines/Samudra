@@ -993,3 +993,12 @@ def test_validation_every_updates_loads_from_yaml_and_the_command_line(
     cfg = TrainConfig.from_yaml_and_cli([str(path), *args])
 
     assert (cfg.validation_every.epochs, cfg.validation_every.updates) == (None, 10)
+
+
+def test_grad_clip_null_loads_from_yaml(tmp_path):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump({**values, "grad_clip": None}))
+
+    assert TrainConfig.from_yaml_and_cli([str(path)]).grad_clip is None

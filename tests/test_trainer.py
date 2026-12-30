@@ -35,15 +35,23 @@ from samudra.config import (
     TrainConfig,
     ValidationScoreConfig,
 )
+from samudra.constants import build_om4_layout
 from samudra.curriculum import Curriculum
 from samudra.data import OceanData
-from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
+from samudra.datasets import (
+    InferenceDataset,
+    ModelBatch,
+    TorchBatchLoader,
+    TrainBatchLoader,
+    encode_times,
+)
 from samudra.emulator import Emulator
+from samudra.losses import mse
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
-from samudra.utils.data import CanonicalSource
-from samudra.utils.ema import EMATracker
+from samudra.utils.data import CanonicalSource, DataBundle, LoadStats
+from samudra.utils.ema import EMA, EMATracker
 from samudra.utils.logging import handle_logging
 from samudra.utils.loss import DynamicLoss
 from samudra.utils.multiton import MultitonScope
@@ -1630,8 +1638,6 @@ def test_a_per_step_schedule_steps_after_each_update_and_spans_the_run(train_con
 
 
 def test_a_mid_epoch_checkpoint_fine_tunes_but_does_not_resume(checkpoint_trainer):
-    from samudra.utils.ema import EMA
-
     checkpoint_trainer.ema = EMA()
     saved = {**checkpoint_trainer.state_dict(), "epoch": 1, "mid_epoch": True}
     with pytest.raises(ValueError, match="partway through an epoch"):
@@ -1715,3 +1721,149 @@ def test_a_bad_metric_declaration_fails_when_the_trainer_is_built(
             base.data,
             curriculum=Curriculum.constant(1, batch_size=2),
         )
+
+
+class TwoParameters(torch.nn.Module):
+    """A network with one parameter for each of two parameter groups."""
+
+    def __init__(self):
+        super().__init__()
+        self.fine = torch.nn.Parameter(torch.tensor(0.0))
+        self.coarse = torch.nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, prognostic, forcing, ctx):
+        return prognostic * self.fine + forcing * self.coarse
+
+
+class ScriptedGate(Rollout):
+    """Clips each parameter group to norm 1, then applies or skips each update
+    as scripted; counts the updates it has seen as its state.
+    """
+
+    def __init__(self, decisions):
+        super().__init__(mse)
+        self.decisions = list(decisions)
+        self.seen = torch.tensor(0)
+
+    def before_update(self, emulator, optimizer):
+        for group in optimizer.param_groups:
+            torch.nn.utils.clip_grad_norm_(group["params"], 1.0)
+        self.seen += 1
+        return self.decisions.pop(0)
+
+    def state_dict(self):
+        return {"seen": self.seen}
+
+    def load_state_dict(self, state):
+        self.seen = state["seen"].clone()
+
+
+def _small_batch():
+    grid = torch.arange(1), torch.arange(1)
+    batch = ModelBatch(BatchGrid(torch.ones(1, 1, 1, dtype=torch.bool), grid, grid))
+    ones = torch.ones(1, 1, 1, 1)
+    # Far from the label, so each parameter's gradient is larger than 1.
+    batch.append(ones, ones, 10 * ones)
+    batch.load_stats = LoadStats(0)
+    return batch
+
+
+def _gated_trainer(gate, batches, **kwargs):
+    data = OceanData(
+        DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
+        CpuDataLoadingConfig(),
+        input_steps=1,
+        output_steps=1,
+    )
+    network = TwoParameters()
+    trainer = Trainer(
+        Emulator(network, out_channels=1, input_steps=1),
+        gate,
+        data,
+        curriculum=Curriculum.constant(1, 1),
+        # One group per parameter, as a model that clips each group would use.
+        optimizer=lambda params: torch.optim.SGD(
+            [{"params": [network.fine]}, {"params": [network.coarse]}], lr=1.0
+        ),
+        **kwargs,
+    )
+    trainer.stage = trainer.curriculum.stage_at(1)
+    trainer.num_batches_seen = 1  # Skip the model summary's extra forward.
+    trainer.train_loader = cast(TrainBatchLoader, [_small_batch() for _ in batches])
+    return trainer
+
+
+class Snapshots(Callback):
+    """What each batch's end sees of the trainer's state."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict[str, Any]] = []
+
+    def on_batch_end(self, trainer, end):
+        self.seen.append(
+            {
+                "weights": [p.detach().clone() for p in trainer.model.parameters()],
+                "ema": {k: v.clone() for k, v in trainer._ema._ema_params.items()},
+                "lr": trainer.optimizer.param_groups[0]["lr"],
+                "updates": trainer.train_progress.optimizer_steps,
+                "stepped": end.progress.optimizer_stepped,
+                "grads": [p.grad for p in trainer.model.parameters()],
+            }
+        )
+
+
+def test_a_skipped_update_changes_nothing_and_the_next_one_applies():
+    snapshots = Snapshots()
+    trainer = _gated_trainer(
+        ScriptedGate([False, True]),
+        range(2),
+        schedule=lambda opt: torch.optim.lr_scheduler.StepLR(opt, 1, gamma=0.5),
+        schedule_interval="step",
+        ema=EMA(decay=0.5, faster_decay_at_start=False),
+        callbacks=[snapshots],
+    )
+    start = [p.detach().clone() for p in trainer.model.parameters()]
+    start_ema = {k: v.clone() for k, v in trainer._ema._ema_params.items()}
+
+    trainer.train_one_epoch(1)
+
+    skipped, applied = snapshots.seen
+    torch.testing.assert_close(skipped["weights"], start, rtol=0, atol=0)
+    torch.testing.assert_close(skipped["ema"], start_ema, rtol=0, atol=0)
+    assert (skipped["lr"], skipped["updates"], skipped["stepped"]) == (1.0, 0, False)
+    assert skipped["grads"] == [None, None]
+    # The next update applies once: SGD moves each parameter by its gradient,
+    # clipped per group to 1 and then by the global clip to a norm of 1, and
+    # the EMA, schedule and count each advance one step.
+    moved = [w - s for w, s in zip(applied["weights"], start)]
+    torch.testing.assert_close(moved, [torch.tensor(0.5**0.5)] * 2)
+    torch.testing.assert_close(
+        applied["ema"], {k: v + 0.5**1.5 for k, v in start_ema.items()}
+    )
+    assert (applied["lr"], applied["updates"], applied["stepped"]) == (0.5, 1, True)
+    assert trainer.train_progress.updates_skipped == 1
+
+
+def test_an_objective_clips_each_group_with_the_global_clip_off():
+    trainer = _gated_trainer(ScriptedGate([True]), range(1), grad_clip=None)
+    start = [p.detach().clone() for p in trainer.model.parameters()]
+
+    trainer.train_one_epoch(1)
+
+    # Each group moves by its own norm of 1; a global clip to 1 would have
+    # scaled both by 1/√2.
+    moved = [w - s for w, s in zip(trainer.model.parameters(), start)]
+    torch.testing.assert_close(moved, [torch.tensor(1.0)] * 2)
+
+
+def test_a_gating_objectives_state_survives_a_checkpoint(tmp_path):
+    trainer = _gated_trainer(ScriptedGate([False, True]), range(2))
+    trainer.train_one_epoch(1)
+    path = tmp_path / "latest.pt"
+    checkpoint_for("validation_loss").save(trainer, 1, path)
+
+    resumed = _gated_trainer(ScriptedGate([]), range(0))
+    resumed.load_state_dict(Checkpoint.read(path, "cpu"))
+
+    assert int(cast(ScriptedGate, resumed.objective).seen) == 2
+    assert resumed.train_progress.updates_skipped == 1

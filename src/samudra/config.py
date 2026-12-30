@@ -2651,12 +2651,14 @@ class TrainConfig(TopLevelConfig):
     batch_size: int = 2
     learning_rate: float = 2e-4
     optimizer: OptimizerSlot = AdamConfig()
-    grad_clip: float = Field(
+    grad_clip: float | None = Field(
         default=1.0,
         gt=0,
         description=(
             "The largest gradient norm an optimizer step uses; larger gradients "
-            "are scaled down to it. A non-finite norm stops training."
+            "are scaled down to it. A non-finite norm stops training. null turns "
+            "the clip off, for an objective that clips the gradients its own way "
+            "(see samudra.objective.GatesUpdates)."
         ),
     )
     gradient_accumulation_steps: int = 1

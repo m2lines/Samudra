@@ -43,6 +43,7 @@ from samudra.data import Loaders, OceanData
 from samudra.datasets import TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import (
+    GatesUpdates,
     Objective,
     ObjectiveLoss,
     TrainBatchOutput,
@@ -53,6 +54,7 @@ from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
     is_main_process,
+    same_on_every_rank,
     set_seed,
 )
 from samudra.utils.ema import EMA, EMATracker
@@ -194,6 +196,13 @@ class Trainer:
     ``eval_with_ema`` is set (see ``eval_weights``).
     The schedule steps after each epoch, or with ``schedule_interval="step"``
     after each optimizer update.
+    ``grad_clip`` is the largest norm of all the gradients together, which an
+    update scales larger ones down to; a non-finite norm stops training.
+    ``None`` turns the clip off, for an objective that clips its own way. An
+    objective that implements ``GatesUpdates`` (``samudra.objective``) sees
+    each update's gradients before the clip, and may clip them and skip the
+    update; a skipped update changes neither the weights, the EMA, a per-update
+    schedule nor the count of updates.
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``;
@@ -215,7 +224,7 @@ class Trainer:
         schedule_interval: Literal["epoch", "step"] = "epoch",
         ema: EMA = EMA(),
         eval_with_ema: bool = True,
-        grad_clip: float = 1.0,
+        grad_clip: float | None = 1.0,
         callbacks: Sequence[Callback] = (),
         val_batch_size: int | None = None,
         device: torch.device | str = "cpu",
@@ -224,7 +233,7 @@ class Trainer:
         seed: int = 0,
         max_train_batches: int | None = None,
     ) -> None:
-        if grad_clip <= 0:
+        if grad_clip is not None and grad_clip <= 0:
             raise ValueError(f"grad_clip must be positive, got {grad_clip}")
         if schedule_interval not in ("epoch", "step"):
             raise ValueError(
@@ -250,6 +259,10 @@ class Trainer:
                 f"{type(objective).__name__} defines validate but declares no "
                 "metric_names; declare the names validate returns"
             )
+        # None means every accumulated gradient is applied, with no collective.
+        self.gates: GatesUpdates | None = (
+            objective if isinstance(objective, GatesUpdates) else None
+        )
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -501,18 +514,10 @@ class Trainer:
 
                 self.num_batches_seen += 1
 
-                batch_progress.optimizer_stepped = should_step
                 if should_step:
-                    torch.nn.utils.clip_grad_norm_(
-                        self._trained.parameters(),
-                        self.grad_clip,
-                        error_if_nonfinite=True,
-                    )
-                    self.optimizer.step()
-                    self.optimizer.zero_grad()
-                    self._ema(model=self.model)
-                    if self._schedule_per_update:
-                        self.scheduler.step()  # type: ignore[union-attr]
+                    applied = self._update()
+                    batch_progress.optimizer_stepped = applied
+                    batch_progress.update_skipped = not applied
 
             lr = (
                 self.optimizer.param_groups[-1]["lr"]
@@ -601,6 +606,43 @@ class Trainer:
         if declared is not None:
             declared.log(logs, "train/mean", epoch_metrics / epoch_batches)
         return logs
+
+    def _update(self) -> bool:
+        """Apply the accumulated gradients, unless the objective's gate skips
+        them; returns whether they were applied. Either way they are cleared.
+        """
+        if self.gates is not None and not self._gate():
+            self.optimizer.zero_grad()
+            return False
+        if self.grad_clip is not None:
+            torch.nn.utils.clip_grad_norm_(
+                self._trained.parameters(), self.grad_clip, error_if_nonfinite=True
+            )
+        self.optimizer.step()
+        self.optimizer.zero_grad()
+        self._ema(model=self.model)
+        if self._schedule_per_update:
+            self.scheduler.step()  # type: ignore[union-attr]
+        return True
+
+    def _gate(self) -> bool:
+        """The objective's decision to apply this update, the same on every rank."""
+        assert self.gates is not None
+        apply = self.gates.before_update(self.model, self.optimizer)
+        if not isinstance(apply, bool):
+            raise TypeError(
+                f"{type(self.objective).__name__}.before_update returned "
+                f"{apply!r}; it must return a bool, whether to apply the update"
+            )
+        if not same_on_every_rank(apply, self.device):
+            raise RuntimeError(
+                f"{type(self.objective).__name__}.before_update decided differently "
+                "on different ranks, which would leave their weights apart. Base "
+                "the decision on values that are the same on every rank: the "
+                "gradients are averaged already, but reduce anything rank-local, "
+                "such as the loss, across ranks first (all_reduce_mean)."
+            )
+        return apply
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's

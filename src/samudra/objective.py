@@ -67,6 +67,8 @@ class Objective(Protocol):
 
     An objective that reports metrics implements :class:`ReportsMetrics`, and
     one that also reports them in validation implements :class:`Validates`.
+    One that decides whether to apply each optimizer update, and clips the
+    gradients its own way first, implements :class:`GatesUpdates`.
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -116,6 +118,45 @@ class Validates(ReportsMetrics, Protocol):
     def validate(
         self, emulator: Emulator, batch: ModelBatch
     ) -> dict[str, torch.Tensor]: ...
+
+
+@runtime_checkable
+class GatesUpdates(Protocol):
+    """An objective that decides whether to apply each optimizer update.
+
+    An *update* is one optimizer step: the trainer runs forward and backward
+    on ``gradient_accumulation_steps`` micro-batches, summing their gradients,
+    then applies them. Under DDP the last backward also averages the gradients
+    across ranks. ``before_update`` runs at that point, before the trainer's
+    own norm clip (``grad_clip``) and ``optimizer.step()``. It may change the
+    parameters' ``.grad`` in place (to clip each parameter group to its own
+    norm, say) and returns whether to apply the update, as a ``bool``.
+
+    When it returns ``False``, the trainer drops the gradients and leaves
+    the weights, the EMA, a schedule that steps per update, and the count of
+    updates as they were; the batch reports ``optimizer_stepped = False``. A
+    skipped update never reaches the norm clip, so a gate can skip gradients
+    that aren't finite, which the clip would stop training on. To clip only
+    its own way, pass ``grad_clip=None`` to the trainer.
+
+    Every rank must return the same answer. The gradients are already
+    averaged, but anything else a rule reads, such as the loss, is the rank's
+    own: reduce it across ranks first (``all_reduce_mean`` in
+    ``samudra.utils.distributed``). On several ranks the trainer compares the
+    answers, with one all-reduce per update, and raises on every rank if they
+    differ.
+
+    The loss of each micro-batch reaches the objective in its own ``loss``,
+    so a rule that reads it records it there, detached: ``after_batch`` runs
+    after the update. Running statistics, such as a loss average that a
+    spike is measured against, belong in the objective's ``state_dict`` and
+    ``load_state_dict``, which checkpoints save and restore, so a resumed run
+    picks up where it stopped.
+    """
+
+    def before_update(
+        self, emulator: Emulator, optimizer: torch.optim.Optimizer
+    ) -> bool: ...
 
 
 class Rollout:

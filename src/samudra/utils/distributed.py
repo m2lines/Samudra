@@ -147,3 +147,18 @@ def all_reduce_mean(x):
         x /= world_size
 
     return x
+
+
+def same_on_every_rank(flag: bool, device: torch.device | str) -> bool:
+    """Whether every rank passed the same ``flag``; every rank gets the same answer.
+
+    It all-reduces one integer, the number of ranks whose ``flag`` is true, on
+    ``device`` (a GPU under NCCL), so every rank must call it. On one process it
+    is ``True`` without communicating.
+    """
+    world_size = get_world_size()
+    if world_size == 1:
+        return True
+    count = torch.tensor(int(flag), device=device)
+    dist.all_reduce(count)
+    return int(count.item()) in (0, world_size)

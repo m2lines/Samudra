@@ -33,8 +33,12 @@ class TrainBatchProgress:
     levels or rollout steps. Output grid dimensions describe the spatial grid of
     each predicted/target field.
 
+    ``optimizer_stepped`` says whether the batch ended with an optimizer update,
+    and ``update_skipped`` whether it ended where one was due but the
+    objective skipped it (see ``samudra.objective.GatesUpdates``).
+
     ``TrainProgress`` accumulates the per-batch counts, optimizer update count,
-    and summed batch wall time across workers. CUDA training synchronizes before
+    skipped updates, and summed batch wall time across workers. CUDA training synchronizes before
     reading batch wall time so ``progress/gpu_seconds`` and throughput metrics
     include queued GPU work.
     """
@@ -48,6 +52,7 @@ class TrainBatchProgress:
     output_grid_lat: int
     output_grid_lon: int
     optimizer_stepped: bool = False
+    update_skipped: bool = False
     batch_seconds: float = 0.0
 
     @classmethod
@@ -115,6 +120,7 @@ class TrainProgress:
     output_grid_cells_seen: int = 0
     target_values_seen: int = 0
     optimizer_steps: int = 0
+    updates_skipped: int = 0
     gpu_seconds: float = 0.0
 
     @contextlib.contextmanager
@@ -138,6 +144,8 @@ class TrainProgress:
         self.target_values_seen += batch.target_values
         if batch.optimizer_stepped:
             self.optimizer_steps += 1
+        if batch.update_skipped:
+            self.updates_skipped += 1
         self.gpu_seconds += batch.batch_seconds * world_size
 
     def to_metrics(self) -> dict[str, int | float]:
@@ -147,6 +155,7 @@ class TrainProgress:
             "progress/output_grid_cells_seen": self.output_grid_cells_seen,
             "progress/target_values_seen": self.target_values_seen,
             "progress/optimizer_steps": self.optimizer_steps,
+            "progress/updates_skipped": self.updates_skipped,
             "progress/gpu_seconds": self.gpu_seconds,
         }
 

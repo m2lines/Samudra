@@ -102,6 +102,90 @@ batch size and gradient accumulation for each epoch. The objective's
 sample holds in that stage, and the trainer rebuilds its data loaders when
 the stage changes.
 
+#### Updates, and how an objective can gate them
+
+An *update* is one step of the optimizer. The trainer runs the objective's
+`loss` forward and backward on the stage's `gradient_accumulation_steps` micro-batches,
+summing their gradients; with several GPUs, the last backward also averages
+the gradients across them. Then it applies the update:
+
+1. If the objective implements the `GatesUpdates` protocol, the trainer calls
+   its `before_update(emulator, optimizer)`. It may change the gradients in
+   place (clip each parameter group to its own norm, say) and returns whether
+   to apply the update.
+2. The trainer clips all the gradients together to the norm `grad_clip`,
+   unless `grad_clip` is `None`. A non-finite norm stops training.
+3. The optimizer steps, and the trainer updates the exponential moving average
+   (EMA) of the weights, steps a learning-rate schedule whose `interval` is
+   `step`, and counts the update.
+
+When `before_update` returns `False`, the trainer drops the gradients and
+skips steps 2 and 3: the weights, the EMA, the schedule and the count of
+updates stay as they were. The batch's progress says the optimizer didn't
+step, so validation every N updates counts only applied ones, and the
+cumulative `progress/updates_skipped` counts the rest. A per-update schedule
+spans the updates the run would make with none skipped, so a run that skips
+some ends before the schedule's last rate.
+
+Each GPU runs its own copy of the loop, so every copy must decide alike or
+their weights drift apart. The gradients are averaged already, but the loss an
+objective sees is its own GPU's: reduce it across GPUs before deciding. With
+more than one GPU, the trainer compares the decisions with one all-reduce of a
+single integer per update, and raises on every GPU if they differ. It does so
+only for an objective that gates; other objectives' loops have no extra
+communication.
+
+A rule that keeps running statistics, such as the average loss a spike is
+measured against, keeps them in the objective's `state_dict` and
+`load_state_dict`, which checkpoints save and restore, so a resumed run picks
+up where it stopped. This objective clips each parameter group to its own
+norm and skips an update whose loss is more than five times its running mean:
+
+```python
+import torch
+
+import samudra as sam
+from samudra.utils.distributed import all_reduce_mean
+
+
+class SkipSpikes(sam.objective.Rollout):
+    def __init__(self, loss_fn, factor=5.0):
+        super().__init__(loss_fn)
+        self.factor = factor
+        self.mean = torch.tensor(float("nan"))  # before the first update
+        self.losses = []
+
+    def loss(self, emulator, batch):
+        output = super().loss(emulator, batch)
+        self.losses.append(output.loss.detach())  # this micro-batch's loss
+        return output
+
+    def before_update(self, emulator, optimizer):
+        # The mean over this update's micro-batches and every GPU.
+        loss = all_reduce_mean(torch.stack(self.losses).mean()).cpu()
+        self.losses.clear()
+        if loss > self.factor * self.mean:
+            return False
+        self.mean = loss if self.mean.isnan() else 0.9 * self.mean + 0.1 * loss
+        for group in optimizer.param_groups:
+            torch.nn.utils.clip_grad_norm_(group["params"], 1.0)
+        return True
+
+    def state_dict(self):
+        return {"loss": super().state_dict(), "mean": self.mean}
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state["loss"])
+        self.mean = state["mean"]
+```
+
+Train it with `grad_clip=None` (`grad_clip: null` in YAML), so the global
+clip doesn't also scale the gradients it clipped. A rule for real runs would
+also bound how many updates in a row it skips, since a loss that stays high
+never lowers the mean it is compared with. It records each loss in
+`loss`, rather than in `after_batch`, because `after_batch` runs after the
+update.
+
 ### Stepper
 
 `samudra.stepper` holds the evaluation-side loops:
@@ -129,6 +213,8 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 - Builds the optimizer and learning rate scheduler from the functions it is given, and steps the schedule after each
   epoch or each optimizer update
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Applies each update after clipping the gradients to a norm (`grad_clip`), unless the objective skips it (see
+  [Updates](#updates-and-how-an-objective-can-gate-them))
 - Runs one-step validation as a callback every N epochs (every epoch by default) or every N optimizer updates, and
   saves checkpoints at the end of every epoch
 - Supports distributed training via PyTorch DDP and SLURM

@@ -1660,6 +1660,12 @@ def test_resume_keeps_the_schedules_interval(
             trainer.load_state_dict(saved)
 
 
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
 def test_an_objective_reports_its_metrics_in_training_and_validation(
     trainer_pair: TrainPair,
 ):

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798612835978,
+  "lastUpdate": 1798612842884,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -31395,6 +31395,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0584464008638054",
             "extra": "mean: 11.91986352859999 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0bbab5135cb272ff57f6ab6186bff4d49b58931d",
+          "message": "Model configs build their emulator; U-Net fields move to the models that read them; registered padding (#1150)\n\nA model config now chooses its emulator. `BaseModelConfig.build` calls a\nnew `build_emulator(network, *, data, target)`, which a model overrides\nto return an `Emulator` subclass, so it no longer rebuilds the stock\nemulator and moves its parts into its own. The U-Net settings\n`last_kernel_size`, `pad` and `add_3d_coordinates` move off\n`BaseModelConfig` onto the models that read them, and `pad` becomes a\nregistered type, so a grid's padding can reach every block. A states\ntarget on data whose land isn't 0 in normalized units now fails, both\nwhen a config loads and when an emulator is made in Python. This\nimplements part of step 1 of the Extending Samudra design (#1144). It\nwas written by Claude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changed\n\n- **`build_emulator`.** `BaseModelConfig.build` builds the network, then\nreturns `self.build_emulator(network, data=data,\ntarget=self.target.build(data))`. The default is\n`Emulator.for_data(network, data, target=target)`, which gives the same\nemulator as before. `build_network` on `SamudraConfig`,\n`SamudraMultiConfig` and `SamudraMiniConfig` now returns\n`torch.nn.Module`, the base annotation, so a subclass that returns a\nnetwork other than `Samudra` no longer needs `# type: ignore[override]`.\n`samudra.models.samudra2` still returns a `Samudra`, so callers keep\nthat type.\n- **U-Net settings move to the models that read them.** `SamudraConfig`\ndeclares `last_kernel_size`, `pad` and `add_3d_coordinates`.\n`SamudraMultiConfig` declares `pad` and `add_3d_coordinates`.\n`SamudraMiniConfig` declares none of them. It used to read\n`add_3d_coordinates` only to reject `true` by hand, and the migration\nbelow now rejects that value instead.\n- **Registered padding.** There is a new `PaddingConfig` base, a\n`PADDINGS` registry, and `samudra.register_padding`, exported like the\nother `register_*` functions. The built-in type is `globe`, with `mode:\ncircular | constant | reflect | replicate`, and it builds\n`GlobePadding(mode)`. A mode alone (`pad: circular`), or a mapping\nwithout a type (`{mode: reflect}`, which `--model.pad.mode reflect`\nproduces on the command line), is short for the globe padding with that\nmode. A field validator on the slot (`PaddingSlot`) expands the string,\nand the registry infers `globe` for a mapping without a type, so a\nplugin model that declares `pad: PaddingSlot` gets both shorthands.\n`SamudraConfig` builds the padding once and passes the same module to\nthe head and to every U-Net block.\n- **Land values and states.** The emulator writes 0 on land in\nnormalized units, so a states target needs data whose land is 0 there\ntoo: `masked_fill_value: 0` with `normalize_before_mask: true`. A fill\napplied before normalizing becomes `(fill - mean) / std` on land, which\nisn't 0 even at fill 0. The new classmethod `Target.check_land(data)`\ndoes nothing by default. `States` overrides it to raise when\n`masked_fill_value != 0 or not normalize_before_mask`. It runs in two\nplaces. `StatesConfig.configure_data` calls it, and the train and eval\nconfigs call that hook when they validate, so a YAML config fails at\nload time. `Emulator.for_data` calls it too, so the Python API\n(`sam.Emulator.for_data(network, data)` with\n`OceanData(masked_fill_value=-1, ...)`) also fails. It reads the two\nfields through a small protocol (`LandValues`) that both `DataConfig`\nand `OceanData` satisfy. An increments target keeps the input's land\nvalues and is unaffected. `masked_fill_value` and\n`normalize_before_mask` now have field descriptions.\n- **Gradient loss.** `GradientLossConfig` used to read `model.pad` as a\nmode string. It now reads the mode of a `globe` padding. A model without\n`pad` gets `circular`, the default every model had before. A model whose\nown `pad` field is a mode string, as on main, still works: the string is\nchecked as the globe padding checks its mode, so a misspelled mode\nfails. Any other padding raises a `ValueError` naming its class.\n- **Command line.** A registry slot with only one registered type\n(`objective`, and now `pad`) rejected a bare name such as `--objective\nrollout`, because pydantic-settings JSON-decodes a field with a single\nclass. `IncludeYamlCliSettingsSource.decode_complex_value` now keeps the\nstring when JSON decoding fails and the value is a bare identifier, and\nvalidation then accepts or rejects it. JSON literals such as `null`\nstill decode first.\n- **Docs.** `docs/config.md` has the padding row in the registry table,\nthe `Gained` example rewritten with `build_emulator`, and a paragraph on\nthe moved settings and the padding shorthand. `docs/models/modules.md`\nshows how to register a padding.\n\n### Compatibility and migration\n\n- `BaseModelConfig._migrate_old_settings` drops a moved setting when the\nmodel doesn't declare it and the value is the old default\n(`last_kernel_size: 3`, `pad: circular`, `add_3d_coordinates: false`).\nThe value is compared after coercing it as the setting's field would, so\n`\"3\"` from the command line and `{type: globe}` count as the default.\nAny other value fails, with a message naming the registered models that\ndo read it. So the shipped `samudra_mini_om4` and `samudra_multi_om4`\npresets and saved run configs still load.\n- A plugin model that subclasses `BaseModelConfig` directly no longer\ninherits `pad`, `last_kernel_size` or `add_3d_coordinates`. If it reads\none, it declares it, for example `pad: PaddingSlot =\nField(default=GlobePaddingConfig())`.\n- `build_network` on the built-in models now returns `torch.nn.Module`.\nCode that reaches into the result (`network.unet`, say) needs an\n`isinstance` check or a cast. `samudra.models.samudra2` still returns\n`Samudra`.\n- A saved mini-model config that set `pad` to a non-default mode, only\nso the gradient loss would use it, now fails to load. The mini network\nnever read `pad`, so this is unlikely in practice.\n- Command line: a value for a config field that isn't valid JSON used to\nfail when the arguments were parsed. Now a bare name passes through to\nvalidation, which accepts it as a registered type's shorthand or rejects\nit with the registry's message. A value that is neither valid JSON nor a\nbare name is handled as before: a malformed JSON object, such as one\nwith a missing brace, still fails at parse time for a field with a\nsingle config type.\n- Type inference for configs without `type:` ignores the moved settings,\nwhich used to sit on every model and so never told models apart. The\npresets infer the same types as before.\n- A saved `pad: \"circular\"` loads as `{type: globe, mode: circular}`. A\nconfig saved from now on writes the mapping, and dumping and reloading\ngives an equal config. State dicts are unchanged, because `Padding`\nholds no parameters.\n- The models' own `pad` and `add_3d_coordinates` fields are unchanged in\nmeaning. Only `SamudraMiniConfig` loses them, and `add_3d_coordinates:\ntrue` on a mini model already failed, when the network was built.\n\n### Tests\n\n- `test_registry.py`: the `gained` test model now overrides\n`build_emulator`. The existing trainer test checks that the built model\nis the `Gained` subclass. A new test registers a padding type, picks it\nby `type:`, checks that every `Padding` in the built network is that\ntype, and checks that the dumped config reloads equal.\n- `test_config.py`: the mini and multi presets infer their model types.\nA non-default moved setting on a model that doesn't read it fails, and\nthe old defaults spelled as command-line strings (`\"3\"`, `\"false\"`) or\nas a padding mapping load. A mode alone, or `{mode: reflect}` without a\ntype, is the globe padding with that mode. A nonzero fill with a states\ntarget fails, and with an increments target it loads.\n- `test_loss.py`: a model whose own `pad` is the string `constant` gets\na gradient loss that pads with zeros at the east edge, and a misspelled\nmode fails.\n- `test_emulator.py`: `Emulator.for_data` with a states target rejects\ndata that fills land before normalizing.\n- Ran `test_config.py`, `test_registry.py`,\n`test_positional_channels.py`, `test_unet_stages.py`, `test_blocks.py`,\n`test_loss.py`, plus the trainer, emulator, mini, quickstart, search,\npost-train-eval, viz-config and observation-config tests, with 2\nworkers.\n\n### Deferred\n\n- The gradient loss should take its longitude wrap from the grid, not\nfrom the model's padding, once the step context carries the grid's\ngeometry.\n- An emulator built with its constructor rather than `for_data` skips\nthe land check, because the constructor doesn't see the data.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T06:14:50Z",
+          "tree_id": "dfbb5a8f011ecf793dbf4c4cc029efb17eeed2bc",
+          "url": "https://github.com/m2lines/Samudra/commit/0bbab5135cb272ff57f6ab6186bff4d49b58931d"
+        },
+        "date": 1798612842464,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9960648743905541,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003973216342139981",
+            "extra": "mean: 1.0039506720000078 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33814894805328843,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006229257811431522",
+            "extra": "mean: 2.957276684599981 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08326109264976528,
+            "unit": "iter/sec",
+            "range": "stddev: 0.045746397449469595",
+            "extra": "mean: 12.010411684200005 sec\nrounds: 5"
           }
         ]
       }

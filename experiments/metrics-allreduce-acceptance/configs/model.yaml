@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The production 1° Samudra U-Net (the residual 2→1 control's backbone: BatchNorm,
+# fp32, scaled residual head). Copied from
+# experiments/lstm-vs-samudra2/configs/model.yaml.
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+
+unet:
+  ch_width: [280, 380, 480, 520]
+  dilation: [1, 2, 4, 8]
+  n_layers: [1, 1, 1, 1]
+
+  core_block:
+    block_type: "conv_next_block"
+    kernel_size: 3
+    activation: "capped_gelu"
+    upscale_factor: 2
+    norm: "batch"
+
+  down_sampling_block: "avg_pool"
+  up_sampling_block: "zonally_periodic_upsample"

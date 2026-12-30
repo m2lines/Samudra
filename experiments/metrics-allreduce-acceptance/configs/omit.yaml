@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The failure mode: accept_omit (objectives.py) leaves out a declared metric on
+# rank 1's batch 30 (0-based). The job must exit non-zero, promptly. Otherwise
+# the same as default.yaml, for one epoch.
+plugins: [steplog, objectives]
+debug: false
+disk_mode: true
+save_freq: 1000
+rollout_validation: null
+validation_score: validation_loss
+objective: { type: accept_omit, omit_rank: 1, omit_at_call: 30 }
+epochs: 1
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: mse
+finetune: false
+resume_ckpt_path: null
+steps: 1
+preemptible: false
+backend: auto
+callbacks: [{ type: accept_step_log }]
+experiment:
+  name: accept-metrics-omit
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb: { mode: online, project: default, group: metrics-allreduce-acceptance }
+data: !include data.yaml
+model: !include model.yaml

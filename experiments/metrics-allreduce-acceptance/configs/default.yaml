@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The default path: the built-in rollout objective, which declares no metrics.
+# Both the merge-base and #1151 run this file. The production 1° network on
+# one-step rollouts keeps the compute per optimizer step small, so a fixed
+# per-step cost shows up as large a share of the step as it can in practice.
+# Two epochs of 176 optimizer steps (batch 4 on each of 4 GPUs), one-step
+# validation each epoch, no rollout validation. accept_step_log (steplog.py)
+# writes every batch's logs, in every arm.
+plugins: [steplog]
+debug: false
+disk_mode: true
+save_freq: 1000
+rollout_validation: null
+validation_score: validation_loss
+epochs: 2
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+ema_decay: 0.999
+faster_decay_at_start: true
+test_using_ema: true
+loss: mse
+finetune: false
+resume_ckpt_path: null
+steps: 1
+preemptible: false
+backend: auto
+callbacks: [{ type: accept_step_log }]
+experiment:
+  name: accept-metrics-default
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb: { mode: online, project: default, group: metrics-allreduce-acceptance }
+data: !include data.yaml
+model: !include model.yaml

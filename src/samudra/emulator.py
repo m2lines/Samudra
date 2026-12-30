@@ -145,8 +145,11 @@ class Emulator(torch.nn.Module):
         ``data.out_channels``. ``target`` says what the network predicts:
         states by default, or ``Increments.for_data(data)`` for increments on
         the newest input. ``precision`` is ``"fp32"`` or ``"bf16"``; see
-        ``autocast``. The emulator doesn't keep ``data``.
+        ``autocast``. The emulator doesn't keep ``data``. It fails if the
+        target doesn't suit the data's land values (``Target.check_land``).
         """
+        target = States() if target is None else target
+        target.check_land(data)
         return cls(
             network,
             out_channels=data.out_channels,

@@ -8,14 +8,17 @@ package's entry point."""
 
 import importlib
 import importlib.metadata
+import re
 import sys
 import textwrap
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
 
 import pytest
 import torch
+import torch.nn.functional as F
 import yaml
 from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
 
@@ -35,6 +38,7 @@ from samudra.config import (
     MSELossConfig,
     Om4DataSourceConfig,
     OptimizerConfig,
+    PaddingConfig,
     RolloutObjectiveConfig,
     SamudraConfig,
     SamudraMiniConfig,
@@ -44,6 +48,7 @@ from samudra.config import (
 )
 from samudra.config_base import TopLevelConfig
 from samudra.emulator import Emulator
+from samudra.models import Padding
 from samudra.objective import Rollout
 from samudra.targets import States
 from samudra.train import build_trainer
@@ -60,10 +65,12 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 @pytest.fixture(autouse=True)
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
-    saved = [dict(r._entries) for r in registry._REGISTRIES]
+    registries = list(registry._REGISTRIES)
+    saved = [dict(r._entries) for r in registries]
     registering = dict(registry._registering)
     modules = set(sys.modules)
     yield
+    registry._REGISTRIES[:] = registries
     for r, entries in zip(registry._REGISTRIES, saved, strict=True):
         r._entries = entries
     registry._registering.clear()
@@ -75,15 +82,10 @@ def registrations():
 
 
 class Gained(Emulator):
-    """An emulator built in code: the stock one, its output scaled by a weight."""
+    """An emulator of its own: its network's output scaled by a weight."""
 
-    def __init__(self, configured: Emulator, gain: float) -> None:
-        super().__init__(
-            configured.network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
+    def __init__(self, network: torch.nn.Module, *, gain: float, **kwargs: Any) -> None:
+        super().__init__(network, **kwargs)
         self.gain = torch.nn.Parameter(torch.tensor(gain))
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -96,8 +98,15 @@ def register_gained(name: str = "gained", **kwargs: Any) -> type[SamudraConfig]:
     class GainedConfig(SamudraConfig):
         gain: float = 1.0
 
-        def build(self, data: sam.OceanData) -> Emulator:
-            return Gained(super().build(data), self.gain)
+        def build_emulator(self, network, *, data, target):
+            return Gained(
+                network,
+                gain=self.gain,
+                out_channels=data.out_channels,
+                input_steps=data.input_steps,
+                target=target,
+                precision=self.precision,
+            )
 
     return GainedConfig
 
@@ -343,6 +352,41 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
         TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
 
 
+def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
+    # The plugin guide's example, run as written.
+    guide = (Path(__file__).parents[1] / "docs/config.md").read_text()
+    section = guide.split("### A plugin's own registry")[1]
+    code = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert code is not None
+    (tmp_path / "samudra_test_plugin_penalties.py").write_text(code.group(1))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = write_config(tmp_path, plugins=["samudra_test_plugin_penalties"])
+
+    def loss_from(penalty: Any) -> Any:
+        values = yaml.safe_load(Path(path).read_text())
+        values["loss"] = {"type": "pointwise", "penalty": penalty}
+        Path(path).write_text(yaml.safe_dump(values))
+        return TrainConfig.from_yaml(path).loss
+
+    assert type(loss_from("power").penalty).__name__ == "PowerConfig"
+    loss = loss_from({"type": "huber", "delta": 0.5})
+    assert cast(Any, loss).penalty.delta == 0.5
+    fn = loss.build(cast(Any, None), cast(Any, None), torch.device("cpu"))
+    ctx = SimpleNamespace(label_mask=torch.ones(1, 1, 2, 2))
+    # Huber with delta 0.5 at an error of 2: 0.5 * (2 - 0.5 / 2).
+    assert (
+        fn(torch.full((1, 1, 2, 2), 2.0), torch.zeros(1, 1, 2, 2), ctx).item() == 0.875
+    )
+    with pytest.raises(ValidationError, match="Unknown penalty type 'cubic'") as error:
+        loss_from("cubic")
+    assert "penalty registry's `register` decorator" in str(error.value)
+    with pytest.raises(TypeError):
+        sam.new_registry("not_a_config", cast(Any, lambda: None))  # mypy rejects it too
+    with pytest.raises(ValueError, match="already exists"):
+        existing = registry.registries()[0]
+        sam.new_registry(existing.category, existing.base)
+
+
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(
     tmp_path, monkeypatch
 ):
@@ -467,16 +511,25 @@ def test_a_plugin_that_fails_partway_registers_nothing(tmp_path, monkeypatch):
     )
     write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_partway", "partway")
     module = tmp_path / "samudra_test_plugin_partway.py"
-    fixed = "import samudra_test_plugin_middle\n" + module.read_text()
+    fixed = (
+        "import samudra_test_plugin_middle\n"
+        + module.read_text()
+        + "\nfrom samudra.config_base import BaseConfig\n"
+        + "\nclass PartConfig(BaseConfig):\n    type: str = ''\n"
+        + "\nPARTS = sam.new_registry('samudra_test_part', PartConfig)\n"
+    )
     module.write_text(fixed + "\nraise RuntimeError('typo')\n")
+    categories = lambda: [r.category for r in registry.registries()]  # noqa: E731
 
     with pytest.raises(RuntimeError, match="typo"):
         registry.import_plugins(["samudra_test_plugin_partway"])
     assert "partway" not in MODELS and "helper" not in MODELS
+    assert "samudra_test_part" not in categories()
 
     module.write_text(fixed)
     registry.import_plugins(["samudra_test_plugin_partway"])
     assert "partway" in MODELS and "helper" in MODELS
+    assert categories().count("samudra_test_part") == 1
 
 
 def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):
@@ -487,6 +540,32 @@ def test_a_model_may_build_its_own_emulator_without_a_network_hook(tmp_path):
 
     cfg = TrainConfig.from_yaml(write_config(tmp_path, model={"type": "own_build"}))
     assert cfg.model.build(cast(Any, None)) == "built"
+
+
+def test_a_registered_padding_reaches_every_block_and_reloads_as_saved():
+    class OpenBoundaries(Padding):
+        def forward(self, x, n):
+            return F.pad(x, (n, n, n, n), mode="replicate") if n else x
+
+    @sam.register_padding("open")
+    class OpenConfig(PaddingConfig):
+        def build(self):
+            return OpenBoundaries()
+
+    config = SamudraConfig.model_validate(
+        {"unet": {"ch_width": [2], "dilation": [1], "n_layers": [1]}, "pad": "open"}
+    )
+    network = config.build_network(
+        prog_channels=1,
+        boundary_channels=1,
+        out_channels=1,
+        input_steps=1,
+        grid_sizes=[(4, 8)],
+    )
+
+    paddings = [m for m in network.modules() if isinstance(m, Padding)]
+    assert paddings and all(isinstance(m, OpenBoundaries) for m in paddings)
+    assert SamudraConfig.model_validate(config.model_dump()) == config
 
 
 def test_a_slot_keeps_its_field_settings_when_types_are_added():

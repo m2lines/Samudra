@@ -70,7 +70,7 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.modules.padding import Padding
+from samudra.models.modules.padding import GlobePadding, Padding
 from samudra.objective import Objective, Rollout
 from samudra.post_train_eval import CheckpointSweep
 from samudra.registry import infer_from_fields, new_registry, open_registries
@@ -620,7 +620,8 @@ class InferenceDataLoadingConfig(BaseConfig):
 
 SOURCES = new_registry(
     "data source",
-    BaseDataSourceConfig,  # type: ignore[type-abstract]
+    BaseDataSourceConfig,
+    decorator="samudra.register_data_source",
 )
 DS = TypeVar("DS", bound=BaseDataSourceConfig)
 
@@ -797,8 +798,22 @@ class DataConfig(BaseConfig):
             "validation and inference rollouts use the stored spacing."
         ),
     )
-    normalize_before_mask: bool = True
-    masked_fill_value: float = 0.0
+    normalize_before_mask: bool = Field(
+        default=True,
+        description=(
+            "Fill land with masked_fill_value after normalizing, rather than "
+            "before. A model that predicts states (model.target: states) needs "
+            "true: it writes 0 on land in normalized units."
+        ),
+    )
+    masked_fill_value: float = Field(
+        default=0.0,
+        description=(
+            "The value land cells take in the inputs and labels. A model that "
+            "predicts states (model.target: states) needs 0, the value it "
+            "writes on land."
+        ),
+    )
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -1184,6 +1199,77 @@ class UNetBackboneConfig(BaseConfig):
         )
 
 
+class PaddingConfig(BaseConfig, abc.ABC):
+    """How a model's convolutions pad their input at the edges of the domain.
+
+    Each registers under a name (``samudra.register_padding``), which a model
+    config's ``pad.type`` picks. ``build`` returns the ``Padding`` module every
+    block of the model uses, so a grid's topology (tripolar, say, or a
+    lat-lon-cap face with its neighbours) reaches the whole network.
+    """
+
+    type: str = Field(default="", description="The padding type.")
+
+    @abc.abstractmethod
+    def build(self) -> Padding:
+        """The padding module the model's blocks share."""
+
+
+PADDINGS = new_registry(
+    "padding",
+    PaddingConfig,  # type: ignore[type-abstract]
+    # A mapping without a type, such as ``--model.pad.mode reflect`` makes
+    # from the command line, is the globe padding, as a mode alone is.
+    infer_type=lambda padding: "globe",
+)
+PC = TypeVar("PC", bound=PaddingConfig)
+
+
+def register_padding(
+    name: str, *, replace: bool = False
+) -> Callable[[type[PC]], type[PC]]:
+    """Register a padding config under ``name``, which ``model.pad.type`` then
+    picks. The class subclasses ``PaddingConfig`` and returns a
+    ``samudra.models.Padding`` from ``build()``. See ``samudra.registry`` for
+    how plugins load.
+    """
+    return PADDINGS.register(name, replace=replace)
+
+
+@register_padding("globe")
+class GlobePaddingConfig(PaddingConfig):
+    """A global latitude-longitude grid: ``mode`` in longitude, zeros in
+    latitude (``samudra.models.GlobePadding``). Each mode alone is short for
+    this type with that mode: ``pad: reflect`` is ``pad: {type: globe, mode:
+    reflect}``, and so is ``pad: {mode: reflect}``, without a type.
+    """
+
+    mode: Literal["circular", "constant", "reflect", "replicate"] = Field(
+        default="circular",
+        description=(
+            "How to pad in longitude, as torch.nn.functional.pad does; "
+            "'circular' wraps around the globe."
+        ),
+    )
+
+    def build(self) -> Padding:
+        return GlobePadding(self.mode)
+
+
+def _padding_mode_shorthand(value: Any) -> Any:
+    """A longitude mode alone (``"circular"``) as the globe padding with it."""
+    if isinstance(value, str) and value in GlobePadding.MODES:
+        return {"type": "globe", "mode": value}
+    return value
+
+
+PaddingSlot = Annotated[
+    PaddingConfig,
+    PADDINGS.slot,
+    pydantic.BeforeValidator(_padding_mode_shorthand),
+]
+
+
 class TargetConfig(BaseConfig, abc.ABC):
     """What the network predicts, and how that becomes the next states.
 
@@ -1205,7 +1291,8 @@ class TargetConfig(BaseConfig, abc.ABC):
 
 TARGETS = new_registry(
     "target",
-    TargetConfig,  # type: ignore[type-abstract]
+    TargetConfig,
+    decorator="samudra.register_target",
 )
 TC = TypeVar("TC", bound=TargetConfig)
 
@@ -1223,6 +1310,10 @@ def register_target(
 @register_target("states")
 class StatesConfig(TargetConfig):
     """The network predicts the next states themselves."""
+
+    def configure_data(self, data: DataConfig) -> None:
+        # When the config loads, before any data is read.
+        States.check_land(data)
 
     def build(self, data: "OceanData") -> Target:
         return States()
@@ -1309,11 +1400,39 @@ def _migrate_residual(residual: Any) -> Any:
     )
 
 
+# Settings of Samudra's U-Net that every model config once had, with their
+# defaults then. Each model that reads one declares it; on any other, a config
+# that sets it to that default still loads, without it.
+_UNET_SETTINGS: dict[str, Any] = {
+    "last_kernel_size": 3,
+    "pad": GlobePaddingConfig(),
+    "add_3d_coordinates": False,
+}
+
+
+def _is_old_unet_default(name: str, value: Any) -> bool:
+    """Whether ``value`` is the U-Net setting ``name``'s old default, however
+    it's spelled: ``"3"`` from the command line, or ``{type: globe}``.
+    """
+    default = _UNET_SETTINGS[name]
+    annotation: Any = type(default)
+    if name == "pad":
+        annotation = Annotated[
+            PADDINGS.annotation(), pydantic.BeforeValidator(_padding_mode_shorthand)
+        ]
+    try:
+        return pydantic.TypeAdapter(annotation).validate_python(value) == default
+    except pydantic.ValidationError:
+        return False
+
+
 class BaseModelConfig(BaseConfig, abc.ABC):
     """A model: the network and how the emulator wraps it.
 
     Each model registers under a name (``samudra.register_model``), which a
     config's ``model.type`` picks. ``build`` makes the emulator for the data.
+    It declares only what every model has; a model declares its network's own
+    settings.
     """
 
     type: str = Field(default="", description="The model type.")
@@ -1375,10 +1494,21 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         # A training setting the training config reads as objective.detach_every
         # before the model validates; a config that doesn't train ignores it.
         data.pop("gradient_detach_interval", None)
+        for name in _UNET_SETTINGS:
+            if name not in data or name in cls.model_fields:
+                continue
+            # Saved run configs and presets spell out the default every model
+            # once had; it means nothing to a model that doesn't read it.
+            if _is_old_unet_default(name, data[name]):
+                del data[name]
+                continue
+            readers = [n for n in MODELS.names() if name in MODELS[n].model_fields]
+            raise ValueError(
+                f"model.{name}={data[name]!r} has no effect on {cls.__name__}, "
+                f"which doesn't read it: remove it, or pick a model that does "
+                f"(type: one of {readers})"
+            )
         return data
-
-    last_kernel_size: int = 3
-    pad: str = "circular"
 
     checkpointing: Checkpointing | None = Field(
         default=None,
@@ -1390,16 +1520,12 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         and nonlinearities.""",
     )
 
-    add_3d_coordinates: bool = Field(
-        default=False,
-        description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
-    )
-
     def build(self, data: "OceanData") -> Emulator:
-        """The emulator this config describes, sized for ``data``.
+        """The emulator this config describes, sized for ``data``: the network
+        from ``build_network``, with ``target``'s target, in the emulator from
+        ``build_emulator``.
 
-        A registered model overrides it to build an emulator of its own. The
-        stock one wraps ``build_network``'s network, with ``target``'s target.
+        A model that builds its emulator some other way overrides this instead.
         """
         layout = data.layout
         network = self.build_network(
@@ -1409,12 +1535,29 @@ class BaseModelConfig(BaseConfig, abc.ABC):
             input_steps=data.input_steps,
             grid_sizes=[source.grid_size for source in data.train_sources],
         )
-        return Emulator(
-            network,
-            out_channels=data.out_channels,
-            input_steps=data.input_steps,
-            target=self.target.build(data),
-            precision=self.precision,
+        emulator = self.build_emulator(
+            network, data=data, target=self.target.build(data)
+        )
+        if emulator.precision != self.precision:
+            raise ValueError(
+                f"{type(self).__name__}.build_emulator returned an emulator with "
+                f"precision {emulator.precision!r}, but model.precision is "
+                f"{self.precision!r}: pass precision=self.precision to it"
+            )
+        return emulator
+
+    def build_emulator(
+        self, network: torch.nn.Module, *, data: "OceanData", target: Target
+    ) -> Emulator:
+        """The emulator that runs ``network`` with ``target`` on ``data``.
+
+        The stock one is a plain ``Emulator``. A model whose emulator predicts
+        differently (with memory, a sampler or a step input such as the date)
+        overrides this to return its ``Emulator`` subclass, built with
+        ``precision=self.precision``.
+        """
+        return Emulator.for_data(
+            network, data, target=target, precision=self.precision
         )
 
     def build_network(
@@ -1427,8 +1570,8 @@ class BaseModelConfig(BaseConfig, abc.ABC):
     ) -> torch.nn.Module:
         """The network alone: stacked state and forcing to the next state.
 
-        The stock ``build`` wraps it in an emulator. A model that overrides
-        ``build`` needn't implement it.
+        The stock ``build`` passes it to ``build_emulator``. A model that
+        overrides ``build`` needn't implement it.
         """
         raise NotImplementedError(
             f"{type(self).__name__} must override build_network, which the "
@@ -1438,8 +1581,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
 MODELS = new_registry(
     "model",
-    BaseModelConfig,  # type: ignore[type-abstract]
+    BaseModelConfig,
     infer_type=lambda model: _model_type(model),
+    decorator="samudra.register_model",
 )
 M = TypeVar("M", bound=BaseModelConfig)
 
@@ -1448,16 +1592,39 @@ def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], t
     """Register a model config under ``name``, which ``model.type`` then picks.
 
     The class subclasses ``BaseModelConfig``, or a registered model such as
-    ``SamudraConfig`` to reuse its fields, and overrides ``build(data)`` to
-    return its emulator. A name that's taken raises; ``replace=True`` replaces
-    it, a built-in too. See ``samudra.registry`` for how plugins load.
+    ``SamudraConfig`` to reuse its fields. It implements ``build_network``,
+    and overrides ``build_emulator`` to wrap the network in an ``Emulator``
+    subclass, or overrides ``build(data)`` to make its emulator another way. A
+    name that's taken raises; ``replace=True`` replaces it, a built-in too.
+    See ``samudra.registry`` for how plugins load.
     """
     return MODELS.register(name, replace=replace)
+
+
+_PAD_DESCRIPTION = (
+    "How every convolution pads at the domain's edges: a registered padding "
+    "type (``{type: globe, mode: circular}``), or a longitude mode alone "
+    "(``circular``, ``constant``, ``reflect`` or ``replicate``), short for the "
+    "globe padding with that mode."
+)
+_ADD_3D_COORDINATES_DESCRIPTION = (
+    "Add 3d coordinates representing position on the Earth (cartesian "
+    "coordinates on a unit sphere) to the input channels."
+)
 
 
 @register_model("samudra")
 class SamudraConfig(BaseModelConfig):
     unet: UNetBackboneConfig = UNetBackboneConfig()
+    last_kernel_size: int = Field(
+        default=3,
+        description="Kernel size of the convolution that maps the U-Net's "
+        "features to the output channels; odd.",
+    )
+    pad: PaddingSlot = Field(default=GlobePaddingConfig(), description=_PAD_DESCRIPTION)
+    add_3d_coordinates: bool = Field(
+        default=False, description=_ADD_3D_COORDINATES_DESCRIPTION
+    )
     pos_channels: int = Field(
         default=0,
         description="""Number of channels used for a learned positional embedding""",
@@ -1470,7 +1637,7 @@ class SamudraConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-    ) -> Samudra:
+    ) -> torch.nn.Module:
         if len(grid_sizes) != 1:
             raise ValueError(
                 "Samudra only supports training at a single scale! Please configure exactly one data source."
@@ -1480,14 +1647,15 @@ class SamudraConfig(BaseModelConfig):
             in_channels + self.pos_channels + (3 if self.add_3d_coordinates else 0)
         )
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
+        padding = self.pad.build()
         return Samudra(
             in_channels=total_in_channels,
             out_channels=out_channels,
             last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
+            pad=padding,
             unet=self.unet.build(
                 in_channels=total_in_channels,
-                pad=self.pad,
+                pad=padding,
                 checkpointing=self.checkpointing,
             ),
             pos_channels=self.pos_channels,
@@ -1520,6 +1688,13 @@ class SamudraMultiConfig(BaseModelConfig):
             "needs ``bf16``. Replaces ``use_bfloat16``, which still loads."
         ),
     )
+    pad: PaddingSlot = Field(
+        default=GlobePaddingConfig(),
+        description=f"The processor's padding. {_PAD_DESCRIPTION}",
+    )
+    add_3d_coordinates: bool = Field(
+        default=False, description=_ADD_3D_COORDINATES_DESCRIPTION
+    )
 
     def build_network(
         self,
@@ -1528,7 +1703,7 @@ class SamudraMultiConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-    ) -> SamudraMulti:
+    ) -> torch.nn.Module:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
 
@@ -1557,7 +1732,7 @@ class SamudraMultiConfig(BaseModelConfig):
         )
         processor = self.processor.build(
             self.embedding_dim,
-            self.pad,
+            self.pad.build(),
             self.checkpointing,
         )
         decoder = self.decoder.build(
@@ -1618,13 +1793,7 @@ class SamudraMiniConfig(BaseModelConfig):
         out_channels: int,
         input_steps: int,
         grid_sizes: list[GridSize],
-    ) -> SamudraMini:
-        if self.add_3d_coordinates:
-            raise ValueError(
-                "SamudraMini always uses learned Cartesian coordinate embeddings. "
-                "Please set `add_3d_coordinates=False`."
-            )
-
+    ) -> torch.nn.Module:
         impl = self.perceiver_implementation
         if impl == "flash" and self.precision != "bf16":
             raise ValueError(
@@ -1651,13 +1820,18 @@ class SamudraMiniConfig(BaseModelConfig):
 
 
 def _model_type(model: dict[str, Any]) -> str:
-    """The type of a model config written before models had ``type:``."""
+    """The type of a model config written before models had ``type:``.
+
+    The U-Net settings every model once had name none of them: a model that
+    doesn't read one rejects it, if it isn't the old default, as it validates.
+    """
     builtins: dict[str, type[pydantic.BaseModel]] = {
         "samudra": SamudraConfig,
         "samudra_multi": SamudraMultiConfig,
         "samudra_mini": SamudraMiniConfig,
     }
-    return infer_from_fields(model, builtins, "model")
+    fields = {k: v for k, v in model.items() if k not in _UNET_SETTINGS}
+    return infer_from_fields(fields, builtins, "model")
 
 
 ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
@@ -1833,8 +2007,9 @@ def _loss_type(loss: dict[str, Any]) -> str:
 
 LOSSES = new_registry(
     "loss",
-    LossConfig,  # type: ignore[type-abstract]
+    LossConfig,
     infer_type=_loss_type,
+    decorator="samudra.register_loss",
 )
 L = TypeVar("L", bound=LossConfig)
 
@@ -1938,10 +2113,22 @@ class GradientLossConfig(LossConfig):
     def build(
         self, data: "OceanData", model: BaseModelConfig, device: torch.device
     ) -> LossFnWithContext:
+        # Longitude differences wrap as the model pads. A model without a
+        # padding setting is on the global grid, which every model once
+        # padded circularly by default. A model may declare `pad` as a mode
+        # string of its own, checked as the globe padding checks its mode.
+        pad = getattr(model, "pad", GlobePaddingConfig())
+        if isinstance(pad, str):
+            pad = GlobePaddingConfig.model_validate({"mode": pad})
+        if not isinstance(pad, GlobePaddingConfig):
+            raise ValueError(
+                "The gradient loss takes its longitude padding from a globe "
+                f"padding's mode; model.pad is a {type(pad).__name__}"
+            )
         return GradientLoss(
             loss_fn=loss_fn_from_metric(self.metric),
             gradient_weight=self.alpha,
-            pad_mode=model.pad,
+            pad_mode=pad.mode,
         )
 
 
@@ -1963,8 +2150,9 @@ class ObjectiveConfig(BaseConfig, abc.ABC):
 
 OBJECTIVES = new_registry(
     "objective",
-    ObjectiveConfig,  # type: ignore[type-abstract]
+    ObjectiveConfig,
     infer_type=lambda objective: "rollout",
+    decorator="samudra.register_objective",
 )
 OBJ = TypeVar("OBJ", bound=ObjectiveConfig)
 
@@ -2029,7 +2217,8 @@ class CallbackConfig(BaseConfig, abc.ABC):
 
 CALLBACKS = new_registry(
     "callback",
-    CallbackConfig,  # type: ignore[type-abstract]
+    CallbackConfig,
+    decorator="samudra.register_callback",
 )
 CB = TypeVar("CB", bound=CallbackConfig)
 
@@ -2182,8 +2371,9 @@ class OptimizerConfig(BaseConfig, abc.ABC):
 
 OPTIMIZERS = new_registry(
     "optimizer",
-    OptimizerConfig,  # type: ignore[type-abstract]
+    OptimizerConfig,
     infer_type=lambda optimizer: "adam",
+    decorator="samudra.register_optimizer",
 )
 OC = TypeVar("OC", bound=OptimizerConfig)
 

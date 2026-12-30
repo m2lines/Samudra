@@ -134,10 +134,12 @@ def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
             "target=sam.targets.Increments.for_data(data) to Emulator.for_data"
         )
     layout = data.layout
-    return config.build_network(
+    network = config.build_network(
         prog_channels=data.input_steps * len(layout.prognostic_var_names),
         boundary_channels=data.input_steps * len(layout.boundary_var_names),
         out_channels=data.out_channels,
         input_steps=data.input_steps,
         grid_sizes=[source.grid_size for source in data.train_sources],
     )
+    assert isinstance(network, Samudra)
+    return network

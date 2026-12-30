@@ -15,7 +15,7 @@ from torch import nn
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
 from samudra.emulator import Emulator
-from samudra.models import CoreBlock, UNetBackbone, UNetFeatures, Upsample
+from samudra.models import CoreBlock, Samudra, UNetBackbone, UNetFeatures, Upsample
 from samudra.models.samudra import samudra2
 from samudra.utils.ctx import BatchGrid
 
@@ -175,6 +175,7 @@ def test_a_network_is_its_head_after_its_unet_after_its_embedding():
         input_steps=1,
         grid_sizes=[(16, 32)],
     )
+    assert isinstance(network, Samudra)
     network.eval()
     prognostic, boundary = torch.randn(2, 2, 16, 32), torch.randn(2, 1, 16, 32)
     with torch.no_grad():

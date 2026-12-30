@@ -36,14 +36,15 @@ you can use to reproduce the run by passing to train e.g. `uv run -m samudra.tra
 
 ## Extending Samudra
 
-Code outside Samudra can add a type of data source, model, target, loss, objective, optimizer, learning-rate schedule
-or callback, and a config picks it by name with `type:`:
+Code outside Samudra can add a type of data source, model, target, padding, loss, objective, optimizer, learning-rate
+schedule or callback, and a config picks it by name with `type:`:
 
 | Config field | Register with | Subclass | `build` takes | and returns |
 | --- | --- | --- | --- | --- |
 | `data.sources`, a list | `sam.register_data_source` | `BaseDataSourceConfig` | the data root and the loader's source backend | the source's splits |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
+| `model.pad` | `sam.register_padding` | `PaddingConfig` | nothing | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
 | `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
@@ -88,7 +89,9 @@ The rest of this section uses models as the example; every kind of type works th
 
 `model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
 model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config
-class. Its `build` method gets the run's data and returns the emulator:
+class. Its `build` method gets the run's data and returns the emulator. The stock `build` makes the network with
+`build_network`, and the target from `target`, and passes both to `build_emulator`, which returns a plain `Emulator`.
+A model whose emulator predicts differently overrides `build_emulator` to return its own `Emulator` subclass:
 
 ```python
 import torch
@@ -98,16 +101,10 @@ from samudra.config import SamudraConfig
 
 
 class Gained(sam.Emulator):
-    """Another emulator's network and target, with its output scaled by a
-    trained gain."""
+    """Samudra's network, with its output scaled by a trained gain."""
 
-    def __init__(self, inner: sam.Emulator, gain: float) -> None:
-        super().__init__(
-            inner.network,
-            out_channels=inner.out_channels,
-            input_steps=inner.input_steps,
-            target=inner.target,
-        )
+    def __init__(self, network, *, gain: float, **kwargs) -> None:
+        super().__init__(network, **kwargs)
         self.gain = torch.nn.Parameter(torch.tensor(gain))
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -119,11 +116,21 @@ class Gained(sam.Emulator):
 class GainedConfig(SamudraConfig):
     gain: float = 1.0
 
-    def build(self, data: sam.OceanData) -> sam.Emulator:
-        return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
+    def build_emulator(self, network, *, data, target) -> sam.Emulator:
+        return Gained(
+            network,
+            gain=self.gain,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            target=target,
+            precision=self.precision,
+        )
 ```
 
-Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, …). The decorator adds the `type` field, so the
+A model with a network of its own subclasses `BaseModelConfig` and implements `build_network`, which returns any
+`torch.nn.Module`. A model that builds its emulator some other way overrides `build` itself.
+
+Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, `pad`, …). The decorator adds the `type` field, so the
 YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
 
 ```yaml
@@ -164,8 +171,94 @@ Registering a name that's taken raises an error naming the module that took it. 
 purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
 registered names.
 
+Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
+`add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written
+when every model had them still load: a model that doesn't read one ignores it at its old default (`3`, `circular`,
+`false`) and rejects any other value.
+
+`pad` takes a registered padding type, so a grid's topology reaches every block of the network: `pad: {type: globe,
+mode: circular}`, or a padding a plugin registers with `sam.register_padding`. A longitude mode alone (`circular`,
+`constant`, `reflect` or `replicate`) is short for the globe padding with that mode.
+
 A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
 Samudra's. To rerun it, install those packages.
+
+### A plugin's own registry
+
+A plugin can make a registry for parts of its own that vary, so that its configs pick them by `type:` as Samudra's
+do. `sam.new_registry(category, base)` makes one from a config base class, which declares `type: str` and may be
+abstract. Classes register with the registry's `register` decorator, and a field annotated
+`Annotated[Base, REGISTRY.slot]` takes any of them. For example, a loss whose penalty on each error is chosen by
+type:
+
+```python
+import abc
+from collections.abc import Callable
+from typing import Annotated
+
+import torch
+import torch.nn.functional as F
+from pydantic import Field
+
+import samudra as sam
+from samudra.config import LossConfig
+from samudra.config_base import BaseConfig
+
+
+class PenaltyConfig(BaseConfig, abc.ABC):
+    """How a pointwise loss penalizes each error."""
+
+    type: str = ""
+
+    @abc.abstractmethod
+    def build(self) -> Callable[[torch.Tensor], torch.Tensor]: ...
+
+
+PENALTIES = sam.new_registry("penalty", PenaltyConfig)
+
+
+@PENALTIES.register("power")
+class PowerConfig(PenaltyConfig):
+    exponent: float = Field(2.0, ge=1.0)  # below 1, the gradient at an error of 0 is NaN
+
+    def build(self):
+        return lambda error: error.abs() ** self.exponent
+
+
+@PENALTIES.register("huber")
+class HuberConfig(PenaltyConfig):
+    delta: float = 1.0
+
+    def build(self):
+        return lambda error: F.huber_loss(
+            error, torch.zeros_like(error), reduction="none", delta=self.delta
+        )
+
+
+@sam.register_loss("pointwise")
+class PointwiseLossConfig(LossConfig):
+    penalty: Annotated[PenaltyConfig, PENALTIES.slot] = PowerConfig()
+
+    def build(self, data, model, device):
+        penalty = self.penalty.build()
+
+        def loss(pred, label, ctx):  # per channel, over wet cells
+            wet = ctx.label_mask.to(torch.bool).expand_as(pred)
+            error = (pred - label).masked_fill(~wet, 0)
+            count = wet.sum(dim=(0, 2, 3)).clamp_min(1)
+            return penalty(error).sum(dim=(0, 2, 3)) / count
+
+        return loss
+```
+
+```yaml
+loss:
+  type: pointwise
+  penalty: {type: huber, delta: 0.5}   # or `penalty: huber`, with its default fields
+```
+
+A penalty type that isn't registered fails validation with the registered names, and another plugin can add one with
+`@PENALTIES.register(...)` once it imports this module.
 
 ## Data locations
 

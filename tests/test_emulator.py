@@ -216,6 +216,18 @@ def test_for_data_with_increments_predicts_increments_on_the_newest_state():
     torch.testing.assert_close(out, history[:, 2:])
 
 
+def test_for_data_rejects_states_on_data_whose_land_is_not_zero():
+    # Filled before normalizing, land is (0 - mean) / std, not 0.
+    data: Any = SimpleNamespace(
+        input_steps=1,
+        out_channels=1,
+        masked_fill_value=0.0,
+        normalize_before_mask=False,
+    )
+    with pytest.raises(ValueError, match="writes 0 on land"):
+        Emulator.for_data(ZerosNetwork(), data)
+
+
 def test_migrate_checkpoint_moves_format_0_weights_under_network():
     weight, scale = torch.ones(1), torch.ones(2)
     saved = {

@@ -374,7 +374,14 @@ class ModelBatch:
 
 
 class TrainBatchLoader(Protocol):
-    """Training-loop contract shared by Torch and native batch loaders."""
+    """Training-loop contract shared by Torch and native batch loaders.
+
+    A loader paired with its own objective may yield its own batch type, when a
+    ``ModelBatch`` can't hold what a step needs (two grids, say). The trainer
+    passes such a batch to the objective and the callbacks untouched. It needs
+    ``load_stats``, a ``LoadStats``, and a ``progress(world_size)`` method that
+    returns the batch's ``TrainBatchProgress``.
+    """
 
     def __iter__(self) -> Iterator[ModelBatch]: ...
 

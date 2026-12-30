@@ -118,6 +118,9 @@ YAML-based configuration with Pydantic validation (`samudra.config`). Supports `
 - Builds the optimizer and learning rate scheduler from the functions it is given, and steps the schedule after each
   epoch or each optimizer update
 - Runs the training loop: for each epoch, computes each batch's loss with the objective, through DDP when distributed
+- Clips gradients to a norm, or with a function passed as `grad_clip`, which can use another rule (a norm per parameter
+  group, say) and can skip an update
+- Trains on `ModelBatch`es, or on a loader's own batch type when it is paired with an objective that reads it
 - Runs validation and checkpointing as callbacks at the end of each epoch, or one-step validation every so many
   optimizer updates
 - Supports distributed training via PyTorch DDP and SLURM

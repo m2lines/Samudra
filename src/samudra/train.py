@@ -40,7 +40,7 @@ from samudra.callbacks import (
 from samudra.config import RolloutValidationConfig, TrainConfig, ValidationEvery
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import Loaders, OceanData
-from samudra.datasets import TrainBatchLoader
+from samudra.datasets import ModelBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import Objective, ObjectiveLoss, TrainBatchOutput, Window
 from samudra.utils.distributed import (
@@ -162,6 +162,9 @@ OptimizerFactory = Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer]
 ScheduleFactory = Callable[
     [torch.optim.Optimizer], torch.optim.lr_scheduler.LRScheduler
 ]
+#: Clips the optimizer's gradients in place, once they are accumulated and
+#: averaged over ranks, and returns whether to apply the update.
+GradClip = Callable[[torch.optim.Optimizer], bool]
 
 
 def _training_window(
@@ -227,6 +230,13 @@ class Trainer:
     ``eval_with_ema`` is set (see ``eval_weights``).
     The schedule steps after each epoch, or with ``schedule_interval="step"``
     after each optimizer update.
+    ``grad_clip`` is the largest gradient norm over all parameters, and a
+    non-finite norm is an error. For another rule (a norm for each parameter
+    group, say, or skipping an update after a loss spike) pass a function that
+    clips the optimizer's gradients in place and returns whether to apply the
+    update. A skipped update drops the gradients and leaves the weights, the
+    EMA and a per-step schedule as they were. Every rank must decide alike;
+    they see the same gradients.
     ``val_batch_size`` defaults to the first stage's batch size, and
     ``max_train_batches`` caps each epoch, for debugging. With ``distributed``,
     training runs under distributed data parallel (DDP) on ``device``;
@@ -248,7 +258,7 @@ class Trainer:
         schedule_interval: Literal["epoch", "step"] = "epoch",
         ema: EMA = EMA(),
         eval_with_ema: bool = True,
-        grad_clip: float = 1.0,
+        grad_clip: float | GradClip = 1.0,
         callbacks: Sequence[Callback] = (),
         val_batch_size: int | None = None,
         device: torch.device | str = "cpu",
@@ -257,7 +267,7 @@ class Trainer:
         seed: int = 0,
         max_train_batches: int | None = None,
     ) -> None:
-        if grad_clip <= 0:
+        if not callable(grad_clip) and grad_clip <= 0:
             raise ValueError(f"grad_clip must be positive, got {grad_clip}")
         if schedule_interval not in ("epoch", "step"):
             raise ValueError(
@@ -491,7 +501,10 @@ class Trainer:
 
             if self.num_batches_seen == 0:
                 get_model_summary(
-                    self.model, batch, debug=logger.isEnabledFor(logging.DEBUG)
+                    self.model,
+                    # A loader's own batch type may not fit emulator.step.
+                    batch if isinstance(batch, ModelBatch) else None,
+                    debug=logger.isEnabledFor(logging.DEBUG),
                 )
 
             with self.train_progress.batch(
@@ -516,18 +529,8 @@ class Trainer:
 
                 self.num_batches_seen += 1
 
-                batch_progress.optimizer_stepped = should_step
                 if should_step:
-                    torch.nn.utils.clip_grad_norm_(
-                        self._trained.parameters(),
-                        self.grad_clip,
-                        error_if_nonfinite=True,
-                    )
-                    self.optimizer.step()
-                    self.optimizer.zero_grad()
-                    self._ema(model=self.model)
-                    if self._schedule_per_update:
-                        self.scheduler.step()  # type: ignore[union-attr]
+                    batch_progress.optimizer_stepped = self._update()
 
             lr = (
                 self.optimizer.param_groups[-1]["lr"]
@@ -599,6 +602,26 @@ class Trainer:
 
         logger.info(f"Aggregating train logs")
         return train_aggregator.get_logs()
+
+    def _update(self) -> bool:
+        """Clip the accumulated gradients and apply them, unless ``grad_clip``
+        says to skip this update; returns whether they were applied.
+        """
+        if callable(self.grad_clip):
+            apply = self.grad_clip(self.optimizer)
+        else:
+            torch.nn.utils.clip_grad_norm_(
+                self._trained.parameters(), self.grad_clip, error_if_nonfinite=True
+            )
+            apply = True
+        if apply:
+            self.optimizer.step()
+        self.optimizer.zero_grad()
+        if apply:
+            self._ema(model=self.model)
+            if self._schedule_per_update:
+                self.scheduler.step()  # type: ignore[union-attr]
+        return apply
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's

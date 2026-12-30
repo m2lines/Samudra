@@ -1550,3 +1550,116 @@ def test_resume_keeps_the_schedules_interval(
     else:
         with pytest.raises(ValueError, match="stepped per"):
             trainer.load_state_dict(saved)
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_a_grad_clip_function_clips_and_can_skip_the_update(trainer_pair: TrainPair):
+    _, base = trainer_pair
+    apply = False
+
+    def clip(optimizer):
+        (group,) = optimizer.param_groups
+        assert all(p.grad is not None for p in group["params"])
+        for parameter in group["params"]:
+            parameter.grad.fill_(1.0)
+        return apply
+
+    trainer = Trainer(
+        base.model,
+        Rollout(cast(Rollout, base.objective).loss_fn),
+        base.data,
+        curriculum=Curriculum.constant(1, batch_size=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.5),
+        schedule=lambda optimizer: torch.optim.lr_scheduler.ExponentialLR(
+            optimizer, 0.1
+        ),
+        schedule_interval="step",
+        grad_clip=clip,
+        max_train_batches=1,
+    )
+
+    def state():
+        parameters = [p.detach().clone() for p in trainer.model.parameters()]
+        with trainer.ema_weights():
+            return parameters, [p.detach().clone() for p in trainer.model.parameters()]
+
+    before, ema_before = state()
+    trainer.fit(1)
+
+    skipped, ema_skipped = state()
+    assert all(map(torch.equal, before, skipped))
+    assert all(map(torch.equal, ema_before, ema_skipped))
+    assert trainer.train_progress.optimizer_steps == 0
+    assert trainer.optimizer.param_groups[0]["lr"] == 0.5
+    assert all(p.grad is None for p in trainer.model.parameters())
+
+    apply = True
+    trainer.fit(2)
+
+    applied, _ = state()
+    for old, new in zip(before, applied, strict=True):
+        torch.testing.assert_close(new, old - 0.5)
+    assert trainer.train_progress.optimizer_steps == 1
+
+
+def test_a_loader_may_yield_its_own_batch_type():
+    from samudra.datasets import LoadStats
+    from samudra.utils.train_progress import TrainBatchProgress
+
+    @dataclasses.dataclass
+    class TwoGrids:
+        fine: torch.Tensor
+        coarse: torch.Tensor
+        load_stats: LoadStats
+
+        def progress(self, world_size):
+            cells = self.fine.numel() + self.coarse.numel()
+            return TrainBatchProgress(world_size, world_size, cells, cells, 1, 1, 1, 1)
+
+    class Loader(list):
+        def close(self):
+            pass
+
+    channels = len(TEST_DATA_LAYOUT.prognostic_var_names)
+
+    class Mean:
+        def window(self, stage):
+            return Window(steps=stage.length)
+
+        def loss(self, emulator, batch):
+            weight = emulator.network.weight
+            loss = weight.sum() * (batch.fine.mean() + batch.coarse.mean())
+            return TrainBatchOutput(loss, loss.expand(channels))
+
+    batches = Loader(
+        [TwoGrids(torch.ones(8), torch.ones(2), LoadStats(0.0)) for _ in range(3)]
+    )
+    loaders = SimpleNamespace(
+        train=batches,
+        val=Loader(),
+        set_epoch=lambda epoch: None,
+        close=lambda: None,
+    )
+    data = SimpleNamespace(
+        layout=TEST_DATA_LAYOUT, loaders=lambda window, **settings: loaders
+    )
+    network = torch.nn.Linear(2, 1, bias=False)
+    trainer = Trainer(
+        Emulator(network, out_channels=channels, input_steps=1),
+        Mean(),
+        cast(OceanData, data),
+        curriculum=Curriculum.constant(1, batch_size=1),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+    before = network.weight.detach().clone()
+
+    trainer.fit(1)
+
+    assert trainer.train_progress.optimizer_steps == 3
+    assert trainer.train_progress.output_grid_cells_seen == 30
+    assert not torch.equal(network.weight, before)

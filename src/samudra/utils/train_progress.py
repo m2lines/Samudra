@@ -121,7 +121,13 @@ class TrainProgress:
     def batch(
         self, batch: ModelBatch, *, world_size: int, device: torch.device
     ) -> Iterator[TrainBatchProgress]:
-        batch_progress = TrainBatchProgress.from_model_batch(batch, world_size)
+        # A loader's own batch type counts itself; see TrainBatchLoader.
+        count = getattr(batch, "progress", None)
+        batch_progress = (
+            TrainBatchProgress.from_model_batch(batch, world_size)
+            if count is None
+            else count(world_size)
+        )
         _synchronize_cuda_if_needed(device)
         batch_start_time = time.perf_counter()
 

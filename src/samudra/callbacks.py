@@ -267,7 +267,9 @@ class Validation(Callback):
                 metric_logger.update(loss=output.loss)
                 if objective_validate is not None:
                     metric_sums += stack_metrics(
-                        metric_names, objective_validate(trainer.model, batch)
+                        metric_names,
+                        objective_validate(trainer.model, batch),
+                        device,
                     )
                     metric_batches += 1
 

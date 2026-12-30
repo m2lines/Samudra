@@ -32,13 +32,18 @@ def declared_metric_names(objective: object) -> tuple[str, ...]:
 
 
 def stack_metrics(
-    names: Sequence[str], metrics: Mapping[str, torch.Tensor]
+    names: Sequence[str],
+    metrics: Mapping[str, torch.Tensor],
+    device: torch.device | str,
 ) -> torch.Tensor:
-    """The values of ``names`` in ``metrics``, in that order, as one tensor.
+    """The values of ``names`` in ``metrics``, in that order, as one tensor
+    on ``device``.
 
     Every rank stacks the same names in the same order, so one collective
-    reduces them all. A name missing from ``metrics``, a key ``names`` doesn't
-    declare, or a value that isn't a 0-d tensor is an error.
+    reduces them all. An objective may report its metrics on any device (a
+    constant is often a CPU tensor); they move to the trainer's, where the
+    collective and the running sums are. A name missing from ``metrics``, a key
+    ``names`` doesn't declare, or a value that isn't a 0-d tensor is an error.
     """
     if (reported := set(metrics)) != set(names):
         raise ValueError(
@@ -50,7 +55,9 @@ def stack_metrics(
         name: tuple(metrics[name].shape) for name in names if metrics[name].dim()
     }:
         raise ValueError(f"Metrics must be 0-d tensors, got shapes {shaped}")
-    return torch.stack([metrics[name].detach().float() for name in names])
+    return torch.stack(
+        [metrics[name].detach().to(device, torch.float32) for name in names]
+    )
 
 
 def add_metric_logs(

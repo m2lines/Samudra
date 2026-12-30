@@ -184,4 +184,12 @@ def test_rollout_passes_each_step_its_own_inputs():
 )
 def test_an_objective_reports_exactly_its_declared_scalars(metrics, problem):
     with pytest.raises(ValueError, match=problem):
-        stack_metrics(("a", "b"), metrics)
+        stack_metrics(("a", "b"), metrics, "cpu")
+
+
+def test_metrics_move_to_the_trainer_s_device():
+    # An objective may report a CPU constant while training runs elsewhere;
+    # "meta" stands in for the trainer's GPU.
+    metrics = {"a": torch.tensor(1.0), "b": torch.tensor(2, dtype=torch.int64)}
+    stacked = stack_metrics(("a", "b"), metrics, "meta")
+    assert stacked.device.type == "meta" and stacked.dtype == torch.float32

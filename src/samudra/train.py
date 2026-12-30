@@ -479,7 +479,7 @@ class Trainer:
             # The default objective reports none, so its loop adds no collective.
             if metric_names or batch_output.metrics:
                 batch_metrics = all_reduce_mean(
-                    stack_metrics(metric_names, batch_output.metrics)
+                    stack_metrics(metric_names, batch_output.metrics, self.device)
                 )
                 epoch_metrics += batch_metrics
                 epoch_batches += 1

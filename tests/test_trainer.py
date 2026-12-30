@@ -39,7 +39,7 @@ from samudra.curriculum import Curriculum
 from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
-from samudra.objective import Rollout, TrainBatchOutput, Window
+from samudra.objective import Objective, Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
@@ -1337,8 +1337,8 @@ def test_training_batches_hold_the_objectives_window(train_config):
         assert len(next(iter(trainer.train_loader))) == 1
 
 
-class StatelessObjective:
-    """An objective with only the two required methods."""
+class StatelessObjective(Objective):
+    """An objective with only the two required methods, inheriting the rest."""
 
     def window(self, stage):
         return Window(steps=stage.length)
@@ -1402,7 +1402,7 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
         )
 
 
-class WeightedRollout(torch.nn.Module):
+class WeightedRollout(torch.nn.Module, Objective):
     """A rollout whose loss carries a learned scale, as learned loss weights do."""
 
     def __init__(self, loss_fn):

@@ -66,7 +66,8 @@ class Objective(Protocol):
     save and restore it. Objectives with no state leave all three out.
 
     An objective that reports metrics declares their names in
-    ``metric_names``, a tuple of strings without ``/``, and ``loss`` returns
+    ``metric_names``, a tuple of strings without ``/`` (an objective that
+    subclasses ``Objective`` inherits the empty default), and ``loss`` returns
     a 0-d tensor for every one of them on every batch, in
     ``TrainBatchOutput.metrics``. It may also define ``validate(emulator,
     batch) -> dict[str, Tensor]``, which returns the same names, as 0-d
@@ -76,8 +77,18 @@ class Objective(Protocol):
     error. Like the loss, a metric is averaged over ranks and then over
     batches, and logged as ``train/batch/<name>``, over the epoch as
     ``train/mean/<name>``, and from ``validate`` as ``val/<name>``. Objectives
-    without metrics leave out both.
+    without metrics leave out ``validate``.
     """
+
+    @property
+    def metric_names(self) -> tuple[str, ...]:
+        """The names of the metrics ``loss`` reports; none by default.
+
+        A property here, so an objective declares it as a plain class attribute
+        (``metric_names = ("skill",)``) and type checkers accept the narrower
+        tuple type.
+        """
+        return ()
 
     def window(self, stage: TrainStage) -> Window: ...
 

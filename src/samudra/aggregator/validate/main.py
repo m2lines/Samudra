@@ -16,6 +16,9 @@ from samudra.utils.wandb import Metrics, MetricsDict
 class ValidateAggregator(TrainAggregator):
     """Aggregates Validation Statistics."""
 
+    # Validation always names its channels, unlike training.
+    data_layout: DataLayout
+
     def __init__(
         self,
         aggregators: dict[str, ValidateSubAggregator],

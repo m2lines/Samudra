@@ -123,13 +123,27 @@ class LossScales(Callback):
     """Adds a ``DynamicLoss``'s channel weights to each batch's logs.
 
     It logs each weight, each channel's loss before weighting, and their mean,
-    ``train/batch/loss_unscaled``. Place it before the loggers.
+    ``train/batch/loss_unscaled``. Place it before the loggers. It names the
+    channels by the trainer's data layout, so a trainer whose data has none
+    refuses to start a fit with it.
     """
 
     def __init__(self, loss_fn: DynamicLoss) -> None:
         self.loss_fn = loss_fn
 
+    def on_fit_start(self, trainer: "Trainer") -> None:
+        if trainer.data_layout is None:
+            raise ValueError(
+                "LossScales logs the dynamic loss's weights and the per-channel "
+                "loss by channel name, but the trainer's data "
+                f"({type(trainer.data).__name__}) has no layout to name them by"
+            )
+
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        # on_fit_start checked the layout, and with one the trainer checks
+        # that every batch has a per-channel loss.
+        assert trainer.data_layout is not None
+        assert end.output.loss_per_channel is not None
         with torch.no_grad():
             loss_scale_per_channel = self.loss_fn.loss_scale_per_channel()
             # Reshape from time-major channels to [input_step, variable] and

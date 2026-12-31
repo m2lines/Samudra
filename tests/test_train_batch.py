@@ -14,6 +14,7 @@ marks ever stops being a type error.
 
 import dataclasses
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 import torch
@@ -26,13 +27,14 @@ from samudra import (
     TrainBatchOutput,
     Trainer,
 )
-from samudra.callbacks import BatchEnd, Validation
+from samudra.callbacks import BatchEnd, EpochEnd, LossScales, Validation
 from samudra.config import CpuDataLoadingConfig, DistributedConfig
 from samudra.constants import DataLayout
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
 from samudra.utils.data import DataBundle, LoadStats
+from samudra.utils.loss import DynamicLoss
 from tests.conftest import TEST_DATA_LAYOUT
 
 CHANNELS = len(TEST_DATA_LAYOUT.prognostic_var_names)
@@ -91,10 +93,12 @@ class TwoGridLoaders:
 class TwoGridData:
     """Random fields on both grids, one batch an epoch for each of
     ``load_times``, which says how long each took to load, if known.
+
+    Its loss has no per-channel breakdown, so it has no layout.
     """
 
     load_times: tuple[float | None, ...] = (0.0, 0.0, 0.0)
-    layout: DataLayout = TEST_DATA_LAYOUT
+    layout: DataLayout | None = None
 
     def loaders(
         self,
@@ -140,8 +144,7 @@ class DoubleOnBothGrids:
             torch.mean((emulator.network(x) - 2 * x) ** 2)
             for x in (batch.fine, batch.coarse)
         ]
-        loss = error[0] + error[1]
-        return TrainBatchOutput(loss, loss.detach().expand(CHANNELS))
+        return TrainBatchOutput(error[0] + error[1])
 
 
 def two_grid_trainer(
@@ -157,8 +160,21 @@ def two_grid_trainer(
     )
 
 
+class Logs(Callback):
+    def __init__(self) -> None:
+        self.batches: list[dict[str, Any]] = []
+        self.epochs: list[dict[str, Any]] = []
+
+    def on_batch_end(self, trainer: Trainer, end: BatchEnd) -> None:
+        self.batches.append(dict(end.logs))
+
+    def on_epoch_end(self, trainer: Trainer, end: EpochEnd) -> None:
+        self.epochs.append(dict(end.logs))
+
+
 def test_fit_trains_on_a_loaders_own_batches():
-    trainer = two_grid_trainer()
+    logs = Logs()
+    trainer = two_grid_trainer(callbacks=[logs])
     held_out = TwoGrids(
         torch.randn(2, CHANNELS, *FINE), torch.randn(2, CHANNELS, *COARSE)
     )
@@ -172,24 +188,39 @@ def test_fit_trains_on_a_loaders_own_batches():
     # The trainer counts what each batch says it holds: both grids.
     cells_per_batch = 2 * (FINE[0] * FINE[1] + COARSE[0] * COARSE[1])
     assert trainer.train_progress.output_grid_cells_seen == 3 * cells_per_batch
-
-
-class LoadTimes(Callback):
-    def __init__(self) -> None:
-        self.logged: list[float | None] = []
-
-    def on_batch_end(self, trainer: Trainer, end: BatchEnd) -> None:
-        self.logged.append(end.logs.get("train/batch/data_load_time"))
+    # Without a layout, the loss is logged, and no breakdown by channel.
+    assert all("train/batch/loss" in batch for batch in logs.batches)
+    (epoch,) = logs.epochs
+    assert "train/mean/loss" in epoch
+    assert not [key for key in epoch if key.startswith("train/loss/")]
 
 
 def test_a_batch_without_load_stats_logs_no_load_time():
-    record = LoadTimes()
-    trainer = two_grid_trainer(TwoGridData((None, 0.5, None)), callbacks=[record])
+    logs = Logs()
+    trainer = two_grid_trainer(TwoGridData((None, 0.5, None)), callbacks=[logs])
 
     trainer.fit(1)
 
     # The last batch doesn't repeat the one before's.
-    assert record.logged == [None, 0.5, None]
+    logged = [batch.get("train/batch/data_load_time") for batch in logs.batches]
+    assert logged == [None, 0.5, None]
+
+
+def test_data_with_a_layout_needs_a_loss_per_channel_before_any_update():
+    trainer = two_grid_trainer(TwoGridData(layout=TEST_DATA_LAYOUT))
+
+    with pytest.raises(ValueError, match="returned no loss_per_channel"):
+        trainer.fit(1)
+    assert trainer.train_progress.optimizer_steps == 0
+
+
+def test_loss_scales_without_a_layout_stops_the_fit_before_any_training():
+    dynamic = DynamicLoss(mse, limit=None, device=torch.device("cpu"), num_channels=1)
+    trainer = two_grid_trainer(callbacks=[LossScales(dynamic)])
+
+    with pytest.raises(ValueError, match="no layout"):
+        trainer.fit(1)
+    assert trainer.num_batches_seen == 0
 
 
 def test_validation_on_other_data_stops_the_fit_before_any_training():

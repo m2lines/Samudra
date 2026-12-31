@@ -24,7 +24,7 @@ from samudra.utils.data import BatchPreprocessor
 
 class Aggregator:
     @staticmethod
-    def get_train_aggregator(data_layout: DataLayout) -> TrainAggregator:
+    def get_train_aggregator(data_layout: DataLayout | None) -> TrainAggregator:
         return TrainAggregator(data_layout)
 
     @staticmethod

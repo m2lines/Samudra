@@ -18,9 +18,13 @@ from samudra.utils.wandb import Metrics
 
 
 class TrainAggregator:
-    """Aggregates train statistics for an epoch."""
+    """Aggregates train statistics for an epoch.
 
-    def __init__(self, data_layout: DataLayout):
+    With a ``data_layout``, it also averages each batch's per-channel loss and
+    logs it by channel, depth and variable; without one, only the loss.
+    """
+
+    def __init__(self, data_layout: DataLayout | None):
         self.data_layout = data_layout
         self._n_batches = 0
         self._loss = torch.tensor(torch.nan)
@@ -30,32 +34,38 @@ class TrainAggregator:
     def record_batch(self, batch: TrainBatchOutput | ValBatchOutput):
         if self._n_batches == 0:
             self._loss = batch.loss
-            self._loss_per_channel = batch.loss_per_channel
         else:
             self._loss += batch.loss
-            self._loss_per_channel += batch.loss_per_channel
+        if self.data_layout is not None:
+            if batch.loss_per_channel is None:
+                raise ValueError(
+                    "a batch has no loss_per_channel, but the aggregator logs one "
+                    "by its layout"
+                )
+            if self._n_batches == 0:
+                self._loss_per_channel = batch.loss_per_channel
+            else:
+                self._loss_per_channel += batch.loss_per_channel
         self._n_batches += 1
 
     @torch.no_grad()
     def get_logs(self, label: str = "train") -> Metrics:
         loss = self._loss / self._n_batches
+        logs = {f"{label}/mean/loss": loss}
 
-        loss_per_channel = self._loss_per_channel / self._n_batches
-        depth_loss_dict = get_depth_loss_dict(
-            label, loss_per_channel, data_layout=self.data_layout
-        )
-        var_loss_dict = get_variable_loss_dict(
-            label, loss_per_channel, data_layout=self.data_layout
-        )
-        channel_loss_dict = get_channel_loss_dict(
-            label, loss_per_channel, data_layout=self.data_layout
-        )
-        logs = {
-            f"{label}/mean/loss": loss,
-            **depth_loss_dict,
-            **var_loss_dict,
-            **channel_loss_dict,
-        }
+        if self.data_layout is not None:
+            loss_per_channel = self._loss_per_channel / self._n_batches
+            logs |= {
+                **get_depth_loss_dict(
+                    label, loss_per_channel, data_layout=self.data_layout
+                ),
+                **get_variable_loss_dict(
+                    label, loss_per_channel, data_layout=self.data_layout
+                ),
+                **get_channel_loss_dict(
+                    label, loss_per_channel, data_layout=self.data_layout
+                ),
+            }
         meaned_logs = {}
         for key in sorted(logs.keys()):
             meaned_logs[key] = float(all_reduce_mean(logs[key].detach()).cpu().numpy())

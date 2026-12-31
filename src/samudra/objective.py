@@ -19,15 +19,23 @@ from samudra.utils.loss import DynamicLoss, LossFnWithContext
 class TrainBatchOutput:
     """What an objective's ``loss`` returns for one batch.
 
-    ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
-    breaks it down for logging and for the dynamic loss's weights: one value
-    per channel, ``output_steps × prognostic channels``, time-major.
-    ``metrics`` holds other named scalars to log, such as each term of the
-    loss: one 0-d tensor for each of the objective's ``metric_names``.
+    ``loss`` is the scalar the trainer backpropagates. ``metrics`` holds other
+    named scalars to log, such as each term of the loss: one 0-d tensor for
+    each of the objective's ``metric_names``.
+
+    ``loss_per_channel`` is optional. It breaks the loss down by prognostic
+    channel, ``output_steps × prognostic channels``, time-major, for a loss
+    that has those channels. When the trainer's data has a ``layout`` (see
+    ``samudra.data.TrainerData``), every batch must return it, and the
+    trainer logs it by channel, depth and variable. A loss without a channel
+    layout (on two grids, in a latent space, over an ensemble) leaves it
+    ``None``, with data whose ``layout`` is ``None``. ``Rollout`` always
+    returns it, and with ``delayed_loss_estimate`` updates the dynamic loss's
+    channel weights from it.
     """
 
     loss: torch.Tensor
-    loss_per_channel: torch.Tensor
+    loss_per_channel: torch.Tensor | None = None
     metrics: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
@@ -190,6 +198,12 @@ class Rollout:
             # rollout to update DynamicLoss scales, avoiding a second forward
             # pass.  This introduces a delayed estimate but is more efficient.
             loss_per_channel = output.loss_per_channel
+            if loss_per_channel is None:
+                raise ValueError(
+                    f"{type(self).__name__} has delayed_loss_estimate set, which "
+                    "updates the dynamic loss's channel weights from the batch's "
+                    "loss_per_channel, but its loss returned none"
+                )
             # Undo the dynamic scaling to recover the raw per-channel loss.
             if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
                 per_channel_scale = get_scales()

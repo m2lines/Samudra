@@ -245,7 +245,12 @@ class Trainer[B: TrainBatch]:
         self.seed = seed
 
         self.data = data
-        self.data_layout = data.layout.to(self.device)
+        # Whether the objective's loss is broken down by channel, decided once
+        # here from the data, the same on every rank: each batch's per-channel
+        # loss is reduced across ranks only when there is a layout, so the
+        # ranks always run the same collectives.
+        layout = data.layout
+        self.data_layout = None if layout is None else layout.to(self.device)
         self.model = emulator.to(self.device)
         self.objective = objective
         # Checked once, so a bad declaration fails here rather than mid-run.
@@ -511,6 +516,9 @@ class Trainer[B: TrainBatch]:
                     else:
                         scaled_loss.backward()
 
+                # None when the data has no layout; checked before any of the
+                # per-channel collectives below.
+                loss_per_channel = self._loss_per_channel(batch_output)
                 train_aggregator.record_batch(batch_output)
 
                 self.num_batches_seen += 1
@@ -537,9 +545,6 @@ class Trainer[B: TrainBatch]:
             with torch.no_grad():
                 # Reduce losses
                 loss_value_reduce = all_reduce_mean(batch_output.loss.detach())
-                loss_per_channel_reduce = all_reduce_mean(
-                    batch_output.loss_per_channel.detach()
-                )
                 metrics = {
                     "train/batch/loss": loss_value_reduce,
                     "train/batch/lr": lr,
@@ -547,25 +552,30 @@ class Trainer[B: TrainBatch]:
                     **batch_progress.to_metrics(),
                     **self.train_progress.to_metrics(),
                     **batch_progress.to_throughput_metrics(),
-                    **get_channel_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
-                    **get_depth_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
-                    **get_variable_loss_dict(
-                        label="train",
-                        loss_per_channel=loss_per_channel_reduce,
-                        data_layout=self.data_layout,
-                    ),
-                    "train/batch/data_wait_time": metric_logger.meters[
-                        "data_wait_time"
-                    ].value,
                 }
+                if loss_per_channel is not None:
+                    assert self.data_layout is not None, "_loss_per_channel checks"
+                    loss_per_channel_reduce = all_reduce_mean(loss_per_channel.detach())
+                    metrics |= {
+                        **get_channel_loss_dict(
+                            label="train",
+                            loss_per_channel=loss_per_channel_reduce,
+                            data_layout=self.data_layout,
+                        ),
+                        **get_depth_loss_dict(
+                            label="train",
+                            loss_per_channel=loss_per_channel_reduce,
+                            data_layout=self.data_layout,
+                        ),
+                        **get_variable_loss_dict(
+                            label="train",
+                            loss_per_channel=loss_per_channel_reduce,
+                            data_layout=self.data_layout,
+                        ),
+                    }
+                metrics["train/batch/data_wait_time"] = metric_logger.meters[
+                    "data_wait_time"
+                ].value
                 # A batch that doesn't know its load time logs none, rather
                 # than repeating an earlier batch's.
                 if (load_stats := batch.load_stats) is not None:
@@ -616,6 +626,22 @@ class Trainer[B: TrainBatch]:
         if declared is not None:
             declared.log(logs, "train/mean", epoch_metrics / epoch_batches)
         return logs
+
+    def _loss_per_channel(self, output: TrainBatchOutput) -> torch.Tensor | None:
+        """The per-channel loss the trainer logs: the objective's, when the
+        data has a layout to name it by, and otherwise ``None``.
+        """
+        if self.data_layout is None:
+            return None
+        if output.loss_per_channel is None:
+            raise ValueError(
+                f"{type(self.objective).__name__} returned no loss_per_channel, "
+                f"but the data ({type(self.data).__name__}) has a layout, so the "
+                "trainer logs the loss by channel. Return one value per output "
+                "step and prognostic channel, or train on data whose layout is "
+                "None."
+            )
+        return output.loss_per_channel
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's

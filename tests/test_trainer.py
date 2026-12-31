@@ -847,6 +847,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
         prognostic, label = batch[0].prognostic, batch[0].label
+        assert isinstance(trainer.data, OceanData)
         n_prog = len(trainer.data.layout.prognostic_var_names)
 
         assert prognostic.shape[1] == 2 * n_prog
@@ -1697,6 +1698,10 @@ def test_an_objective_reports_its_metrics_in_training_and_validation(
     assert batch["train/batch/skill"] == 2.0
     assert epoch["train/mean/skill"] == 2.0
     assert epoch["val/skill"] == 5.0
+    # The data's layout names each channel's loss, per batch and over the epoch.
+    names = base.data.layout.prognostic_var_names
+    channel_losses = {f"train/loss/channel/{name}_loss" for name in names}
+    assert channel_losses <= batch.keys() and channel_losses <= epoch.keys()
     # Validation keeps the logs checkpointing and the search read.
     assert "val/mean/loss" in epoch
     assert "val/reduced/normalized_rmse/channel_mean" in epoch

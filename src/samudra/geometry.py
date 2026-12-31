@@ -87,6 +87,8 @@ class Geometry:
         store's ``area``. ``wet`` is ``(levels, y, x)`` and ``thickness`` each
         level's thickness in m.
         """
+        # Coordinates may come in different dtypes (float64 lat, float32 lon).
+        lat, lon = lat.double(), lon.double()
         if lat.ndim == 1 and lon.ndim == 1:
             if not is_rectilinear(grid_type):
                 raise ValueError(
@@ -140,13 +142,17 @@ class Geometry:
         ``(B|1, C, y, x)``.
         """
         wet = self.wet_at(levels)
-        weights = self.area.unsqueeze(1) * wet
+        weights = self._wet_area(wet)
         if x.ndim != 4 or x.shape[1] != len(levels) or x.shape[-2:] != wet.shape[-2:]:
             raise ValueError(
                 f"expected (batch, {len(levels)} channels, {tuple(wet.shape[-2:])}), "
                 f"one channel per level, got {tuple(x.shape)}"
             )
         return torch.where(wet, x.float(), 0.0) * weights, weights
+
+    def _wet_area(self, wet: torch.Tensor) -> torch.Tensor:
+        # where, not a product: a store's area is often NaN on land.
+        return torch.where(wet, self.area.unsqueeze(1), 0.0)
 
     def integral(
         self,
@@ -158,7 +164,9 @@ class Geometry:
         """``x`` summed over each channel's wet cells, by area (units of x
         times m²) or by volume (times m³): ``(B, C)``.
 
-        ``x`` is ``(B, C, y, x)`` with ``C == len(levels)``.
+        ``x`` is ``(B, C, y, x)`` with ``C == len(levels)``. A volume integral
+        multiplies by the level's thickness, so it means nothing for a
+        variable without depth (``zos``, on level 0).
         """
         if over not in ("area", "volume"):
             raise ValueError(f"over must be 'area' or 'volume', got {over!r}")
@@ -181,7 +189,7 @@ class Geometry:
 
     def volume(self, levels: Sequence[int]) -> torch.Tensor:
         """The ocean volume of each of ``levels``, m³: ``(1|B, C)``."""
-        wet_area = (self.area.unsqueeze(1) * self.wet_at(levels)).sum(dim=(-2, -1))
+        wet_area = self._wet_area(self.wet_at(levels)).sum(dim=(-2, -1))
         return wet_area * self._thickness[list(levels)]
 
 
@@ -190,22 +198,22 @@ def _rectilinear_area(lat: torch.Tensor, lon: torch.Tensor) -> np.ndarray:
 
     Cell edges lie midway between neighbouring centers. The outermost edges
     lie half a spacing beyond the outermost centers, or at the pole when that
-    is less than a spacing away (a global grid's polar caps). Longitude wraps
-    around the globe when the axis spans it, as a regional grid's doesn't.
-    An axis of one cell has no spacing to find edges from, so its cells'
-    areas are NaN, which any area-weighted reduction then shows.
+    is less than a spacing away (a global grid's polar caps). Longitude is
+    unwrapped first, so a regional grid may cross 0°/360°, and wraps around
+    the globe when the axis spans it, as a regional grid's doesn't.
     """
     if len(lat) < 2 or len(lon) < 2:
-        return np.full((len(lat), len(lon)), np.nan)
+        raise ValueError(
+            f"a {len(lat)} x {len(lon)} grid has an axis of one cell, with no "
+            "spacing to find its cells' edges from; pass its area"
+        )
     lat_edges = _edges(lat.double().numpy())
     if abs(lat_edges[0]) > 90 - abs(lat_edges[1] - lat_edges[0]):
         lat_edges[0] = np.sign(lat_edges[0]) * 90.0
     if abs(lat_edges[-1]) > 90 - abs(lat_edges[-1] - lat_edges[-2]):
         lat_edges[-1] = np.sign(lat_edges[-1]) * 90.0
-    lon_c = lon.double().numpy()
-    if len(lon_c) > 1 and np.isclose(
-        len(lon_c) * abs(lon_c[1] - lon_c[0]), 360.0, rtol=1e-3
-    ):
+    lon_c = np.rad2deg(np.unwrap(np.deg2rad(lon.double().numpy())))
+    if np.isclose(len(lon_c) * abs(lon_c[1] - lon_c[0]), 360.0, rtol=1e-3):
         wrapped = np.concatenate([lon_c, [lon_c[0] + 360.0]])
         mid = (wrapped[:-1] + wrapped[1:]) / 2
         lon_edges = np.concatenate([[mid[-1] - 360.0], mid])

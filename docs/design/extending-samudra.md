@@ -600,7 +600,10 @@ rather than moving to the experimental `ctx.grid`, so its readers don't change. 
 grid the emulator predicts on; an input geometry for multi-resolution models can be added. `source`
 and `normalizer` come later, as parts with defaults, and so do `at`, `where=` on reductions and a
 public per-cell thickness (volumes use each level's nominal thickness until the stores publish
-theirs, #973).
+theirs, #973). Areas, too, are computed rather than read: a rectilinear grid's are exact spherical
+areas between midpoints of its centers (they tile the sphere, but a polar row differs from the
+store's), and a curved grid raises until sources carry their store's `areacello` and 2-D
+coordinates.
 
 **Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
 batch size. The grid's parts (geometry and masks) have a leading 1 when every window covers the same
@@ -662,7 +665,7 @@ tiles or shards chooses its norm accordingly.
 
 ```python
 sst = ctx.variables.prediction.index("thetao", depth_level=0)
-global_sst = ctx.geometry.mean(prediction[:, sst], levels=[0])    # ocean-area weighted, surface mask
+global_sst = ctx.geometry.mean(prediction[:, [sst]], levels=[0])    # ocean-area weighted, surface mask
 levels = ctx.variables.prediction.levels_of("thetao")
 heat = RHO0 * CP * ctx.geometry.integral(temperature, over="volume", levels=levels)  # J, per window
 

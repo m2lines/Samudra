@@ -66,6 +66,12 @@ def step_context(
     levels = VariableView.of(prognostic_var_names, steps=1).levels
     by_level = {level: channel for channel, level in reversed(list(enumerate(levels)))}
     mask = label_source.masks.prognostic
+    for channel, level in enumerate(levels):
+        if not torch.equal(mask[channel], mask[by_level[level]]):
+            raise ValueError(
+                f"prognostic channels {by_level[level]} and {channel} are both on "
+                f"depth level {level} but have different wet masks"
+            )
     dry = torch.zeros_like(mask[0])
     depth = max(levels) + 1
     wet = torch.stack(

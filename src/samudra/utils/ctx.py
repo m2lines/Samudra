@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import functools
 from typing import Self
 
 import torch
@@ -54,12 +55,12 @@ class StepContext:
     geometry: Geometry
     variables: Variables
     grid: BatchGrid
-    label_mask: torch.Tensor = dataclasses.field(init=False)
 
-    def __post_init__(self) -> None:
-        # Built once here: step and the loss read it every step.
-        mask = self.geometry.wet_at(self.variables.prediction.levels)
-        object.__setattr__(self, "label_mask", mask)
+    @functools.cached_property
+    def label_mask(self) -> torch.Tensor:
+        # Cached, not a field: step and the loss read it every step, and a
+        # field the constructor doesn't take breaks dataclasses.replace.
+        return self.geometry.wet_at(self.variables.prediction.levels)
 
     def to(self, device: torch.device) -> Self:
         """The same context with its tensors on ``device``; the experimental

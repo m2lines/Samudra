@@ -4,6 +4,7 @@
 
 """The step context: the geometry a step predicts on, and what each channel is."""
 
+import dataclasses
 import math
 
 import pytest
@@ -35,13 +36,21 @@ def test_a_rectilinear_grid_s_cells_tile_the_sphere():
     assert geometry.lat.shape == geometry.lon.shape == geometry.area.shape == (1, 6, 8)
 
 
-def test_a_regional_grid_s_cells_cover_only_its_region():
-    # Centers 0.5..9.5 degrees: the region is 0..10 degrees on each side.
-    centers = torch.arange(10) + 0.5
+@pytest.mark.parametrize(
+    "lon",
+    [
+        torch.arange(10, dtype=torch.float32) + 0.5,
+        # The same width across 0/360, in another dtype than lat's.
+        (torch.arange(10, dtype=torch.float64) + 355.5) % 360,
+    ],
+)
+def test_a_regional_grid_s_cells_cover_only_its_region(lon):
+    # Latitude centers 0.5..9.5: the region spans 0..10 degrees each way.
+    lat = torch.arange(10, dtype=torch.float64) + 0.5
     wet = torch.ones(1, 10, 10, dtype=torch.bool)
 
     geometry = Geometry.from_grid(
-        lat=centers, lon=centers, wet=wet, thickness=[1.0], grid_type="gaussian"
+        lat=lat, lon=lon, wet=wet, thickness=[1.0], grid_type="gaussian"
     )
 
     band = math.radians(10.0) * (math.sin(math.radians(10.0)) - 0.0)
@@ -71,15 +80,21 @@ def test_reductions_weight_by_area_over_each_level_s_wet_cells():
     )
 
 
+def test_a_store_s_nan_area_on_land_never_reaches_a_sum():
+    geometry = _global_grid()
+    wet = geometry.wet.clone()
+    wet[:, :, 0, 0] = False
+    area = geometry.area.clone()
+    area[:, 0, 0] = float("nan")  # as areacello often is on land
+    land = dataclasses.replace(geometry, wet=wet, area=area)
+
+    assert torch.isfinite(land.mean(torch.ones(1, 2, 6, 8), levels=[0, 1])).all()
+    assert torch.isfinite(land.volume([0, 1])).all()
+
+
 def test_a_channel_with_no_wet_cell_has_a_mean_of_zero():
     geometry = _global_grid()
-    dry = Geometry(
-        lat=geometry.lat,
-        lon=geometry.lon,
-        area=geometry.area,
-        wet=torch.zeros_like(geometry.wet),
-        _thickness=torch.ones(2),
-    )
+    dry = dataclasses.replace(geometry, wet=torch.zeros_like(geometry.wet))
 
     assert dry.mean(torch.ones(1, 1, 6, 8), levels=[1]).item() == 0.0
 
@@ -147,6 +162,8 @@ def test_the_data_s_context_masks_each_channel_as_its_source_does(
     expected = data.primary_source.masks.prognostic_for_steps(data.output_steps)
     assert ctx.label_mask.shape == (1, *expected.shape)
     assert torch.equal(ctx.label_mask[0], expected)
+    # Moving the context moves the mask too, though it was already read here.
+    assert ctx.to(torch.device("meta")).label_mask.device.type == "meta"
     assert ctx.variables.prediction.names[
         : len(data.layout.prognostic_var_names)
     ] == tuple(data.layout.prognostic_var_names)

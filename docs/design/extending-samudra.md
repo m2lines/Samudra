@@ -128,7 +128,7 @@ settings are small, and every new network would otherwise repeat them.
 Two claims didn't hold up against `main`. A callback can already tell when the optimizer stepped
 (`BatchEnd.progress.optimizer_stepped`); only the objective's `after_batch` can't. And clipping to
 one gradient norm is already a setting (`grad_clip`); clipping each parameter group separately, or
-skipping an update, is not (1.8). A third gap is not one: an objective that needs the
+skipping an update, is not (1.8, which defers both). A third gap is not one: an objective that needs the
 rank can call `torch.distributed.get_rank()`, as any PyTorch code does.
 
 ### Proposal
@@ -306,16 +306,14 @@ channel by which an objective's numbers reach the logs and checkpoint selection:
   for an objective that declares none). Ranks that disagree would hang in the reduction, so a
   missing, undeclared or non-scalar metric is an error. Vector metrics are an addition for when a
   task needs them.
-- **Metrics a batch has no value for** come next, and the LLC4320 port (1.8) already needs them in
-  two ways. Its steps alternate between fine and coarse together, fine only and coarse only, so a
-  fine-only step has no coarse loss. And it logs each parameter group's gradient norm before
-  clipping, which exists only in `before_update` (1.8), after `loss` has returned, and with gradient
-  accumulation only on the batch that ends in an update. Both fit one addition: the trainer keeps a
-  sum and a count per declared metric, a batch leaves a metric out explicitly and doesn't count
-  toward its mean, and a `GatesUpdates` objective can report metrics from `before_update` under
-  names it declares. Every rank still reduces the same keys, with a count of zero where a metric
-  was left out. Both relax today's contract, so an objective written now keeps working, and they
-  can land after the freeze. Until then the port logs these through its own callback.
+- **Metrics a batch has no value for** come next, and the LLC4320 port already needs them. Its
+  steps alternate between fine and coarse together, fine only and coarse only, so a fine-only step
+  has no coarse loss. The addition: the trainer keeps a sum and a count per declared metric, and a
+  batch leaves a metric out explicitly and doesn't count toward its mean. Every rank still reduces
+  the same keys, with a count of zero where a metric was left out. This relaxes today's contract,
+  so an objective written now keeps working, and it can land after the freeze. Until then the port
+  logs these through its own callback. The port also logs each parameter group's gradient norm
+  before clipping; that belongs with clipping itself (1.8).
 - An optional `Objective.validate(emulator, batch) -> dict[str, Tensor]` adds to today's one-step
   validation, which keeps logging `val/mean/loss` and the one-step RMSE that checkpointing and the
   search runner read. The diffusion objective adds its cheap denoising loss; an ensemble objective
@@ -363,8 +361,8 @@ class Denoising(sam.Objective):
   callback test for the protocol instead of the `DynamicLoss` class, so a loss that wraps it works
   everywhere.
 - `after_batch` receives the same `TrainBatchProgress` that callbacks already get, extended with the
-  epoch. Its `update` says whether an update was applied, skipped (1.8) or not yet due, so JEPA's
-  teacher update runs once per applied update and works with gradient accumulation. The run's seed reaches an objective through its
+  epoch. Its `optimizer_stepped` says whether the batch ended in an update, so JEPA's
+  teacher update runs once per update and works with gradient accumulation. The run's seed reaches an objective through its
   config's `build`, like any other setting.
 - Objective state is saved and restored per rank when an objective asks for it (replay's
   buffers).
@@ -386,7 +384,7 @@ class JEPAConfig(sam.ObjectiveConfig):
 
 class JEPA(sam.Objective):
     def after_batch(self, emulator, batch, output, progress):
-        if progress.update == "applied":            # once per applied update, with accumulation
+        if progress.optimizer_stepped:              # once per update, with accumulation
             self.teacher.update_from(emulator.network)
         self.kl_weight = min(1.0, progress.epoch / self.warmup_epochs)
 ```
@@ -522,18 +520,17 @@ class LearnedGaussianConfig(LikelihoodConfig):
   atmosphere emulator would need. A loop written from the recipe (1.2) can call an atmosphere
   model between steps, but feeding that model's output back as forcing needs a coupling interface;
   it waits for that fine-tune.
-**1.8 An objective may gate each update.** A later port, of a multiscale LLC4320 model, clips the
-gradients of its fine, coarse and bridging parameters separately, and skips an update after a loss
-spike. Only the trainer knows to leave the weights, the EMA, a per-step schedule and the update count
-alone when an update is skipped, so this is a seam in the trainer, but the rule belongs to the
-objective: it needs the loss, which the objective records when the trainer calls its `loss` (the
-trainer calls `after_batch` only after the update), and its running statistics must survive a
-resume, which the objective's `state_dict` already gives. An objective that
-implements an optional `GatesUpdates` protocol gets `before_update(emulator, optimizer) -> bool`
-once the gradients are accumulated and averaged across GPUs. It clips in place and returns whether
-to apply the update. The trainer checks for the protocol once, when it is built, and compares the
-decision across GPUs, raising if they disagree. `grad_clip` becomes `float | None`, so an objective
-that clips each group can turn off the global norm.
+**1.8 Clipping each parameter group, and skipping an update, wait.** A later port, of a
+multiscale LLC4320 model, clips the gradients of its fine, coarse and bridging parameters
+separately, and skips an update after a loss spike. A first form (#1159, closed) let an objective
+gate each update through an optional `before_update(emulator, optimizer) -> bool`. It put the
+update rule in the objective, whose job is to say what to minimize; it answered with a `bool`, so
+the trainer had to check the answer's type on every update; and because the objective sees
+per-GPU values such as the loss, the GPUs had to vote to agree. Skipping isn't shown to be needed
+either: on a different LLC4320 model, a rule that skipped updates after a loss spike kept skipping
+until it gave up, because the weights, not the batch, caused the spike, and a lower Adam β₂ fixed
+it. The category is gradient transformations ("Directions to track"). Until a port needs it,
+`grad_clip` stays a number, and the port clips in a loop of its own.
 
 ## Category 2: the library has no model of the ocean it emulates
 
@@ -1097,8 +1094,7 @@ that use them. The rest only adds to public types.
 1. The public batch types (1.4), `build_emulator`, the U-Net fields' move and registered padding
    (1.1), metrics with declared names, `validation_score` with a direction, and the callback order
    (1.3), precision on the emulator and the trainer settings (1.6), and public registries for
-   plugins (1.7). Then two gaps a later port found: a loader's own batch type (3.3), and an
-   objective that gates updates (1.8).
+   plugins (1.7). Then a gap a later port found: a loader's own batch type (3.3).
 2. The public rollout parts and the reference recipe (1.2), with `loss_coordinates` already in its
    final form so a copied recipe doesn't break when members arrive, and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
@@ -1117,7 +1113,7 @@ that use them. The rest only adds to public types.
 7. `Emulator.rollout` and `forecast(forcing=)` (4.1), then the loading seam (4.2).
 8. Window reads (3.1), then source mixtures and windows defined by a rule (3.2).
 9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5); metrics a batch
-   leaves out, and metrics from `before_update` (1.3); parameter groups by name (1.6); and, when the observation task moves onto the library, `step.observations`
+   leaves out (1.3); parameter groups by name (1.6); and, when the observation task moves onto the library, `step.observations`
    (2.4), a sampler that can be chosen, and fine-tunes that say what they keep (3.2).
 
 ### Invariants in types
@@ -1130,7 +1126,7 @@ objective's `metric_names` into `DeclaredMetrics`, which holds only valid names,
 is what keeps the default loop free of a collective. An objective that reports metrics implements
 a `ReportsMetrics` protocol, and one that also reports them in validation implements `Validates`,
 which extends it; both are checked once, when the trainer is built. A loader's own batch type
-(3.3) and an objective that gates updates (1.8) follow the same form. Steps 3 and 4
+(3.3) follows the same form. Steps 3 and 4
 use the same pattern for ensemble members and channel indices. The other optional members of an
 objective (`after_batch`, `state_dict`) move to the same form in a follow-up. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a
@@ -1241,6 +1237,14 @@ These have no design yet. Each is recorded so that decisions made now don't clos
   for evaluation and fine-tuning, and the trainer refuses to resume from them; and a callback can't
   end `fit` (see "A design-space check"), so the port exits the process. Each can be added
   compatibly.
+- **Gradient transformations.** What happens between the reduced gradients and the optimizer's
+  step: clipping to one norm (today's `grad_clip`), clipping each parameter group by name, skipping
+  a non-finite update, logging gradient norms. Optax, JAX's optimizer library, models these as a
+  chain of stateful transformations. Here one would be built from config with the model's named
+  parameter groups, see only gradients already reduced across GPUs (so every GPU reaches the same
+  answer without a vote), keep its state in the checkpoint, and return a typed result the trainer
+  acts on. `grad_clip: <number>` would become a chain of one. Adding it after the freeze is
+  compatible.
 - **A full LLC4320 globe.** Native training uses tiles (held-out experiment 4). A model over all 13
   faces needs the faces in the tensor shape, a connectivity object that says which face edges meet
   and how they are rotated, halo exchange that rotates vector pairs (2.3) across those edges, and

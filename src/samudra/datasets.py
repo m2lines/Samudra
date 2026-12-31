@@ -428,6 +428,40 @@ class ModelBatch:
     def __iter__(self):
         return iter(self.steps)
 
+    def repeat_interleave(self, repeats: int) -> "ModelBatch":
+        """The batch with each window repeated ``repeats`` times on the batch
+        axis, its copies together: window ``w``'s are rows ``w * repeats`` to
+        ``(w + 1) * repeats - 1`` of every tensor of every step.
+
+        An ensemble objective rolls the repeated batch out as members, and
+        folds a result back with ``x.unflatten(0, (-1, repeats))``. The
+        context is shared, so it must be one every window shares (its
+        tensors' leading axis is 1); ``load_stats`` and ``counts`` stay the
+        loaded batch's concern, not this copy's.
+        """
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+            raise ValueError(f"repeats must be a positive int, got {repeats!r}")
+        geometry = self.ctx.geometry
+        per_window = (geometry.lat, geometry.lon, geometry.area, geometry.wet)
+        if any(len(tensor) != 1 for tensor in per_window):
+            raise NotImplementedError(
+                "repeating a batch whose context has a row per window (tiles) "
+                "isn't supported yet: the context would need repeating too"
+            )
+
+        def repeat(x: torch.Tensor) -> torch.Tensor:
+            return x.repeat_interleave(repeats, 0)
+
+        repeated = ModelBatch(self.ctx)
+        for step in self.steps:
+            repeated.append(
+                repeat(step.prognostic),
+                repeat(step.forcing),
+                repeat(step.label),
+                {name: repeat(value) for name, value in step.inputs.items()},
+            )
+        return repeated
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Keep batch storage alive until work queued on ``stream`` completes."""
         for tensor in self.ctx.tensors():

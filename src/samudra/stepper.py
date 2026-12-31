@@ -35,15 +35,10 @@ def validate_batch(
     model: Emulator,
     batch: ModelBatch,
     loss_fn: Callable,
-    *,
-    generator: torch.Generator | None = None,
 ) -> ValBatchOutput:
-    """One-step validation of ``batch``. A stochastic emulator draws its noise
-    from ``generator``.
-    """
     assert len(batch) == 1  # Assert we are using one step of input and output
     first = batch[0]
-    state = model.start(first.prognostic, batch.ctx, generator=generator)
+    state = model.start(first.prognostic, batch.ctx)
     outs, _ = model.step(state, first.forcing, batch.ctx, **first.inputs)
     loss_per_channel = loss_fn(
         *model.loss_coordinates(state, outs, first.label, batch.ctx)
@@ -110,13 +105,11 @@ def validate_rollout(
     *,
     num_model_steps: int,
     num_model_steps_forward: int,
-    generator: torch.Generator | None = None,
 ) -> None:
     """Run a bounded autoregressive validation rollout and record RMSE metrics.
 
     ``aggregators_by_step`` maps a rollout horizon, in model steps, to the
-    aggregator that should record metrics for that horizon. A stochastic
-    emulator draws its noise from ``generator``.
+    aggregator that should record metrics for that horizon.
     """
     if not aggregators_by_step:
         raise ValueError("At least one rollout validation aggregator is required")
@@ -146,7 +139,6 @@ def validate_rollout(
             steps_completed=step,
             num_steps=num_steps,
             epoch=epoch,
-            generator=generator,
         )
         assert output.final_state is not None
         initial = output.final_state
@@ -171,11 +163,8 @@ def run_rollout(
     save_zarr: bool = False,
     data_layout: DataLayout | None = None,
     preprocessor: BatchPreprocessor | None = None,
-    generator: torch.Generator | None = None,
 ) -> None:
-    """Performs inference, which is an auto-regressive rollout. A stochastic
-    emulator draws its noise from ``generator``.
-    """
+    """Performs inference, which is an auto-regressive rollout."""
     if save_zarr:
         if output_dir is None or model_path is None:
             raise ValueError(
@@ -228,7 +217,6 @@ def run_rollout(
             steps_completed=step,
             num_steps=num_steps,
             epoch=epoch,
-            generator=generator,
         )
         # The next loop continues from this one's rollout state.
         assert inference_output.final_state is not None

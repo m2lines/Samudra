@@ -60,38 +60,18 @@ class Persistence(Emulator):
 ```
 
 A recurrent network (an LSTM, a state-space model) also overrides `start` to
-build its first memory. It calls `super().start(...)` with the same arguments,
-builds its memory from the returned `state.history` (repeated for an
-ensemble's members), and adds it with `dataclasses.replace`. Memory is a tensor, or a
-tuple, list or dict of tensors, so a rollout can detach and move it without
-knowing what it holds.
+build its first memory. Memory is a tensor, or a tuple, list or dict of
+tensors, so a rollout can detach and move it without knowing what it holds.
 
-### Ensembles and noise
-
-`start(history, ctx, members=M, generator=g)` begins an ensemble of M members
-per window. The members are rows of the batch, each window's together, so the
-network sees an ordinary batch; `step` repeats each window's forcing and inputs
-to match (each tensor step input has a row per window), and
-`loss_coordinates` repeats its label. A loop that feeds the next step the truth
-repeats the label first, `state.repeat(label)`; a history with a row per window
-in place of one per member raises. A deterministic emulator
-gives M identical members. A stochastic one draws its noise in `predict` from
-the state's generator, and raises without one rather than use PyTorch's global
-random state:
-
-```python
-class Noisy(Emulator):
-    def predict(self, state, forcing, ctx, **inputs):
-        if state.generator is None:
-            raise ValueError("pass start(..., generator=) to draw noise")
-        noise = torch.randn(
-            state.history.shape, generator=state.generator, device=state.history.device
-        )
-        return self.network(state.history + noise, forcing, ctx, **inputs), state.memory
-```
-
-`forecast(data, steps, generator=g)` passes a generator to `start`, so the same
-seed repeats the same forecast.
+A stochastic network draws its noise from torch's random state, as dropout
+does. The library runs its own rollouts (validation, `samudra eval`) with
+that state seeded from the run's seed and restored afterwards, so their
+noise repeats from one validation to the next and doesn't change what
+training draws. Seed it yourself (`torch.manual_seed`) before a `forecast`
+you want to repeat. An ensemble is the objective's business, not the
+emulator's: it rolls out `batch.repeat_interleave(M)`, each window's M
+copies together on the batch axis (see the
+[rollout recipe](../concepts/rollout-recipe.md)).
 
 Training rollouts belong to an *objective*, not to the emulator: `Rollout`
 (`samudra.objective`) steps the emulator over a batch and sums the per-step

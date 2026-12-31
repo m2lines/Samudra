@@ -242,14 +242,13 @@ class ScheduledSampling(sam.Rollout):
             loss_per_channel = loss_per_channel + self.loss_fn(
                 *emulator.loss_coordinates(state, prediction, step.label, batch.ctx))
             if torch.rand(()) < self.p_truth:                                           # changed
-                truth = state.repeat(step.label)          # one copy per ensemble member  # changed
-                history = emulator.advance_history(state.history, truth)                # changed
+                history = emulator.advance_history(state.history, step.label)           # changed
                 next_state = dataclasses.replace(next_state, history=history)           # changed
             state = next_state
         return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel=loss_per_channel)
 
 # Error persistence: the comparison uses the label plus the error carried so far,
-#     error = emulator.newest(state.history) - state.repeat(emulator.newest(batch[index].prognostic))
+#     error = emulator.newest(state.history) - emulator.newest(batch[index].prognostic)
 # (`newest` takes the latest state out of a history whose channels are flattened over input steps.)
 # Supervision at some steps only: the comparison is wrapped in
 #     if step.label is not None:
@@ -257,14 +256,12 @@ class ScheduledSampling(sam.Rollout):
 
 </details>
 
-The recipe stays this short because features live in the parts, not the loop: ensemble members (1.5)
-and correctors (2.6) happen inside `start` and `step`, and `loss_coordinates` returns the
-prediction, the label and the context with the label and the context repeated to match the members,
-so a copied loop gets them without changes. An edit that touches labels itself, as error persistence
-and scheduled sampling do, repeats them with `state.repeat`. Keeping features in the parts is also
-what keeps copies from drifting as the library changes. The parts are:
+The recipe stays this short because features live in the parts, not the loop: correctors (2.6)
+happen inside `step`, and an ensemble (1.5) is the same loop over a repeated batch, so a copied loop
+gets them without changes. Keeping features in the parts is also what keeps copies from drifting as
+the library changes. The parts are:
 
-- `Emulator.start(history, ctx, *, members=1, generator=None, **inputs)`. It takes inputs, like
+- `Emulator.start(history, ctx, **inputs)`. It takes inputs, like
   `step`, so a learned initializer that builds the first state from observations, their masks and a
   forcing history (as the observation task's does) is a `start` override. A training batch supplies
   them as `batch.start_inputs`, empty unless something declares them (2.4); the inference dataset
@@ -272,14 +269,13 @@ what keeps copies from drifting as the library changes. The parts are:
   every library caller of `start` (the dynamic loss's fresh estimate included) passes them.
 - `step`; `loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)`, which
   puts the prediction and the label in the coordinates the loss compares (increments, for an
-  increments target) and repeats the label and context per member; `advance_history` (made public);
+  increments target); `advance_history` (made public);
   and `Emulator.newest(history)`, the latest state in a history whose channels are flattened over
   input steps. It is a method because the emulator owns the history's layout; a free
   `sam.newest(x, ctx)` can follow once the context records a state's channel count (step 4).
 - `RolloutState.detach`, and `dataclasses.replace(state, history=...)`, which keeps everything
-  else a state records (its member count, 1.5) while swapping its history or memory;
-  `RolloutState.repeat(x)`, which repeats a batch-sized tensor once per member, arrives with members
-  (step 3); `ModelBatch` and `TrainBatchOutput`
+  else a state records while swapping its history or memory; `ModelBatch.repeat_interleave(M)`,
+  which repeats each window once per ensemble member (step 3); `ModelBatch` and `TrainBatchOutput`
   (exported, 1.4); and the loss itself, `loss_fn(prediction, label, ctx)`.
 
 A term is a named scalar: the objective adds it to the loss with its weight and puts it in
@@ -405,26 +401,27 @@ forecasting model is built this way: it returns a `Distribution`, and its determ
 return a `Delta` (`otter/models/distributions.py` in
 [cambridge-mlg/otter](https://github.com/cambridge-mlg/otter)).
 
-The API that follows:
+The API that follows changes no `Emulator` signature. An earlier version (#1169's first) added a
+member count and a generator to `start` and member bookkeeping to the rollout state, `step` and
+`loss_coordinates`; that served one experiment by changing a contract every emulator is written
+against. Each concern already had an owner:
 
-- `start` and `forecast` take an optional `generator`, which the rollout state keeps and a stochastic
-  `predict` draws from (`state.generator`); it isn't an argument of `step`, so the override point
-  `predict` keeps its signature. A stochastic emulator given none raises rather than using the
-  global random state. Validation and `samudra eval` seed theirs from the run's seed, afresh each
-  time, so their scores compare across epochs. When a window's members are split
-  across GPUs, the trainer derives each rank's generator from the run's seed and the rank's
-  position in its ensemble group, so ranks draw different noise rather than identical copies.
-- Members live on the batch axis, each window's members together. `start(history, ctx,
-  members=M)` repeats the input state and records M in the `RolloutState`, which `detach` and
-  `replace` keep (1.2); `step` repeats the forcing and step inputs to match, and the context's
-  parts that have the batch size (2.1) are repeated the same way (each window's members together),
-  so `ctx.geometry` reductions and correctors pair each member with its own window. A network sees
-  an ordinary batch. A loss sees predictions, labels and context of the same size, M times the
-  window count (`loss_coordinates` repeats the last two); one that compares members (CRPS) folds
-  them. A deterministic model
-  has one member and changes nothing.
+- **Members are the objective's.** The objective owns the batch, so it makes the ensemble:
+  `batch.repeat_interleave(M)` repeats each window M times on the batch axis, each window's members
+  together, and the objective rolls the repeated batch out as usual. A network sees an ordinary
+  batch, memory built from the repeated history is per member, and a loss that compares members
+  (CRPS) folds them with `x.unflatten(0, (-1, M))`. A deterministic model needs no members. The
+  context's parts that have the batch size (2.1) are repeated with the batch, once a context has
+  them.
+- **Noise is torch's random state's.** A stochastic network draws from it, as dropout does. The
+  library runs its own rollouts (validation, `samudra eval`) inside `seeded_rng(seed, device)`,
+  which seeds the state from the run's seed and restores it afterwards, so their scores compare
+  across epochs and validating doesn't change the noise training draws. A model that wants an
+  explicit generator can carry one in an extended context (2.1). Every rank is seeded alike today,
+  so ranks draw the same noise, as they draw the same dropout; seeding each rank apart fixes both
+  and waits until a run needs it.
 - `forecast(members=M)` runs an ensemble, and `samudra eval` reports the ensemble-mean RMSE, the
-  spread-to-error ratio and the CRPS. These can land after the freeze.
+  spread-to-error ratio and the CRPS. These can land after the freeze, on the same repeated batch.
 
 Splitting one window's members across GPUs is then splitting the batch axis, plus a gather inside
 the loss (decision 2).
@@ -433,11 +430,11 @@ the loss (decision 2).
 <summary>Sketch: an ensemble on the batch axis</summary>
 
 ```python
-gen = torch.Generator(device).manual_seed(7)
-state = emulator.start(history, ctx, members=4, generator=gen)        # batch B becomes 4B
-next_prediction, next_state = emulator.step(state, forcing, ctx)      # forcing repeated to 4B; noise from state.generator
-pred, label4, ctx4 = emulator.loss_coordinates(state, next_prediction, label, ctx)  # label, ctx to 4B
-loss = sam.losses.crps(pred, label4, ctx4, members=4)   # folds (4B, ...) to (B, 4, ...); 4 equal for a deterministic model
+members = batch.repeat_interleave(4)                          # B windows become 4B rows
+state = emulator.start(members[0].prognostic, members.ctx)
+prediction, next_state = emulator.step(state, members[0].forcing, members.ctx)  # noise from torch's RNG
+pred, label, ctx = emulator.loss_coordinates(state, prediction, members[0].label, members.ctx)
+loss = crps(pred.unflatten(0, (-1, 4)), label.unflatten(0, (-1, 4))[:, 0], ctx)
 
 # A forecast, after the freeze:
 #   emulator.forecast(data, steps=73, members=16)
@@ -1015,7 +1012,7 @@ its loop.
 ```python
 def rollout(self, state, steps: Iterable[tuple[Tensor, dict]], ctx, *,
             grad=False, checkpoint=False) -> Iterator[tuple[Tensor, RolloutState]]:
-    """Yield each step's prediction and the state after it (its generator, its members)."""
+    """Yield each step's prediction and the state after it."""
 ```
 
 It takes an iterable of steps, each its forcing and its step inputs (the date and interval change
@@ -1105,7 +1102,7 @@ state shared around the U-Net, and metrics that never reached a log. The ports p
 Each step is a small PR. After each, update the ports to drop the code it replaces and record the
 lines removed. Steps 1–4 change public signatures or contracts (among them `start`'s,
 `after_batch`'s new `progress` argument, precision moving to the emulator, `validation_score`'s
-form, members in the state and the context, `StepContext` becoming a class, and the horizontal axes
+form, `StepContext` becoming a class, and the horizontal axes
 named `y` and `x`), so they land before the API freeze on 2027-01-08, as do two parts of step 5: an
 optional `step.label` with the batch code that reads it, and step inputs declared by the components
 that use them. The rest only adds to public types.
@@ -1117,9 +1114,9 @@ that use them. The rest only adds to public types.
 2. The public rollout parts and the reference recipe (1.2), with `loss_coordinates` already in its
    final form so a copied recipe doesn't break when members arrive, and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
-3. The ensemble shape: generators and members on the batch axis (1.5). A state that only
-   `start(members=M)` makes carries M, so `repeat` and `loss_coordinates` can't disagree about it
-   (see "Invariants in types" below).
+3. The ensemble shape (1.5): members on the batch axis, made by the objective with
+   `batch.repeat_interleave`, and the library's own rollouts seeded with `seeded_rng`. No
+   `Emulator` signature changes.
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
    This touches `data/` too. Each `Variables` view gives the indices of its own layout (a
    prediction's index is not a forcing index); the indices are plain ints (see 2.3).
@@ -1144,8 +1141,7 @@ objective's `metric_names` into `DeclaredMetrics`, which holds only valid names,
 is what keeps the default loop free of a collective. An objective that reports metrics implements
 a `ReportsMetrics` protocol, and one that also reports them in validation implements `Validates`,
 which extends it; both are checked once, when the trainer is built. A loader's own batch type
-(3.3) follows the same form. Step 3
-uses the same pattern for ensemble members. The other optional members of an
+(3.3) follows the same form. The other optional members of an
 objective (`after_batch`, `state_dict`) stay duck-typed: a base class with typed defaults (#1163)
 cost more than it caught. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a

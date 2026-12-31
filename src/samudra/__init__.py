@@ -44,6 +44,7 @@ _OBJECTS = {
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
     "TrainBatchOutput": "samudra.objective",
+    "TrainBatchProgress": "samudra.utils.train_progress",
     "Trainer": "samudra.train",
     "Variables": "samudra.variables",
     "new_registry": "samudra.registry",
@@ -118,5 +119,5 @@ if TYPE_CHECKING:
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA
     from samudra.utils.schedule import register_schedule
-    from samudra.utils.train_progress import BatchCounts
+    from samudra.utils.train_progress import BatchCounts, TrainBatchProgress
     from samudra.variables import Variables

@@ -13,7 +13,6 @@ private name to keep working, means a change closed an extension point that
 users build on.
 """
 
-import dataclasses
 from contextlib import closing
 from typing import Any, cast
 
@@ -160,9 +159,9 @@ def almost_fair_crps(prediction, label, ctx, members, alpha=0.95):
     """Per-channel almost-fair CRPS (Lang et al. 2024) over wet cells.
 
     ``prediction`` and ``label`` have a row per member, each window's members
-    together, as ``loss_coordinates`` returns them; the label's rows within a
-    window are equal. Spread uses the sorted-members identity:
-    sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
+    together, as a rollout of ``batch.repeat_interleave(members)`` makes them;
+    the label's rows within a window are equal. Spread uses the sorted-members
+    identity: sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
     """
     ensemble = prediction.unflatten(0, (-1, members))
     label = label.unflatten(0, (-1, members))[:, 0]
@@ -178,34 +177,23 @@ def almost_fair_crps(prediction, label, ctx, members, alpha=0.95):
 
 
 class NoisyConv(nn.Module):
-    """A network that turns a noise field into spread."""
+    """A network that turns a noise field into spread.
+
+    It draws the noise from torch's random state, as dropout does, so the
+    library's own rollouts, which seed that state, repeat.
+    """
 
     def __init__(self, in_channels, out_channels, noise_channels=2):
         super().__init__()
         self.conv = TinyConv(in_channels + noise_channels, out_channels)
         self.noise_channels = noise_channels
 
-    def forward(self, prognostic, boundary, ctx, *, noise):
-        return self.conv(torch.cat([prognostic, noise], 1), boundary, ctx)
-
-
-class NoisyEmulator(sam.Emulator):
-    """Draws each step's noise from the rollout state's generator."""
-
-    def predict(self, state, forcing, ctx, **inputs):
-        if state.generator is None:
-            raise ValueError("a noisy emulator needs start(..., generator=)")
-        network = cast(Any, self.network)
-        b, _, h, w = state.history.shape
-        noise = torch.randn(
-            b,
-            network.noise_channels,
-            h,
-            w,
-            generator=state.generator,
-            device=state.history.device,
+    def forward(self, prognostic, boundary, ctx):
+        b, _, h, w = prognostic.shape
+        noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device).to(
+            prognostic.dtype
         )
-        return network(state.history, forcing, ctx, noise=noise), state.memory
+        return self.conv(torch.cat([prognostic, noise], 1), boundary, ctx)
 
 
 class EnsembleCRPS:
@@ -213,23 +201,17 @@ class EnsembleCRPS:
 
     reports_loss_per_channel = True
 
-    def __init__(self, members=4, seed=0):
+    def __init__(self, members=4):
         self.members = members
-        self.seed = seed
-        self.generator = None
 
     def window(self, stage):
         return sam.objective.Window(steps=stage.length)
 
     def loss(self, emulator, batch):
-        if self.generator is None:
-            self.generator = torch.Generator(emulator.device).manual_seed(self.seed)
-        state = emulator.start(
-            batch[0].prognostic,
-            batch.ctx,
-            members=self.members,
-            generator=self.generator,
-        )
+        # The members are copies of each window on the batch axis; the
+        # emulator sees an ordinary batch.
+        batch = batch.repeat_interleave(self.members)
+        state = emulator.start(batch[0].prognostic, batch.ctx)
         per_step = []
         for step in batch.steps:
             y, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
@@ -243,11 +225,10 @@ class EnsembleCRPS:
 
 
 def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data):
-    emulator = NoisyEmulator.for_data(
+    emulator = sam.Emulator.for_data(
         NoisyConv(data.in_channels, data.out_channels), data
     )
-    # The library's own validation rolls the noisy emulator out too, so it
-    # must pass it a generator.
+    # The library's own validation rolls the noisy network out too.
     validation = [
         sam.callbacks.Validation(data, sam.losses.mse, max_batches=1),
         sam.callbacks.RolloutValidation(data, model_steps=1),
@@ -255,8 +236,8 @@ def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data):
     fit(emulator, EnsembleCRPS(members=4), data, callbacks=validation)
 
     def forecast(seed):
-        generator = torch.Generator(emulator.device).manual_seed(seed)
-        return emulator.forecast(data, steps=1, generator=generator).thetao
+        torch.manual_seed(seed)
+        return emulator.forecast(data, steps=1).thetao
 
     assert forecast(0).equals(forecast(0))
     assert not forecast(0).equals(forecast(1))
@@ -342,14 +323,10 @@ class RecurrentEmulator(sam.Emulator):
     training detaches it with the history and forecasts thread it through.
     """
 
-    def start(self, history, ctx, **settings):
-        # The library's start repeats the history for any ensemble members and
-        # keeps the generator; the memory is built for the repeated history.
-        state = super().start(history, ctx, **settings)
+    def start(self, history, ctx):
         # Emulator.network is typed as any nn.Module, so reach its method by cast.
         network = cast(Any, self.network)
-        memory = network.initial_memory(state.history, ctx)
-        return dataclasses.replace(state, memory=memory)
+        return sam.RolloutState(history, network.initial_memory(history, ctx))
 
     def predict(self, state, forcing, ctx, **inputs):
         return self.network(state.history, forcing, ctx, state.memory)

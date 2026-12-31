@@ -44,7 +44,7 @@ from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.distributed import all_reduce_mean, is_main_process
+from samudra.utils.distributed import all_reduce_mean, is_main_process, seeded_rng
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
@@ -76,8 +76,8 @@ class BatchEnd:
     ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
     library's data, or a loader's own ``TrainBatch``. ``logs`` holds the
     batch's metrics, averaged across ranks, as they are sent to W&B.
-    ``progress`` says how much data the batch held, how long it took and
-    whether the optimizer stepped after it.
+    ``progress`` says the batch's epoch, how much data it held, how long it
+    took and whether the optimizer stepped after it.
     """
 
     batch: TrainBatch
@@ -426,17 +426,18 @@ class Validation(Callback):
         metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
         metric_batches = 0
 
-        # Each validation draws the same noise, so its scores compare across epochs.
-        generator = torch.Generator(device).manual_seed(trainer.seed)
-        with torch.no_grad(), trainer.eval_weights():
+        # Seeded, so a stochastic network draws the same noise each validation.
+        with (
+            torch.no_grad(),
+            trainer.eval_weights(),
+            seeded_rng(trainer.seed, device),
+        ):
             for batch_index, batch in enumerate(
                 metric_logger.log_every(trainer.val_loader, 1, header)
             ):
                 if self.max_batches is not None and batch_index >= self.max_batches:
                     break
-                output = validate_batch(
-                    trainer.model, batch, self.loss_fn, generator=generator
-                )
+                output = validate_batch(trainer.model, batch, self.loss_fn)
                 aggregator.record_validation_batch(output)
                 metric_logger.update(loss=output.loss)
                 if validates is not None and declared is not None:
@@ -585,7 +586,12 @@ class RolloutValidation(Callback):
                     )
                 ]
             logs: dict[str, Any] = {}
-            with torch.no_grad(), trainer.eval_weights():
+            # Seeded, so a stochastic network draws the same noise each time.
+            with (
+                torch.no_grad(),
+                trainer.eval_weights(),
+                seeded_rng(trainer.seed, trainer.device),
+            ):
                 aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
                 labels_by_step: dict[int, str] = {}
                 for spec in specs:
@@ -627,8 +633,6 @@ class RolloutValidation(Callback):
                     # rollout with two output steps is 36 model steps; loading that full
                     # target block at once can stall on large Zarr data.
                     num_model_steps_forward=self.steps_forward,
-                    # The same noise each time, so scores compare across epochs.
-                    generator=torch.Generator(trainer.device).manual_seed(trainer.seed),
                 )
 
                 for horizon_steps, rollout_aggregator in aggregators_by_step.items():

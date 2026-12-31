@@ -78,9 +78,9 @@ class MyRollout(sam.Rollout):
 ```
 
 A subclass keeps the rest of `Rollout`: `window`, which asks the data for as many steps as the curriculum's rollout
-length; `after_batch`, which refreshes the weights of a *dynamic loss* (one that weights each channel by its recent
-error, as Samudra 2 trains with); and the checkpointing of the loss's state. `self.loss_fn` and `self.detach_every`
-are the objective's settings.
+length; `after_batch(emulator, batch, output, progress)`, which refreshes the weights of a *dynamic loss* (one that
+weights each channel by its recent error, as Samudra 2 trains with); and the checkpointing of the loss's state.
+`self.loss_fn` and `self.detach_every` are the objective's settings.
 
 Two additions to the recipe are planned, for data that supplies inputs to the first state and for steps that have no
 label: `start` will take `**batch.start_inputs`, and the comparison will sit under `if step.label is not None:`. A copy
@@ -102,10 +102,8 @@ keeps working on data whose every step has a label.
 
 Each name below is public, and its docstring states its contract.
 
-- `emulator.start(history, ctx, *, members=1, generator=None) -> RolloutState` makes the first state from a history.
-  An emulator with memory builds its first memory here. `members=M` makes an ensemble: the state holds each window's M
-  members together on the batch axis, and `step` and `loss_coordinates` repeat forcing, step inputs and labels to
-  match. `generator` is where a stochastic emulator draws its noise; the state keeps it.
+- `emulator.start(history, ctx) -> RolloutState` makes the first state from a history. An emulator with memory builds
+  its first memory here.
 - `emulator.step(state, forcing, ctx, **inputs) -> (prediction, next_state)` makes one model call. `prediction` is
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.
@@ -118,11 +116,13 @@ Each name below is public, and its docstring states its contract.
   step's `label` feeds the next step the truth instead.
 - `emulator.newest(states)` is the newest state in any time-major run of states, `(batch, channels, lat, lon)`: a
   history, a label or a prediction. It raises unless the tensor holds a whole number of states.
-- `state.repeat(x)` gives a window's tensor one row per member, to line up with an ensemble's predictions; a label
-  you change yourself (error persistence, scheduled sampling) is repeated this way. With one member it returns `x`.
 - `state.detach()` cuts a state from the autograd graph, keeping its other fields. To swap a field, use Python's
   `dataclasses.replace(state, history=...)`, which keeps the rest and which mypy checks. `emulator.step` raises on a
   history that isn't `input_steps` states, before the network runs, so a replacement of the wrong shape fails loudly.
+- `batch.repeat_interleave(M)` repeats each window M times on the batch axis, its copies together, for an ensemble:
+  roll the repeated batch out as usual, and fold a prediction back into `(windows, M, ...)` with
+  `prediction.unflatten(0, (-1, M))` for a loss that compares members, such as CRPS. The emulator sees an ordinary
+  batch, so an ensemble needs nothing from it.
 - `ctx.geometry.mean(x, levels=ctx.variables.prediction.levels)` is each channel's mean weighted by cell area, over
   the cells wet at its depth, `(batch, channels)`; `integral(x, over="area" | "volume", levels=...)` and
   `volume(levels)` are its sums. `ctx.variables.prediction.index("thetao", depth_level=0)` is a channel's index; ask the

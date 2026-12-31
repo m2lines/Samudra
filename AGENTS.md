@@ -73,26 +73,38 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 ## Extending Samudra
 
 `samudra` is a library that other projects build on (an LLC4320 emulator, observation training, experiments).
-Change it the way a user would extend it: through the parts it already has. The design behind those parts, and why
-each is shaped as it is, is in `docs/design/extending-samudra.md`.
+Change it the way a user would extend it: through its *extension points*, the parts it already has for each kind of
+change. This is the open–closed principle: Samudra is open for extension and closed for modification. The design
+behind its extension points, and why each is shaped as it is, is in `docs/design/extending-samudra.md`.
 
-### What is public
+### What is public, and how stable it is
 
 * **Public:** the names `import samudra as sam` exports (`sam.__all__`: `sam.Emulator`, `sam.Trainer`,
   `sam.ModelBatch`, `sam.TrainBatchOutput`, the `sam.register_*` decorators, …) and the submodules it exports
   (`sam.callbacks`, `sam.objective`, `sam.losses`, `sam.models`, `sam.targets`, `sam.data`, `sam.config`,
   `sam.registry`). Each public name's docstring states its contract.
-* **Frozen on 2027-01-08**, after which they change only compatibly (new optional arguments and fields, never
-  removed or reordered ones): the network signature; `Emulator.start`, `predict`, `step` and `forecast`;
-  `RolloutState` and `RolloutStep`; `StepContext`; the objective protocol and `Rollout`; `Curriculum`; and
-  `Trainer.fit` with its callbacks. Other public names are provisional until a release says otherwise.
+* **Stable contracts**, which users' networks, objectives and plugins are written against: the network signature;
+  `Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; `StepContext`; the objective
+  protocol and `Rollout`; `Curriculum`; and `Trainer.fit` with its callbacks. They are stable from the 0.6 release on,
+  and change only compatibly: new optional arguments and fields, never removed, renamed or reordered ones. Other
+  public names are provisional until a release declares them stable.
 * **Experimental:** a public name whose docstring says so, such as `ctx.grid`. It may change in any release.
 * **Internal:** everything else, notably `samudra.utils.*`, `samudra.models.modules.*` and `samudra.aggregator.*`.
   Code outside `src/samudra` (tests excepted) imports only public names. When it needs an internal one, that is a
   request to make it public: open an issue saying what for, rather than importing it.
 
-A change to a frozen contract needs the human's approval first, and its PR summary says what breaks and how to
-migrate.
+#### Changing a stable contract
+
+A stable contract changes only when no extension point can serve a need, and a new extension point can't either.
+Stability is what lets other projects build on Samudra, so the bar is high, but it is not a wall:
+
+1. Show the need in an issue: the feature, the extension points you tried, and why each fails.
+2. Propose the smallest change that serves the whole category of need, compatible if it can be (a new optional
+   argument, a new extension point), with how users migrate if it can't.
+3. Ask a reviewer with fresh context to argue for an alternative that leaves the contract alone.
+4. Get the human's approval before implementing it.
+5. Record the change and its reason in `docs/design/extending-samudra.md`. A breaking change waits for the next
+   minor release, and its release notes say what breaks and how to migrate.
 
 ### Where a change goes
 
@@ -110,7 +122,7 @@ migrate.
 | What every step of a batch shares: the grid, masks, variables | the step context | `samudra.utils.ctx` |
 | Choosing any of these from YAML | its registry; a plugin registers its own | `docs/config.md` |
 
-### Find the seam before changing a contract
+### Find the extension point before changing a contract
 
 A feature that changes a public contract to serve one experiment is usually in the wrong place. Before adding a
 parameter or a field to one:
@@ -122,14 +134,13 @@ parameter or a field to one:
 * Watch for the signs of a feature in the wrong place: an optional parameter threaded through several layers; a field
   on a shared type that only one model reads; library code that branches on the kind of model; a component reshaping
   or repeating tensors whose batch it doesn't own.
-* If no part fits, say so, propose the smallest new one that serves the whole category, and ask before building it.
-  Record it in the design note.
+* If no extension point fits, say so, and follow the steps under "Changing a stable contract" above.
 
 A worked example: ensembles (#1169). The first version added a member count and a random generator to
 `Emulator.start`, and member bookkeeping to the rollout state, `step` and `loss_coordinates`. The version that merged
 changes no `Emulator` signature. The objective repeats the batch (`batch.repeat_interleave(M)`) and folds the members
 for its loss, the network draws noise from torch's random state, and validation and `samudra eval` seed that state.
-The first version answered one experiment; the second used parts that already existed.
+The first version answered one experiment; the second used extension points that already existed.
 
 ## Definition of done
 
@@ -229,12 +240,19 @@ deliberately doesn't mirror it.
 
 | Topic | Doc |
 | --- | --- |
+| Using Samudra as a library, in Python | `docs/getting-started/python-quickstart.md` |
+| Extending Samudra: its extension points and why each is shaped as it is | `docs/design/extending-samudra.md`, `docs/design/library-rfc.md` |
 | Architecture overview, components | `docs/concepts/architecture.md` |
-| Models (Samudra, samudra-multi, SamudraMini) | `docs/models/` |
+| Emulators: `start`, `step`, `predict`, noise and ensembles | `docs/models/emulator.md` |
+| Training loops: objectives and the rollout recipe | `docs/concepts/rollout-recipe.md` |
+| Models (Samudra, samudra-multi, SamudraMini) and their blocks | `docs/models/` |
 | Configuration (YAML, `!include`, overrides, schemas) | `docs/config.md` |
 | Stepper (single step vs. autoregressive rollout) | `docs/stepper.md` |
 | Training, evaluation, visualization | `docs/train.md`, `docs/eval.md`, `docs/viz.md` |
 | Datasets: what's published and where | `docs/data.md`, `docs/datasets.md` |
+| LLC4320 data | `docs/llc.md` |
+| Ocean physics, and the invariants data and models must satisfy | `docs/concepts/ocean-physics.md`, `docs/invariants.md` |
+| Losses, schedules, EMA, samplers, distributed helpers | `docs/utils/` |
 | Rust data loader | `docs/rust-data-loader.md` |
 | Architecture search | `docs/search.md` |
 | Running on SkyPilot / NYU Torch HPC | `docs/run.md`, `docs/torch.md` |

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798749067511,
+  "lastUpdate": 1798749074626,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32115,6 +32115,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.42945508187613035",
             "extra": "mean: 12.359772267200004 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "66eee15984e138cbb550d8fecc421c34d13dc1f2",
+          "message": "Watch a forecast step by step: forecast(on_step=...) (#1166)\n\n`Emulator.forecast(..., on_step=f)` calls `f` after each model step with\na `ForecastStep`: the step's `index`, the `time`s it predicts, its\n`prediction` (as `Emulator.step` returned it) and the rollout `state`\nafter it, memory included. This lets code watch a forecast as it runs,\nfor example how an emulator's memory evolves over eight years, without\nrecording from inside the emulator. Replaces #1121: the same two\ncommits, cherry-picked onto `main`, without the #1117 and #1118 stack it\nsat on (so `forecast` has no `split` argument here). An adversarial\nreview found no bugs; its test and documentation findings are addressed\nin the second commit. Written by Claude Code (Claude Opus 5.5).\n\n<details>\n<summary>Why a callable, and what was checked</summary>\n\n### Why\n\nThe experiments in #1114 log memory statistics during their forecasts.\nWith no hook, they record from inside the emulator's modules into a list\nthat overrides `__deepcopy__` so it survives copies. That couples a\ndiagnostic to the model and to how a forecast handles modules. With\n`on_step`, the same diagnostic is a function of the step:\n\n```python\nrows = []\nemulator.forecast(data, steps, on_step=lambda step: rows.append(\n    {\"index\": step.index, \"memory_rms\": step.state.memory.pow(2).mean().sqrt().item()}\n))\n```\n\nIt is a plain callable, not a `Callback` class, because a forecast has\none event, the step. Training callbacks have several hooks and state. A\ncallable composes: a list's `append`, a lambda, or an object with\n`__call__` all work.\n\n### Contract\n\n- **Timing and arguments:** `on_step` is called once per model step, in\norder, after the step, with the state the next step will read.\n- **The prediction:** normalized, depth-stacked channels, a batch of\none. These are model coordinates, not the physical units of the returned\ndataset.\n- **Mutation:** `ForecastStep` is frozen, but its tensors aren't copied,\nso changing them in place changes the forecast. The docstring says so.\n- **Exceptions:** an exception in `on_step` propagates, and the\nemulator's train/eval modes are restored, as for any error in a\nforecast.\n\n### Checks\n\n- **New test:** an emulator counts its steps in its memory, and each\nprediction is the previous one plus the count. Starting after the\nsplit's first window, `on_step` sees:\n  - indices 0, 1, 2;\n  - the memory after each step;\n  - the forecast's own times, in order;\n  - predictions that change by exactly 1, then 2.\n\nIt fails if the index or times are counted from the split's start, if\nthe callback runs before the step, or if it's handed something other\nthan the step's prediction.\n- **Locally:** `tests/test_emulator.py`'s forecast tests pass. `mypy` is\nclean on the changed source files. The pre-commit mypy run on this base\nbranch fails to find `samudra_verification` from `tests/conftest.py`,\nwhich this change doesn't touch.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T20:07:34Z",
+          "tree_id": "990c4561659137ba1f4fc7bd67f92c2c00d9d4ca",
+          "url": "https://github.com/m2lines/Samudra/commit/66eee15984e138cbb550d8fecc421c34d13dc1f2"
+        },
+        "date": 1798749074219,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.026750562205929,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0023344740659586426",
+            "extra": "mean: 973.9463866000165 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.34501599282578843,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0035684535839138744",
+            "extra": "mean: 2.8984163656000077 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08352735187602538,
+            "unit": "iter/sec",
+            "range": "stddev: 0.040348597076814666",
+            "extra": "mean: 11.97212622620001 sec\nrounds: 5"
           }
         ]
       }

@@ -847,6 +847,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
         prognostic, label = batch[0].prognostic, batch[0].label
+        assert isinstance(trainer.data, OceanData)
         n_prog = len(trainer.data.layout.prognostic_var_names)
 
         assert prognostic.shape[1] == 2 * n_prog
@@ -1422,6 +1423,8 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
 class WeightedRollout(torch.nn.Module):
     """A rollout whose loss carries a learned scale, as learned loss weights do."""
 
+    reports_loss_per_channel = True
+
     def __init__(self, loss_fn):
         super().__init__()
         self.rollout = Rollout(loss_fn)
@@ -1434,7 +1437,7 @@ class WeightedRollout(torch.nn.Module):
         output = self.rollout.loss(emulator, batch)
         return TrainBatchOutput(
             output.loss * self.log_scale.exp() - self.log_scale,
-            output.loss_per_channel,
+            loss_per_channel=output.loss_per_channel,
         )
 
 

@@ -10,6 +10,7 @@ import torch
 import xarray as xr
 
 from samudra.config import EvalConfig, TrainConfig
+from samudra.data import OceanData
 from samudra.eval import Eval
 from samudra.train import build_trainer
 from samudra.utils.data import CanonicalSource, XarrayCanonicalReader
@@ -160,6 +161,7 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
             name: parameter.detach().cpu().clone()
             for name, parameter in trainer.model.named_parameters()
         }
+        assert isinstance(trainer.data, OceanData)
         assert len(trainer.data.layout.prognostic_var_names) == 205
         assert len(trainer.data.layout.boundary_var_names) == 4
         trainer.fit(cfg.epochs)

@@ -22,6 +22,7 @@ import xarray as xr
 import yaml
 from pydantic import ValidationError
 
+from samudra.callbacks import Callback
 from samudra.config import IncrementsConfig, LlcDataSourceConfig, TrainConfig
 from samudra.data import OceanData
 from samudra.datasets import ModelBatch
@@ -365,6 +366,14 @@ def scaled_head_config(
     return channels, torch.tensor(tau / stds, dtype=torch.float32)
 
 
+class Recorder(Callback):
+    def __init__(self, batch_logs: list[dict]) -> None:
+        self.batch_logs = batch_logs
+
+    def on_batch_end(self, trainer, end):
+        self.batch_logs.append(dict(end.logs))
+
+
 @CPU_BACKEND
 @TRAINER_CASE
 @pytest.mark.parametrize("output_steps", [1, 2], ids=["2in1out", "2in2out_chained"])
@@ -378,9 +387,12 @@ def test_trainer_takes_the_scale_from_the_source_and_trains(
         assert isinstance(residual, Increments)
         torch.testing.assert_close(residual.scale, q)
         assert residual.output_steps == output_steps
+        batch_logs: list[dict] = []
+        trainer.callbacks.append(Recorder(batch_logs))
         trainer.init_data_loaders(train_config.stage_at(1))
-        logs = trainer.train_one_epoch(epoch=1)
+        trainer.train_one_epoch(epoch=1)
 
+    logs = batch_logs[-1]
     channel_losses = [v for k, v in logs.items() if k.startswith("train/loss/channel/")]
     assert len(channel_losses) == len(channels)
     assert np.isfinite(np.array(channel_losses, dtype=float)).all()

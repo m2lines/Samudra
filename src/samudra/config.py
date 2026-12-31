@@ -2137,8 +2137,10 @@ class LossConfig(BaseConfig, abc.ABC):
     ) -> LossFnWithContext:
         """The loss function, for ``data`` and the model ``model`` describes."""
 
-    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
-        """Callbacks the built ``loss`` needs during training; none by default."""
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
+        """Callbacks the built ``loss`` needs while training on ``data``; none
+        by default.
+        """
         return []
 
 
@@ -2238,11 +2240,11 @@ class DynamicLossConfig(LossConfig):
             num_channels=len(data.layout.prognostic_var_names),
         )
 
-    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
         from samudra.callbacks import LossScales
 
         assert isinstance(loss, DynamicLoss)
-        return [LossScales(loss)]
+        return [LossScales(loss, data.layout)]
 
 
 @register_loss("gradient")

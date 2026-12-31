@@ -30,8 +30,14 @@ import torch
 from tqdm.auto import tqdm
 
 from samudra.aggregator import Aggregator
-from samudra.aggregator.loss import get_channel_loss_dict, get_channel_loss_scale_dict
+from samudra.aggregator.loss import (
+    get_channel_loss_dict,
+    get_channel_loss_scale_dict,
+    get_depth_loss_dict,
+    get_variable_loss_dict,
+)
 from samudra.aggregator.validate.rollout import RolloutValidationAggregator
+from samudra.constants import DataLayout
 from samudra.curriculum import TrainStage
 from samudra.data import OceanData
 from samudra.datasets import TrainBatch
@@ -119,17 +125,103 @@ class Callback:
         pass
 
 
+def _require_loss_per_channel(callback: Callback, trainer: "Trainer") -> None:
+    if not trainer.reports_loss_per_channel:
+        raise ValueError(
+            f"{type(callback).__name__} reads the objective's per-channel loss, "
+            f"and {type(trainer.objective).__name__} doesn't report one (it "
+            "doesn't set reports_loss_per_channel = True)"
+        )
+
+
+class PerChannelLoss(Callback):
+    """Logs the objective's per-channel loss by channel, depth and variable.
+
+    ``layout`` names the channels: ``TrainBatchOutput.loss_per_channel`` holds
+    one value for each of its prognostic channels, in order, for each output
+    step. Each batch adds ``train/loss/channel/<name>_loss``,
+    ``train/loss/depth/depth_<depth>_loss`` and
+    ``train/loss/variable/<variable>_loss`` to its logs, from the trainer's
+    mean over ranks, and the epoch adds their means over its batches to its
+    logs. It runs no collective.
+
+    It needs an objective that reports a per-channel loss
+    (``reports_loss_per_channel``), and stops a fit before it starts
+    otherwise. ``build_trainer`` adds it for one. Place it before the loggers,
+    and before a ``Checkpoint`` that monitors one of its metrics.
+    """
+
+    def __init__(self, layout: DataLayout) -> None:
+        self.layout = layout
+        self._device_layout: DataLayout | None = None
+        self._sum: torch.Tensor | None = None
+        self._batches = 0
+
+    def on_fit_start(self, trainer: "Trainer") -> None:
+        _require_loss_per_channel(self, trainer)
+
+    def on_epoch_start(self, trainer: "Trainer", epoch: int) -> None:
+        self._sum, self._batches = None, 0
+
+    def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        # The trainer checks every batch against reports_loss_per_channel.
+        assert end.output.loss_per_channel is not None
+        with torch.no_grad():
+            loss_per_channel = end.output.loss_per_channel.detach()
+            end.logs.update(self._logs(loss_per_channel))
+            self._sum = (
+                loss_per_channel.clone()
+                if self._sum is None
+                else self._sum + loss_per_channel
+            )
+            self._batches += 1
+
+    def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
+        if self._sum is None:
+            return
+        means = {
+            key: value.item()
+            for key, value in self._logs(self._sum / self._batches).items()
+        }
+        # train_logs too, which the search summary reads.
+        end.train_logs.update(means)
+        end.logs.update(means)
+
+    def _logs(self, loss_per_channel: torch.Tensor) -> dict[str, torch.Tensor]:
+        if self._device_layout is None:
+            # Its indices select channels on the device the losses are on.
+            self._device_layout = self.layout.to(loss_per_channel.device)
+        layout = self._device_layout
+        return {
+            **get_channel_loss_dict("train", loss_per_channel, data_layout=layout),
+            **get_depth_loss_dict("train", loss_per_channel, data_layout=layout),
+            **get_variable_loss_dict("train", loss_per_channel, data_layout=layout),
+        }
+
+
 class LossScales(Callback):
     """Adds a ``DynamicLoss``'s channel weights to each batch's logs.
 
     It logs each weight, each channel's loss before weighting, and their mean,
-    ``train/batch/loss_unscaled``. Place it before the loggers.
+    ``train/batch/loss_unscaled``, naming the channels by ``layout``. It needs
+    an objective that reports a per-channel loss
+    (``reports_loss_per_channel``), and stops a fit before it starts
+    otherwise. Place it before the loggers.
     """
 
-    def __init__(self, loss_fn: DynamicLoss) -> None:
+    def __init__(self, loss_fn: DynamicLoss, layout: DataLayout) -> None:
         self.loss_fn = loss_fn
+        self.layout = layout
+        self._device_layout: DataLayout | None = None
+
+    def on_fit_start(self, trainer: "Trainer") -> None:
+        _require_loss_per_channel(self, trainer)
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
+        # The trainer checks every batch against reports_loss_per_channel.
+        assert end.output.loss_per_channel is not None
+        if self._device_layout is None:
+            self._device_layout = self.layout.to(trainer.device)
         with torch.no_grad():
             loss_scale_per_channel = self.loss_fn.loss_scale_per_channel()
             # Reshape from time-major channels to [input_step, variable] and
@@ -146,12 +238,12 @@ class LossScales(Callback):
                     **get_channel_loss_scale_dict(
                         label="train",
                         loss_scale_per_channel=loss_scale_per_channel,
-                        data_layout=trainer.data_layout,
+                        data_layout=self._device_layout,
                     ),
                     **get_channel_loss_dict(
                         label="train",
                         loss_per_channel=unscaled_loss_per_channel,
-                        data_layout=trainer.data_layout,
+                        data_layout=self._device_layout,
                         loss_name="loss_unscaled",
                     ),
                     "train/batch/loss_unscaled": unscaled_loss,

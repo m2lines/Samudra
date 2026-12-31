@@ -63,6 +63,37 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 * Write Zarr **v2**. Every project pins `zarr<3` (zarr-python 3 reads ~1.4x slower in the loader benchmarks), except
   `data/ocean_preprocessing/virtualize_om4.py`, which has its own environment for VirtualiZarr.
 
+**Extending the library: find the seam before changing a contract**
+
+The public contracts (`Emulator.start`, `step`, `predict` and `RolloutState`; the objective protocol; `StepContext`;
+the signatures of losses, targets and callbacks) are what every user's network, objective and plugin is written
+against. After the API freeze on 2027-01-08 they change only compatibly. A feature that changes one of them to serve
+one experiment usually means the feature is in the wrong place. Before adding a parameter or a field to a contract:
+
+* Ask which *category* of change the feature belongs to, not which experiment wants it, and find the component that
+  already owns that category. `docs/design/extending-samudra.md` maps them. The usual seams:
+  * The batch, its shape and the rollout loop (ensemble members, scheduled sampling, multi-step losses): the
+    objective, which owns the batch and the loss. Start from the recipe in `docs/concepts/rollout-recipe.md`.
+  * What one model call computes (noise, a sampling loop, recurrent memory): the network, or an `Emulator` subclass
+    that overrides `predict` or `start`.
+  * What the network's output means, and what the loss compares (states or increments): a target.
+  * What every step of a batch shares (the grid, masks, variables): the step context.
+  * Things that happen around training (validation, checkpoints, logging): callbacks.
+  * Choosing any of these from YAML: registries and plugins (`docs/config.md`).
+* Reuse the conventions PyTorch already has. A stochastic network draws from torch's random state, as dropout
+  does, and the library seeds its own rollouts (`seeded_rng`).
+* Watch for the signs of a feature in the wrong place: an optional parameter threaded through several layers; a
+  field on a shared type that only one model reads; library code that branches on the kind of model; a component
+  reshaping or repeating tensors whose batch it doesn't own.
+* If no seam fits, say so, propose the smallest new seam that serves the whole category, and ask before building it.
+  Record it in the design note.
+
+A worked example: ensembles (#1169). The first version added a member count and a random generator to
+`Emulator.start`, and member bookkeeping to the rollout state, `step` and `loss_coordinates`. The version that merged
+changes no Emulator signature. The objective repeats the batch (`batch.repeat_interleave(M)`) and folds the members
+for its loss, the network draws noise from torch's random state, and validation and `samudra eval` seed that state.
+The first version answered one experiment; the second used seams that already existed.
+
 **Writing** (docs, docstrings, PRs, reports)
 
 * Introduce anything before you refer to it. Readers are users or future maintainers, and either may be new to the

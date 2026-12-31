@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798707542474,
+  "lastUpdate": 1798707548908,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -31755,6 +31755,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.024403943808598276",
             "extra": "mean: 11.932115349599997 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "f40d3de7cf06cf6656646359f2d7e2c4666f0973",
+          "message": "Design: Extending Samudra, what ten experiment ports asked of the library (#1144)\n\nThis is a design note, accepted on 2026-12-29; it changes no code. Ten\nexperiments were rewritten against `main` as standalone plugin scripts\n(#1135–#1143, #1145), each marking where the library got in its way. The\nnote groups their gaps by the seam that would close them, and measures\nwhat adopting them would change in each port, so that the library\nhandles the problem's inherent complexity with as few concepts of its\nown as possible. Written by Claude Opus 5.5 in Claude Code.\n\n<details>\n<summary>What's proposed</summary>\n\n**Training path (category 1)**\n- 1.1 `BaseModelConfig.build_emulator`; the U-Net's fields move to\n`SamudraConfig`.\n- 1.2 The rollout loop as a short reference recipe built from public\nparts, which objectives copy and edit (a library to draw from, not hooks\nto plug into).\n- 1.3 Named metrics in training and validation (per-channel losses\nbecome one) (`Objective.validate`); callbacks' metrics reach checkpoint\nselection.\n- 1.4 `ObjectiveConfig.check(curriculum, model)`, progress in\n`after_batch`, per-rank objective state, public batch types.\n- 1.5 The ensemble shape, settled before the freeze: generators, members\non the batch axis.\n- 1.6 `precision` on the emulator; DDP `find_unused_parameters`,\nschedules over several parameter groups, validation every N updates.\n- 1.7 Public registries for plugins.\n\n**The ocean (category 2)**\n- 2.1 `StepContext` (already public) becomes a class composing\n`BatchGrid`, `Geometry`, `Variables` and `Normalizer`.\n- 2.2 `Geometry` read from the store, owning the grid reductions.\n- 2.3 `Variables` and `Normalizer` in their smallest form.\n- 2.4 Step intervals and forcing over the predicted interval; step\ninputs declared by the components that use them (including `start`);\nnamed `step.observations`; batch `origins`.\n- 2.5 Blocks that declare `ctx`/`cond` get the context at their\nresolution and conditioning; registered norms.\n- 2.6 Correctors (as in Ai2's `fme`): adjustments after the target, in\nphysical units, such as budget projections and explicit chemistry; land\nstays masked once, before the target, as today.\n\n**Data (category 3):** 3.1 `OceanData.read`; 3.2 source mixtures and\nwindows defined by a rule.\n\n**Running experiments with a trained model (category 4):** 4.1 a public\n`Emulator.rollout` generator (altered forcing, running diagnostics,\ngradients); 4.2 loading a pretrained model into a larger one.\n\nAlso: collapsed code sketches under each concept; a design-space check\nagainst Siddiqui et al. 2024; held-out experiments that test the design\n(the first, a paper port of observation training, is #1147); directions\nto track; estimated port sizes before and after (about 11% less code,\n17% with ensemble evaluation), the order of work with what must land\nbefore the 2027-01-08 freeze, what's out of scope, and the decisions\ntaken when it was accepted (per-channel losses as a named metric,\nmembers on the batch axis, `Geometry` in `samudra` first, correctors in\nphysical units, and the rollout loop kept as a recipe). Fresh-context\nreviews checked coherence and the code claims; their findings are\napplied.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T07:37:26Z",
+          "tree_id": "91513e346c40717540d184d2309959afeb8f704e",
+          "url": "https://github.com/m2lines/Samudra/commit/f40d3de7cf06cf6656646359f2d7e2c4666f0973"
+        },
+        "date": 1798707548488,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9973968435098284,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0032750928899510576",
+            "extra": "mean: 1.002609950600015 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33816542748431283,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014669210110579044",
+            "extra": "mean: 2.957132571 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08189438069633985,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07421698223257053",
+            "extra": "mean: 12.210850017999997 sec\nrounds: 5"
           }
         ]
       }

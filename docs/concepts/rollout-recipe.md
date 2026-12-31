@@ -70,7 +70,9 @@ class MyRollout(sam.Rollout):
                 *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
             state = next_state  # what the next step takes
-        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)  # combined
+        return sam.TrainBatchOutput(  # combined
+            loss_per_channel.mean(), loss_per_channel=loss_per_channel
+        )
 ```
 
 A subclass keeps the rest of `Rollout`: `window`, which asks the data for as many steps as the curriculum's rollout
@@ -121,8 +123,9 @@ Each name below is public, and its docstring states its contract.
   history that isn't `input_steps` states, before the network runs, so a replacement of the wrong shape fails loudly.
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
-- `sam.TrainBatchOutput(loss, loss_per_channel, metrics)` is what `loss` returns. `loss` is the scalar the trainer
-  backpropagates; `loss_per_channel` is logged per variable and feeds a dynamic loss's weights; `metrics` holds named
+- `sam.TrainBatchOutput(loss, *, loss_per_channel=None, metrics={})` is what `loss` returns. `loss` is the scalar the
+  trainer backpropagates; `loss_per_channel`, for an objective that sets `reports_loss_per_channel = True` as `Rollout`
+  does, is logged per variable and feeds a dynamic loss's weights; `metrics` holds named
   scalars to log, one for each name in the objective's `metric_names`.
 
 ## A variant: scheduled sampling
@@ -164,7 +167,9 @@ class ScheduledSampling(sam.Rollout):
                 history = emulator.advance_history(state.history, step.label)  # added
                 next_state = dataclasses.replace(next_state, history=history)  # added
             state = next_state
-        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
+        return sam.TrainBatchOutput(
+            loss_per_channel.mean(), loss_per_channel=loss_per_channel
+        )
 ```
 
 On a step that draws the truth, the newest `output_steps` states in the next history are the label's; the older ones
@@ -215,7 +220,7 @@ Each is a small edit to a copy of the recipe.
 - **Starting from a stored state.** Start from a history the objective kept from an earlier rollout, in place of
   `batch[0].prognostic` (replay).
 - **A term over the whole rollout.** Compute it in the loop, as a 0-d tensor `term`, and return
-  `sam.TrainBatchOutput(loss_per_channel.mean() + self.term_weight * term, loss_per_channel, metrics={"term":
+  `sam.TrainBatchOutput(loss_per_channel.mean() + self.term_weight * term, loss_per_channel=loss_per_channel, metrics={"term":
   term.detach()})`. Declare its name with `metric_names = ("term",)` on the class, so that it is logged.
 
 If you find yourself making the same edit to the recipe as another experiment did, that is worth an issue: a

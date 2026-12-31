@@ -211,6 +211,8 @@ class NoisyEmulator(sam.Emulator):
 class EnsembleCRPS:
     """Roll out ``members`` members per sample and score them with CRPS."""
 
+    reports_loss_per_channel = True
+
     def __init__(self, members=4, seed=0):
         self.members = members
         self.seed = seed
@@ -299,6 +301,8 @@ class FlowEmulator(sam.Emulator):
 class FlowMatching:
     """Regress the velocity on ``target - noise`` at a random flow time."""
 
+    reports_loss_per_channel = True
+
     def window(self, stage):
         return sam.objective.Window(steps=1)
 
@@ -310,7 +314,9 @@ class FlowMatching:
         x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
         v = emulator.velocity(x_t, t, first.prognostic, first.forcing, batch.ctx)
         per_channel = sam.losses.mse(v, target - noise, batch.ctx)
-        return sam.objective.TrainBatchOutput(per_channel.mean(), per_channel)
+        return sam.objective.TrainBatchOutput(
+            per_channel.mean(), loss_per_channel=per_channel
+        )
 
 
 def test_flow_matching_trains_and_samples_increments(data):

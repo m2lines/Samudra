@@ -334,13 +334,17 @@ class Validation(Callback):
         metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
         metric_batches = 0
 
+        # Each validation draws the same noise, so its scores compare across epochs.
+        generator = torch.Generator(device).manual_seed(trainer.seed)
         with torch.no_grad(), trainer.eval_weights():
             for batch_index, batch in enumerate(
                 metric_logger.log_every(trainer.val_loader, 1, header)
             ):
                 if self.max_batches is not None and batch_index >= self.max_batches:
                     break
-                output = validate_batch(trainer.model, batch, self.loss_fn)
+                output = validate_batch(
+                    trainer.model, batch, self.loss_fn, generator=generator
+                )
                 aggregator.record_validation_batch(output)
                 metric_logger.update(loss=output.loss)
                 if validates is not None and declared is not None:
@@ -531,6 +535,8 @@ class RolloutValidation(Callback):
                     # rollout with two output steps is 36 model steps; loading that full
                     # target block at once can stall on large Zarr data.
                     num_model_steps_forward=self.steps_forward,
+                    # The same noise each time, so scores compare across epochs.
+                    generator=torch.Generator(trainer.device).manual_seed(trainer.seed),
                 )
 
                 for horizon_steps, rollout_aggregator in aggregators_by_step.items():

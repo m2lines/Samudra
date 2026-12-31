@@ -39,6 +39,7 @@ class Eval:
 
         # Set seeds
         set_seed(cfg.experiment.rand_seed)
+        self.seed = cfg.experiment.rand_seed
 
         logger.info("Loading data")
         data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=True)
@@ -235,6 +236,7 @@ class Eval:
             save_zarr=self.save_zarr,
             data_layout=self.data_layout,
             preprocessor=self.preprocessor,
+            generator=torch.Generator(self.device).manual_seed(self.seed),
         )
         logs = inf_aggregator.get_summary_logs()
         return {f"inference/{k}": v for k, v in logs.items()}

@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
+
 import pytest
 import torch
 
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator, RolloutState
+from samudra.emulator import Emulator
 from samudra.objective import Rollout
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
@@ -138,8 +140,9 @@ class Counter(Emulator):
             torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
         )
 
-    def start(self, history, ctx):
-        return RolloutState(history, memory={"count": torch.zeros(())})
+    def start(self, history, ctx, **settings):
+        state = super().start(history, ctx, **settings)
+        return dataclasses.replace(state, memory={"count": torch.zeros(())})
 
     def predict(self, state, forcing, ctx, **inputs):
         count = state.memory["count"] + 1

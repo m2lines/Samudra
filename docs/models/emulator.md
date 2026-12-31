@@ -60,8 +60,34 @@ class Persistence(Emulator):
 ```
 
 A recurrent network (an LSTM, a state-space model) also overrides `start` to
-build its first memory. Memory is a tensor, or a tuple, list or dict of
-tensors, so a rollout can detach and move it without knowing what it holds.
+build its first memory. It calls `super().start(...)` with the same arguments
+and adds its memory with `dataclasses.replace`. Memory is a tensor, or a
+tuple, list or dict of tensors, so a rollout can detach and move it without
+knowing what it holds.
+
+### Ensembles and noise
+
+`start(history, ctx, members=M, generator=g)` begins an ensemble of M members
+per window. The members are rows of the batch, each window's together, so the
+network sees an ordinary batch; `step` repeats each window's forcing and inputs
+to match, and `loss_coordinates` repeats its label. A deterministic emulator
+gives M identical members. A stochastic one draws its noise in `predict` from
+the state's generator, and raises without one rather than use PyTorch's global
+random state:
+
+```python
+class Noisy(Emulator):
+    def predict(self, state, forcing, ctx, **inputs):
+        if state.generator is None:
+            raise ValueError("pass start(..., generator=) to draw noise")
+        noise = torch.randn(
+            state.history.shape, generator=state.generator, device=state.history.device
+        )
+        return self.network(state.history + noise, forcing, ctx), state.memory
+```
+
+`forecast(data, steps, generator=g)` passes a generator to `start`, so the same
+seed repeats the same forecast.
 
 Training rollouts belong to an *objective*, not to the emulator: `Rollout`
 (`samudra.objective`) steps the emulator over a batch and sums the per-step

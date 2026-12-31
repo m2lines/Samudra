@@ -253,7 +253,9 @@ class _StepWrapper(torch.nn.Module):
         self._inputs = inputs
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        state = self._underlying.start(prognostic, self._ctx)
+        # A stochastic emulator needs a generator even for a summary.
+        generator = torch.Generator(prognostic.device).manual_seed(0)
+        state = self._underlying.start(prognostic, self._ctx, generator=generator)
         prediction, _ = self._underlying.step(
             state, boundary, self._ctx, **self._inputs
         )

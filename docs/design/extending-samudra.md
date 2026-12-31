@@ -407,7 +407,11 @@ return a `Delta` (`otter/models/distributions.py` in
 
 The API that follows:
 
-- `start`, `step` and `forecast` take an optional `generator`. When a window's members are split
+- `start` and `forecast` take an optional `generator`, which the rollout state keeps and a stochastic
+  `predict` draws from (`state.generator`); it isn't an argument of `step`, so the override point
+  `predict` keeps its signature. A stochastic emulator given none raises rather than using the
+  global random state. Validation and `samudra eval` seed theirs from the run's seed, afresh each
+  time, so their scores compare across epochs. When a window's members are split
   across GPUs, the trainer derives each rank's generator from the run's seed and the rank's
   position in its ensemble group, so ranks draw different noise rather than identical copies.
 - Members live on the batch axis, each window's members together. `start(history, ctx,
@@ -431,7 +435,7 @@ the loss (decision 2).
 ```python
 gen = torch.Generator(device).manual_seed(7)
 state = emulator.start(history, ctx, members=4, generator=gen)        # batch B becomes 4B
-next_prediction, next_state = emulator.step(state, forcing, ctx, generator=gen)  # forcing repeated to 4B
+next_prediction, next_state = emulator.step(state, forcing, ctx)      # forcing repeated to 4B; noise from state.generator
 pred, label4, ctx4 = emulator.loss_coordinates(state, next_prediction, label, ctx)  # label, ctx to 4B
 loss = sam.losses.crps(pred, label4, ctx4, members=4)   # folds (4B, ...) to (B, 4, ...); 4 equal for a deterministic model
 
@@ -996,9 +1000,9 @@ its loop.
 **4.1 `Emulator.rollout`: the forecast loop on tensors, as a generator.**
 
 ```python
-def rollout(self, state, steps: Iterable[tuple[Tensor, dict]], ctx, *, generator=None,
+def rollout(self, state, steps: Iterable[tuple[Tensor, dict]], ctx, *,
             grad=False, checkpoint=False) -> Iterator[tuple[Tensor, RolloutState]]:
-    """Yield each step's prediction and the state after it."""
+    """Yield each step's prediction and the state after it (its generator, its members)."""
 ```
 
 It takes an iterable of steps, each its forcing and its step inputs (the date and interval change

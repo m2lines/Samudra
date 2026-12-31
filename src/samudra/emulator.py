@@ -53,6 +53,20 @@ class RolloutState:
     detach it from the graph and move it between devices without knowing what
     it holds.
 
+    ``generator`` is the source of randomness for a stochastic emulator, whose
+    ``predict`` draws its noise with ``generator=state.generator``. A
+    deterministic emulator ignores it, and it is ``None`` unless ``start``
+    was given one. A stochastic emulator given none raises rather than drawing
+    from PyTorch's global random state, so its forecasts can be repeated.
+
+    ``members`` counts the ensemble members of each window. They live on the
+    batch axis, each window's together: rows ``w * members`` to ``(w + 1) *
+    members - 1`` are window ``w``'s members. A network sees an ordinary
+    batch. ``Emulator.start(..., members=M)`` sets it, and nothing else
+    should; it is 1 for a deterministic rollout. ``repeat`` gives a window's
+    tensor (forcing, a label) one row per member, as ``step`` and
+    ``loss_coordinates`` do.
+
     ``Emulator.start`` makes the first state and ``Emulator.step`` each next
     one. A training loop that changes a state between steps (feeding the next
     step the truth rather than the prediction, say) uses
@@ -64,6 +78,44 @@ class RolloutState:
 
     history: Prognostic
     memory: Any = None
+    generator: torch.Generator | None = None
+    # Set by Emulator.start only; read it as ``members``. The underscore makes
+    # dataclasses.replace(state, _members=...) look as wrong as it is.
+    _members: int = 1
+
+    def __post_init__(self) -> None:
+        members = self._members
+        if isinstance(members, bool) or not isinstance(members, int) or members < 1:
+            raise ValueError(f"members must be a positive int, got {members!r}")
+        if len(self.history) % members:
+            raise ValueError(
+                f"a history of {len(self.history)} rows can't hold {members} "
+                "members of each window"
+            )
+
+    @property
+    def members(self) -> int:
+        """Ensemble members per window, set by ``Emulator.start``."""
+        return self._members
+
+    def repeat(self, x: torch.Tensor) -> torch.Tensor:
+        """``x``, one row per member: each window's row repeated ``members``
+        times, each window's copies together, to line up with the history.
+
+        ``x`` has a row per window (forcing, a label) or already a row per
+        member, which it returns as it is; anything else raises a
+        ``ValueError``. With one member it returns ``x`` unchanged.
+        """
+        rows = len(self.history)
+        windows = rows // self._members
+        if len(x) == rows:
+            return x
+        if len(x) == windows:
+            return x.repeat_interleave(self._members, dim=0)
+        raise ValueError(
+            f"expected a tensor with a row per window ({windows}) or per member "
+            f"({rows}), got {len(x)} rows"
+        )
 
     def detach(self) -> Self:
         """The same state, cut from the autograd graph.
@@ -102,9 +154,8 @@ class Emulator(torch.nn.Module):
     the input history and forcing to the next state. Its inputs are normalized
     and stacked by time into channels, ``(batch, steps * channels, lat,
     lon)``, and it returns ``(batch, output_steps * prognostic_channels, lat,
-    lon)``. Keyword inputs to ``step`` (a noise vector, say) pass through to
-    the network unchanged. A network doesn't mask land, add a residual or roll
-    out.
+    lon)``. Keyword inputs to ``step`` (the time, say) pass through to the
+    network. A network doesn't mask land, add a residual or roll out.
 
     The emulator does those, and sets the network's precision: with
     ``precision="bf16"``, ``step`` runs ``predict`` under ``autocast()``, so
@@ -114,13 +165,17 @@ class Emulator(torch.nn.Module):
     does. Code that calls ``network`` itself, outside ``step``, runs it under
     ``autocast()`` to match.
 
-     A rollout begins from ``start``, and each
-    ``step`` calls ``predict``, zeroes land in its output, turns the output
-    into states through the target (``States`` by default, or ``Increments``
-    on the newest input; see ``samudra.targets``) and advances the rollout
-    state. To change how an emulator predicts (a sampler, an ensemble, a
-    baseline, a recurrent network), override ``predict``, and ``start`` if it
-    carries memory; ``step`` is the same for every emulator. ``forecast`` runs
+    A rollout begins from ``start``, and each ``step`` calls ``predict``,
+    zeroes land in its output, turns the output into states through the
+    target (``States`` by default, or ``Increments`` on the newest input; see
+    ``samudra.targets``) and advances the rollout state. To change how an
+    emulator predicts (a sampler, a baseline, a recurrent network), override
+    ``predict``, and ``start`` if it carries memory; ``step`` is the same for
+    every emulator. A stochastic emulator draws its noise in ``predict`` from
+    ``state.generator``. An ensemble is ``start(..., members=M)``: its
+    members are rows of the batch, so the network and ``predict`` see an
+    ordinary batch, and ``step`` repeats each window's forcing and inputs to
+    match. ``forecast`` runs
     a free-running rollout from data and returns it in physical units.
     Training rollouts are an objective's job (``samudra.objective.Rollout``).
     """
@@ -227,13 +282,40 @@ class Emulator(torch.nn.Module):
             return contextlib.nullcontext()
         return torch.autocast(self.device.type, dtype=torch.bfloat16)
 
-    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
-        """The state a rollout begins from, given its input history.
+    def start(
+        self,
+        history: Prognostic,
+        ctx: BatchGrid,
+        *,
+        members: int = 1,
+        generator: torch.Generator | None = None,
+        **inputs: Any,
+    ) -> RolloutState:
+        """The state a rollout begins from, given each window's input history.
 
-        An emulator with memory overrides this to build its first memory, from
-        the history and the grid.
+        With ``members=M`` the state holds an ensemble: the history is
+        repeated so each window's M members sit together on the batch axis
+        (see ``RolloutState``), and ``step`` and ``loss_coordinates`` repeat
+        forcing, step inputs and labels to match. ``generator`` is where a
+        stochastic emulator draws its noise; it is kept in the state.
+
+        An emulator with memory, or one that builds its first state from
+        ``inputs`` (a learned initializer, say), overrides this. An override
+        calls ``super().start(history, ctx, members=members,
+        generator=generator)`` for the repeated history and then adds its
+        memory with ``dataclasses.replace``, so it honors ``members``. The
+        default takes no ``inputs``: it raises a ``TypeError`` for any.
         """
-        return RolloutState(history)
+        if inputs:
+            raise TypeError(
+                f"{type(self).__name__}.start takes no inputs, got "
+                f"{sorted(inputs)}: an emulator that builds its first state "
+                "from inputs overrides start"
+            )
+        if not isinstance(members, bool) and isinstance(members, int) and members > 1:
+            history = history.repeat_interleave(members, dim=0)
+        # RolloutState checks members itself.
+        return RolloutState(history, generator=generator, _members=members)
 
     def predict(
         self,
@@ -276,6 +358,9 @@ class Emulator(torch.nn.Module):
         the network runs if ``state.history`` isn't ``input_steps`` states.
         """
         self._check_history(state.history)
+        if state.members > 1:
+            forcing = state.repeat(forcing)
+            inputs = pytree.tree_map_only(torch.Tensor, state.repeat, inputs)
         with self.autocast():
             predicted = self.predict(state, forcing, ctx, **inputs)
         if not (isinstance(predicted, tuple) and len(predicted) == 2):
@@ -288,7 +373,7 @@ class Emulator(torch.nn.Module):
         output = torch.where(ctx.label_mask, output, 0.0)
         prediction = self.target.decode(state.history, output)
         history = self.advance_history(state.history, prediction)
-        return prediction, RolloutState(history, memory)
+        return prediction, dataclasses.replace(state, history=history, memory=memory)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
         """Reject a checkpoint trained with a different target.
@@ -347,10 +432,16 @@ class Emulator(torch.nn.Module):
         to ``step``), and ``prediction`` and ``label`` are one call's states,
         ``(batch, output_steps * channels, lat, lon)``. It returns them as the
         target's increments, or as the states themselves for ``States``, with
-        the same shape, and the context the loss reads them with. Training
+        the same shape, and the context the loss reads them with. In an
+        ensemble, ``label`` has a row per window, or already one per member,
+        and comes back with one per member (``state.repeat``), like the
+        prediction; the context's batch-sized parts would be repeated the same
+        way, though today it has none. Training
         and validation losses compare these: ``loss_fn(*emulator.
         loss_coordinates(state, prediction, label, ctx))``.
         """
+        if state.members > 1:
+            label = state.repeat(label)
         prediction, label = self.target.loss_coordinates(
             state.history, prediction, label
         )
@@ -413,6 +504,7 @@ class Emulator(torch.nn.Module):
         num_steps=None,
         epoch=None,
         on_step: Callable[[ForecastStep], None] | None = None,
+        generator: torch.Generator | None = None,
     ) -> ModelInferenceOutput:
         """A free-running rollout of ``num_steps`` model steps through ``dataset``,
         for its first sample.
@@ -431,7 +523,9 @@ class Emulator(torch.nn.Module):
         if isinstance(initial, RolloutState):
             state = initial
         else:
-            state = self.start(initial.to(self.device), dataset.ctx)
+            state = self.start(
+                initial.to(self.device), dataset.ctx, generator=generator
+            )
         for step in range(num_steps):
             logger.info(
                 f"Inference [epoch {epoch}]: Rollout step {steps_completed + step} "
@@ -481,6 +575,7 @@ class Emulator(torch.nn.Module):
         *,
         start: Any = None,
         on_step: Callable[[ForecastStep], None] | None = None,
+        generator: torch.Generator | None = None,
     ) -> xr.Dataset:
         """A free-running forecast through ``data``'s validation split.
 
@@ -505,6 +600,10 @@ class Emulator(torch.nn.Module):
         memory, without changing the emulator. It runs in eval mode, without
         gradients, with tensors on the emulator's device; copy (or ``.item()``)
         what you keep, as an emulator may update its memory in place.
+
+        ``generator`` is where a stochastic emulator draws its noise (see
+        ``RolloutState``), on the emulator's device. The same generator,
+        seeded the same way, repeats the same forecast.
         """
         dataset = data.validation_rollout()
         if steps < 1 or steps % dataset.output_steps:
@@ -532,6 +631,7 @@ class Emulator(torch.nn.Module):
                 steps_completed=window,
                 num_steps=model_steps,
                 on_step=on_step,
+                generator=generator,
             )
         finally:
             for module, training in modes:

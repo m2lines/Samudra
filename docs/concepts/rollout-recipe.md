@@ -98,8 +98,10 @@ keeps working on data whose every step has a label.
 
 Each name below is public, and its docstring states its contract.
 
-- `emulator.start(history, ctx) -> RolloutState` makes the first state from a history. An emulator with memory builds
-  its first memory here.
+- `emulator.start(history, ctx, *, members=1, generator=None) -> RolloutState` makes the first state from a history.
+  An emulator with memory builds its first memory here. `members=M` makes an ensemble: the state holds each window's M
+  members together on the batch axis, and `step` and `loss_coordinates` repeat forcing, step inputs and labels to
+  match. `generator` is where a stochastic emulator draws its noise; the state keeps it.
 - `emulator.step(state, forcing, ctx, **inputs) -> (prediction, next_state)` makes one model call. `prediction` is
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.
@@ -112,6 +114,8 @@ Each name below is public, and its docstring states its contract.
   step's `label` feeds the next step the truth instead.
 - `emulator.newest(states)` is the newest state in any time-major run of states, `(batch, channels, lat, lon)`: a
   history, a label or a prediction. It raises unless the tensor holds a whole number of states.
+- `state.repeat(x)` gives a window's tensor one row per member, to line up with an ensemble's predictions; a label
+  you change yourself (error persistence, scheduled sampling) is repeated this way. With one member it returns `x`.
 - `state.detach()` cuts a state from the autograd graph, keeping its other fields. To swap a field, use Python's
   `dataclasses.replace(state, history=...)`, which keeps the rest and which mypy checks. `emulator.step` raises on a
   history that isn't `input_steps` states, before the network runs, so a replacement of the wrong shape fails loudly.

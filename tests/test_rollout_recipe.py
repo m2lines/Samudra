@@ -106,14 +106,20 @@ def test_scheduled_sampling_always_fed_the_truth_sums_one_step_losses():
     sampling = page_class("A variant: scheduled sampling", "ScheduledSampling")
     model, batch = emulator(), trajectory_batch()
     one_step = sam.Rollout(squared_error)
+
+    def per_channel(objective, batch):
+        loss_per_channel = objective.loss(model, batch).loss_per_channel
+        assert loss_per_channel is not None  # a Rollout reports one
+        return loss_per_channel
+
     expected = torch.zeros(())
     for step in batch.steps:
         alone = sam.ModelBatch(batch.ctx)
         alone.append(step.prognostic, step.forcing, step.label)
-        expected = expected + one_step.loss(model, alone).loss_per_channel
+        expected = expected + per_channel(one_step, alone)
 
-    forced = sampling(squared_error, p_truth=1.0).loss(model, batch).loss_per_channel
+    forced = per_channel(sampling(squared_error, p_truth=1.0), batch)
 
     torch.testing.assert_close(forced, expected)
     # Without it, later steps start from predictions, and the losses differ.
-    assert not torch.allclose(one_step.loss(model, batch).loss_per_channel, forced)
+    assert not torch.allclose(per_channel(one_step, batch), forced)

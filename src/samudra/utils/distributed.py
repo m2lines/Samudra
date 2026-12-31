@@ -147,3 +147,24 @@ def all_reduce_mean(x):
         x /= world_size
 
     return x
+
+
+def require_same_on_every_rank(values: dict[str, int], device: torch.device) -> None:
+    """Raise on every rank unless every rank has the same ``values``.
+
+    For settings that decide which collectives run, which ranks must agree
+    on: one that disagreed would hang in a collective the others skip. It
+    gathers once, so call it when building, not per batch. On one process it
+    does nothing.
+    """
+    world_size = get_world_size()
+    if world_size <= 1:
+        return
+    local = torch.tensor(list(values.values()), dtype=torch.int64, device=device)
+    gathered = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(gathered, local)
+    by_rank = torch.stack(gathered).cpu()
+    for index, name in enumerate(values):
+        column = by_rank[:, index].tolist()
+        if len(set(column)) > 1:
+            raise ValueError(f"The ranks disagree on {name}: {column}, by rank")

@@ -181,3 +181,47 @@ def _worker(rank, rendezvous):
 
 def test_ddp_reduces_gradients_only_at_optimizer_steps(tmp_path):
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)
+
+
+def _disagreeing_worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+
+    # Only rank 0's objective says its loss breaks down by channel.
+    class Declared(Rollout):
+        reports_loss_per_channel = rank == 0
+
+    data = OceanData(
+        DataBundle([], [], None, build_om4_layout("thetao_1", "hfds")),
+        CpuDataLoadingConfig(),
+        input_steps=1,
+        output_steps=1,
+    )
+    try:
+        with (
+            MultitonScope(),
+            pytest.raises(ValueError, match="disagree on the objective's reports"),
+        ):
+            Trainer(
+                Emulator(_Scale(False), out_channels=1, input_steps=1, output_steps=1),
+                Declared(mse),
+                data,
+                curriculum=Curriculum.constant(1, 1),
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ranks_that_disagree_on_their_collectives_fail_when_built(tmp_path):
+    mp.spawn(
+        _disagreeing_worker,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=2,
+        join=True,
+    )

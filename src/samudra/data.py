@@ -84,21 +84,16 @@ class StageLoaders[B: TrainBatch](Protocol):
 
 
 class TrainerData[B: TrainBatch](Protocol):
-    """What the trainer needs of its data: the layout of its variables, and
-    loaders of batches of type ``B`` for each curriculum stage.
+    """What the trainer needs of its data: loaders of batches of type ``B``
+    for each curriculum stage.
 
     ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can
     be another, of its own ``TrainBatch`` type, paired with an objective that
     reads that type. It is a protocol: a class with these members is one,
     without subclassing.
 
-    ``layout`` sets the per-channel loss logging: the trainer logs the
-    objective's ``loss_per_channel`` under each of
-    ``layout.prognostic_var_names`` (``train/loss/channel/<name>_loss``, and
-    by depth and by variable), indexing it by position. So a custom
-    objective's ``loss_per_channel`` must follow ``layout``: one value per
-    prognostic channel, in that order, for each output step (see
-    ``TrainBatchOutput``).
+    The trainer doesn't need the data's variables. A per-channel loss is
+    named by a ``PerChannelLoss`` callback, given the layout it follows.
 
     ``loaders`` builds a stage's loaders (see ``StageLoaders``) for samples of
     ``window``, in batches of ``batch_size`` (``val_batch_size`` for
@@ -109,9 +104,6 @@ class TrainerData[B: TrainBatch](Protocol):
     its own share of the data (``distributed.rank`` of
     ``distributed.world_size``).
     """
-
-    @property
-    def layout(self) -> DataLayout: ...
 
     def loaders(
         self,

@@ -1531,20 +1531,55 @@ def test_an_objective_whose_state_checkpoints_would_miss_fails_when_built(
         )
 
 
-def test_dynamic_loss_weights_load_from_the_old_checkpoint_key(checkpoint_trainer):
+class OnlyActs(ObjectiveModule):
+    """An objective module with no state, only an after_batch."""
+
+    def window(self, stage):
+        return Window(steps=stage.length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
+
+    def after_batch(self, emulator, end):
+        pass
+
+
+def test_a_checkpoint_from_before_objective_modules_resumes(checkpoint_trainer):
     trainer = checkpoint_trainer
+    format_1 = {k: v for k, v in trainer.state_dict().items() if k != "objective"}
+
+    # A Rollout saved only its dynamic loss's weights, as loss_fn_state.
     loss_fn = DynamicLoss(
         torch.nn.MSELoss(), limit=None, device=torch.device("cpu"), num_channels=3
     )
     trainer.objective = Rollout(loss_fn)
-    # Checkpoints written before ObjectiveModule saved only these weights.
     scale = torch.tensor([1.0, 2.0, 3.0])
-    old = {**trainer.state_dict(), "loss_fn_state": {"per_channel_scale": scale}}
-    del old["objective"]
-
-    trainer.load_state_dict(old)
-
+    trainer.load_state_dict({**format_1, "loss_fn_state": {"per_channel_scale": scale}})
     torch.testing.assert_close(loss_fn.loss_scale_per_channel(), scale)
+
+    # An objective module with no state of its own saved nothing.
+    trainer.objective = OnlyActs()
+    trainer.load_state_dict(format_1)
+
+
+def test_a_rollout_subclass_cannot_override_after_batch():
+    with pytest.raises(TypeError, match="hold a Rollout"):
+
+        class DropsTheUpdate(Rollout):
+            def after_batch(self, emulator, end):  # type: ignore[misc]
+                pass
+
+
+def test_a_rollout_refuses_a_loss_whose_state_it_would_neither_update_nor_save():
+    class Stateful:
+        def __call__(self, prediction, label, ctx):
+            raise AssertionError("not called")
+
+        def update(self, raw_loss):
+            pass
+
+    with pytest.raises(TypeError, match="defines update"):
+        Rollout(Stateful())
 
 
 def test_progress_bar_ignores_a_batch_outside_an_epoch():

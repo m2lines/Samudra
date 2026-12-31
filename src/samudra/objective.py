@@ -225,6 +225,24 @@ def objective_module[B: TrainBatch](
     return None
 
 
+def _require_known_loss_state(loss_fn: Any) -> None:
+    """Refuse a loss with state ``Rollout`` would neither update nor save.
+
+    ``Rollout`` updates and saves a ``DynamicLoss``, and a loss that is an
+    ``nn.Module`` keeps its state as a submodule. Another loss with an
+    ``update`` or ``state_dict`` method expects calls that never come.
+    """
+    if isinstance(loss_fn, (DynamicLoss, torch.nn.Module)):
+        return
+    hooks = [name for name in ("update", "state_dict") if hasattr(loss_fn, name)]
+    if hooks:
+        raise TypeError(
+            f"Loss {type(loss_fn).__name__} defines {', '.join(hooks)}, which "
+            "Rollout doesn't call: it updates and saves only a DynamicLoss. "
+            "Subclass DynamicLoss, or make the loss an nn.Module to keep its state."
+        )
+
+
 class Rollout(ObjectiveModule[ModelBatch]):
     """Roll the emulator out over the batch, summing the per-step losses.
 
@@ -241,10 +259,22 @@ class Rollout(ObjectiveModule[ModelBatch]):
     rollout's extra state, which checkpoints keep. ``after_batch`` is final,
     so a subclass can't drop the update; a variant that needs to act after
     each batch too is an ``ObjectiveModule`` that holds a ``Rollout`` and
-    calls its ``after_batch``.
+    calls its ``after_batch``. A loss that is an ``nn.Module`` is a submodule,
+    as in any module: its parameters train with the emulator's, and
+    checkpoints keep its state.
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        # @final, for code mypy doesn't check.
+        super().__init_subclass__(**kwargs)
+        if "after_batch" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__qualname__} overrides Rollout.after_batch, which would "
+                "drop the dynamic loss's update. Subclass ObjectiveModule, hold "
+                "a Rollout, and call its after_batch from yours."
+            )
 
     def __init__(
         self,
@@ -255,6 +285,7 @@ class Rollout(ObjectiveModule[ModelBatch]):
     ) -> None:
         if detach_every < 0:
             raise ValueError(f"detach_every must be >= 0, got {detach_every}")
+        _require_known_loss_state(loss_fn)
         super().__init__()
         self.loss_fn = loss_fn
         self.detach_every = detach_every

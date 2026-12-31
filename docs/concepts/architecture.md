@@ -104,9 +104,11 @@ the trainer checks them once, when it is built:
   subclasses `ObjectiveModule`, an `nn.Module`. Its state is a module's
   state: parameters and buffers (a learned loss weight, a teacher network, a
   counter) are in its `state_dict`, which checkpoints save and restore, and
-  anything that isn't a tensor goes through PyTorch's `get_extra_state` and
+  other state (numbers, strings, and lists and dicts of them, which
+  `torch.load` reads safely) goes through PyTorch's `get_extra_state` and
   `set_extra_state`. Its trainable parameters are trained with the
-  emulator's. It receives the emulator as an argument and must not hold it.
+  emulator's, so a teacher that shouldn't train calls
+  `requires_grad_(False)`. It receives the emulator as an argument and must not hold it.
   Its `after_batch(emulator, end)` runs after every training batch, after the
   callbacks, with the same `BatchEnd` they get: the batch, what `loss`
   returned, the batch's logs and its `progress`, whose `optimizer_stepped`
@@ -122,10 +124,13 @@ must hold the same state, since checkpoints save the main process's.
 
 `Rollout` is an `ObjectiveModule`. With the dynamic loss (`loss: dynamic`),
 its `after_batch` re-estimates the channel weights, which are its extra
-state. That `after_batch` is final, so a subclass can't drop the update; a
-variant that also acts after each batch holds a `Rollout` and calls its
-`after_batch`. A dynamic loss needs a `Rollout`: building a trainer from a
-config that pairs it with another objective fails.
+state. A subclass can't override that `after_batch` (defining the class
+raises), so it can't drop the update; a variant that also acts after each
+batch holds a `Rollout` and calls its `after_batch`. A dynamic loss needs an
+objective that is or holds a `Rollout` of it: building a trainer from a
+config that pairs it with another objective fails. A loss that is an
+`nn.Module` is a submodule of its `Rollout`: its parameters train, and
+checkpoints keep its state.
 
 The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
 batch size and gradient accumulation for each epoch. The objective's

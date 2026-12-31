@@ -148,7 +148,7 @@ def test_a_registered_model_takes_its_fields_from_yaml_and_the_command_line(
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
-def test_a_dynamic_loss_fails_at_build_with_an_objective_that_cannot_update_it(
+def test_a_dynamic_loss_needs_an_objective_that_is_or_holds_a_rollout_of_it(
     train_config,
 ):
     class Plain:
@@ -161,22 +161,45 @@ def test_a_dynamic_loss_fails_at_build_with_an_objective_that_cannot_update_it(
         def loss(self, emulator, batch):
             raise AssertionError("not called")
 
+    class HoldsARollout(sam.ObjectiveModule):
+        def __init__(self, loss_fn):
+            super().__init__()
+            self.rollout = Rollout(loss_fn)
+
+        def window(self, stage):
+            return self.rollout.window(stage)
+
+        def loss(self, emulator, batch):
+            return self.rollout.loss(emulator, batch)
+
+        def after_batch(self, emulator, end):
+            self.rollout.after_batch(emulator, end)
+
     @sam.register_objective("plain")
     class PlainConfig(ObjectiveConfig):
         def build(self, loss, data):
             return Plain(loss)
 
-    cfg = TrainConfig.model_validate(
-        {
-            **train_config.model_dump(),
-            "loss": {"type": "dynamic"},
-            "objective": {"type": "plain"},
-            "validation_score": "one_step_rmse",
-        }
-    )
+    @sam.register_objective("holds_a_rollout")
+    class HoldsConfig(ObjectiveConfig):
+        def build(self, loss, data):
+            return HoldsARollout(loss)
 
-    with MultitonScope(), pytest.raises(ValueError, match="never change"):
-        build_trainer(cfg)
+    def trainer_with(objective):
+        cfg = TrainConfig.model_validate(
+            {
+                **train_config.model_dump(),
+                "loss": {"type": "dynamic"},
+                "objective": {"type": objective},
+                "validation_score": "one_step_rmse",
+            }
+        )
+        with MultitonScope():
+            return build_trainer(cfg)
+
+    with pytest.raises(ValueError, match="never change"):
+        trainer_with("plain")
+    assert isinstance(trainer_with("holds_a_rollout").objective, HoldsARollout)
 
 
 @pytest.mark.parametrize(

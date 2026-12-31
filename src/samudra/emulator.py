@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # The version of the checkpoint layout this code saves. Version 0, saved before
 # the emulator existed, stored the network's weights at the top level of the
 # model's state; `migrate_checkpoint` reads it.
-CHECKPOINT_FORMAT = 1
+CHECKPOINT_FORMAT = 2
 
 #: The precision an emulator runs its network in: float32, or bfloat16 mixed
 #: precision under autocast.
@@ -481,10 +481,16 @@ def migrate_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
     trackers under DDP, ``moduleunetlayers0...``) becomes
     ``networkunetlayers0...``. The optimizer keys its state by parameter
     position, which is unchanged, and the loss state has no parameter names.
+
+    Format 2 saves the objective's ``state_dict`` as ``objective`` where
+    format 1 saved ``loss_fn_state``. Mapping one to the other needs the
+    objective, so the trainer does it when it loads; the model is unchanged.
     """
     version = checkpoint.get("format_version", 0)
     if version == CHECKPOINT_FORMAT:
         return checkpoint
+    if version == 1:
+        return {**checkpoint, "format_version": CHECKPOINT_FORMAT}
     if version != 0:
         raise ValueError(
             f"This checkpoint has format {version}; this version of samudra reads "

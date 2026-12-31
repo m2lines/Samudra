@@ -683,8 +683,6 @@ class Trainer[B: TrainBatch]:
         """Restore the objective's state, strictly."""
         module = self._objective_module
         state = checkpoint.get("objective")
-        # Before ObjectiveModule, a Rollout saved only its dynamic loss's
-        # weights, as loss_fn_state: its extra state now.
         legacy = checkpoint.get("loss_fn_state")
         if module is None:
             if state is not None or legacy is not None:
@@ -694,8 +692,10 @@ class Trainer[B: TrainBatch]:
                     "resume it with the objective it was trained with"
                 )
             return
+        if state is None:
+            state = _objective_state_from_format_1(module, legacy)
         # Strict, so an objective whose state the checkpoint lacks fails here.
-        module.load_state_dict({"_extra_state": legacy} if state is None else state)
+        module.load_state_dict(state)
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
         """Restore a saved state.
@@ -796,6 +796,35 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
+def _updates(objective: Any, loss_fn: DynamicLoss) -> bool:
+    """Whether ``objective`` is or holds a ``Rollout`` of ``loss_fn``, whose
+    ``after_batch`` re-estimates its weights.
+    """
+    modules = objective.modules() if isinstance(objective, torch.nn.Module) else ()
+    return any(isinstance(m, Rollout) and m.loss_fn is loss_fn for m in modules)
+
+
+def _objective_state_from_format_1(
+    module: ObjectiveModule[Any], saved: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The objective's state, from a checkpoint written before
+    ``ObjectiveModule`` (format 1).
+
+    Then a ``Rollout`` saved only its dynamic loss's weights, which are its
+    extra state now, and an objective module saved its own ``state_dict``, in
+    which a ``Rollout`` it held had no entry. Extra state the checkpoint
+    couldn't hold, and that is ``None`` now, is filled in; any other state it
+    lacks fails the strict load.
+    """
+    if isinstance(module, Rollout):
+        return {"_extra_state": saved}
+    state = dict(saved or {})
+    for key, value in module.state_dict().items():
+        if key.endswith("_extra_state") and value is None:
+            state.setdefault(key, None)
+    return state
+
+
 def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
@@ -829,14 +858,15 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     emulator = cfg.model.build(data)
     loss_fn = cfg.loss.build(data, cfg.model, device)
     objective = cfg.objective.build(loss_fn, data)
-    if isinstance(loss_fn, DynamicLoss) and not isinstance(objective, Rollout):
+    if isinstance(loss_fn, DynamicLoss) and not _updates(objective, loss_fn):
         # Rollout.after_batch re-estimates the weights from the rollout's
         # first step or its per-channel loss; another objective has neither.
         raise ValueError(
             f"loss: dynamic re-estimates its channel weights in a Rollout's "
             f"after_batch, but objective {cfg.objective.type!r} built a "
-            f"{type(objective).__name__}, so the weights would never change. "
-            "Use another loss, or an objective that subclasses Rollout."
+            f"{type(objective).__name__} that holds no Rollout of this loss, so "
+            "the weights would never change. Use another loss, or an objective "
+            "that is or holds a Rollout of it."
         )
 
     wandb_logger = WandBLogger.init_instance()

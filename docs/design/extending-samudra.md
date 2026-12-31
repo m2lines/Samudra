@@ -248,7 +248,7 @@ class ScheduledSampling(sam.Rollout):
         return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
 
 # Error persistence: the comparison uses the label plus the error carried so far,
-#     error = sam.newest(state.history, batch.ctx) - state.repeat(sam.newest(batch[index].prognostic, batch.ctx))
+#     error = emulator.newest(state.history) - state.repeat(emulator.newest(batch[index].prognostic))
 # (`newest` takes the latest state out of a history whose channels are flattened over input steps.)
 # Supervision at some steps only: the comparison is wrapped in
 #     if step.label is not None:
@@ -272,7 +272,9 @@ what keeps copies from drifting as the library changes. The parts are:
 - `step`; `loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)`, which
   puts the prediction and the label in the coordinates the loss compares (increments, for an
   increments target) and repeats the label and context per member; `advance_history` (made public);
-  and `sam.newest`, the latest state in a history whose channels are flattened over input steps.
+  and `Emulator.newest(history)`, the latest state in a history whose channels are flattened over
+  input steps. It is a method because the emulator owns the history's layout; a free
+  `sam.newest(x, ctx)` can follow once the context records a state's channel count (step 4).
 - `RolloutState.detach` and `RolloutState.replace`, which keep everything a state records (its
   member count, 1.5) while swapping its history or memory, and `RolloutState.repeat(x)`, which
   repeats a batch-sized tensor once per member; `ModelBatch` and `TrainBatchOutput`
@@ -1097,7 +1099,8 @@ that use them. The rest only adds to public types.
    (1.3), precision on the emulator and the trainer settings (1.6), and public registries for
    plugins (1.7). Then two gaps a later port found: a loader's own batch type (3.3), and an
    objective that gates updates (1.8).
-2. The public rollout parts and the reference recipe (1.2), and the objective's view of the
+2. The public rollout parts and the reference recipe (1.2), with `loss_coordinates` already in its
+   final form so a copied recipe doesn't break when members arrive, and the objective's view of the
    curriculum, the model and its progress (the rest of 1.4).
 3. The ensemble shape: generators and members on the batch axis (1.5). A state that only
    `start(members=M)` makes carries M, so `repeat` and `loss_coordinates` can't disagree about it

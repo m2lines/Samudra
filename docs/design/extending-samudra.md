@@ -361,8 +361,8 @@ class Denoising(sam.Objective):
   callback test for the protocol instead of the `DynamicLoss` class, so a loss that wraps it works
   everywhere.
 - `after_batch` receives the same `TrainBatchProgress` that callbacks already get, extended with the
-  epoch. It says whether the optimizer stepped, so JEPA's teacher update runs once per optimizer
-  step and works with gradient accumulation. The run's seed reaches an objective through its
+  epoch. Its `update` says whether an update was applied, skipped (1.8) or not yet due, so JEPA's
+  teacher update runs once per applied update and works with gradient accumulation. The run's seed reaches an objective through its
   config's `build`, like any other setting.
 - Objective state is saved and restored per rank when an objective asks for it (replay's
   buffers).
@@ -384,7 +384,7 @@ class JEPAConfig(sam.ObjectiveConfig):
 
 class JEPA(sam.Objective):
     def after_batch(self, emulator, batch, output, progress):
-        if progress.optimizer_stepped:              # once per optimizer step, with accumulation
+        if progress.update == "applied":            # once per applied update, with accumulation
             self.teacher.update_from(emulator.network)
         self.kl_weight = min(1.0, progress.epoch / self.warmup_epochs)
 ```

@@ -220,9 +220,33 @@ The decorator runs when its module is imported, in one of three ways:
 
 `samudra plugins` lists the registered types and where each came from. Name modules after it to load them as well.
 
-Registering a name that's taken raises an error naming the module that took it. Pass `replace=True` to replace it on
-purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
-registered names.
+Registering a name that's taken raises an error naming the module that took it. Running the same definition again is
+fine: running a notebook cell again (in Jupyter or Colab) or reloading a module replaces the class it registered. A
+cell run again with a new name registers the new name as well; restart the kernel to drop the old one.
+
+Pass `replace=True` to replace a type defined elsewhere on purpose, including one of Samudra's own. A config whose
+`type` isn't registered fails validation with the registered names.
+
+A type a notebook registers is used from a YAML config in the same process like any other: register it in a cell, then
+load the config with `TrainConfig.from_yaml(path)` or `TrainConfig.from_yaml_and_cli([path, ...])`.
+
+`sam.registry.isolated()` undoes every registration and registry made inside its block, and forgets the modules that
+made them, so importing them again registers them again. Use it in a plugin's tests, so one test's types don't leak
+into the next:
+
+```python
+import samudra as sam
+
+
+def test_sgd_loads_from_yaml(tmp_path):
+    with sam.registry.isolated():
+        import my_project.optimizers  # registers "sgd"; imported again by the next test that needs it
+
+        ...
+```
+
+Registries belong to the process, so `isolated()` isn't thread-safe. Under pytest-xdist each worker is its own
+process, so it's safe there.
 
 Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
 `add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written
@@ -313,7 +337,11 @@ loss:
 ```
 
 A penalty type that isn't registered fails validation with the registered names, and another plugin can add one with
-`@PENALTIES.register(...)` once it imports this module.
+`@PENALTIES.register(...)` once it imports this module. Making a registry again from the same definition of its base
+class, as running the notebook cell that makes it again does, sets the same registry up again with no types. Configs
+that hold its slot, such as `PointwiseLossConfig` above, then reject every penalty until the penalties' cells run
+again, and take the new classes when they do. Another base under a category that's taken raises, as does making one
+of Samudra's own registries again.
 
 ## Data locations
 

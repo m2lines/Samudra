@@ -39,8 +39,8 @@ from samudra.callbacks import (
 )
 from samudra.config import TrainConfig, checkpoint_monitor
 from samudra.curriculum import Curriculum, TrainStage
-from samudra.data import Loaders, OceanData
-from samudra.datasets import TrainBatchLoader
+from samudra.data import OceanData, StageLoaders, TrainerData
+from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import (
     GatesUpdates,
@@ -180,7 +180,7 @@ def optimizer_updates(
     return total
 
 
-class Trainer:
+class Trainer[B: TrainBatch]:
     """Trains an emulator on an objective: the loop, and the state that is part
     of the math.
 
@@ -209,6 +209,15 @@ class Trainer:
     training runs under distributed data parallel (DDP) on ``device``;
     ``find_unused_parameters`` lets some parameters get no gradient on a step
     (drop-path, idle experts), at the cost of a pass over the graph.
+
+    ``B`` is the type of the batches the data's loaders yield and the objective
+    reads: a ``ModelBatch`` for the library's data and objectives, or a
+    loader's own ``TrainBatch``. When the objective's ``loss`` and the loaders'
+    ``__iter__`` are annotated, a type checker accepts the trainer only if they
+    agree on it. An unannotated method or a bare ``Objective`` reads as
+    ``Any`` and isn't checked. ``Validation`` reads ``ModelBatch``es from its
+    own ``OceanData``, and refuses to start a fit whose trainer trains on other
+    data.
     """
 
     model: Emulator
@@ -216,8 +225,8 @@ class Trainer:
     def __init__(
         self,
         emulator: Emulator,
-        objective: Objective,
-        data: OceanData,
+        objective: Objective[B],
+        data: TrainerData[B],
         *,
         curriculum: Curriculum,
         optimizer: OptimizerFactory = torch.optim.Adam,
@@ -312,12 +321,12 @@ class Trainer:
         # The curriculum stage the data loaders were built for, and its loaders;
         # see init_data_loaders.
         self.stage: TrainStage | None = None
-        self.loaders: Loaders | None = None
-        self.train_loader: TrainBatchLoader
-        self.val_loader: TrainBatchLoader
+        self.loaders: StageLoaders[B] | None = None
+        self.train_loader: TrainBatchLoader[B]
+        self.val_loader: TrainBatchLoader[B]
 
     @staticmethod
-    def from_config(cfg: TrainConfig) -> "Trainer":
+    def from_config(cfg: TrainConfig) -> "Trainer[ModelBatch]":
         """The trainer a training config describes; see ``build_trainer``.
 
         It is set up to run as ``samudra train`` does, including resuming or
@@ -327,7 +336,9 @@ class Trainer:
         return build_trainer(cfg)
 
     @staticmethod
-    def from_yaml(path: str | os.PathLike, overrides: Sequence[str] = ()) -> "Trainer":
+    def from_yaml(
+        path: str | os.PathLike, overrides: Sequence[str] = ()
+    ) -> "Trainer[ModelBatch]":
         """The trainer a YAML training config describes; see ``from_config``.
 
         ``path`` is a YAML file or the name of a packaged preset, such as
@@ -490,7 +501,10 @@ class Trainer:
 
             if self.num_batches_seen == 0:
                 get_model_summary(
-                    self.model, batch, debug=logger.isEnabledFor(logging.DEBUG)
+                    self.model,
+                    # Only a ModelBatch is known to fit emulator.step.
+                    batch if isinstance(batch, ModelBatch) else None,
+                    debug=logger.isEnabledFor(logging.DEBUG),
                 )
 
             with self.train_progress.batch(
@@ -552,13 +566,14 @@ class Trainer:
                         loss_per_channel=loss_per_channel_reduce,
                         data_layout=self.data_layout,
                     ),
-                    "train/batch/data_load_time": metric_logger.meters[
-                        "data_load_time"
-                    ].value,
                     "train/batch/data_wait_time": metric_logger.meters[
                         "data_wait_time"
                     ].value,
                 }
+                # A batch that doesn't know its load time logs none, rather
+                # than repeating an earlier batch's.
+                if (load_stats := batch.load_stats) is not None:
+                    metrics["train/batch/data_load_time"] = load_stats.load_time_seconds
 
             if (it_time := metric_logger.meters["iter_time"]).count > 0:
                 metrics["train/batch/iter_time"] = it_time.value
@@ -836,7 +851,7 @@ def _sync_flag_from_main(
     return bool(synced.item())
 
 
-def build_trainer(cfg: TrainConfig) -> Trainer:
+def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     """The trainer a config describes, set up to run as ``samudra train`` does.
 
     Besides building the emulator, objective, data and callbacks, this does what

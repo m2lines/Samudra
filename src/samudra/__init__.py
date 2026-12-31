@@ -29,6 +29,7 @@ except PackageNotFoundError:  # not installed (e.g. running from a bare source t
 
 # Each public name, and the module that defines it.
 _OBJECTS = {
+    "BatchCounts": "samudra.utils.train_progress",
     "Callback": "samudra.callbacks",
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
@@ -110,3 +111,4 @@ if TYPE_CHECKING:
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA
     from samudra.utils.schedule import register_schedule
+    from samudra.utils.train_progress import BatchCounts

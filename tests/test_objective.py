@@ -57,6 +57,7 @@ def test_two_input_one_output_rollout_feeds_predictions_into_the_history():
         PlusOne(),
         out_channels=1,
         input_steps=2,
+        output_steps=1,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
@@ -71,7 +72,7 @@ def test_detach_every_step_leaves_only_the_first_step_on_the_initial_state():
         batch = ModelBatch(one_cell_grid())
         for _ in range(steps):
             batch.append(initial, torch.zeros((1, 1, 1, 1)), torch.zeros(1, 1, 1, 1))
-        emulator = Emulator(Scale(), out_channels=1, input_steps=1)
+        emulator = Emulator(Scale(), out_channels=1, input_steps=1, output_steps=1)
         Rollout(squared_error, detach_every=detach_every).loss(
             emulator, batch
         ).loss.backward()
@@ -105,7 +106,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
     batch.append(
         torch.zeros(1, 1, 1, 1), torch.zeros(1, 0, 1, 1), torch.ones(1, 1, 1, 1)
     )
-    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1)
+    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1, output_steps=1)
 
     Rollout(loss).loss(emulator, batch)
 
@@ -133,7 +134,9 @@ class Counter(Emulator):
     """Carries a count in memory and predicts it, so each step shows the last."""
 
     def __init__(self):
-        super().__init__(torch.nn.Identity(), out_channels=1, input_steps=1)
+        super().__init__(
+            torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+        )
 
     def start(self, history, ctx):
         return RolloutState(history, memory={"count": torch.zeros(())})
@@ -165,7 +168,9 @@ def test_rollout_passes_each_step_its_own_inputs():
         def predict(self, state, forcing, ctx, **inputs):
             return torch.full_like(state.history, float(inputs["time"])), state.memory
 
-    emulator = ShowsTime(torch.nn.Identity(), out_channels=1, input_steps=1)
+    emulator = ShowsTime(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]

@@ -326,9 +326,11 @@ class HostBatch:
 class ModelBatch:
     """A single batch of training data.
 
-    A batch holds ``steps``, one ``RolloutStep`` per model call: its input
-    history, forcing, label and any other inputs the emulator declared, by
-    name. ``ctx`` is what stays the same at every step: the grid and masks.
+    A batch holds ``steps``, one ``RolloutStep`` per model call of a window,
+    in time order: its input history, forcing, label and any other inputs the
+    emulator declared, by name. ``batch[k]`` is step ``k`` and ``len(batch)``
+    the window's length. ``ctx`` is what stays the same at every step: the
+    grid and masks, passed to the emulator and the loss.
     """
 
     def __init__(self, ctx: BatchGrid):

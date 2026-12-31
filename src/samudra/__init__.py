@@ -10,7 +10,7 @@ A typical run builds data, a network wrapped in an emulator, and a trainer::
 
     data = sam.data.om4("om4_twodeg", train=(...), val=(...))
     emulator = sam.Emulator.for_data(sam.models.samudra2(data), data)
-    trainer = sam.Trainer(emulator, sam.objective.Rollout(sam.losses.mse), data,
+    trainer = sam.Trainer(emulator, sam.Rollout(sam.losses.mse), data,
                           curriculum=sam.Curriculum.constant(length=1, batch_size=8))
     trainer.fit(epochs=1)
     forecast = emulator.forecast(data, steps=6)
@@ -37,6 +37,7 @@ _OBJECTS = {
     "ForecastStep": "samudra.emulator",
     "ModelBatch": "samudra.datasets",
     "OceanData": "samudra.data",
+    "Rollout": "samudra.objective",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
@@ -106,7 +107,7 @@ if TYPE_CHECKING:
     from samudra.data import OceanData
     from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, ForecastStep, RolloutState
-    from samudra.objective import TrainBatchOutput
+    from samudra.objective import Rollout, TrainBatchOutput
     from samudra.registry import new_registry
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext

@@ -151,6 +151,7 @@ def test_validate_batch_uses_absolute_predictions_for_residual_models():
         ConstantResidualNetwork(),
         out_channels=1,
         input_steps=1,
+        output_steps=1,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
@@ -195,6 +196,7 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
         ConstantOneStepResidualNetwork(1),
         out_channels=1,
         input_steps=2,
+        output_steps=1,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
@@ -286,6 +288,7 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
         MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
+        output_steps=inference_dataset.output_steps,
     )
 
     model.eval()
@@ -335,6 +338,7 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
         MockNetwork(),
         out_channels=inference_dataset.num_prognostic_channels,
         input_steps=hist + 1,
+        output_steps=inference_dataset.output_steps,
     )
 
     model.eval()
@@ -430,7 +434,7 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
             return torch.full_like(state.history[:, -1:], float(count)), count
 
     dataset = two_input_one_output_dataset
-    model = Counter(torch.nn.Identity(), out_channels=1, input_steps=2)
+    model = Counter(torch.nn.Identity(), out_channels=1, input_steps=2, output_steps=1)
 
     first = model._inference(dataset, dataset.initial_prognostic, num_steps=2)
     assert first.final_state is not None

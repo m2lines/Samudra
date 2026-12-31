@@ -155,13 +155,16 @@ def test_a_climatology_learns_from_the_date_of_each_step(data):
 # --- CRPS ensembles ----------------------------------------------------------
 
 
-def almost_fair_crps(ensemble, label, ctx, alpha=0.95):
+def almost_fair_crps(prediction, label, ctx, members, alpha=0.95):
     """Per-channel almost-fair CRPS (Lang et al. 2024) over wet cells.
 
-    ``ensemble`` is (batch, members, channels, lat, lon). Spread uses the
-    sorted-members identity: sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
+    ``prediction`` and ``label`` have a row per member, each window's members
+    together, as a rollout of ``batch.repeat_interleave(members)`` makes them;
+    the label's rows within a window are equal. Spread uses the sorted-members
+    identity: sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
     """
-    members = ensemble.shape[1]
+    ensemble = prediction.unflatten(0, (-1, members))
+    label = label.unflatten(0, (-1, members))[:, 0]
     skill = (ensemble - label[:, None]).abs().mean(dim=1)
     rank = torch.arange(members, device=ensemble.device, dtype=ensemble.dtype)
     weights = (2 * rank - members + 1).view(1, members, 1, 1, 1)
@@ -173,22 +176,24 @@ def almost_fair_crps(ensemble, label, ctx, alpha=0.95):
     ).clamp_min(1)
 
 
-class NoisyConv(TinyConv):
+class NoisyConv(nn.Module):
     """A network that turns a noise field into spread.
 
-    The noise arrives as a keyword input to ``step``. A forecast passes none,
-    so the network draws its own; ``forecast(members=)`` would key it instead.
+    It draws the noise from torch's random state, as dropout does, so the
+    library's own rollouts, which seed that state, repeat.
     """
 
     def __init__(self, in_channels, out_channels, noise_channels=2):
-        super().__init__(in_channels + noise_channels, out_channels)
+        super().__init__()
+        self.conv = TinyConv(in_channels + noise_channels, out_channels)
         self.noise_channels = noise_channels
 
-    def forward(self, prognostic, boundary, ctx, *, noise=None):
-        if noise is None:
-            b, _, h, w = prognostic.shape
-            noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device)
-        return super().forward(torch.cat([prognostic, noise], 1), boundary, ctx)
+    def forward(self, prognostic, boundary, ctx):
+        b, _, h, w = prognostic.shape
+        noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device).to(
+            prognostic.dtype
+        )
+        return self.conv(torch.cat([prognostic, noise], 1), boundary, ctx)
 
 
 class EnsembleCRPS:
@@ -196,45 +201,46 @@ class EnsembleCRPS:
 
     reports_loss_per_channel = True
 
-    def __init__(self, members=4, noise_channels=2):
+    def __init__(self, members=4):
         self.members = members
-        self.noise_channels = noise_channels
 
     def window(self, stage):
         return sam.objective.Window(steps=stage.length)
 
     def loss(self, emulator, batch):
-        def members(x):
-            return x.repeat_interleave(self.members, 0)
-
-        state = emulator.start(members(batch[0].prognostic), batch.ctx)
+        # The members are copies of each window on the batch axis; the
+        # emulator sees an ordinary batch.
+        batch = batch.repeat_interleave(self.members)
+        state = emulator.start(batch[0].prognostic, batch.ctx)
         per_step = []
         for step in batch.steps:
-            b, _, h, w = state.history.shape
-            noise = torch.randn(
-                b, self.noise_channels, h, w, device=noise_device(state)
+            y, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
+            prediction, label, ctx = emulator.loss_coordinates(
+                state, y, step.label, batch.ctx
             )
-            inputs = {name: members(value) for name, value in step.inputs.items()}
-            y, state = emulator.step(
-                state, members(step.forcing), batch.ctx, noise=noise, **inputs
-            )
-            ensemble = y.unflatten(0, (-1, self.members))
-            per_step.append(almost_fair_crps(ensemble, step.label, batch.ctx))
+            per_step.append(almost_fair_crps(prediction, label, ctx, self.members))
+            state = next_state
         total = torch.stack(per_step).sum(dim=0)
         return sam.objective.TrainBatchOutput(total.mean(), loss_per_channel=total)
 
 
-def noise_device(state):
-    return state.history.device
-
-
-def test_crps_ensemble_trains_and_its_members_differ(data):
+def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data):
     emulator = sam.Emulator.for_data(
         NoisyConv(data.in_channels, data.out_channels), data
     )
-    fit(emulator, EnsembleCRPS(members=4), data)
-    members = [emulator.forecast(data, steps=1) for _ in range(2)]
-    assert not members[0].thetao.equals(members[1].thetao)
+    # The library's own validation rolls the noisy network out too.
+    validation = [
+        sam.callbacks.Validation(data, sam.losses.mse, max_batches=1),
+        sam.callbacks.RolloutValidation(data, model_steps=1),
+    ]
+    fit(emulator, EnsembleCRPS(members=4), data, callbacks=validation)
+
+    def forecast(seed):
+        torch.manual_seed(seed)
+        return emulator.forecast(data, steps=1).thetao
+
+    assert forecast(0).equals(forecast(0))
+    assert not forecast(0).equals(forecast(1))
 
 
 # --- Flow matching -----------------------------------------------------------

@@ -117,6 +117,10 @@ Each name below is public, and its docstring states its contract.
 - `state.detach()` cuts a state from the autograd graph, keeping its other fields. To swap a field, use Python's
   `dataclasses.replace(state, history=...)`, which keeps the rest and which mypy checks. `emulator.step` raises on a
   history that isn't `input_steps` states, before the network runs, so a replacement of the wrong shape fails loudly.
+- `batch.repeat_interleave(M)` repeats each window M times on the batch axis, its copies together, for an ensemble:
+  roll the repeated batch out as usual, and fold a prediction back into `(windows, M, ...)` with
+  `prediction.unflatten(0, (-1, M))` for a loss that compares members, such as CRPS. The emulator sees an ordinary
+  batch, so an ensemble needs nothing from it.
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
 - `sam.TrainBatchOutput(loss, *, loss_per_channel=None, metrics={})` is what `loss` returns. `loss` is the scalar the

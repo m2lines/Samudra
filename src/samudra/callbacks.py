@@ -44,7 +44,7 @@ from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.distributed import all_reduce_mean, is_main_process
+from samudra.utils.distributed import all_reduce_mean, is_main_process, seeded_rng
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
@@ -426,7 +426,12 @@ class Validation(Callback):
         metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
         metric_batches = 0
 
-        with torch.no_grad(), trainer.eval_weights():
+        # Seeded, so a stochastic network draws the same noise each validation.
+        with (
+            torch.no_grad(),
+            trainer.eval_weights(),
+            seeded_rng(trainer.seed, device),
+        ):
             for batch_index, batch in enumerate(
                 metric_logger.log_every(trainer.val_loader, 1, header)
             ):
@@ -581,7 +586,12 @@ class RolloutValidation(Callback):
                     )
                 ]
             logs: dict[str, Any] = {}
-            with torch.no_grad(), trainer.eval_weights():
+            # Seeded, so a stochastic network draws the same noise each time.
+            with (
+                torch.no_grad(),
+                trainer.eval_weights(),
+                seeded_rng(trainer.seed, trainer.device),
+            ):
                 aggregators_by_step: dict[int, RolloutValidationAggregator] = {}
                 labels_by_step: dict[int, str] = {}
                 for spec in specs:

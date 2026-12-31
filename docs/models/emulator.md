@@ -63,6 +63,16 @@ A recurrent network (an LSTM, a state-space model) also overrides `start` to
 build its first memory. Memory is a tensor, or a tuple, list or dict of
 tensors, so a rollout can detach and move it without knowing what it holds.
 
+A stochastic network draws its noise from torch's random state, as dropout
+does. The library runs its own rollouts (validation, `samudra eval`) with
+that state seeded from the run's seed and restored afterwards, so their
+noise repeats from one validation to the next and doesn't change what
+training draws. Seed it yourself (`torch.manual_seed`) before a `forecast`
+you want to repeat. An ensemble is the objective's business, not the
+emulator's: it rolls out `batch.repeat_interleave(M)`, each window's M
+copies together on the batch axis (see the
+[rollout recipe](../concepts/rollout-recipe.md)).
+
 Training rollouts belong to an *objective*, not to the emulator: `Rollout`
 (`samudra.objective`) steps the emulator over a batch and sums the per-step
 losses, comparing them in `Emulator.loss_coordinates`, the target's coordinates, so

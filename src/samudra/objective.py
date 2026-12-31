@@ -221,9 +221,8 @@ def state_hook(objective: object, emulator: torch.nn.Module) -> KeepsState | Non
     state out.
     """
     names = ("checkpoint_state", "load_checkpoint_state")
-    if (defined := [n for n in names if hasattr(objective, n)]) and len(
-        defined
-    ) != len(names):
+    defined = [n for n in names if hasattr(objective, n)]
+    if 0 < len(defined) < len(names):
         raise TypeError(
             f"{type(objective).__name__} defines {defined[0]} but not the other "
             f"of {names}; a checkpoint needs both"

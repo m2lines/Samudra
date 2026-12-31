@@ -1119,6 +1119,7 @@ def test_load_state_dict_resumes_after_the_saved_epoch():
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
     trainer.objective = Rollout(cast(Any, object()))
+    trainer.keeps_state = state_hook(trainer.objective, trainer.model)
     trainer._ema = EMATracker(trainer.model, decay=0.5)
     trainer.train_progress = TrainProgress()
     trainer.start_epoch, trainer.num_batches_seen = 3, 7  # epoch 2 is trained

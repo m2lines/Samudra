@@ -20,7 +20,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 import yaml
-from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    TypeAdapter,
+    ValidationError,
+)
 
 import samudra as sam
 from samudra import registry
@@ -403,18 +409,90 @@ def test_a_registry_made_again_in_a_notebook_takes_the_types_registered_after():
             penalty: Annotated[PenaltyConfig, PENALTIES.slot]
 
             def build(self, data, model, device): ...
+
+        @sam.register_loss("pointwise_power")
+        class DefaultedConfig(LossConfig):
+            penalty: Annotated[PenaltyConfig, PENALTIES.slot] = PowerConfig()
+
+            def build(self, data, model, device): ...
         """,
         notebook,
     )
     pointwise = notebook["PointwiseConfig"]
+    defaulted = notebook["DefaultedConfig"]
 
     run_cell(make_registry, notebook)
     with pytest.raises(ValidationError, match="registered types are \\[\\]"):
         pointwise.model_validate({"penalty": "power"})
+    # The default's type is gone too, whether the field is left out or set.
+    for value in ({}, {"penalty": {"type": "power"}}):
+        with pytest.raises(ValueError, match="registered types are \\[\\]"):
+            defaulted.model_validate(value)
     run_cell(register_power.format(exponent=3.0), notebook)
 
     penalty = pointwise.model_validate({"penalty": "power"}).penalty
     assert type(penalty) is notebook["PowerConfig"] and penalty.exponent == 3.0
+
+
+def test_isolated_restores_a_replaced_type_and_its_class_s_name():
+    class PartConfig(BaseConfig):
+        type: str = ""
+
+    with registry.isolated():
+        parts = sam.new_registry("samudra_test_part", PartConfig)
+
+        @parts.register("original")
+        class Original(PartConfig):
+            pass
+
+        with registry.isolated():
+            parts.register("original", replace=True)(type("Other", (PartConfig,), {}))
+            parts.register("renamed")(Original)
+
+        assert (
+            type(TypeAdapter(parts.annotation()).validate_python({"type": "original"}))
+            is Original
+        )
+
+
+def test_a_module_that_makes_an_existing_registry_again_does_so_in_each_block(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "samudra_test_plugin_defs.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from pydantic import BaseModel
+
+            class StyleConfig(BaseModel):
+                type: str
+
+            STYLES = sam.new_registry("samudra_test_remade", StyleConfig)
+            STYLES.register("kept")(type("KeptConfig", (StyleConfig,), {}))
+            """
+        )
+    )
+    (tmp_path / "samudra_test_plugin_remakes.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from samudra_test_plugin_defs import StyleConfig
+
+            STYLES = sam.new_registry("samudra_test_remade", StyleConfig)
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    with registry.isolated():
+        import samudra_test_plugin_defs as defs  # type: ignore
+
+        for _ in range(2):
+            with registry.isolated():
+                import samudra_test_plugin_remakes  # type: ignore  # noqa: F401
+
+                assert defs.STYLES.names() == []
+            assert defs.STYLES.names() == ["kept"]
 
 
 def test_isolated_undoes_its_block_even_if_it_raises():

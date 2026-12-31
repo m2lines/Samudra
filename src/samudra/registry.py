@@ -161,8 +161,6 @@ class Registry(Generic[C]):
         self.slot = Slot(self)
         # Whether Samudra made it; see new_registry.
         self._builtin = False
-        # The module that made it, and those whose imports led to it.
-        self._made_in: list[str] = []
         self._configure(base, infer_type, decorator)
 
     def _configure(
@@ -297,16 +295,20 @@ class Registry(Generic[C]):
                 )
             value = {"type": self._infer_type(value), **value}
         if value["type"] not in self._entries:
-            raise ValueError(
-                f"Unknown {self.category} type {value['type']!r}; registered "
-                f"types are {self.names()}. A {self.category} from other code "
-                f"registers with {self._decorator} when its module "
-                "is imported: import it in your script, list it under `plugins:` "
-                f"in the config, or install a package that names it as a "
-                f"{ENTRY_POINT_GROUP!r} entry point. A saved run's config lists "
-                "where its plugin types came from under `plugin_sources`."
-            )
+            raise ValueError(self._unknown(value["type"]))
         return value
+
+    def _unknown(self, name: str) -> str:
+        """What to say when no type is registered as ``name``."""
+        return (
+            f"Unknown {self.category} type {name!r}; registered "
+            f"types are {self.names()}. A {self.category} from other code "
+            f"registers with {self._decorator} when its module "
+            "is imported: import it in your script, list it under `plugins:` "
+            f"in the config, or install a package that names it as a "
+            f"{ENTRY_POINT_GROUP!r} entry point. A saved run's config lists "
+            "where its plugin types came from under `plugin_sources`."
+        )
 
 
 # Every slot's union picks its class by ``type``. One object for all registries,
@@ -325,6 +327,9 @@ _entry_points_loaded = False
 # fresh process must import them all, in this order, or importing one again
 # collides with the replacement.
 _registering: dict[str, None] = {}
+# Each module that made a registry, or whose import led to one, so an
+# isolated block can forget those it imported.
+_making: dict[str, None] = {}
 
 
 def _importing(caller: types.FrameType) -> list[str]:
@@ -367,6 +372,9 @@ def new_registry(
     then on, and reject every type until one is. Samudra's own registries are
     never made again.
     """
+    frame = sys._getframe(1)
+    for module in reversed(_importing(frame)):
+        _making.setdefault(module)
     for existing in _REGISTRIES:
         if existing.category != category:
             continue
@@ -379,12 +387,10 @@ def new_registry(
         _rebuild_configs()
         return existing
     registry = Registry(category, base, infer_type=infer_type, decorator=decorator)
-    frame = sys._getframe(1)
     # Made by Samudra's own modules, as its built-in registries are.
     registry._builtin = (
         frame.f_globals.get("__name__", "").partition(".")[0] == "samudra"
     )
-    registry._made_in = _importing(frame)
     _REGISTRIES.append(registry)
     return registry
 
@@ -452,7 +458,14 @@ def _snapshot() -> Callable[[], None]:
     states = [
         (r.base, r._infer_type, r._decorator, dict(r._entries)) for r in registries
     ]
+    # Registering sets each class's ``type`` field to its name.
+    type_fields = {
+        cls: cls.model_fields["type"]
+        for r in registries
+        for cls, _ in r._entries.values()
+    }
     registering = dict(_registering)
+    making = dict(_making)
     modules = set(sys.modules)
     entry_points_loaded = _entry_points_loaded
 
@@ -462,16 +475,22 @@ def _snapshot() -> Callable[[], None]:
         # made is now taken back: forget those that registered types or made a
         # registry, or imported one that did, so importing them again does it
         # again.
-        made = {m for r in _REGISTRIES if r not in registries for m in r._made_in}
-        for module in (set(_registering) - set(registering) | made) - modules:
+        imported = (set(_registering) - set(registering)) | (set(_making) - set(making))
+        for module in imported - modules:
             if module.partition(".")[0] != "samudra":
                 _forget(module)
         _REGISTRIES[:] = registries
         for registry, state in zip(registries, states, strict=True):
             (registry.base, registry._infer_type, registry._decorator, entries) = state
             registry._entries = dict(entries)
+        for cls, field in type_fields.items():
+            if cls.model_fields["type"] is not field:
+                cls.model_fields["type"] = field
+                cls.model_rebuild(force=True)
         _registering.clear()
         _registering.update(registering)
+        _making.clear()
+        _making.update(making)
         # Entry points loaded inside the block registered types that are now
         # taken back: the next load loads them again.
         _entry_points_loaded = entry_points_loaded
@@ -739,7 +758,11 @@ def _current_default(registry: Registry[Any], default: BaseModel) -> BaseModel:
     """A fresh copy of a slot's default config, as the class now registered
     under its type, with the fields the default set.
     """
-    cls = registry[default.type]  # type: ignore[attr-defined]
+    name = default.type  # type: ignore[attr-defined]
+    if name not in registry._entries:
+        # The registry was made again without it, say.
+        raise ValueError(registry._unknown(name))
+    cls = registry[name]
     if cls is type(default):
         return default.model_copy(deep=True)
     return cls(**default.model_dump(exclude_unset=True, exclude={"type"}))
@@ -771,7 +794,8 @@ def _onto_default(registry: Registry[Any], default: BaseModel, value: Any) -> An
     picked = value.get("type")
     if picked is None and registry._infer_type is not None:
         picked = registry._infer_type(value)
-    if picked != default.type:  # type: ignore[attr-defined]
+    if picked != default.type or picked not in registry._entries:  # type: ignore[attr-defined]
+        # The registry's own check reports a type it doesn't hold.
         return value
     return {**_current_default(registry, default).model_dump(), **value}
 

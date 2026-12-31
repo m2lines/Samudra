@@ -80,18 +80,35 @@ behind its extension points, and why each is shaped as it is, is in `docs/design
 ### What is public, and how stable it is
 
 * **Public:** the names `import samudra as sam` exports (`sam.__all__`: `sam.Emulator`, `sam.Trainer`,
-  `sam.ModelBatch`, `sam.TrainBatchOutput`, the `sam.register_*` decorators, …) and the submodules it exports
-  (`sam.callbacks`, `sam.objective`, `sam.losses`, `sam.models`, `sam.targets`, `sam.data`, `sam.config`,
-  `sam.registry`). Each public name's docstring states its contract.
-* **Stable contracts**, which users' networks, objectives and plugins are written against: the network signature;
-  `Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; `StepContext`; the objective
-  protocol and `Rollout`; `Curriculum`; and `Trainer.fit` with its callbacks. They are stable from the 0.6 release on,
-  and change only compatibly: new optional arguments and fields, never removed, renamed or reordered ones. Other
-  public names are provisional until a release declares them stable.
-* **Experimental:** a public name whose docstring says so, such as `ctx.grid`. It may change in any release.
+  `sam.ModelBatch`, `sam.TrainBatchOutput`, the `sam.register_*` decorators, …), and the names in the `__all__` of
+  each submodule it exports (`sam.callbacks`, `sam.objective`, `sam.losses`, `sam.models`, `sam.targets`, `sam.data`,
+  `sam.config`, `sam.registry`). A module's `__all__` is its contract: a name it merely imports isn't public. Each
+  public name's docstring states its contract.
+
+Every public name has one of three promises:
+
+| Tier | Which names | Promise |
+| --- | --- | --- |
+| Stable | the network signature; `Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; `StepContext`; the objective protocol and `Rollout`; `Curriculum`; `Trainer.fit` with its callbacks | From the 0.6 release on, changes only compatibly: new optional arguments and fields, never removed, renamed or reordered ones. |
+| Provisional | every other public name, until a release declares it stable | May change, but never silently (see below). |
+| Experimental | a public name whose docstring says so, such as `ctx.grid` | May change in any release; still announced. |
+
 * **Internal:** everything else, notably `samudra.utils.*`, `samudra.models.modules.*` and `samudra.aggregator.*`.
   Code outside `src/samudra` (tests excepted) imports only public names. When it needs an internal one, that is a
   request to make it public: open an issue saying what for, rather than importing it.
+
+Three rules keep the tiers honest:
+
+* **A public signature mentions only public types.** If a public function takes, returns or requires a type (an
+  argument, a base class a `register_*` decorator asks for, a field a protocol reads), that type is public too.
+  Otherwise users can't call, implement or annotate the public API without an internal import. A test checks this.
+* **Narrow the API before exporting a type.** When a public signature would leak an internal type, first ask whether
+  it could take something smaller and already public (a directory instead of a paths object, channel names or
+  `sam.Variables` instead of a layout, a plain `wandb` run instead of a logger singleton). Use PyTorch's own API
+  where it does the job (`torch.autocast`, `torch.distributed`) rather than publishing wrappers around it.
+* **Never change a public name silently.** A PR that changes a public name in any tier, or makes a name public, says
+  so in its summary, in a line that begins `Public API:` with what changed and how to migrate. Release notes collect
+  those lines, so a project that pins a version or a nightly knows what to check when it upgrades.
 
 #### Changing a stable contract
 
@@ -104,7 +121,7 @@ Stability is what lets other projects build on Samudra, so the bar is high, but 
 3. Ask a reviewer with fresh context to argue for an alternative that leaves the contract alone.
 4. Get the human's approval before implementing it.
 5. Record the change and its reason in `docs/design/extending-samudra.md`. A breaking change waits for the next
-   minor release, and its release notes say what breaks and how to migrate.
+   minor release, and its PR's `Public API:` line says what breaks and how to migrate.
 
 ### Where a change goes
 

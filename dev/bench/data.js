@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798752893040,
+  "lastUpdate": 1798752899117,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32205,6 +32205,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.040348597076814666",
             "extra": "mean: 11.97212622620001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "7fc1b744e372b5333ab464fb15d4284272469fc9",
+          "message": "Objectives' after_batch gets the batch's progress: its epoch, and whether the optimizer stepped (#1168)\n\nAn objective's `after_batch` now receives the batch's progress,\n`after_batch(emulator, batch, output, progress)`. `progress` is the\n`TrainBatchProgress` callbacks already get as `BatchEnd.progress`, now\nwith the batch's `epoch`. It also says whether the optimizer stepped\nafter this micro-batch, so state that should change once per update (a\nteacher's EMA, for example) stays right under gradient accumulation.\nThis is the one signature change in design note section 1.4 that has to\nland before the API freeze. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>What changes, and what doesn't</summary>\n\n**Changes**\n- `TrainBatchProgress` gains `epoch: int`, counted from 1 as\n`Trainer.fit` and `Callback.on_epoch_start` count it.\n`TrainProgress.batch(...)` takes `epoch=`.\n- The trainer calls `after_batch(self.model, batch, output,\nbatch_progress)`, after the callbacks' `on_batch_end` as before.\n- `Rollout.after_batch` takes the new argument. It doesn't use it, so\nthe dynamic loss updates exactly as before (after every micro-batch).\n- `samudra` exports `TrainBatchProgress`, so an objective can annotate\nthe argument.\n- The `Objective` docstring and `docs/concepts/rollout-recipe.md` give\nthe new signature.\n\n**Breaks:** an objective that defines `after_batch` with three arguments\nraises `TypeError` at its first batch. On `main`, only `Rollout` defines\none. Experiment branches that override it need the extra argument.\n\n**Doesn't change:** the rest of 1.4 only adds things, so it can follow\nthis PR, including after the freeze:\n- `ObjectiveConfig.check(curriculum, model)`;\n- a protocol for a channel-reweighting loss, replacing the\n`isinstance(..., DynamicLoss)` checks;\n- per-rank objective state.\n\n**Tests:**\n`test_after_batch_knows_the_epoch_and_which_batches_end_an_update`\ntrains 2 epochs of 3 batches with gradient accumulation 2. It checks\nthat `after_batch` sees `(epoch, optimizer_stepped)` as `(1, F), (1, T),\n(1, T), (2, F), (2, T), (2, T)`: the epoch's last batch always ends an\nupdate. Locally, the targeted trainer, objective, recipe and progress\ntests pass (87), and so does `pre-commit run --all-files`. It merges\ncleanly with #1164, #1165 and #1166.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T21:09:42Z",
+          "tree_id": "e5a93baaa8cf2fa13d13755c2a9c93a021fd909d",
+          "url": "https://github.com/m2lines/Samudra/commit/7fc1b744e372b5333ab464fb15d4284272469fc9"
+        },
+        "date": 1798752898743,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0162028681751227,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0020760974159187468",
+            "extra": "mean: 984.0554787999963 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33857635563767546,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006194344652137575",
+            "extra": "mean: 2.9535435164000092 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0833304852695633,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08783478500406593",
+            "extra": "mean: 12.00041013519998 sec\nrounds: 5"
           }
         ]
       }

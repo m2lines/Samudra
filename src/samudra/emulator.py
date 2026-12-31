@@ -39,27 +39,64 @@ CHECKPOINT_FORMAT = 1
 Precision = Literal["fp32", "bf16"]
 
 
+# Marks a field ``RolloutState.replace`` keeps; ``None`` is a valid memory.
+_KEEP: Any = object()
+
+
 @dataclasses.dataclass(frozen=True)
 class RolloutState:
     """What a rollout carries from one step to the next.
 
     ``history`` holds the newest ``input_steps`` states, normalized and stacked
-    by time into channels, ``(batch, input_steps * channels, lat, lon)``.
-    ``memory`` is anything else the emulator carries forward: an LSTM's hidden
-    and cell states, say. It is ``None`` for an emulator whose next state
-    depends only on the history. Memory is a tensor, or a tuple, list or dict
-    of them (what PyTorch calls a pytree), so a rollout can detach it from the
-    graph and move it between devices without knowing what it holds.
+    by time into channels, oldest first: ``(batch, input_steps * channels,
+    lat, lon)``. ``memory`` is anything else the emulator carries forward: an
+    LSTM's hidden and cell states, say. It is ``None`` for an emulator whose
+    next state depends only on the history. Memory is a tensor, or a tuple,
+    list or dict of them (what PyTorch calls a pytree), so a rollout can
+    detach it from the graph and move it between devices without knowing what
+    it holds.
+
+    ``Emulator.start`` makes the first state and ``Emulator.step`` each next
+    one. A training loop that changes a state between steps (feeding the next
+    step the truth rather than the prediction, say) uses ``replace`` or
+    ``detach``, which keep whatever else the state records.
     """
 
     history: Prognostic
     memory: Any = None
 
     def detach(self) -> "RolloutState":
-        """The same state, cut from the autograd graph."""
+        """The same state, cut from the autograd graph.
+
+        Gradients of anything computed from the result stop here: they don't
+        reach the steps, or the data, that made this state.
+        """
         return RolloutState(
             self.history.detach(),
             pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
+        )
+
+    def replace(
+        self, *, history: Prognostic | None = None, memory: Any = _KEEP
+    ) -> "RolloutState":
+        """This state with its history, its memory or both swapped.
+
+        A field left out is kept, and so is everything else the state records;
+        ``memory=None`` clears the memory. A new ``history`` must have the
+        current one's shape, as ``Emulator.advance_history`` returns it, or
+        this raises a ``ValueError``. Nothing is detached: gradients flow
+        through the new history and memory as they would through the old.
+        """
+        if history is not None and history.shape != self.history.shape:
+            raise ValueError(
+                f"a rollout state's history has shape {tuple(self.history.shape)}; "
+                f"the replacement has shape {tuple(history.shape)}. Make it with "
+                "Emulator.advance_history, which keeps the shape"
+            )
+        return dataclasses.replace(
+            self,
+            history=self.history if history is None else history,
+            memory=self.memory if memory is _KEEP else memory,
         )
 
 
@@ -241,7 +278,7 @@ class Emulator(torch.nn.Module):
         output, memory = predicted
         output = torch.where(ctx.label_mask, output, 0.0)
         prediction = self.target.decode(state.history, output)
-        history = self._advance_history(state.history, prediction)
+        history = self.advance_history(state.history, prediction)
         return prediction, RolloutState(history, memory)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
@@ -292,16 +329,53 @@ class Emulator(torch.nn.Module):
     ) -> tuple[Prognostic, Prognostic]:
         """The prediction and label in the coordinates the target compares.
 
-        These are the target's increments, or the states themselves for
-        ``States``. Training and validation losses compare these.
+        ``prognostic`` is the history the prediction was made from (the
+        ``state.history`` passed to ``step``), and ``prediction`` and
+        ``label`` are one call's states, ``(batch, output_steps * channels,
+        lat, lon)``. It returns them as the target's increments, or as the
+        states themselves for ``States``, with the same shape. Training and
+        validation losses compare these: ``loss_fn(*emulator.loss_coordinates(
+        state.history, prediction, label), ctx)``.
         """
         return self.target.loss_coordinates(prognostic, prediction, label)
 
-    def _advance_history(
-        self, prognostic: Prognostic, prediction: Prognostic
-    ) -> Prognostic:
-        """Drop the oldest predicted span and append the new prediction block."""
-        return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
+    def advance_history(self, history: Prognostic, states: Prognostic) -> Prognostic:
+        """``history`` moved on by one model call.
+
+        The oldest ``output_steps`` states drop out and ``states`` join as the
+        newest, so the result has ``history``'s shape. ``states`` is one call's
+        worth, ``(batch, output_steps * channels, lat, lon)``, normalized: a
+        prediction from ``step``, which advances its history this way, or a
+        step's ``label``, which feeds the next step the truth instead (teacher
+        forcing). Gradients flow through both inputs. It raises a
+        ``ValueError`` if ``states`` isn't one call's worth of channels.
+        """
+        if states.shape[1] != self.out_channels:
+            raise ValueError(
+                f"advance_history takes one model call's states, {self.out_channels} "
+                f"channels, but got {states.shape[1]}"
+            )
+        return torch.cat((history[:, self.out_channels :], states), dim=1)
+
+    def newest(self, history: Prognostic) -> Prognostic:
+        """The newest state in ``history``, ``(batch, channels, lat, lon)``.
+
+        ``history`` is laid out as a ``RolloutState``'s or a ``RolloutStep``'s
+        ``prognostic`` is: ``input_steps`` states stacked by time into
+        channels, oldest first. A label or a prediction holds ``output_steps``
+        states instead, so this doesn't apply to it; its newest state is its
+        last ``channels`` channels, with ``channels`` the size of this
+        method's result. It raises a ``ValueError`` if ``history`` can't hold
+        ``input_steps`` states.
+        """
+        channels, remainder = divmod(history.shape[1], self.input_steps)
+        if remainder or not channels or self.out_channels % channels:
+            raise ValueError(
+                f"a history holds {self.input_steps} states of a number of "
+                f"channels dividing the output's {self.out_channels}, but this "
+                f"one has {history.shape[1]} channels"
+            )
+        return history[:, -channels:]
 
     def _inference(
         self,

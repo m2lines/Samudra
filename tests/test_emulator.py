@@ -338,6 +338,50 @@ def test_detaching_a_rollout_state_detaches_its_memory():
     assert not any(leaf.requires_grad for leaf in leaves)
 
 
+def test_replacing_one_field_of_a_rollout_state_keeps_the_other():
+    memory = {"c": torch.ones(1)}
+    state = RolloutState(torch.zeros(1, 2, 1, 1), memory=memory)
+    history = torch.ones(1, 2, 1, 1)
+
+    assert state.replace(history=history).memory is memory
+    cleared = state.replace(memory=None)
+    assert cleared.history is state.history and cleared.memory is None
+
+
+def test_advance_history_appends_one_call_and_newest_reads_it_back():
+    # Three input steps of two variables; each call predicts two steps.
+    emulator = Emulator(torch.nn.Identity(), out_channels=4, input_steps=3)
+    history = torch.arange(6.0).view(1, 6, 1, 1)
+    states = torch.arange(10.0, 14.0).view(1, 4, 1, 1)
+
+    advanced = emulator.advance_history(history, states)
+
+    torch.testing.assert_close(advanced, torch.cat((history[:, 4:], states), dim=1))
+    torch.testing.assert_close(emulator.newest(advanced), states[:, 2:])
+
+
+@pytest.mark.parametrize(
+    "misuse",
+    [
+        # A label of one output step where a call predicts two.
+        lambda emulator, state: emulator.advance_history(
+            state.history, torch.zeros(1, 2, 1, 1)
+        ),
+        # A label, of two steps, where a history of three is due.
+        lambda emulator, state: emulator.newest(torch.zeros(1, 4, 1, 1)),
+        # A call's states where the whole history is due.
+        lambda emulator, state: state.replace(history=torch.zeros(1, 4, 1, 1)),
+    ],
+    ids=["advance_history", "newest", "replace"],
+)
+def test_rollout_helpers_reject_a_tensor_of_another_layout(misuse):
+    emulator = Emulator(torch.nn.Identity(), out_channels=4, input_steps=3)
+    state = RolloutState(torch.zeros(1, 6, 1, 1))
+
+    with pytest.raises(ValueError):
+        misuse(emulator, state)
+
+
 def test_an_emulator_cannot_override_step():
     with pytest.raises(TypeError, match="override predict instead"):
 

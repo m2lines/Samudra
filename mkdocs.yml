@@ -45,6 +45,7 @@ nav:
       - Python Quickstart: getting-started/python-quickstart.md
   - Concepts:
       - Architecture: concepts/architecture.md
+      - Rollout Recipe: concepts/rollout-recipe.md
       - Ocean Physics: concepts/ocean-physics.md
       - Invariants: invariants.md
       - Data: data.md

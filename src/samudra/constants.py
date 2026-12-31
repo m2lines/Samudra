@@ -42,13 +42,28 @@ CanonicalPlanes = Float[np.ndarray, "*sample channel lat lon"]
 class RolloutStep:
     """One model call's worth of a training sample.
 
-    ``prognostic`` is the input history the data supplies for this step (a
-    rollout uses only the first step's and feeds its own predictions back
-    after that), ``forcing`` the forcing it predicts under, and ``label`` the
-    states it should predict. ``inputs`` holds any other data the emulator
-    declared it needs at each step (``Emulator.inputs``), by name; rollouts
-    pass them to ``Emulator.step`` as keyword arguments. Fields are named, not
-    positional, so a new kind of input doesn't break code that reads a step.
+    Every tensor is normalized, with the samples on the leading batch axis and
+    the grid on the last two.
+
+    - ``prognostic`` is the data's input history before this step:
+      ``input_steps`` true states stacked by time into channels, oldest first,
+      ``(batch, input_steps * channels, lat, lon)``, as a ``RolloutState``'s
+      history is. A rollout starts from the first step's and feeds its own
+      predictions back after that; a later step's is the truth to compare
+      the rollout's state with, or to feed back in its place.
+    - ``forcing`` is the forcing this step predicts under: the boundary
+      variables at each input time, ``(batch, input_steps * forcing
+      channels, lat, lon)``.
+    - ``label`` is the true states this step should predict, ``(batch,
+      output_steps * channels, lat, lon)``: the states
+      ``Emulator.advance_history`` appends to ``prognostic`` to make the next
+      step's.
+    - ``inputs`` holds any other data the emulator declared it needs at each
+      step (``Emulator.inputs``), by name; rollouts pass them to
+      ``Emulator.step`` as keyword arguments.
+
+    Fields are named, not positional, so a new kind of input doesn't break
+    code that reads a step.
     """
 
     prognostic: Prognostic

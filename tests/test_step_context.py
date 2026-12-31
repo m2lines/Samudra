@@ -35,6 +35,21 @@ def test_a_rectilinear_grid_s_cells_tile_the_sphere():
     assert geometry.lat.shape == geometry.lon.shape == geometry.area.shape == (1, 6, 8)
 
 
+def test_a_regional_grid_s_cells_cover_only_its_region():
+    # Centers 0.5..9.5 degrees: the region is 0..10 degrees on each side.
+    centers = torch.arange(10) + 0.5
+    wet = torch.ones(1, 10, 10, dtype=torch.bool)
+
+    geometry = Geometry.from_grid(
+        lat=centers, lon=centers, wet=wet, thickness=[1.0], grid_type="gaussian"
+    )
+
+    band = math.radians(10.0) * (math.sin(math.radians(10.0)) - 0.0)
+    assert geometry.area.sum().item() == pytest.approx(
+        EARTH_RADIUS_M**2 * band, rel=1e-5
+    )
+
+
 def test_reductions_weight_by_area_over_each_level_s_wet_cells():
     geometry = _global_grid()
     levels = [0, 1]

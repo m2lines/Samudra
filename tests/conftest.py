@@ -679,6 +679,9 @@ def make_step_context(
             wet=wet,
             thickness=[1.0] * per_step,
             grid_type="gaussian",
+            # Unit areas: hand-built grids can be a single cell, which has no
+            # spacing to find its edges from.
+            area=torch.ones(ny, nx),
         ),
         variables=Variables.of(
             prognostic=names,

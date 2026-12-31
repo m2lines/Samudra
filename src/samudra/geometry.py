@@ -188,16 +188,36 @@ class Geometry:
 def _rectilinear_area(lat: torch.Tensor, lon: torch.Tensor) -> np.ndarray:
     """Exact spherical cell areas of a rectilinear grid, from its centers.
 
-    Cell edges lie midway between neighbouring centers; the outermost
-    latitude edges are the poles, and longitude wraps around the globe.
+    Cell edges lie midway between neighbouring centers. The outermost edges
+    lie half a spacing beyond the outermost centers, or at the pole when that
+    is less than a spacing away (a global grid's polar caps). Longitude wraps
+    around the globe when the axis spans it, as a regional grid's doesn't.
+    An axis of one cell has no spacing to find edges from, so its cells'
+    areas are NaN, which any area-weighted reduction then shows.
     """
-    lat_c = lat.double().numpy()
+    if len(lat) < 2 or len(lon) < 2:
+        return np.full((len(lat), len(lon)), np.nan)
+    lat_edges = _edges(lat.double().numpy())
+    if abs(lat_edges[0]) > 90 - abs(lat_edges[1] - lat_edges[0]):
+        lat_edges[0] = np.sign(lat_edges[0]) * 90.0
+    if abs(lat_edges[-1]) > 90 - abs(lat_edges[-1] - lat_edges[-2]):
+        lat_edges[-1] = np.sign(lat_edges[-1]) * 90.0
     lon_c = lon.double().numpy()
-    lat_edges = np.concatenate([[-90.0], (lat_c[:-1] + lat_c[1:]) / 2, [90.0]])
-    if lat_c[0] > lat_c[-1]:  # north to south
-        lat_edges = np.concatenate([[90.0], (lat_c[:-1] + lat_c[1:]) / 2, [-90.0]])
-    wrapped = np.concatenate([lon_c, [lon_c[0] + 360.0]])
-    mid = (wrapped[:-1] + wrapped[1:]) / 2
-    lon_edges = np.concatenate([[mid[-1] - 360.0], mid])
+    if len(lon_c) > 1 and np.isclose(
+        len(lon_c) * abs(lon_c[1] - lon_c[0]), 360.0, rtol=1e-3
+    ):
+        wrapped = np.concatenate([lon_c, [lon_c[0] + 360.0]])
+        mid = (wrapped[:-1] + wrapped[1:]) / 2
+        lon_edges = np.concatenate([[mid[-1] - 360.0], mid])
+    else:
+        lon_edges = _edges(lon_c)
     lat_b, lon_b = np.meshgrid(lat_edges, lon_edges, indexing="ij")
     return rectilinear_cell_area(lat_b, lon_b, radius=EARTH_RADIUS_M)
+
+
+def _edges(centers: np.ndarray) -> np.ndarray:
+    """Edges midway between centers, and half a spacing beyond each end."""
+    mid = (centers[:-1] + centers[1:]) / 2
+    first = centers[0] - (mid[0] - centers[0])
+    last = centers[-1] + (centers[-1] - mid[-1])
+    return np.concatenate([[first], mid, [last]])

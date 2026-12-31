@@ -19,24 +19,49 @@ from samudra.utils.loss import DynamicLoss, LossFnWithContext
 class TrainBatchOutput:
     """What an objective's ``loss`` returns for one batch.
 
-    ``loss`` is the scalar the trainer backpropagates. ``metrics`` holds other
-    named scalars to log, such as each term of the loss: one 0-d tensor for
-    each of the objective's ``metric_names``.
+    ``loss`` is the scalar the trainer backpropagates. The other fields are
+    keyword-only. ``metrics`` holds other named scalars to log, such as each
+    term of the loss: one 0-d tensor for each of the objective's
+    ``metric_names``.
 
-    ``loss_per_channel`` is optional. It breaks the loss down by prognostic
-    channel, ``output_steps × prognostic channels``, time-major, for a loss
-    that has those channels. When the trainer's data has a ``layout`` (see
-    ``samudra.data.TrainerData``), every batch must return it, and the
-    trainer logs it by channel, depth and variable. A loss without a channel
-    layout (on two grids, in a latent space, over an ensemble) leaves it
-    ``None``, with data whose ``layout`` is ``None``. ``Rollout`` always
-    returns it, and with ``delayed_loss_estimate`` updates the dynamic loss's
-    channel weights from it.
+    ``loss_per_channel`` breaks the loss down by prognostic channel, for a
+    loss that has channels: ``output_steps × prognostic channels`` values,
+    time-major. An objective that sets ``reports_loss_per_channel = True``
+    returns it on every batch, and one that doesn't leaves it ``None``, such
+    as a loss in a latent space. The trainer averages it over ranks, in
+    place, before callbacks and ``after_batch`` read it. See
+    :func:`reports_loss_per_channel` for what it unlocks.
     """
 
     loss: torch.Tensor
-    loss_per_channel: torch.Tensor | None = None
-    metrics: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
+    loss_per_channel: torch.Tensor | None = dataclasses.field(
+        default=None, kw_only=True
+    )
+    metrics: dict[str, torch.Tensor] = dataclasses.field(
+        default_factory=dict, kw_only=True
+    )
+
+
+def reports_loss_per_channel(objective: object) -> bool:
+    """Whether ``objective`` breaks its loss down by channel.
+
+    An objective says so with a class attribute,
+    ``reports_loss_per_channel = True``, and then returns
+    ``TrainBatchOutput.loss_per_channel`` on every batch; without it, it
+    returns none. ``Rollout`` sets it. The trainer reads it once, when it is
+    built, so every rank runs the same collectives, and raises on a batch that
+    disagrees. The parts that read per-channel losses need it, and refuse to
+    start a fit without it: ``PerChannelLoss``, which logs them by channel,
+    depth and variable, and ``LossScales``, which logs the dynamic loss's
+    channel weights.
+    """
+    value = getattr(objective, "reports_loss_per_channel", False)
+    if not isinstance(value, bool):
+        raise TypeError(
+            f"{type(objective).__name__}.reports_loss_per_channel must be a bool, "
+            f"got {value!r}"
+        )
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,6 +107,8 @@ class Objective[B: TrainBatch](Protocol):
 
     An objective that reports metrics implements :class:`ReportsMetrics`, and
     one that also reports them in validation implements :class:`Validates`.
+    One whose loss breaks down by channel sets
+    ``reports_loss_per_channel = True`` (see :func:`reports_loss_per_channel`).
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -149,6 +176,7 @@ class Rollout:
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ()
+    reports_loss_per_channel: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -185,7 +213,9 @@ class Rollout:
             loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
             state = next_state
 
-        return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
+        return TrainBatchOutput(
+            torch.mean(loss_per_channel), loss_per_channel=loss_per_channel
+        )
 
     def after_batch(
         self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
@@ -198,12 +228,8 @@ class Rollout:
             # rollout to update DynamicLoss scales, avoiding a second forward
             # pass.  This introduces a delayed estimate but is more efficient.
             loss_per_channel = output.loss_per_channel
-            if loss_per_channel is None:
-                raise ValueError(
-                    f"{type(self).__name__} has delayed_loss_estimate set, which "
-                    "updates the dynamic loss's channel weights from the batch's "
-                    "loss_per_channel, but its loss returned none"
-                )
+            # The trainer checks every batch against reports_loss_per_channel.
+            assert loss_per_channel is not None, "Rollout reports loss_per_channel"
             # Undo the dynamic scaling to recover the raw per-channel loss.
             if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
                 per_channel_scale = get_scales()

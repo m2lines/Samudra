@@ -153,7 +153,7 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
 
     @sam.register_loss("marked_mse")
     class MarkedLossConfig(MSELossConfig):
-        def callbacks(self, loss):
+        def callbacks(self, loss, data):
             return [Marker()]
 
     @sam.register_optimizer("sgd")

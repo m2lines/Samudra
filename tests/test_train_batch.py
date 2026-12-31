@@ -27,14 +27,21 @@ from samudra import (
     TrainBatchOutput,
     Trainer,
 )
-from samudra.callbacks import BatchEnd, EpochEnd, LossScales, Validation
+from samudra.callbacks import (
+    BatchEnd,
+    Checkpoint,
+    EpochEnd,
+    LossScales,
+    PerChannelLoss,
+    Validation,
+)
 from samudra.config import CpuDataLoadingConfig, DistributedConfig
-from samudra.constants import DataLayout
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
 from samudra.utils.data import DataBundle, LoadStats
 from samudra.utils.loss import DynamicLoss
+from samudra.utils.train import CheckpointPaths
 from tests.conftest import TEST_DATA_LAYOUT
 
 CHANNELS = len(TEST_DATA_LAYOUT.prognostic_var_names)
@@ -93,12 +100,9 @@ class TwoGridLoaders:
 class TwoGridData:
     """Random fields on both grids, one batch an epoch for each of
     ``load_times``, which says how long each took to load, if known.
-
-    Its loss has no per-channel breakdown, so it has no layout.
     """
 
     load_times: tuple[float | None, ...] = (0.0, 0.0, 0.0)
-    layout: DataLayout | None = None
 
     def loaders(
         self,
@@ -134,7 +138,9 @@ class Scale(torch.nn.Module):
 
 
 class DoubleOnBothGrids:
-    """Teaches the network to double its input on each grid."""
+    """Teaches the network to double its input on each grid, with one loss
+    over both and no breakdown by channel.
+    """
 
     def window(self, stage: TrainStage) -> Window:
         return Window(steps=stage.length)
@@ -148,11 +154,13 @@ class DoubleOnBothGrids:
 
 
 def two_grid_trainer(
-    data: TwoGridData = TwoGridData(), **settings
+    data: TwoGridData = TwoGridData(),
+    objective: DoubleOnBothGrids = DoubleOnBothGrids(),
+    **settings,
 ) -> Trainer[TwoGrids]:
     return Trainer(
         Emulator(Scale(), out_channels=CHANNELS, input_steps=1),
-        DoubleOnBothGrids(),
+        objective,
         data,
         curriculum=Curriculum.constant(1, batch_size=2),
         optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
@@ -188,7 +196,7 @@ def test_fit_trains_on_a_loaders_own_batches():
     # The trainer counts what each batch says it holds: both grids.
     cells_per_batch = 2 * (FINE[0] * FINE[1] + COARSE[0] * COARSE[1])
     assert trainer.train_progress.output_grid_cells_seen == 3 * cells_per_batch
-    # Without a layout, the loss is logged, and no breakdown by channel.
+    # The loss is logged, and no breakdown by channel.
     assert all("train/batch/loss" in batch for batch in logs.batches)
     (epoch,) = logs.epochs
     assert "train/mean/loss" in epoch
@@ -206,21 +214,72 @@ def test_a_batch_without_load_stats_logs_no_load_time():
     assert logged == [None, 0.5, None]
 
 
-def test_data_with_a_layout_needs_a_loss_per_channel_before_any_update():
-    trainer = two_grid_trainer(TwoGridData(layout=TEST_DATA_LAYOUT))
+class ClaimsChannels(DoubleOnBothGrids):
+    reports_loss_per_channel = True
 
-    with pytest.raises(ValueError, match="returned no loss_per_channel"):
+
+class HidesChannels(DoubleOnBothGrids):
+    def loss(self, emulator: Emulator, batch: TwoGrids) -> TrainBatchOutput:
+        loss = super().loss(emulator, batch).loss
+        return TrainBatchOutput(loss, loss_per_channel=loss.detach().expand(CHANNELS))
+
+
+@pytest.mark.parametrize(
+    "objective,error",
+    [
+        (ClaimsChannels(), "returned no loss_per_channel"),
+        (HidesChannels(), "doesn't set reports_loss_per_channel"),
+    ],
+)
+def test_a_loss_per_channel_must_match_its_declaration_before_any_update(
+    objective, error
+):
+    trainer = two_grid_trainer(objective=objective)
+
+    with pytest.raises(ValueError, match=error):
         trainer.fit(1)
     assert trainer.train_progress.optimizer_steps == 0
 
 
-def test_loss_scales_without_a_layout_stops_the_fit_before_any_training():
-    dynamic = DynamicLoss(mse, limit=None, device=torch.device("cpu"), num_channels=1)
-    trainer = two_grid_trainer(callbacks=[LossScales(dynamic)])
+@pytest.mark.parametrize(
+    "callback",
+    [
+        PerChannelLoss(TEST_DATA_LAYOUT),
+        LossScales(
+            DynamicLoss(mse, limit=None, device=torch.device("cpu"), num_channels=1),
+            TEST_DATA_LAYOUT,
+        ),
+    ],
+    ids=["PerChannelLoss", "LossScales"],
+)
+def test_a_per_channel_callback_stops_a_fit_without_per_channel_losses(callback):
+    trainer = two_grid_trainer(callbacks=[callback])
 
-    with pytest.raises(ValueError, match="no layout"):
+    with pytest.raises(ValueError, match="doesn't report one"):
         trainer.fit(1)
     assert trainer.num_batches_seen == 0
+
+
+def test_a_checkpoint_raises_on_a_batch_that_logs_its_group_but_not_its_metric(
+    tmp_path,
+):
+    checkpoint = Checkpoint(
+        CheckpointPaths(tmp_path),
+        monitor="train/loss/channel/zos_loss",
+        identity={},
+        monitor_every=None,
+        save_every=1,
+    )
+    trainer = two_grid_trainer(callbacks=[checkpoint])
+
+    with pytest.raises(KeyError, match="train/loss/channel/zos_loss"):
+        trainer.fit(1)
+    assert trainer.num_batches_seen == 1
+
+
+def test_fields_after_the_loss_are_keyword_only():
+    with pytest.raises(TypeError):
+        TrainBatchOutput(torch.zeros(()), {"skill": torch.zeros(())})  # type: ignore[arg-type, misc]
 
 
 def test_validation_on_other_data_stops_the_fit_before_any_training():

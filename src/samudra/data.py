@@ -83,28 +83,15 @@ class StageLoaders[B: TrainBatch](Protocol):
 
 class TrainerData[B: TrainBatch](Protocol):
     """What the trainer needs of its data: loaders of batches of type ``B``
-    for each curriculum stage, and, optionally, the layout of the channels
-    the loss is broken down by.
+    for each curriculum stage.
 
     ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can
     be another, of its own ``TrainBatch`` type, paired with an objective that
     reads that type. It is a protocol: a class with these members is one,
     without subclassing.
 
-    ``layout`` names the objective's per-channel losses, or is ``None`` for
-    data whose objective has none (see ``TrainBatchOutput``). It decides,
-    once and the same on every rank, whether the trainer reduces and logs a
-    per-channel loss. With a layout, the objective must return
-    ``loss_per_channel`` on every batch, or the trainer raises; the trainer
-    logs it under each of ``layout.prognostic_var_names``
-    (``train/loss/channel/<name>_loss``, and by depth and by variable),
-    indexing it by position. So it must follow ``layout``: one value per
-    prognostic channel, in that order, for each output step. The
-    ``LossScales`` callback, which logs the dynamic loss's channel weights by
-    name, also needs a layout, and stops a fit before it starts without one.
-    With ``None``, the trainer logs the loss and the objective's metrics, and
-    doesn't read ``loss_per_channel``. ``layout`` must be the same on every
-    rank.
+    The trainer doesn't need the data's variables. A per-channel loss is
+    named by a ``PerChannelLoss`` callback, given the layout it follows.
 
     ``loaders`` builds a stage's loaders (see ``StageLoaders``) for samples of
     ``window``, in batches of ``batch_size`` (``val_batch_size`` for
@@ -115,9 +102,6 @@ class TrainerData[B: TrainBatch](Protocol):
     its own share of the data (``distributed.rank`` of
     ``distributed.world_size``).
     """
-
-    @property
-    def layout(self) -> DataLayout | None: ...
 
     def loaders(
         self,

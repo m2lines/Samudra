@@ -1418,6 +1418,8 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
 class WeightedRollout(torch.nn.Module):
     """A rollout whose loss carries a learned scale, as learned loss weights do."""
 
+    reports_loss_per_channel = True
+
     def __init__(self, loss_fn):
         super().__init__()
         self.rollout = Rollout(loss_fn)
@@ -1430,7 +1432,7 @@ class WeightedRollout(torch.nn.Module):
         output = self.rollout.loss(emulator, batch)
         return TrainBatchOutput(
             output.loss * self.log_scale.exp() - self.log_scale,
-            output.loss_per_channel,
+            loss_per_channel=output.loss_per_channel,
         )
 
 
@@ -1698,10 +1700,6 @@ def test_an_objective_reports_its_metrics_in_training_and_validation(
     assert batch["train/batch/skill"] == 2.0
     assert epoch["train/mean/skill"] == 2.0
     assert epoch["val/skill"] == 5.0
-    # The data's layout names each channel's loss, per batch and over the epoch.
-    names = base.data.layout.prognostic_var_names
-    channel_losses = {f"train/loss/channel/{name}_loss" for name in names}
-    assert channel_losses <= batch.keys() and channel_losses <= epoch.keys()
     # Validation keeps the logs checkpointing and the search read.
     assert "val/mean/loss" in epoch
     assert "val/reduced/normalized_rmse/channel_mean" in epoch

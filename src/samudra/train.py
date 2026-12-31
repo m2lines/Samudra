@@ -20,18 +20,13 @@ import dask
 import torch
 import torch.nn as nn
 
-from samudra.aggregator import Aggregator
-from samudra.aggregator.loss import (
-    get_channel_loss_dict,
-    get_depth_loss_dict,
-    get_variable_loss_dict,
-)
 from samudra.backend import init_train_backend
 from samudra.callbacks import (
     BatchEnd,
     Callback,
     Checkpoint,
     EpochEnd,
+    PerChannelLoss,
     RolloutValidation,
     SearchStatus,
     Validation,
@@ -48,11 +43,13 @@ from samudra.objective import (
     TrainBatchOutput,
     Validates,
     Window,
+    reports_loss_per_channel,
 )
 from samudra.utils.distributed import (
     all_reduce_mean,
     get_world_size,
     is_main_process,
+    require_same_on_every_rank,
     set_seed,
 )
 from samudra.utils.ema import EMA, EMATracker
@@ -245,17 +242,27 @@ class Trainer[B: TrainBatch]:
         self.seed = seed
 
         self.data = data
-        # Whether the objective's loss is broken down by channel, decided once
-        # here from the data, the same on every rank: each batch's per-channel
-        # loss is reduced across ranks only when there is a layout, so the
-        # ranks always run the same collectives.
-        layout = data.layout
-        self.data_layout = None if layout is None else layout.to(self.device)
         self.model = emulator.to(self.device)
         self.objective = objective
         # Checked once, so a bad declaration fails here rather than mid-run.
         # None means the objective reports no metrics, and so no collective.
         self.metrics: DeclaredMetrics | None = declare(objective)
+        # Whether each batch's per-channel loss is averaged over ranks, which
+        # is one more collective a batch.
+        self.reports_loss_per_channel = reports_loss_per_channel(objective)
+        # The declarations decide which collectives a batch runs, so ranks
+        # that disagree would hang; they fail here instead.
+        require_same_on_every_rank(
+            {
+                "the objective's reports_loss_per_channel": int(
+                    self.reports_loss_per_channel
+                ),
+                "the number of the objective's metric_names": (
+                    0 if self.metrics is None else len(self.metrics.names)
+                ),
+            },
+            self.device,
+        )
         self.validates: Validates | None = (
             objective if isinstance(objective, Validates) else None
         )
@@ -436,7 +443,8 @@ class Trainer[B: TrainBatch]:
 
     def train_one_epoch(self, epoch, *, max_optimizer_steps: int | None = None):
         self.model.train(True)
-        train_aggregator = Aggregator.get_train_aggregator(self.data_layout)
+        # The loss summed over this rank's batches, for the epoch's mean.
+        epoch_loss = torch.tensor(torch.nan)
         metric_logger = MetricLogger(delimiter="  ")
         metric_logger.add_meter("lr", SmoothedValue(window_size=1, fmt="{value:.6f}"))
         header = f"Training Epoch: [{epoch}]"
@@ -453,7 +461,8 @@ class Trainer[B: TrainBatch]:
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
 
-        # The objective's metrics, averaged over ranks, summed over batches.
+        # The objective's metrics, averaged over ranks, summed over batches,
+        # and the number of batches.
         declared = self.metrics
         epoch_metrics = torch.zeros(
             len(declared.names) if declared else 0, device=self.device
@@ -516,10 +525,13 @@ class Trainer[B: TrainBatch]:
                     else:
                         scaled_loss.backward()
 
-                # None when the data has no layout; checked before any of the
-                # per-channel collectives below.
-                loss_per_channel = self._loss_per_channel(batch_output)
-                train_aggregator.record_batch(batch_output)
+                self._check_loss_per_channel(batch_output)
+                epoch_loss = (
+                    batch_output.loss.detach().clone()
+                    if epoch_batches == 0
+                    else epoch_loss + batch_output.loss.detach()
+                )
+                epoch_batches += 1
 
                 self.num_batches_seen += 1
 
@@ -545,6 +557,11 @@ class Trainer[B: TrainBatch]:
             with torch.no_grad():
                 # Reduce losses
                 loss_value_reduce = all_reduce_mean(batch_output.loss.detach())
+                if self.reports_loss_per_channel:
+                    # In place, so callbacks and after_batch read the mean over
+                    # ranks.
+                    assert batch_output.loss_per_channel is not None
+                    all_reduce_mean(batch_output.loss_per_channel.detach())
                 metrics = {
                     "train/batch/loss": loss_value_reduce,
                     "train/batch/lr": lr,
@@ -552,30 +569,10 @@ class Trainer[B: TrainBatch]:
                     **batch_progress.to_metrics(),
                     **self.train_progress.to_metrics(),
                     **batch_progress.to_throughput_metrics(),
+                    "train/batch/data_wait_time": metric_logger.meters[
+                        "data_wait_time"
+                    ].value,
                 }
-                if loss_per_channel is not None:
-                    assert self.data_layout is not None, "_loss_per_channel checks"
-                    loss_per_channel_reduce = all_reduce_mean(loss_per_channel.detach())
-                    metrics |= {
-                        **get_channel_loss_dict(
-                            label="train",
-                            loss_per_channel=loss_per_channel_reduce,
-                            data_layout=self.data_layout,
-                        ),
-                        **get_depth_loss_dict(
-                            label="train",
-                            loss_per_channel=loss_per_channel_reduce,
-                            data_layout=self.data_layout,
-                        ),
-                        **get_variable_loss_dict(
-                            label="train",
-                            loss_per_channel=loss_per_channel_reduce,
-                            data_layout=self.data_layout,
-                        ),
-                    }
-                metrics["train/batch/data_wait_time"] = metric_logger.meters[
-                    "data_wait_time"
-                ].value
                 # A batch that doesn't know its load time logs none, rather
                 # than repeating an earlier batch's.
                 if (load_stats := batch.load_stats) is not None:
@@ -590,7 +587,6 @@ class Trainer[B: TrainBatch]:
                     declared.stack(batch_output.metrics, self.device)
                 )
                 epoch_metrics += batch_metrics
-                epoch_batches += 1
                 declared.log(metrics, "train/batch", batch_metrics)
             elif batch_output.metrics:
                 raise ValueError(
@@ -622,26 +618,26 @@ class Trainer[B: TrainBatch]:
             self.scheduler.step()
 
         logger.info(f"Aggregating train logs")
-        logs = dict(train_aggregator.get_logs())
+        mean_loss = all_reduce_mean(epoch_loss / epoch_batches)
+        logs: dict[str, Any] = {"train/mean/loss": float(mean_loss.cpu().numpy())}
         if declared is not None:
             declared.log(logs, "train/mean", epoch_metrics / epoch_batches)
         return logs
 
-    def _loss_per_channel(self, output: TrainBatchOutput) -> torch.Tensor | None:
-        """The per-channel loss the trainer logs: the objective's, when the
-        data has a layout to name it by, and otherwise ``None``.
+    def _check_loss_per_channel(self, output: TrainBatchOutput) -> None:
+        """Raise if ``output`` disagrees with the objective's
+        ``reports_loss_per_channel``.
         """
-        if self.data_layout is None:
-            return None
-        if output.loss_per_channel is None:
+        name = type(self.objective).__name__
+        if self.reports_loss_per_channel and output.loss_per_channel is None:
             raise ValueError(
-                f"{type(self.objective).__name__} returned no loss_per_channel, "
-                f"but the data ({type(self.data).__name__}) has a layout, so the "
-                "trainer logs the loss by channel. Return one value per output "
-                "step and prognostic channel, or train on data whose layout is "
-                "None."
+                f"{name} sets reports_loss_per_channel but returned no loss_per_channel"
             )
-        return output.loss_per_channel
+        if not self.reports_loss_per_channel and output.loss_per_channel is not None:
+            raise ValueError(
+                f"{name} returned a loss_per_channel but doesn't set "
+                "reports_loss_per_channel = True, so nothing would read it"
+            )
 
     def init_data_loaders(self, stage: TrainStage) -> None:
         """Enter a curriculum stage: build the data loaders for the objective's
@@ -886,7 +882,12 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
         save_every=cfg.save_freq,
         extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
     )
-    callbacks: list[Callback] = cfg.loss.callbacks(loss_fn)
+    # The per-channel loss logs come first, so the loss's own callbacks, the
+    # checkpoint and the loggers see them.
+    callbacks: list[Callback] = (
+        [PerChannelLoss(layout)] if reports_loss_per_channel(objective) else []
+    )
+    callbacks += cfg.loss.callbacks(loss_fn, data)
     callbacks.append(
         Validation(
             data,

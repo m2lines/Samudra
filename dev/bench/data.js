@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798746622702,
+  "lastUpdate": 1798746629598,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -31935,6 +31935,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.07598569206549718",
             "extra": "mean: 12.0536808522 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "32553ffcd24daa3d998aacdd6ee3cb630340a304",
+          "message": "Make the per-channel loss optional, declared by the objective (#1164)\n\nMake the per-channel loss optional, declared by the objective. A\ntraining task whose loss has no channel breakdown (two grids,\nobservations, a JEPA-style latent loss) no longer has to invent a\n`DataLayout` and a per-channel vector, whatever data it trains on, OM4's\nincluded. An objective says once, with `reports_loss_per_channel =\nTrue`, that its loss breaks down by channel (`Rollout` does). Logging\nthose losses by name moves out of the trainer into a `PerChannelLoss`\ncallback, which is given the layout, so `TrainerData` needs no layout at\nall. The default OM4 path logs the same keys with bit-identical values.\nWritten by Claude Opus 5.5 through Claude Code, ahead of the 2027-01-08\nextension API freeze. A later commit addresses an adversarial review.\n\n<details>\n<summary>Design, collectives, what fails loudly, and tests</summary>\n\n### Why\n\nOn `main`, `TrainBatchOutput.loss_per_channel` is required, in the\ntime-major `output_steps × prognostic channels` order, and `TrainerData`\nrequires a `layout`, which the trainer uses only to log that vector by\nname. The two-grid example in `tests/test_train_batch.py` showed the\ncost: its data declared the OM4 test layout, and its objective expanded\na scalar loss into a fake per-channel vector. Widening these types after\nthe freeze would break every callback that reads them.\n\nThe first commit made the data's layout optional and used it as the\nswitch. Review showed that this was the wrong owner. `OceanData` always\nhas a layout, so a latent loss trained on OM4 `ModelBatch`es still had\nto return a per-channel vector. Hiding the layout behind a wrapper makes\n`Validation` refuse the data. Whether a loss has channels is a property\nof the objective.\n\n### The design\n\n- **`TrainBatchOutput(loss, *, loss_per_channel=None, metrics={})`.**\nThe fields after `loss` are keyword-only. Before this,\n`TrainBatchOutput(loss, {\"skill\": x})` silently put the metrics in\n`loss_per_channel`; now it raises `TypeError`.\n- **The objective declares it.** `reports_loss_per_channel = True` is a\nclass attribute, like `metric_names`, and `Rollout` sets it.\n`samudra.objective.reports_loss_per_channel(objective)` reads it: it\ndefaults to `False` and must be a `bool`. The trainer reads the\ndeclaration once, in `__init__`. After each batch's backward pass,\nbefore any optimizer step or collective, it checks the output against\nthe declaration and raises either way:\n  - a declared objective that returned no `loss_per_channel`;\n  - an undeclared one that returned one, which nothing would read.\n- **`TrainerData` has no `layout`.** The trainer never needs the data's\nvariables. `OceanData` keeps its `layout`.\n- **`PerChannelLoss(layout)`** (`samudra.callbacks`) logs the\nper-channel loss by channel, depth and variable, per batch and as the\nepoch's mean. The keys are the same as before\n(`train/loss/channel/<name>_loss`, and so on). The epoch means also go\ninto `EpochEnd.train_logs`, which the search summary reads.\n`build_trainer` adds the callback first in its list for an objective\nthat declares a per-channel loss.\n- **`LossScales(loss_fn, layout)`** takes its layout explicitly, and no\nlonger reads `trainer.data_layout`, which is gone. So\n`LossConfig.callbacks(loss)` becomes `callbacks(loss, data)`.\n- `TrainAggregator` is now used only as `ValidateAggregator`'s base. The\ntrainer sums its own epoch loss, and the unused\n`Aggregator.get_train_aggregator` is removed.\n\n### Why the trainer still does the per-channel `all_reduce`\n\nReview suggested that the callback do its own reduction. I kept the\nreduction in the trainer, because the reduced values feed the math, not\nonly the logs. `all_reduce_mean` works in place, so on `main` the\ntrainer's reduction already overwrote `batch_output.loss_per_channel`\nwith the mean over ranks. `LossScales`, and `Rollout.after_batch` with\n`delayed_loss_estimate` (which updates the dynamic loss's channel\nweights), then read that mean.\n\nIf the reduction moved into an optional logging callback, the dynamic\nloss's multi-GPU behaviour would depend on whether that callback was\npresent. A trainer built in Python without it would update the channel\nweights from each rank's own losses. So the trainer reduces when the\nobjective declares a per-channel loss, at the same point in the batch as\nbefore. `TrainBatchOutput`'s docstring now says so, and `PerChannelLoss`\nruns no collective.\n\n### Collectives\n\n- **Per batch on the default path,** the collectives are the same as on\n`main`, in the same order: the loss, then the per-channel loss, then the\ndeclared metrics (none by default), then the dynamic loss's update.\n- **At the end of an epoch** there are fewer. On `main` the aggregator\nreduced every per-channel key separately. Now only `train/mean/loss` is\nreduced, because the per-channel values are already means over ranks.\n- **Rank agreement.** Whether the per-channel and metric reductions run\nis decided at build time, from the objective's declarations.\n`Trainer.__init__` all-gathers both (`reports_loss_per_channel`, and the\nnumber of `metric_names`) once, through the new\n`samudra.utils.distributed.require_same_on_every_rank`. If the ranks\ndisagree, every rank raises at once. Before, one rank would finish and\nthe other would time out, as the reviewer's two-rank gloo probe showed.\nOn one process the check does nothing.\n\n### Default path: unchanged\n\nI trained a short debug run (`train_default_2step.yaml` on mock OM4, 2\nepochs of 4 batches, CPU) on `main`'s code and on this branch. I ran it\nonce with the MSE loss and once with the dynamic loss, which adds\n`LossScales`, and recorded every batch's and epoch's logs. Timing keys\nwere excluded. Both runs logged the same keys with bit-identical values:\n47 or 90 keys per batch, and 137 per epoch, 31 of them per-channel. The\nonly per-batch work added in the hot loop is the declaration check, two\nattribute reads. The per-batch dict building moved from the trainer to\nthe callback unchanged. The epoch loss sum replaces the aggregator's.\n\n### Other review fixes\n\n- **The quickstart** reads `trainer.data.layout`, as it already reads\n`trainer.data.primary_source`. The notebook is regenerated.\n- The docs' example of a loss without channels is now a latent loss, not\nCRPS.\n\n### Docs\n\n- Docstrings for `TrainBatchOutput`, `reports_loss_per_channel`,\n`Objective`, `TrainerData`, `PerChannelLoss`, and `LossScales`.\n- `docs/concepts/architecture.md`:\n  - the trainer-data bullet no longer mentions a layout;\n- a \"A per-channel loss is optional\" rule covers the declaration, the\ncheck, and the two callbacks it unlocks;\n  - the two-grid example's objective returns `TrainBatchOutput(loss)`.\n\n### Tests\n\n- `tests/test_train_batch.py`: the two-grid example has no layout and no\nper-channel loss.\n  - It trains, and logs the loss but no `train/loss/...` keys.\n- The output must match the declaration, in both directions, before any\nupdate (parametrized).\n- `PerChannelLoss` and `LossScales` each stop a fit, before any batch,\nwhen the objective reports no per-channel loss (parametrized).\n  - The fields after the loss are keyword-only.\n- `tests/test_ddp_accumulation.py`: two gloo ranks whose objectives\ndisagree on `reports_loss_per_channel` both raise when the trainer is\nbuilt.\n- `tests/test_normalized_delta.py`: a trainer from `build_trainer` logs\none finite loss for each channel, now read from the batch logs that\n`PerChannelLoss` fills.\n- These test objectives were updated for the declaration and the\nkeyword-only fields: the extending demos' CRPS and flow-matching\nobjectives, `WeightedRollout`, the registry's loss callback, and the\nquickstart's expected source.\n\nRun locally: the touched test files and tests (81, then the quickstart\ntest again after its fix), the default-path diff above, and `uvx\npre-commit run --all-files`, including mypy. CI runs the full suite.\n\n### Overlap with other PRs\n\n- This PR adds `reports_loss_per_channel = True` to `Rollout`, passes\n`loss_per_channel` by keyword, and replaces a `None` check in the\ndelayed-estimate branch with an assertion.\n- The build-takes-a-spec PR may touch `LossConfig.callbacks`, which\ngains a `data` argument here.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T19:25:13Z",
+          "tree_id": "3509aa4071263c569bcd8bd88215527d1fc3a110",
+          "url": "https://github.com/m2lines/Samudra/commit/32553ffcd24daa3d998aacdd6ee3cb630340a304"
+        },
+        "date": 1798746629191,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0090195582266797,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004683796387653075",
+            "extra": "mean: 991.0610669999983 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3379813509081439,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006132846289619384",
+            "extra": "mean: 2.9587431298000184 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08248142511761448,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03855563364220964",
+            "extra": "mean: 12.123941827800001 sec\nrounds: 5"
           }
         ]
       }

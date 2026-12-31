@@ -27,11 +27,31 @@ do::
 
 The decorator gives the class its ``type`` field, so a subclass of a registered
 class doesn't redeclare it. A name that's already registered raises, naming
-where it came from; ``replace=True`` replaces it on purpose, a built-in too.
+where it came from, unless the new class is the same definition run again: a
+class with the same ``__module__`` and ``__qualname__`` as the one registered,
+as when a notebook cell runs again (notebook code, in Jupyter and Colab alike,
+is module ``__main__``) or a module is reloaded. That class replaces the old
+one, as running a definition again rebinds its name. So:
+
+- two cells that define classes of the same name and register them under the
+  same name are one definition run twice: the later replaces the earlier;
+- a definition run again under a new name registers the new name, and the old
+  name keeps the old class, as a renamed function's old name keeps the old
+  function in a notebook;
+- Samudra's own types are defined in its modules, which a plugin's classes
+  aren't, so a plugin can't replace one by accident.
+
+``replace=True`` replaces a type defined elsewhere on purpose, a built-in too.
 
 A plugin whose own parts vary makes a registry for them with
 :func:`new_registry` (``samudra.new_registry``), from a config base class
 that may be abstract, and registers classes with its ``register`` decorator.
+Making a registry again from the same definition of its base class, as running
+the cell that makes it again does, replaces it with an empty one.
+
+:func:`isolated` undoes, when its block ends, every registration and registry
+made inside it, so a plugin's tests, or two versions of a plugin, don't see
+each other's types.
 
 A registration runs when its module is imported, which happens in one of three
 ways:
@@ -145,7 +165,6 @@ class Registry(Generic[C]):
             else f"the {category} registry's `register` decorator"
         )
         self._entries: dict[str, tuple[type[C], Source]] = {}
-        self._discriminator = pydantic.Field(discriminator="type")
 
     def register(
         self, name: str, *, replace: bool = False
@@ -169,9 +188,18 @@ class Registry(Generic[C]):
                     f"register it as {name!r} too, register a subclass of it."
                 )
             if name in self._entries and not replace:
-                raise ValueError(
-                    f"The {self.category} type {name!r} is already registered by "
-                    f"{self._entries[name][1]}. Pass replace=True to replace it."
+                old = self._entries[name][0]
+                if not _same_definition(old, cls):
+                    raise ValueError(
+                        f"The {self.category} type {name!r} is already registered "
+                        f"by {self._entries[name][1]}, as {_qualified(old)}. Pass "
+                        "replace=True to replace it."
+                    )
+                logger.info(
+                    "Replacing the %s type %r: %s was defined again",
+                    self.category,
+                    name,
+                    _qualified(cls),
                 )
             cls.model_fields["type"] = FieldInfo(
                 annotation=Literal[name],  # type: ignore[arg-type]
@@ -221,7 +249,7 @@ class Registry(Generic[C]):
         choices: Any = Union[tuple(classes + [type(None)] * optional)]  # noqa: UP007
         if len(classes) == 1:
             return Annotated[choices, check]
-        return Annotated[choices, self._discriminator, check]
+        return Annotated[choices, _DISCRIMINATOR, check]
 
     def _reject(self, value: Any) -> Any:
         if value is None:
@@ -255,6 +283,10 @@ class Registry(Generic[C]):
         return value
 
 
+# Every slot's union picks its class by ``type``. One object for all registries,
+# so a rebuild recognizes it in a field as the registry's, even in a field whose
+# registry has since been made again or taken back.
+_DISCRIMINATOR = pydantic.Field(discriminator="type")
 # The registries, so a late registration can rebuild every config that uses one.
 _REGISTRIES: list[Registry[Any]] = []
 # Configs build only once their module has defined every registry's built-ins.
@@ -300,19 +332,100 @@ def new_registry(
     ``Annotated[Base, REGISTRY.slot]`` then takes any class registered with
     ``@REGISTRY.register(name)``. A plugin makes a registry for parts of its
     own that vary, as Samudra does for models and losses.
+
+    A category that's taken raises, unless its base class is the same
+    definition as ``base`` (the same ``__module__`` and ``__qualname__``), as
+    when a notebook runs the cell that makes it again: then the new, empty
+    registry replaces the old one. Samudra's own registries are never replaced.
     """
-    if any(registry.category == category for registry in _REGISTRIES):
-        raise ValueError(
-            f"A registry for {category!r} already exists; pick another category name."
-        )
     registry = Registry(category, base, infer_type=infer_type, decorator=decorator)
+    for i, existing in enumerate(_REGISTRIES):
+        if existing.category != category:
+            continue
+        builtin = existing.base.__module__.partition(".")[0] == "samudra"
+        if builtin or not _same_definition(existing.base, registry.base):
+            raise ValueError(
+                f"A registry for {category!r} already exists, with base "
+                f"{_qualified(existing.base)}; pick another category name."
+            )
+        _REGISTRIES[i] = registry
+        _rebuild_configs()
+        return registry
     _REGISTRIES.append(registry)
     return registry
+
+
+def _same_definition(a: type, b: type) -> bool:
+    """Whether two classes are one definition, run twice or the same: a
+    notebook cell run again, or a module reloaded.
+    """
+    return (a.__module__, a.__qualname__) == (b.__module__, b.__qualname__)
+
+
+def _qualified(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def registries() -> list[Registry[Any]]:
     """Every category's registry."""
     return list(_REGISTRIES)
+
+
+@contextlib.contextmanager
+def isolated() -> Iterator[None]:
+    """Undo, when the block ends, what happened to the registries inside it,
+    even if it raises: registrations and replacements are taken back, and
+    registries made inside it are gone. A module first imported inside the
+    block that registered types is forgotten too, so importing it again
+    registers them again.
+
+    For a plugin's tests, say::
+
+        import samudra as sam
+
+        def test_my_loss_loads():
+            with sam.registry.isolated():
+                sam.register_loss("mine")(MyLossConfig)
+                ...
+
+    Loads Samudra's own types first, so they're never inside the block.
+    """
+    import samudra.config  # noqa: F401  (registers the built-ins)
+
+    restore = _snapshot()
+    try:
+        yield
+    finally:
+        restore()
+
+
+def _snapshot() -> Callable[[], None]:
+    """A function that puts the registries back as they are now."""
+    registries = list(_REGISTRIES)
+    entries = [dict(registry._entries) for registry in registries]
+    registering = dict(_registering)
+    modules = set(sys.modules)
+    entry_points_loaded = _entry_points_loaded
+
+    def restore() -> None:
+        global _entry_points_loaded
+        # Python keeps a module that imported, though it registered types
+        # that are now taken back: forget those that registered types, or
+        # imported one that did, so importing them again registers them again.
+        for module in set(_registering) - set(registering) - modules:
+            if module.partition(".")[0] != "samudra":
+                sys.modules.pop(module, None)
+        _REGISTRIES[:] = registries
+        for registry, saved in zip(registries, entries, strict=True):
+            registry._entries = saved
+        _registering.clear()
+        _registering.update(registering)
+        # Entry points loaded inside the block registered types that are now
+        # taken back: the next load loads them again.
+        _entry_points_loaded = entry_points_loaded
+        _rebuild_configs()
+
+    return restore
 
 
 def open_registries() -> None:
@@ -413,24 +526,13 @@ def _loading_from(source: Source) -> Iterator[None]:
     """
     global _loading
     previous, _loading = _loading, source
-    before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
-    registries_before = len(_REGISTRIES)
-    registering = dict(_registering)
+    restore = _snapshot()
     try:
         yield
     except BaseException:
-        # Python forgets the module that raised, but not the modules it
-        # imported: forget those that registered types, or imported one that
-        # did, so a retry runs their registrations again.
-        for module in set(_registering) - set(registering):
-            if module.partition(".")[0] != "samudra":
-                sys.modules.pop(module, None)
-        del _REGISTRIES[registries_before:]  # registries the plugin made
-        for registry, entries in before:
-            registry._entries = entries
-        _registering.clear()
-        _registering.update(registering)
-        _rebuild_configs()
+        # Python forgets the module that raised; the snapshot forgets the
+        # modules it imported that registered types.
+        restore()
         raise
     finally:
         _loading = previous
@@ -615,7 +717,7 @@ def _from_registry(item: Any) -> bool:
     """Whether a field's metadata item is one a registry put there."""
     if isinstance(item, (Slot, _SlotMetadata)):
         return True
-    if any(item is registry._discriminator for registry in _REGISTRIES):
+    if item is _DISCRIMINATOR:
         return True
     func = getattr(item, "func", None)
     if isinstance(func, partial) and func.func is _onto_default:

@@ -1220,10 +1220,11 @@ class PaddingConfig(BaseConfig, abc.ABC):
 
 PADDINGS = new_registry(
     "padding",
-    PaddingConfig,  # type: ignore[type-abstract]
+    PaddingConfig,
     # A mapping without a type, such as ``--model.pad.mode reflect`` makes
     # from the command line, is the globe padding, as a mode alone is.
     infer_type=lambda padding: "globe",
+    decorator="samudra.register_padding",
 )
 PC = TypeVar("PC", bound=PaddingConfig)
 
@@ -1599,8 +1600,9 @@ def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], t
     ``SamudraConfig`` to reuse its fields. It implements ``build_network``,
     and overrides ``build_emulator`` to wrap the network in an ``Emulator``
     subclass, or overrides ``build(data)`` to make its emulator another way. A
-    name that's taken raises; ``replace=True`` replaces it, a built-in too.
-    See ``samudra.registry`` for how plugins load.
+    name that's taken raises, unless the class is the same definition run
+    again (a notebook cell run twice), which replaces it; ``replace=True``
+    replaces any, a built-in too. See ``samudra.registry`` for how plugins load.
     """
     return MODELS.register(name, replace=replace)
 

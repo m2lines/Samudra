@@ -46,7 +46,7 @@ from samudra.config import (
     TargetConfig,
     TrainConfig,
 )
-from samudra.config_base import TopLevelConfig
+from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.emulator import Emulator
 from samudra.models import Padding
 from samudra.objective import Rollout
@@ -65,20 +65,8 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 @pytest.fixture(autouse=True)
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
-    registries = list(registry._REGISTRIES)
-    saved = [dict(r._entries) for r in registries]
-    registering = dict(registry._registering)
-    modules = set(sys.modules)
-    yield
-    registry._REGISTRIES[:] = registries
-    for r, entries in zip(registry._REGISTRIES, saved, strict=True):
-        r._entries = entries
-    registry._registering.clear()
-    registry._registering.update(registering)
-    registry._rebuild_configs()
-    for module in set(sys.modules) - modules:
-        if module.startswith("samudra_test_plugin"):
-            del sys.modules[module]
+    with registry.isolated():
+        yield
 
 
 class Gained(Emulator):
@@ -332,15 +320,73 @@ def test_a_model_without_a_type_is_the_built_in_its_fields_name(
     assert type(cfg.model) is expected
 
 
-def test_a_taken_name_raises_unless_replaced():
+def run_cell(source: str) -> dict[str, Any]:
+    """Run ``source`` as a notebook runs a cell: as module ``__main__``."""
+    namespace = {"__name__": "__main__"}
+    exec(textwrap.dedent(source), namespace)
+    return namespace
+
+
+SGD_CELL = """
+from functools import partial
+
+import torch
+
+import samudra as sam
+from samudra.config import OptimizerConfig
+
+
+@sam.register_optimizer("sgd")
+class SGDConfig(OptimizerConfig):
+    momentum: float = {momentum}
+
+    def build(self, learning_rate):
+        return partial(torch.optim.SGD, lr=learning_rate, momentum=self.momentum)
+"""
+
+
+def test_a_notebook_cell_run_again_replaces_its_type_for_yaml_configs(tmp_path):
+    run_cell(SGD_CELL.format(momentum=0.9))
+    cell = run_cell(SGD_CELL.format(momentum=0.5))
+
+    cfg = TrainConfig.from_yaml(write_config(tmp_path, optimizer="sgd"))
+
+    assert type(cfg.optimizer) is cell["SGDConfig"]
+    assert cast(Any, cfg.optimizer).momentum == 0.5
+
+
+def test_another_definition_under_a_taken_name_raises_unless_replaced():
     register_gained()
+    other = type("GainedConfig", (SamudraConfig,), {})
     with pytest.raises(ValueError, match="already registered by module tests"):
-        register_gained()
-    replacement = register_gained(replace=True)
-    assert MODELS["gained"] is replacement
+        sam.register_model("gained")(other)
+    # A notebook's class named like a built-in isn't the built-in run again.
+    with pytest.raises(ValueError, match="as samudra.config.AdamConfig"):
+        cell = SGD_CELL.format(momentum=0.9).replace('"sgd"', '"adam"')
+        run_cell(cell.replace("SGDConfig", "AdamConfig"))
+    assert OPTIMIZERS["adam"] is AdamConfig
+
+    assert sam.register_model("gained", replace=True)(other) is MODELS["gained"]
     with pytest.raises(ValueError, match="already registered as 'gained'"):
-        sam.register_model("alias")(replacement)
-    assert MODELS["gained"] is replacement
+        sam.register_model("alias")(other)
+
+
+def test_isolated_undoes_its_block_even_if_it_raises():
+    class PartConfig(BaseConfig):
+        type: str = ""
+
+    with pytest.raises(RuntimeError, match="in the block"), registry.isolated():
+        register_gained()
+        sam.register_optimizer("adam", replace=True)(type("Tuned", (AdamConfig,), {}))
+        sam.new_registry("samudra_test_part", PartConfig)
+        raise RuntimeError("in the block")
+
+    assert "gained" not in MODELS
+    assert "samudra_test_part" not in [r.category for r in registry.registries()]
+    # Configs see the restored types again.
+    assert type(TrainConfig.from_yaml(TEST_CONFIGS_DIR / DEFAULT_CONFIG).optimizer) is (
+        AdamConfig
+    )
 
 
 def test_an_unknown_type_names_the_registered_types_and_how_to_add_one(tmp_path):
@@ -403,6 +449,10 @@ def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
         return TrainConfig.from_yaml(path).loss
 
     assert type(loss_from("power").penalty).__name__ == "PowerConfig"
+    # Reloaded, as a notebook cell run again does, it makes its registry and
+    # registers its types again, without colliding with itself.
+    plugin = importlib.reload(sys.modules["samudra_test_plugin_penalties"])
+    assert type(loss_from("power").penalty) is plugin.PowerConfig
     loss = loss_from({"type": "huber", "delta": 0.5})
     assert cast(Any, loss).penalty.delta == 0.5
     fn = loss.build(cast(Any, None), cast(Any, None), torch.device("cpu"))

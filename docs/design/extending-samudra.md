@@ -169,8 +169,9 @@ class OtterConfig(sam.BaseModelConfig):        # no U-Net fields to refuse any m
     dim: int = 192
     window: int = 15
 
-    def build_network(self, prog_channels, boundary_channels, out_channels, input_steps, grid_sizes):
-        return SwinUNet(self.dim, self.window, prog_channels, boundary_channels, out_channels)
+    def build_network(self, spec):                # a sam.NetworkSpec (#1165)
+        return SwinUNet(self.dim, self.window, spec.history_channels, spec.forcing_channels,
+                        spec.out_channels)
 
     def build_emulator(self, network, *, data, target):
         return DatedEmulator.for_data(network, data, target=target)   # its `inputs = ("time",)`
@@ -243,9 +244,9 @@ class ScheduledSampling(sam.Rollout):
             if torch.rand(()) < self.p_truth:                                           # changed
                 truth = state.repeat(step.label)          # one copy per ensemble member  # changed
                 history = emulator.advance_history(state.history, truth)                # changed
-                next_state = next_state.replace(history=history)                        # changed
+                next_state = dataclasses.replace(next_state, history=history)           # changed
             state = next_state
-        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
+        return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel=loss_per_channel)
 
 # Error persistence: the comparison uses the label plus the error carried so far,
 #     error = emulator.newest(state.history) - state.repeat(emulator.newest(batch[index].prognostic))
@@ -275,9 +276,10 @@ what keeps copies from drifting as the library changes. The parts are:
   and `Emulator.newest(history)`, the latest state in a history whose channels are flattened over
   input steps. It is a method because the emulator owns the history's layout; a free
   `sam.newest(x, ctx)` can follow once the context records a state's channel count (step 4).
-- `RolloutState.detach` and `RolloutState.replace`, which keep everything a state records (its
-  member count, 1.5) while swapping its history or memory, and `RolloutState.repeat(x)`, which
-  repeats a batch-sized tensor once per member; `ModelBatch` and `TrainBatchOutput`
+- `RolloutState.detach`, and `dataclasses.replace(state, history=...)`, which keeps everything
+  else a state records (its member count, 1.5) while swapping its history or memory;
+  `RolloutState.repeat(x)`, which repeats a batch-sized tensor once per member, arrives with members
+  (step 3); `ModelBatch` and `TrainBatchOutput`
   (exported, 1.4); and the loss itself, `loss_fn(prediction, label, ctx)`.
 
 A term is a named scalar: the objective adds it to the loss with its weight and puts it in
@@ -1128,7 +1130,8 @@ a `ReportsMetrics` protocol, and one that also reports them in validation implem
 which extends it; both are checked once, when the trainer is built. A loader's own batch type
 (3.3) follows the same form. Steps 3 and 4
 use the same pattern for ensemble members and channel indices. The other optional members of an
-objective (`after_batch`, `state_dict`) move to the same form in a follow-up. Two places where it
+objective (`after_batch`, `state_dict`) stay duck-typed: a base class with typed defaults (#1163)
+cost more than it caught. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a
 plain `Tensor` and drops them, and checkpoint types, because a checkpoint comes from disk and the
 check where it loads is all there is.

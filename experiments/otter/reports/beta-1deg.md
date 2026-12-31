@@ -341,6 +341,33 @@ included) scores within 1–2% on every row, which is inside the run-to-run nois
 temperature and salinity). The loss difference between the Otter runs and the earlier control explains none of
 the gap.
 
+## Standard metrics
+
+The team's reviewed figure suite (`samudra viz`) ran on the same 8-year forecasts. Its figures are on the results
+page, not in git.
+
+**Neither model keeps up with the ocean's warming.** Over 2015–2022, OM4's ocean gains heat steadily, and its
+global-mean temperature rises 0.014 °C. Linear trends in full-depth heat content:
+
+| | Trend (ZJ a year) | Share of OM4's |
+| --- | --- | --- |
+| OM4 | +10.0 | 100% |
+| Samudra 2 (`mse`) | +2.4 | 24% |
+| Otter, patch 2 | −2.5 | −25% |
+| Otter, patch 3 | −3.8 | −38% |
+
+Otter follows OM4's global-mean temperature closely for the first two years, then stops warming. Samudra 2 falls below
+OM4 in the first months, then warms at about a quarter of OM4's rate. The scorecard doesn't show this, because the gap
+is small next to RMSE. For a climate emulator it is the most important miss, and both models have it.
+
+**Distributions and El Niño look right.** The 8-year distributions of temperature, salinity, sea surface height and
+currents match OM4's for every model. Otter's Niño 3.4 index follows OM4's through the 2015–16 El Niño and after (the
+suite draws this for the first model only).
+
+**Otter keeps more small-scale structure.** Against satellite observations (OISST and DUACS), at the scales a 1° grid
+resolves, Otter keeps more small-scale variance in sea surface temperature anomalies and eddy kinetic energy than
+Samudra 2. Both have far less than observed. Patch 3 keeps the most, which may include its seams.
+
 ## Why did one do better?
 
 Asking why splits into two questions. First, is something wrong on our side, a mistake that makes the comparison

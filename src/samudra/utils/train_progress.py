@@ -62,12 +62,13 @@ class TrainBatchProgress:
     """One global train-loader batch's counts, its epoch, its timing, and
     whether the optimizer stepped after it.
 
-    The trainer fills in ``batch_seconds`` and ``optimizer_stepped``; the
-    counts come from the batch. ``epoch`` is the batch's epoch, counted from
-    1 as ``Trainer.fit`` and ``Callback.on_epoch_start`` count it. ``TrainProgress`` accumulates them across
-    batches and workers. CUDA training synchronizes before reading batch wall
-    time so ``progress/gpu_seconds`` and throughput metrics include queued GPU
-    work.
+    The counts come from the batch, and the trainer fills in the rest.
+    ``epoch`` counts from 1, as ``Trainer.fit`` and ``Callback.on_epoch_start``
+    do. ``TrainProgress`` accumulates the counts across batches and workers.
+    CUDA training synchronizes before reading batch wall time so
+    ``progress/gpu_seconds`` and throughput metrics include queued GPU work.
+    Callbacks and the objective's ``after_batch`` share one instance per
+    batch: read it, don't change it.
     """
 
     counts: BatchCounts

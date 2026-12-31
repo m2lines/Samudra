@@ -75,7 +75,7 @@ def test_train_batch_progress_counts_global_training_units():
 
 def test_train_batch_progress_throughput_metrics_use_batch_seconds():
     batch = make_model_batch(batch_size=1, output_channels=1, output_grid=(2, 3))
-    progress = TrainBatchProgress(batch.counts(world_size=2), epoch=0)
+    progress = TrainBatchProgress(batch.counts(world_size=2), epoch=1)
     progress.batch_seconds = 0.5
 
     metrics = progress.to_throughput_metrics()

@@ -14,6 +14,7 @@ marks ever stops being a type error.
 
 import dataclasses
 from collections.abc import Iterator
+from typing import cast
 
 import pytest
 import torch
@@ -188,6 +189,7 @@ class CountsUpdates(DoubleOnBothGrids):
 
     def __init__(self) -> None:
         self.seen: list[tuple[int, bool]] = []
+        self.weights: list[float] = []
 
     def after_batch(
         self,
@@ -197,6 +199,7 @@ class CountsUpdates(DoubleOnBothGrids):
         progress: TrainBatchProgress,
     ) -> None:
         self.seen.append((progress.epoch, progress.optimizer_stepped))
+        self.weights.append(cast(Scale, emulator.network).weight.item())
 
 
 def test_after_batch_knows_the_epoch_and_which_batches_end_an_update():
@@ -221,6 +224,11 @@ def test_after_batch_knows_the_epoch_and_which_batches_end_an_update():
         (2, True),
         (2, True),
     ]
+    # It sees the weights after the update: they change exactly at the
+    # batches that end one.
+    before = [0.0, *objective.weights[:-1]]
+    changed = [after != was for was, after in zip(before, objective.weights)]
+    assert changed == [stepped for _, stepped in objective.seen]
     assert trainer.train_progress.optimizer_steps == 4
 
 

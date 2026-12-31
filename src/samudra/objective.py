@@ -77,6 +77,9 @@ class Objective[B: TrainBatch](Protocol):
     get as ``BatchEnd.progress``: its ``epoch``, and whether the optimizer
     stepped after this micro-batch (``optimizer_stepped``), so state that
     should change once per update, under gradient accumulation too, can.
+    When it did, the update has already happened: the emulator holds the new
+    weights (a teacher copies those), the gradients are zeroed, and a
+    schedule that steps per update has stepped.
 
     An objective that reports metrics implements :class:`ReportsMetrics`, and
     one that also reports them in validation implements :class:`Validates`.

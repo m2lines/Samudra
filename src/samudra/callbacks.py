@@ -70,8 +70,8 @@ class BatchEnd:
     ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
     library's data, or a loader's own ``TrainBatch``. ``logs`` holds the
     batch's metrics, averaged across ranks, as they are sent to W&B.
-    ``progress`` says how much data the batch held, how long it took and
-    whether the optimizer stepped after it.
+    ``progress`` says the batch's epoch, how much data it held, how long it
+    took and whether the optimizer stepped after it.
     """
 
     batch: TrainBatch

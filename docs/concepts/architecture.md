@@ -87,43 +87,45 @@ steps.
 
 Every objective has two methods: `window(stage)`, described below, and
 `loss(emulator, batch)`, which returns a `TrainBatchOutput` holding the loss.
-It can do more by implementing optional *protocols*: sets of methods, which a
-class implements by defining them, without subclassing anything. The trainer
-checks which of them an objective implements once, when it is built, so a
-method with the wrong signature fails before any data loads rather than in
-the middle of an epoch.
+That is all most objectives need. Two kinds of addition are declared, and
+the trainer checks them once, when it is built:
 
-- **`ReportsMetrics`: named metrics.** An objective can report named scalar
-  metrics, such as each term of its loss. It declares their names in
-  `metric_names` and returns a 0-d tensor for each in
+- **Named metrics.** An objective can report named scalar metrics, such as
+  each term of its loss. It declares their names in `metric_names` (the
+  `ReportsMetrics` protocol) and returns a 0-d tensor for each in
   `TrainBatchOutput.metrics` on every batch. They are logged as
-  `train/batch/<name>` and `train/mean/<name>`.
-- **`Validates`: the same metrics in validation.** It adds
-  `validate(emulator, batch)`, which returns the same names; one-step
-  validation calls it on each batch and logs them as `val/<name>`.
-  Checkpoints are chosen once an epoch, so the `validation_score` that selects
-  them can be `train/mean/<name>` or `val/<name>`, not a per-batch metric.
-- **`UpdatesAfterBatch`: state that changes as training goes.**
-  `after_batch(emulator, batch, output, progress)` runs after every training
-  batch, once its gradients are computed and the optimizer has stepped if it
-  was due. `output` is what `loss` returned, and `progress` is the batch's
-  `TrainBatchProgress`, the same one callbacks get: its `optimizer_stepped`
-  says whether the optimizer stepped after this batch, which with gradient
-  accumulation is only every few batches. `Rollout` uses it to re-estimate the
-  dynamic loss's channel weights (`loss: dynamic`), so a subclass of `Rollout`
-  that overrides `after_batch` calls `super().after_batch`. A dynamic loss
-  needs a `Rollout`: building a trainer from a config that pairs it with
-  another objective fails.
-- **`KeepsState`: state that checkpoints save.** `checkpoint_state()` returns
-  a dictionary of the objective's state, or `None` if it has none, and
-  `load_checkpoint_state(state)` restores it when a run resumes. `Rollout`
-  saves its loss's state, such as the dynamic loss's weights. The names differ
-  from a `torch.nn.Module`'s `state_dict`, so an objective that is a module
-  saves nothing by accident, such as a copy of the emulator it holds. An
-  objective module with trainable parameters of its own (learned loss weights,
-  say) is trained along with the emulator, so it must implement `KeepsState`
-  to save them; the trainer refuses one that doesn't. Every GPU must hold the
-  same state, since checkpoints save the main process's.
+  `train/batch/<name>` and `train/mean/<name>`. An objective that also
+  defines `validate(emulator, batch)` (`Validates`) returns the same names
+  from it; one-step validation calls it on each batch and logs them as
+  `val/<name>`. Checkpoints are chosen once an epoch, so the
+  `validation_score` that selects them can be `train/mean/<name>` or
+  `val/<name>`, not a per-batch metric.
+- **State, and work after each batch.** An objective with state of its own
+  subclasses `ObjectiveModule`, an `nn.Module`. Its state is a module's
+  state: parameters and buffers (a learned loss weight, a teacher network, a
+  counter) are in its `state_dict`, which checkpoints save and restore, and
+  anything that isn't a tensor goes through PyTorch's `get_extra_state` and
+  `set_extra_state`. Its trainable parameters are trained with the
+  emulator's. It receives the emulator as an argument and must not hold it.
+  Its `after_batch(emulator, end)` runs after every training batch, after the
+  callbacks, with the same `BatchEnd` they get: the batch, what `loss`
+  returned, the batch's logs and its `progress`, whose `optimizer_stepped`
+  says whether the optimizer stepped after it (with gradient accumulation,
+  only every few batches). It does nothing unless overridden.
+
+The base class gives these defaults, so the trainer never asks whether an
+objective has a hook, and a type checker checks an override's signature. An
+objective that is an `nn.Module` must subclass `ObjectiveModule`, and one
+that isn't mustn't define `after_batch` or `state_dict`; the trainer refuses
+either, so state can't be left out of a checkpoint by accident. Every GPU
+must hold the same state, since checkpoints save the main process's.
+
+`Rollout` is an `ObjectiveModule`. With the dynamic loss (`loss: dynamic`),
+its `after_batch` re-estimates the channel weights, which are its extra
+state. That `after_batch` is final, so a subclass can't drop the update; a
+variant that also acts after each batch holds a `Rollout` and calls its
+`after_batch`. A dynamic loss needs a `Rollout`: building a trainer from a
+config that pairs it with another objective fails.
 
 The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
 batch size and gradient accumulation for each epoch. The objective's

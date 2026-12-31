@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import dataclasses
 import json
 import logging
@@ -39,7 +40,7 @@ from samudra.curriculum import Curriculum
 from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
-from samudra.objective import Rollout, TrainBatchOutput, Window, state_hook
+from samudra.objective import ObjectiveModule, Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
@@ -593,7 +594,6 @@ def checkpoint_trainer():
     trainer.start_epoch = 1
     trainer.train_progress = TrainProgress()
     trainer.objective = Rollout(torch.nn.MSELoss())
-    trainer.keeps_state = state_hook(trainer.objective, trainer.model)
     trainer.scheduler = None
     return trainer
 
@@ -1119,7 +1119,6 @@ def test_load_state_dict_resumes_after_the_saved_epoch():
     trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.1)
     trainer.scheduler = None
     trainer.objective = Rollout(cast(Any, object()))
-    trainer.keeps_state = state_hook(trainer.objective, trainer.model)
     trainer._ema = EMATracker(trainer.model, decay=0.5)
     trainer.train_progress = TrainProgress()
     trainer.start_epoch, trainer.num_batches_seen = 3, 7  # epoch 2 is trained
@@ -1360,30 +1359,14 @@ class StatelessObjective:
         raise AssertionError("not called")
 
 
-class HoldsTheEmulator(torch.nn.Module, StatelessObjective):
-    """A module objective whose only parameters are the emulator's."""
-
-    def __init__(self, emulator):
-        super().__init__()
-        self.emulator = emulator
-
-
-@pytest.mark.parametrize(
-    "objective",
-    [lambda emulator: StatelessObjective(), HoldsTheEmulator],
-    ids=["plain", "module"],
-)
-def test_a_stateless_objective_checkpoints_without_objective_state(
-    checkpoint_trainer, objective
-):
+def test_a_plain_objective_checkpoints_no_objective_state(checkpoint_trainer):
     trainer = checkpoint_trainer
     saved = trainer.state_dict()
-    trainer.objective = objective(trainer.model)
-    trainer.keeps_state = state_hook(trainer.objective, trainer.model)
+    trainer.objective = StatelessObjective()
 
-    assert "loss_fn_state" not in trainer.state_dict()
-    with pytest.raises(ValueError, match="keeps no state"):
-        trainer.load_state_dict({**saved, "loss_fn_state": {"scale": 1}})
+    assert "objective" not in trainer.state_dict()
+    with pytest.raises(ValueError, match="keeps none"):
+        trainer.load_state_dict(saved)
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -1430,13 +1413,19 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
         )
 
 
-class WeightedRollout(torch.nn.Module):
-    """A rollout whose loss carries a learned scale, as learned loss weights do."""
+class WeightedRollout(ObjectiveModule):
+    """A rollout whose loss carries a learned scale, as learned loss weights do,
+    and that counts optimizer updates in a buffer, as a teacher's EMA would.
+    """
+
+    updates: torch.Tensor
 
     def __init__(self, loss_fn):
         super().__init__()
         self.rollout = Rollout(loss_fn)
         self.log_scale = torch.nn.Parameter(torch.zeros(()))
+        self.register_buffer("updates", torch.zeros((), dtype=torch.long))
+        self.stepped: list[bool] = []
 
     def window(self, stage):
         return self.rollout.window(stage)
@@ -1448,12 +1437,10 @@ class WeightedRollout(torch.nn.Module):
             output.loss_per_channel,
         )
 
-    def checkpoint_state(self):
-        return {"log_scale": self.log_scale.detach().clone()}
-
-    def load_checkpoint_state(self, state):
-        with torch.no_grad():
-            self.log_scale.copy_(state["log_scale"])
+    def after_batch(self, emulator, end):
+        self.rollout.after_batch(emulator, end)
+        self.stepped.append(end.progress.optimizer_stepped)
+        self.updates += int(end.progress.optimizer_stepped)
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -1462,7 +1449,7 @@ class WeightedRollout(torch.nn.Module):
     [("mock-om4", "train_default.yaml")],
     indirect=True,
 )
-def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
+def test_an_objective_module_is_trained_acts_after_each_batch_and_resumes(
     trainer_pair: TrainPair,
 ):
     _, base = trainer_pair
@@ -1471,47 +1458,8 @@ def test_an_objective_module_is_trained_and_checkpointed_with_the_emulator(
         base.model,
         objective,
         base.data,
-        curriculum=Curriculum.constant(1, batch_size=2),
-        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
-        eval_with_ema=False,
-        max_train_batches=1,
-    )
-
-    trainer.fit(1)
-
-    assert float(objective.log_scale) != 0.0
-    saved = trainer.state_dict()["loss_fn_state"]
-    torch.testing.assert_close(saved["log_scale"], objective.log_scale.detach())
-
-
-class RecordsUpdates(Rollout):
-    """A rollout that records, after each batch, whether the optimizer stepped."""
-
-    def __init__(self, loss_fn):
-        super().__init__(loss_fn)
-        self.stepped: list[bool] = []
-
-    def after_batch(self, emulator, batch, output, progress):
-        super().after_batch(emulator, batch, output, progress)
-        self.stepped.append(progress.optimizer_stepped)
-
-
-@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
-@pytest.mark.parametrize(
-    "data_source,config_name",
-    [("mock-om4", "train_default.yaml")],
-    indirect=True,
-)
-def test_after_batch_learns_which_batches_ended_in_an_optimizer_step(
-    trainer_pair: TrainPair,
-):
-    _, base = trainer_pair
-    objective = RecordsUpdates(cast(Rollout, base.objective).loss_fn)
-    trainer = Trainer(
-        base.model,
-        objective,
-        base.data,
         curriculum=Curriculum.constant(1, batch_size=2, gradient_accumulation_steps=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
         eval_with_ema=False,
         max_train_batches=3,
     )
@@ -1520,22 +1468,39 @@ def test_after_batch_learns_which_batches_ended_in_an_optimizer_step(
 
     # Every second batch steps, and so does an epoch's last.
     assert objective.stepped == [False, True, True]
+    assert float(objective.log_scale) != 0.0
+    # The checkpoint's tensors alias the live ones, as a saved file's wouldn't.
+    saved = copy.deepcopy(trainer.state_dict())
+    log_scale = objective.log_scale.detach().clone()
+    with torch.no_grad():
+        objective.log_scale.zero_()
+        objective.updates.zero_()
+    trainer.load_state_dict(saved)
+    torch.testing.assert_close(objective.log_scale.detach(), log_scale)
+    assert int(objective.updates) == 2
 
 
-class OldAfterBatch(Rollout):
-    def after_batch(self, emulator, batch, output):  # type: ignore[override]
+class OldAfterBatch(StatelessObjective):
+    def after_batch(self, emulator, batch, output):
         pass
 
 
-class HalfState(StatelessObjective):
-    def checkpoint_state(self):
-        return {}
-
-
 class UnsavedWeights(torch.nn.Module, StatelessObjective):
-    def __init__(self, loss_fn):
+    def __init__(self, emulator):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(()))
+
+
+class HoldsTheEmulator(ObjectiveModule):
+    def __init__(self, emulator):
+        super().__init__()
+        self.emulator = emulator
+
+    def window(self, stage):
+        return Window(steps=stage.length)
+
+    def loss(self, emulator, batch):
+        raise AssertionError("not called")
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -1547,43 +1512,39 @@ class UnsavedWeights(torch.nn.Module, StatelessObjective):
 @pytest.mark.parametrize(
     "objective,problem",
     [
-        (OldAfterBatch, "after_batch must take"),
-        (lambda loss_fn: HalfState(), "defines checkpoint_state but not"),
-        (UnsavedWeights, "trainable parameters"),
+        (lambda emulator: OldAfterBatch(), "which the trainer doesn't call"),
+        (UnsavedWeights, "subclass samudra.ObjectiveModule"),
+        (HoldsTheEmulator, "holds the emulator"),
     ],
-    ids=["after_batch-signature", "half-state", "unsaved-module-weights"],
+    ids=["old-hooks", "module-not-objective-module", "holds-the-emulator"],
 )
-def test_a_misshapen_objective_hook_fails_when_the_trainer_is_built(
+def test_an_objective_whose_state_checkpoints_would_miss_fails_when_built(
     trainer_pair: TrainPair, objective, problem
 ):
     _, base = trainer_pair
     with pytest.raises(TypeError, match=problem):
         Trainer(
             base.model,
-            objective(cast(Rollout, base.objective).loss_fn),
+            objective(base.model),
             base.data,
             curriculum=Curriculum.constant(1, batch_size=2),
         )
 
 
-def test_dynamic_loss_state_keeps_its_checkpoint_format(checkpoint_trainer):
+def test_dynamic_loss_weights_load_from_the_old_checkpoint_key(checkpoint_trainer):
     trainer = checkpoint_trainer
     loss_fn = DynamicLoss(
         torch.nn.MSELoss(), limit=None, device=torch.device("cpu"), num_channels=3
     )
     trainer.objective = Rollout(loss_fn)
-    trainer.keeps_state = state_hook(trainer.objective, trainer.model)
-    # The objective's state as checkpoints written before its hooks were typed
-    # saved it.
+    # Checkpoints written before ObjectiveModule saved only these weights.
     scale = torch.tensor([1.0, 2.0, 3.0])
     old = {**trainer.state_dict(), "loss_fn_state": {"per_channel_scale": scale}}
+    del old["objective"]
 
     trainer.load_state_dict(old)
 
     torch.testing.assert_close(loss_fn.loss_scale_per_channel(), scale)
-    torch.testing.assert_close(
-        trainer.state_dict()["loss_fn_state"], {"per_channel_scale": scale}
-    )
 
 
 def test_progress_bar_ignores_a_batch_outside_an_epoch():

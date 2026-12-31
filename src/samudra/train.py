@@ -43,16 +43,14 @@ from samudra.data import OceanData, StageLoaders, TrainerData
 from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import (
-    KeepsState,
     Objective,
     ObjectiveLoss,
+    ObjectiveModule,
     Rollout,
     TrainBatchOutput,
-    UpdatesAfterBatch,
     Validates,
     Window,
-    after_batch_hook,
-    state_hook,
+    objective_module,
 )
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -265,12 +263,10 @@ class Trainer[B: TrainBatch]:
                 f"{type(objective).__name__} defines validate but declares no "
                 "metric_names; declare the names validate returns"
             )
-        # The objective's optional hooks, each checked once; None means the
-        # objective doesn't implement it, and the loop skips it.
-        self.updates_after_batch: UpdatesAfterBatch[B] | None = after_batch_hook(
-            objective
-        )
-        self.keeps_state: KeepsState | None = state_hook(objective, self.model)
+        # Checked once: a module objective must be an ObjectiveModule, holding
+        # none of the emulator, and a plain one mustn't define hooks the
+        # trainer wouldn't call.
+        objective_module(objective, self.model)
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -603,14 +599,13 @@ class Trainer[B: TrainBatch]:
             batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
             for callback in self.callbacks:
                 callback.on_batch_end(self, batch_end)
+            if (module := self._objective_module) is not None:
+                module.after_batch(self.model, batch_end)
             # Don't keep this batch on the device through the next one's forward pass.
             del batch_end
 
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
-
-            if (updates := self.updates_after_batch) is not None:
-                updates.after_batch(self.model, batch, batch_output, batch_progress)
 
             if (
                 max_optimizer_steps is not None
@@ -671,16 +666,36 @@ class Trainer[B: TrainBatch]:
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
         }
-        # Saved under the name it had when the dynamic loss's weights were the
-        # only objective state, so checkpoints load across versions.
-        if self.keeps_state is not None and (
-            (objective_state := self.keeps_state.checkpoint_state()) is not None
-        ):
-            state["loss_fn_state"] = objective_state
+        if (module := self._objective_module) is not None:
+            state["objective"] = module.state_dict()
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
             state["scheduler_interval"] = self._schedule_interval
         return state
+
+    @property
+    def _objective_module(self) -> ObjectiveModule[B] | None:
+        """The objective, if it has hooks and state (an ``ObjectiveModule``)."""
+        objective = self.objective
+        return objective if isinstance(objective, ObjectiveModule) else None
+
+    def _load_objective_state(self, checkpoint: dict[str, Any]) -> None:
+        """Restore the objective's state, strictly."""
+        module = self._objective_module
+        state = checkpoint.get("objective")
+        # Before ObjectiveModule, a Rollout saved only its dynamic loss's
+        # weights, as loss_fn_state: its extra state now.
+        legacy = checkpoint.get("loss_fn_state")
+        if module is None:
+            if state is not None or legacy is not None:
+                raise ValueError(
+                    "This checkpoint saved its objective's state, but this trainer's "
+                    f"objective ({type(self.objective).__name__}) keeps none: "
+                    "resume it with the objective it was trained with"
+                )
+            return
+        # Strict, so an objective whose state the checkpoint lacks fails here.
+        module.load_state_dict({"_extra_state": legacy} if state is None else state)
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
         """Restore a saved state.
@@ -734,15 +749,7 @@ class Trainer[B: TrainBatch]:
                     f"scheduler.interval: {saved_interval}, or fine-tune instead"
                 )
             self.scheduler.load_state_dict(checkpoint["scheduler"])
-        objective_state = checkpoint.get("loss_fn_state")
-        if self.keeps_state is not None:
-            self.keeps_state.load_checkpoint_state(objective_state)
-        elif objective_state is not None:
-            raise ValueError(
-                "This checkpoint saved its objective's state, but this trainer's "
-                f"objective ({type(self.objective).__name__}) keeps no state: "
-                "resume it with the objective it was trained with"
-            )
+        self._load_objective_state(checkpoint)
 
         self.start_epoch = checkpoint["epoch"] + 1
         self.num_batches_seen = checkpoint.get("num_batches_seen", 0)

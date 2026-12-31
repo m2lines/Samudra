@@ -18,11 +18,15 @@ them, while a copy of the loop can change any of them.
 
 ## Terms
 
-- An **emulator** (`sam.Emulator`) wraps a neural network. One call of its `step` is a *model call*: from the current
-  state and the forcing, it predicts the next `output_steps` states (one, for most models).
-- A **history** is the newest `input_steps` states of the prognostic variables (the ones the model predicts),
-  normalized and stacked by time into channels, oldest first: `(batch, input_steps * channels, lat, lon)`. With two
-  input steps of five variables, a history has ten channels, the older state's five and then the newer state's.
+- An **emulator** (`sam.Emulator`) wraps a neural network. One call of its `step` is a *model call*: from the
+  newest `input_steps` states and the forcing, it predicts the next `output_steps` states. Both counts come from the
+  data's settings; Samudra 2 takes two states and predicts one, and `output_steps` is never more than `input_steps`.
+- Every tensor in a rollout is *normalized*: each variable is shifted by its mean and divided by its standard
+  deviation, from statistics stored with the data.
+- A **history** is the newest `input_steps` states of the prognostic variables (the ones the model predicts), stacked
+  by time into channels, oldest first: `(batch, input_steps * channels, lat, lon)`. With two input steps of five
+  variables, a history has ten channels, the older state's five and then the newer state's. A tensor laid out this
+  way, one block of channels per time, is *time-major*.
 - A **rollout state** (`sam.RolloutState`) is what carries from one model call to the next: the history, and any
   *memory* the emulator keeps (an LSTM's hidden state, say; `None` for most emulators).
 - A **batch** (`sam.ModelBatch`) holds a window of consecutive model calls for several samples, stacked on a leading
@@ -62,16 +66,21 @@ class MyRollout(sam.Rollout):
                 state, step.forcing, batch.ctx, **step.inputs
             )
             loss_per_channel = loss_per_channel + self.loss_fn(  # compared with what
-                *emulator.loss_coordinates(state.history, prediction, step.label),
-                batch.ctx,
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
             state = next_state  # what the next step takes
         return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)  # combined
 ```
 
 A subclass keeps the rest of `Rollout`: `window`, which asks the data for as many steps as the curriculum's rollout
-length; `after_batch`, which refreshes a dynamic loss's channel weights; and the checkpointing of the loss's state.
-`self.loss_fn` and `self.detach_every` are the objective's settings.
+length; `after_batch`, which refreshes the weights of a *dynamic loss* (one that weights each channel by its recent
+error, as Samudra 2 trains with); and the checkpointing of the loss's state. `self.loss_fn` and `self.detach_every`
+are the objective's settings.
+
+Two additions to the recipe are planned, for data that supplies inputs to the first state and for steps that have no
+label: `start` will take `**batch.start_inputs`, and the comparison will sit under `if step.label is not None:`. A copy
+without the first keeps working while no emulator declares inputs to its first state, and a copy without the guard
+keeps working on data whose every step has a label.
 
 ### Each line answers one question
 
@@ -94,14 +103,15 @@ Each name below is public, and its docstring states its contract.
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.
   Neither is detached.
-- `emulator.loss_coordinates(history, prediction, label) -> (prediction, label)` puts a prediction and its label in
-  the target's coordinates. `history` is the one the prediction was made from, `state.history` before the step.
+- `emulator.loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)` returns the loss's
+  arguments: the prediction and its label in the target's coordinates, and the context. `state` is the one the
+  prediction was made from, the state passed to `step`.
 - `emulator.advance_history(history, states)` drops the oldest `output_steps` states from a history and appends
   `states`, one model call's worth, keeping the history's shape. `step` does this with its prediction; passing a
   step's `label` feeds the next step the truth instead.
 - `emulator.newest(history)` is the newest state in a history, `(batch, channels, lat, lon)`.
-- `state.detach()` cuts a state from the autograd graph. `state.replace(history=..., memory=...)` swaps the history,
-  the memory or both, and keeps everything else; a new history must have the old one's shape.
+- `state.detach()` cuts a state from the autograd graph. `state.replace(history=..., memory=...)` swaps the named
+  fields and keeps the rest, as `dataclasses.replace` does; a new history must have the old one's shape.
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
 - `sam.TrainBatchOutput(loss, loss_per_channel, metrics)` is what `loss` returns. `loss` is the scalar the trainer
@@ -139,8 +149,7 @@ class ScheduledSampling(sam.Rollout):
                 state, step.forcing, batch.ctx, **step.inputs
             )
             loss_per_channel = loss_per_channel + self.loss_fn(
-                *emulator.loss_coordinates(state.history, prediction, step.label),
-                batch.ctx,
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
             if torch.rand(()) < self.p_truth:  # added
                 history = emulator.advance_history(state.history, step.label)  # added
@@ -149,8 +158,8 @@ class ScheduledSampling(sam.Rollout):
         return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
 ```
 
-On a step that draws the truth, the newest state in the next history is the label; the older states are whatever the
-earlier steps fed in, and an emulator's memory is still the one its prediction made. With `p_truth=1.0`, every step
+On a step that draws the truth, the newest `output_steps` states in the next history are the label's; the older ones
+are whatever the earlier steps fed in, and an emulator's memory is still the one its prediction made. With `p_truth=1.0`, every step
 starts from the data's own history (teacher forcing), and the rollout's loss is the sum of each step's one-step loss.
 With `p_truth=0.0` it is `Rollout`.
 
@@ -181,7 +190,7 @@ objective:
 
 ## Other variants
 
-Each is a line or two in a copy of the recipe.
+Each is a small edit to a copy of the recipe.
 
 - **The loss on the last step only.** Compare only when `index == len(batch) - 1`.
 - **Discounted steps.** Multiply each step's loss by `self.discount ** index`.
@@ -196,19 +205,9 @@ Each is a line or two in a copy of the recipe.
 - **Noise on the initial state.** Start from `batch[0].prognostic + self.sigma * torch.randn_like(batch[0].prognostic)`.
 - **Starting from a stored state.** Start from a history the objective kept from an earlier rollout, in place of
   `batch[0].prognostic` (replay).
-- **A term over the whole rollout.** Add it to the loss, declare its name in `metric_names`, and return it in
-  `metrics` so that it is logged:
-
-    ```python
-    class Penalized(sam.Rollout):
-        metric_names = ("penalty",)
-        ...
-        return sam.TrainBatchOutput(
-            loss_per_channel.mean() + self.weight * penalty,
-            loss_per_channel,
-            metrics={"penalty": penalty.detach()},
-        )
-    ```
+- **A term over the whole rollout.** Compute it in the loop, as a 0-d tensor `term`, and return
+  `sam.TrainBatchOutput(loss_per_channel.mean() + self.term_weight * term, loss_per_channel, metrics={"term":
+  term.detach()})`. Declare its name with `metric_names = ("term",)` on the class, so that it is logged.
 
 If you find yourself making the same edit to the recipe as another experiment did, that is worth an issue: a
 repeated edit is the evidence for a helper or a hook in the library.

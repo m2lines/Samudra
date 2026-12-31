@@ -175,8 +175,7 @@ class Rollout:
                 state, step.forcing, batch.ctx, **step.inputs
             )
             loss_per_channel = loss_per_channel + self.loss_fn(  # compared with what
-                *emulator.loss_coordinates(state.history, prediction, step.label),
-                batch.ctx,
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
             state = next_state  # what the next step takes
         return TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)  # combined
@@ -209,19 +208,14 @@ class Rollout:
             # up-to-date, unscaled loss signal
             with torch.no_grad():
                 first = batch[0]
-                pred, _ = emulator.step(
-                    emulator.start(first.prognostic, batch.ctx),
-                    first.forcing,
-                    batch.ctx,
-                    **first.inputs,
-                )
+                state = emulator.start(first.prognostic, batch.ctx)
+                pred, _ = emulator.step(state, first.forcing, batch.ctx, **first.inputs)
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.
                 if not isinstance(self.loss_fn, DynamicLoss):
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
-                    *emulator.loss_coordinates(first.prognostic, pred, first.label),
-                    batch.ctx,
+                    *emulator.loss_coordinates(state, pred, first.label, batch.ctx)
                 )
             update(raw_loss)
 

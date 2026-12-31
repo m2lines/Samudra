@@ -8,7 +8,7 @@ import contextlib
 import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, final, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, final, get_args
 
 import cftime
 import numpy as np
@@ -39,10 +39,6 @@ CHECKPOINT_FORMAT = 1
 Precision = Literal["fp32", "bf16"]
 
 
-# Marks a field ``RolloutState.replace`` keeps; ``None`` is a valid memory.
-_KEEP: Any = object()
-
-
 @dataclasses.dataclass(frozen=True)
 class RolloutState:
     """What a rollout carries from one step to the next.
@@ -59,45 +55,46 @@ class RolloutState:
     ``Emulator.start`` makes the first state and ``Emulator.step`` each next
     one. A training loop that changes a state between steps (feeding the next
     step the truth rather than the prediction, say) uses ``replace`` or
-    ``detach``, which keep whatever else the state records.
+    ``detach``, which keep every other field the state has, a subclass's
+    included.
     """
 
     history: Prognostic
     memory: Any = None
 
-    def detach(self) -> "RolloutState":
+    def detach(self) -> Self:
         """The same state, cut from the autograd graph.
 
         Gradients of anything computed from the result stop here: they don't
         reach the steps, or the data, that made this state.
         """
-        return RolloutState(
-            self.history.detach(),
-            pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
-        )
-
-    def replace(
-        self, *, history: Prognostic | None = None, memory: Any = _KEEP
-    ) -> "RolloutState":
-        """This state with its history, its memory or both swapped.
-
-        A field left out is kept, and so is everything else the state records;
-        ``memory=None`` clears the memory. A new ``history`` must have the
-        current one's shape, as ``Emulator.advance_history`` returns it, or
-        this raises a ``ValueError``. Nothing is detached: gradients flow
-        through the new history and memory as they would through the old.
-        """
-        if history is not None and history.shape != self.history.shape:
-            raise ValueError(
-                f"a rollout state's history has shape {tuple(self.history.shape)}; "
-                f"the replacement has shape {tuple(history.shape)}. Make it with "
-                "Emulator.advance_history, which keeps the shape"
-            )
         return dataclasses.replace(
             self,
-            history=self.history if history is None else history,
-            memory=self.memory if memory is _KEEP else memory,
+            history=self.history.detach(),
+            memory=pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
         )
+
+    def replace(self, **changes: Any) -> Self:
+        """This state with the named fields swapped, as ``dataclasses.replace``.
+
+        The fields are ``history`` and ``memory``, and any a subclass adds;
+        those not named are kept, and ``memory=None`` clears the memory. A new
+        ``history`` must be a tensor of the current one's shape, as
+        ``Emulator.advance_history`` returns it, or this raises a
+        ``ValueError``; an unknown field raises a ``TypeError``. Nothing is
+        detached: gradients flow through the new values as through the old.
+        """
+        if "history" in changes:
+            history = changes["history"]
+            shape = getattr(history, "shape", None)
+            if not isinstance(history, torch.Tensor) or shape != self.history.shape:
+                raise ValueError(
+                    "a rollout state's history has shape "
+                    f"{tuple(self.history.shape)}; the replacement is "
+                    f"{type(history).__name__} of shape {shape}. Make it with "
+                    "Emulator.advance_history, which keeps the shape"
+                )
+        return dataclasses.replace(self, **changes)
 
 
 class Emulator(torch.nn.Module):
@@ -325,19 +322,27 @@ class Emulator(torch.nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def loss_coordinates(
-        self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic
-    ) -> tuple[Prognostic, Prognostic]:
-        """The prediction and label in the coordinates the target compares.
+        self,
+        state: RolloutState,
+        prediction: Prognostic,
+        label: Prognostic,
+        ctx: BatchGrid,
+    ) -> tuple[Prognostic, Prognostic, BatchGrid]:
+        """The loss's arguments: the prediction, label and context, in the
+        coordinates the target compares.
 
-        ``prognostic`` is the history the prediction was made from (the
-        ``state.history`` passed to ``step``), and ``prediction`` and
-        ``label`` are one call's states, ``(batch, output_steps * channels,
-        lat, lon)``. It returns them as the target's increments, or as the
-        states themselves for ``States``, with the same shape. Training and
-        validation losses compare these: ``loss_fn(*emulator.loss_coordinates(
-        state.history, prediction, label), ctx)``.
+        ``state`` is the one the prediction was made from (the state passed
+        to ``step``), and ``prediction`` and ``label`` are one call's states,
+        ``(batch, output_steps * channels, lat, lon)``. It returns them as the
+        target's increments, or as the states themselves for ``States``, with
+        the same shape, and the context the loss reads them with. Training
+        and validation losses compare these: ``loss_fn(*emulator.
+        loss_coordinates(state, prediction, label, ctx))``.
         """
-        return self.target.loss_coordinates(prognostic, prediction, label)
+        prediction, label = self.target.loss_coordinates(
+            state.history, prediction, label
+        )
+        return prediction, label, ctx
 
     def advance_history(self, history: Prognostic, states: Prognostic) -> Prognostic:
         """``history`` moved on by one model call.
@@ -348,12 +353,20 @@ class Emulator(torch.nn.Module):
         prediction from ``step``, which advances its history this way, or a
         step's ``label``, which feeds the next step the truth instead (teacher
         forcing). Gradients flow through both inputs. It raises a
-        ``ValueError`` if ``states`` isn't one call's worth of channels.
+        ``ValueError`` if ``states`` isn't one call's worth of channels, or if
+        ``history`` holds fewer channels than a call predicts (more output
+        steps than input steps), which would change its shape.
         """
         if states.shape[1] != self.out_channels:
             raise ValueError(
                 f"advance_history takes one model call's states, {self.out_channels} "
                 f"channels, but got {states.shape[1]}"
+            )
+        if history.shape[1] < self.out_channels:
+            raise ValueError(
+                f"a history of {history.shape[1]} channels can't advance by a "
+                f"call's {self.out_channels}: an emulator can't predict more "
+                "steps than it takes as input"
             )
         return torch.cat((history[:, self.out_channels :], states), dim=1)
 
@@ -362,18 +375,30 @@ class Emulator(torch.nn.Module):
 
         ``history`` is laid out as a ``RolloutState``'s or a ``RolloutStep``'s
         ``prognostic`` is: ``input_steps`` states stacked by time into
-        channels, oldest first. A label or a prediction holds ``output_steps``
-        states instead, so this doesn't apply to it; its newest state is its
-        last ``channels`` channels, with ``channels`` the size of this
-        method's result. It raises a ``ValueError`` if ``history`` can't hold
-        ``input_steps`` states.
+        channels, oldest first, so a state is ``1 / input_steps`` of its
+        channels. A label or a prediction holds ``output_steps`` states
+        instead, so this doesn't apply to it; its newest state is its last
+        ``channels`` channels, with ``channels`` the size of this method's
+        result.
+
+        It raises a ``ValueError`` unless ``history``'s channels split into
+        ``input_steps`` states of a size that makes up a call's output in at
+        most ``input_steps`` steps. The emulator doesn't record the size of a
+        state, so that is all it can check: a label whose channels also split
+        that way, such as any label when ``output_steps`` equals
+        ``input_steps``, passes and gives a wrong answer.
         """
         channels, remainder = divmod(history.shape[1], self.input_steps)
-        if remainder or not channels or self.out_channels % channels:
+        if (
+            remainder
+            or not channels
+            or self.out_channels % channels
+            or self.out_channels // channels > self.input_steps
+        ):
             raise ValueError(
-                f"a history holds {self.input_steps} states of a number of "
-                f"channels dividing the output's {self.out_channels}, but this "
-                f"one has {history.shape[1]} channels"
+                f"a history holds {self.input_steps} states, each a whole "
+                f"fraction of a call's {self.out_channels} output channels, but "
+                f"this one has {history.shape[1]} channels"
             )
         return history[:, -channels:]
 

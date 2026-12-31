@@ -13,6 +13,7 @@ from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.train_progress import TrainBatchProgress
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,10 +101,18 @@ class Objective[B: TrainBatch](Protocol):
     the emulator.
 
     An objective with state of its own may also define
-    ``after_batch(emulator, batch, output)``, which the trainer calls after
-    every micro-batch's backward pass to update that state, and
-    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
-    save and restore it. Objectives with no state leave all three out.
+    ``after_batch(emulator, batch, output, progress)``, which the trainer calls
+    after every micro-batch's backward pass, and after the callbacks'
+    ``on_batch_end``, to update that state; and ``state_dict()`` and
+    ``load_state_dict(state)``, through which checkpoints save and restore it.
+    Objectives with no state leave all three out. ``progress`` is the
+    :class:`~samudra.utils.train_progress.TrainBatchProgress` that callbacks
+    get as ``BatchEnd.progress``: its ``epoch``, and whether the optimizer
+    stepped after this micro-batch (``optimizer_stepped``), so state that
+    should change once per update, under gradient accumulation too, can.
+    When it did, the update has already happened: the emulator holds the new
+    weights (a teacher copies those), the gradients are zeroed, and a
+    schedule that steps per update has stepped.
 
     An objective that reports metrics implements :class:`ReportsMetrics`, and
     one that also reports them in validation implements :class:`Validates`.
@@ -219,7 +228,11 @@ class Rollout:
         )
 
     def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
+        self,
+        emulator: Emulator,
+        batch: ModelBatch,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
     ) -> None:
         if (update := getattr(self.loss_fn, "update", None)) is None:
             return

@@ -59,17 +59,20 @@ class BatchCounts:
 
 @dataclasses.dataclass
 class TrainBatchProgress:
-    """One global train-loader batch's counts, timing, and whether the
-    optimizer stepped after it.
+    """One global train-loader batch's counts, its epoch, its timing, and
+    whether the optimizer stepped after it.
 
-    The trainer fills in ``batch_seconds`` and ``optimizer_stepped``; the
-    counts come from the batch. ``TrainProgress`` accumulates them across
-    batches and workers. CUDA training synchronizes before reading batch wall
-    time so ``progress/gpu_seconds`` and throughput metrics include queued GPU
-    work.
+    The counts come from the batch, and the trainer fills in the rest.
+    ``epoch`` counts from 1, as ``Trainer.fit`` and ``Callback.on_epoch_start``
+    do. ``TrainProgress`` accumulates the counts across batches and workers.
+    CUDA training synchronizes before reading batch wall time so
+    ``progress/gpu_seconds`` and throughput metrics include queued GPU work.
+    Callbacks and the objective's ``after_batch`` share one instance per
+    batch: read it, don't change it.
     """
 
     counts: BatchCounts
+    epoch: int
     optimizer_stepped: bool = False
     batch_seconds: float = 0.0
 
@@ -103,9 +106,14 @@ class TrainProgress:
 
     @contextlib.contextmanager
     def batch(
-        self, batch: "TrainBatch", *, world_size: int, device: torch.device
+        self,
+        batch: "TrainBatch",
+        *,
+        epoch: int,
+        world_size: int,
+        device: torch.device,
     ) -> Iterator[TrainBatchProgress]:
-        batch_progress = TrainBatchProgress(batch.counts(world_size))
+        batch_progress = TrainBatchProgress(batch.counts(world_size), epoch)
         _synchronize_cuda_if_needed(device)
         batch_start_time = time.perf_counter()
 

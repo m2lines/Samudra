@@ -65,7 +65,7 @@ def _train(rank, accumulation, conditional, *, cap=7, detect_unused=True, loss_f
         output_steps=1,
     )
     trainer = Trainer(
-        Emulator(_Scale(conditional), out_channels=1, input_steps=1),
+        Emulator(_Scale(conditional), out_channels=1, input_steps=1, output_steps=1),
         Rollout(loss_fn),
         data,
         curriculum=Curriculum.constant(1, 1, accumulation),
@@ -209,7 +209,7 @@ def _disagreeing_worker(rank, rendezvous):
             pytest.raises(ValueError, match="disagree on the objective's reports"),
         ):
             Trainer(
-                Emulator(_Scale(False), out_channels=1, input_steps=1),
+                Emulator(_Scale(False), out_channels=1, input_steps=1, output_steps=1),
                 Declared(mse),
                 data,
                 curriculum=Curriculum.constant(1, 1),

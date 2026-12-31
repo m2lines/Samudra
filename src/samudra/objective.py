@@ -163,12 +163,18 @@ class Validates(ReportsMetrics, Protocol):
 class Rollout:
     """Roll the emulator out over the batch, summing the per-step losses.
 
-    Each step's prediction becomes the next step's input, and each step
-    passes the batch's inputs for it (``RolloutStep.inputs``) to the emulator.
+    ``loss`` is the reference recipe for a training rollout, short enough to
+    copy into a subclass and edit. It starts from the data's input history,
+    steps the emulator under each step's forcing and inputs, compares each
+    prediction with the step's label through ``emulator.loss_coordinates``
+    (so with an ``Increments`` target it compares increments), feeds the
+    prediction to the next step, and sums the per-channel losses over the
+    steps. ``docs/concepts/rollout-recipe.md`` walks through it and shows
+    variants.
+
+    ``loss_fn(prediction, label, ctx)`` returns one loss per channel.
     ``detach_every`` cuts the gradient through the rollout state every that
     many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
-    target they compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
@@ -196,25 +202,20 @@ class Rollout:
         return Window(steps=stage.length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        loss_per_channel = torch.tensor(torch.nan)
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+        loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
-                state = state.detach()
-
-            pred, next_state = emulator.step(
+                state = state.detach()  # where gradients flow
+            prediction, next_state = emulator.step(  # what drives each step
                 state, step.forcing, batch.ctx, **step.inputs
             )
-
-            step_loss = self.loss_fn(
-                *emulator.loss_coordinates(state.history, pred, step.label),
-                batch.ctx,
+            loss_per_channel = loss_per_channel + self.loss_fn(  # compared with what
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
-            loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
-            state = next_state
-
-        return TrainBatchOutput(
-            torch.mean(loss_per_channel), loss_per_channel=loss_per_channel
+            state = next_state  # what the next step takes
+        return TrainBatchOutput(  # combined
+            loss_per_channel.mean(), loss_per_channel=loss_per_channel
         )
 
     def after_batch(
@@ -247,19 +248,14 @@ class Rollout:
             # up-to-date, unscaled loss signal
             with torch.no_grad():
                 first = batch[0]
-                pred, _ = emulator.step(
-                    emulator.start(first.prognostic, batch.ctx),
-                    first.forcing,
-                    batch.ctx,
-                    **first.inputs,
-                )
+                state = emulator.start(first.prognostic, batch.ctx)
+                pred, _ = emulator.step(state, first.forcing, batch.ctx, **first.inputs)
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.
                 if not isinstance(self.loss_fn, DynamicLoss):
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
-                    *emulator.loss_coordinates(first.prognostic, pred, first.label),
-                    batch.ctx,
+                    *emulator.loss_coordinates(state, pred, first.label, batch.ctx)
                 )
             update(raw_loss)
 

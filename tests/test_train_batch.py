@@ -151,7 +151,7 @@ def two_grid_trainer(
     **settings,
 ) -> Trainer[TwoGrids]:
     return Trainer(
-        Emulator(Scale(), out_channels=CHANNELS, input_steps=1),
+        Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
         objective,
         data,
         curriculum=Curriculum.constant(1, batch_size=2),
@@ -275,7 +275,7 @@ def _a_mismatched_objective_does_not_type_check() -> None:
     # Never run: Rollout reads ModelBatches, which TwoGridData doesn't yield,
     # so no batch type fits both.
     Trainer(  # type: ignore[misc]
-        Emulator(Scale(), out_channels=CHANNELS, input_steps=1),
+        Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
         Rollout(mse),
         TwoGridData(),
         curriculum=Curriculum.constant(1, batch_size=2),

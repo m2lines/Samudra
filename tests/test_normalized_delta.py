@@ -26,7 +26,7 @@ from samudra.callbacks import Callback
 from samudra.config import IncrementsConfig, LlcDataSourceConfig, TrainConfig
 from samudra.data import OceanData
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator, migrate_checkpoint
+from samudra.emulator import Emulator, RolloutState, migrate_checkpoint
 from samudra.objective import Rollout
 from samudra.stepper import validate_batch
 from samudra.targets import Increments, ResidualScale
@@ -77,6 +77,7 @@ def residual_model(
         ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
+        output_steps=output_steps,
         target=residual,
     )
 
@@ -116,7 +117,9 @@ def test_matches_the_reference_normalized_delta_objective():
     prognostic = torch.cat((prev, anchor), dim=1)
     # The emulator zeroes land before assembly.
     pred = head(model).decode(prognostic, torch.where(wet, d_ours, 0.0))
-    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
+    ours = mse(
+        *model.loss_coordinates(RolloutState(prognostic), pred, label, grid(wet))
+    )
     ours.sum().backward()
 
     d_ref = raw.clone().requires_grad_()
@@ -143,7 +146,9 @@ def test_chained_two_heads_match_the_two_head_objective():
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
     pred = head(model).decode(prognostic, torch.where(wet2, d_ours, 0.0))
-    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
+    ours = mse(
+        *model.loss_coordinates(RolloutState(prognostic), pred, label, grid(wet2))
+    )
     ours.sum().backward()
 
     # The second head's target is measured from the first head's prediction.
@@ -196,7 +201,7 @@ def test_an_unscaled_head_trains_any_loss_as_on_states():
     mae = loss_fn_from_metric("mae")
     wet2 = grid(torch.cat((wet, wet)))
     torch.testing.assert_close(
-        mae(*model.loss_coordinates(prognostic, pred, label), wet2),
+        mae(*model.loss_coordinates(RolloutState(prognostic), pred, label, wet2)),
         mae(pred, label, wet2),
     )
 

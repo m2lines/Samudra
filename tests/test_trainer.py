@@ -855,7 +855,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         assert trainer.model.input_steps == 2
         assert trainer.model.out_channels == label.shape[1]
 
-        trainer.model = Persistence(n_prog)
+        trainer.model = Persistence(n_prog, input_steps=2)
         trainer.eval_with_ema = False
         loss_fn = cast(Rollout, trainer.objective).loss_fn
         assert isinstance(trainer.data, OceanData)
@@ -921,8 +921,13 @@ def checkpoint_of(trainer: Trainer) -> Checkpoint:
 class Persistence(Emulator):
     """Predicts that the newest state persists."""
 
-    def __init__(self, channels):
-        super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
+    def __init__(self, channels, input_steps=1):
+        super().__init__(
+            torch.nn.Identity(),
+            out_channels=channels,
+            input_steps=input_steps,
+            output_steps=1,
+        )
 
     def predict(self, state, forcing, ctx, **inputs):
         return state.history[:, -self.out_channels :], state.memory
@@ -1573,7 +1578,7 @@ def test_find_unused_parameters_reaches_distributed_data_parallel(monkeypatch):
 
     monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", ddp)
     Trainer(
-        Emulator(torch.nn.Linear(1, 1), out_channels=1, input_steps=1),
+        Emulator(torch.nn.Linear(1, 1), out_channels=1, input_steps=1, output_steps=1),
         cast(Any, StatelessObjective()),
         cast(Any, SimpleNamespace(layout=TEST_DATA_LAYOUT)),
         curriculum=Curriculum.constant(length=1, batch_size=1),

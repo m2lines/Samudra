@@ -76,6 +76,7 @@ def residual_model(
         ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
+        output_steps=output_steps,
         target=residual,
     )
 

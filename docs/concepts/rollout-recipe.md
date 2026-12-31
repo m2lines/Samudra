@@ -20,7 +20,8 @@ them, while a copy of the loop can change any of them.
 
 - An **emulator** (`sam.Emulator`) wraps a neural network. One call of its `step` is a *model call*: from the
   newest `input_steps` states and the forcing, it predicts the next `output_steps` states. Both counts come from the
-  data's settings; Samudra 2 takes two states and predicts one, and `output_steps` is never more than `input_steps`.
+  data's settings, and the emulator keeps them as `emulator.input_steps` and `emulator.output_steps`; Samudra 2 takes
+  two states and predicts one, and `output_steps` is never more than `input_steps`.
 - Every tensor in a rollout is *normalized*: each variable is shifted by its mean and divided by its standard
   deviation, from statistics stored with the data.
 - A **history** is the newest `input_steps` states of the prognostic variables (the ones the model predicts), stacked
@@ -109,9 +110,11 @@ Each name below is public, and its docstring states its contract.
 - `emulator.advance_history(history, states)` drops the oldest `output_steps` states from a history and appends
   `states`, one model call's worth, keeping the history's shape. `step` does this with its prediction; passing a
   step's `label` feeds the next step the truth instead.
-- `emulator.newest(history)` is the newest state in a history, `(batch, channels, lat, lon)`.
-- `state.detach()` cuts a state from the autograd graph. `state.replace(history=..., memory=...)` swaps the named
-  fields and keeps the rest, as `dataclasses.replace` does; a new history must have the old one's shape.
+- `emulator.newest(states)` is the newest state in any time-major run of states, `(batch, channels, lat, lon)`: a
+  history, a label or a prediction. It raises unless the tensor holds a whole number of states.
+- `state.detach()` cuts a state from the autograd graph, keeping its other fields. To swap a field, use Python's
+  `dataclasses.replace(state, history=...)`, which keeps the rest and which mypy checks. `emulator.step` raises on a
+  history that isn't `input_steps` states, before the network runs, so a replacement of the wrong shape fails loudly.
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
 - `sam.TrainBatchOutput(loss, loss_per_channel, metrics)` is what `loss` returns. `loss` is the scalar the trainer
@@ -125,6 +128,8 @@ always sees its own predictions learns from inputs that drift; one that always s
 from its own errors. The variant is the recipe with three lines added:
 
 ```python
+import dataclasses
+
 import torch
 
 import samudra as sam
@@ -153,7 +158,7 @@ class ScheduledSampling(sam.Rollout):
             )
             if torch.rand(()) < self.p_truth:  # added
                 history = emulator.advance_history(state.history, step.label)  # added
-                next_state = next_state.replace(history=history)  # added
+                next_state = dataclasses.replace(next_state, history=history)  # added
             state = next_state
         return sam.TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
 ```
@@ -199,7 +204,7 @@ Each is a small edit to a copy of the recipe.
 
     ```python
     error = emulator.newest(state.history) - emulator.newest(step.prognostic)
-    label = step.label + error.repeat(1, step.label.shape[1] // error.shape[1], 1, 1)
+    label = step.label + error.repeat(1, emulator.output_steps, 1, 1)
     ```
 
 - **Noise on the initial state.** Start from `batch[0].prognostic + self.sigma * torch.randn_like(batch[0].prognostic)`.

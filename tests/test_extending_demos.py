@@ -95,13 +95,16 @@ class Persistence(sam.Emulator):
 
     def __init__(self, data):
         super().__init__(
-            nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
+            nn.Identity(),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
         )
 
     def predict(self, state, forcing, ctx, **inputs):
         # Each output step repeats the newest state.
         newest = self.newest(state.history)
-        states = newest.repeat(1, self.out_channels // newest.shape[1], 1, 1)
+        states = newest.repeat(1, self.output_steps, 1, 1)
         return states, state.memory
 
 
@@ -128,7 +131,10 @@ class SeasonalCycle(sam.Emulator):
 
     def __init__(self, data):
         super().__init__(
-            nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
+            nn.Identity(),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
         )
         self.table = nn.Parameter(torch.zeros(self.slots, data.out_channels, 1, 1))
 

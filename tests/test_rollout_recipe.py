@@ -51,7 +51,11 @@ def emulator() -> sam.Emulator:
 
     target = sam.targets.Increments(scale=torch.ones(VARIABLES), output_steps=1)
     return sam.Emulator(
-        Network(), out_channels=VARIABLES, input_steps=INPUT_STEPS, target=target
+        Network(),
+        out_channels=VARIABLES,
+        input_steps=INPUT_STEPS,
+        output_steps=1,
+        target=target,
     )
 
 

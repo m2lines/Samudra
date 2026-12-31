@@ -47,7 +47,7 @@ class Persistence(Emulator):
     def predict(self, state, forcing, ctx, **inputs):
         # Repeat the history's newest state for each output step.
         newest = self.newest(state.history)
-        states = newest.repeat(1, self.out_channels // newest.shape[1], 1, 1)
+        states = newest.repeat(1, self.output_steps, 1, 1)
         return self.target.encode(state.history, states), state.memory
 ```
 
@@ -59,7 +59,7 @@ Training rollouts belong to an *objective*, not to the emulator: `Rollout`
 (`samudra.objective`) steps the emulator over a batch and sums the per-step
 losses, comparing them in `Emulator.loss_coordinates`, the target's coordinates, so
 that an `Increments` target trains on increments. A training loop that changes
-what the next step takes uses `advance_history` and `RolloutState.replace`; see
+what the next step takes uses `advance_history` and `dataclasses.replace`; see
 [the rollout recipe](../concepts/rollout-recipe.md).
 
 ::: samudra.emulator

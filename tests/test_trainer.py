@@ -41,7 +41,6 @@ from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
@@ -59,6 +58,7 @@ from tests.conftest import (
     TEST_DATA_LAYOUT,
     TrainPair,
     cache_dir,
+    make_step_context,
 )
 
 
@@ -530,7 +530,7 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     source = data.primary_source
     resolution = source.resolution
     wet = source.masks.prognostic_for_steps(data.output_steps)
-    ctx = BatchGrid(wet, resolution, resolution).to(trainer.device)
+    ctx = make_step_context(wet, resolution, resolution).to(trainer.device)
     dataset = InferenceDataset(
         source=source,
         prognostic_var_names=data.layout.prognostic_var_names,

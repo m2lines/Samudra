@@ -425,7 +425,7 @@ class ConservativeColumn(nn.Module):
         c = f.sigmoid() * c + i.sigmoid() * g.tanh()
         h = o.sigmoid() * c.tanh()
 
-        wet = ctx.label_mask[self.heat].unsqueeze(0)  # (1, levels, lat, lon)
+        wet = ctx.label_mask[:, self.heat]  # (1, levels, lat, lon)
         heat = self.weights * history[:, self.heat] * wet
         # mix[:, i, j]: the share of level j's heat that moves to level i, over
         # wet levels i only, so each column of the matrix sums to 1. Dry levels
@@ -463,11 +463,11 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
         prediction, _ = emulator.step(state, first.forcing, batch.ctx)
 
         def column_heat(x):
-            wet = batch.ctx.label_mask[network.heat]
+            wet = batch.ctx.label_mask[0, network.heat]
             return (network.weights * x[:, network.heat] * wet).sum(dim=1)
 
         flux = network.surface_flux(first.forcing)[:, 0]
-        wet_columns = batch.ctx.label_mask[network.heat].any(dim=0)
+        wet_columns = batch.ctx.label_mask[0, network.heat].any(dim=0)
         gained = column_heat(prediction) - column_heat(first.prognostic)
         torch.testing.assert_close(
             gained[:, wet_columns], flux[:, wet_columns], rtol=1e-5, atol=1e-4

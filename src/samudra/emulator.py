@@ -21,7 +21,7 @@ from torch.utils import _pytree as pytree
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
 from samudra.targets import Increments, States, Target, describe_saved
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
@@ -308,7 +308,7 @@ class Emulator(torch.nn.Module):
     def start(
         self,
         history: Prognostic,
-        ctx: BatchGrid,
+        ctx: StepContext,
         *,
         members: int = 1,
         generator: torch.Generator | None = None,
@@ -344,7 +344,7 @@ class Emulator(torch.nn.Module):
         self,
         state: RolloutState,
         forcing: Boundary,
-        ctx: BatchGrid,
+        ctx: StepContext,
         **inputs: Any,
     ) -> tuple[torch.Tensor, Any]:
         """The next output, in the target's coordinates, and the new memory.
@@ -363,7 +363,7 @@ class Emulator(torch.nn.Module):
         self,
         state: RolloutState,
         forcing: Boundary,
-        ctx: BatchGrid,
+        ctx: StepContext,
         **inputs: Any,
     ) -> tuple[Prognostic, RolloutState]:
         """One model call: the next ``output_steps`` states, and the next state.
@@ -446,8 +446,8 @@ class Emulator(torch.nn.Module):
         state: RolloutState,
         prediction: Prognostic,
         label: Prognostic,
-        ctx: BatchGrid,
-    ) -> tuple[Prognostic, Prognostic, BatchGrid]:
+        ctx: StepContext,
+    ) -> tuple[Prognostic, Prognostic, StepContext]:
         """The loss's arguments: the prediction, label and context, in the
         coordinates the target compares.
 

@@ -27,7 +27,7 @@ _SAMUDRA_HANDLER = "_samudra_managed_handler"
 if TYPE_CHECKING:
     from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
     from samudra.emulator import Emulator
-    from samudra.utils.ctx import BatchGrid
+    from samudra.utils.ctx import StepContext
 
 
 def handle_logging(debug: bool, output_dir: Path):
@@ -244,7 +244,7 @@ class _StepWrapper(torch.nn.Module):
     def __init__(
         self,
         model: "Emulator",
-        ctx: "BatchGrid",
+        ctx: "StepContext",
         inputs: Mapping[str, torch.Tensor],
     ) -> None:
         super().__init__()

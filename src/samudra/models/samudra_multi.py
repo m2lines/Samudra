@@ -19,7 +19,7 @@ from samudra.models.modules import (
     PerceiverEncoder,
 )
 from samudra.models.modules.unet_backbone import UNetBackbone
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -64,7 +64,7 @@ class SamudraMulti(nn.Module):
             )
 
     def forward(
-        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> Prognostic:
         # The history and forcing are carried as separate tensors through the
         # data pipeline, but this encoder still expects a single concatenated
@@ -72,10 +72,10 @@ class SamudraMulti(nn.Module):
         # (enabling cross-resolution) lands in a follow-up PR.
         fts = torch.cat((history, forcing), dim=1)
         if self.maybe_add_3d_coordinates is not None:
-            fts = self.maybe_add_3d_coordinates(fts, ctx.input_resolution_cpu)
-        fts = self.encoder(fts, ctx.input_resolution_cpu)
+            fts = self.maybe_add_3d_coordinates(fts, ctx.grid.input_resolution_cpu)
+        fts = self.encoder(fts, ctx.grid.input_resolution_cpu)
         fts = self.processor(fts)
-        fts = self.decoder(fts, ctx.output_resolution_cpu)
+        fts = self.decoder(fts, ctx.grid.output_resolution_cpu)
 
         # The emulator's autocast (precision: bf16) leaves this in bfloat16.
         fts = fts.to(torch.float32)

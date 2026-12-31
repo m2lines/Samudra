@@ -1,0 +1,203 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Where a grid's cells are, how big they are, and how to sum over them."""
+
+import dataclasses
+from collections.abc import Sequence
+from typing import Literal, Self
+
+import numpy as np
+import torch
+
+from samudra.constants import GridType, is_rectilinear
+from samudra.invariants.geometry import rectilinear_cell_area
+from samudra.metrics.kernels import EARTH_RADIUS_M
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Geometry:
+    """The cells of one grid, and reductions over them.
+
+    Every tensor has a leading axis of 1, when every window of a batch covers
+    the same whole grid (as for OM4), or of the batch's windows, when each
+    window is its own tile. Code that reads it works the same either way.
+    The horizontal axes are ``y`` and ``x``: on a curved grid they are
+    indices, not latitude and longitude.
+
+    - ``lat``, ``lon``: each cell's center, in degrees, ``(1|B, y, x)``.
+    - ``area``: each cell's area in m², ``(1|B, y, x)``.
+    - ``wet``: each depth level's wet mask, ``(1|B, levels, y, x)``; a
+      variable without depth is on level 0. A channel's mask is its level's.
+
+    Reductions (``mean``, ``integral``, ``volume``) take each channel's depth
+    level (``levels=``, from ``ctx.variables``), so a channel is reduced over
+    the cells that are wet at its depth. A mean's denominator comes from the
+    masks, not from the batch, so means over chunks of a batch combine into
+    the whole batch's mean. They accumulate in float32. Volume uses each
+    level's nominal thickness, which overstates the volume of partial bottom
+    cells (#973); per-cell thicknesses will replace it.
+    """
+
+    lat: torch.Tensor
+    lon: torch.Tensor
+    area: torch.Tensor
+    wet: torch.Tensor
+    # Each level's nominal thickness in m, ``(levels,)``; see the class docs.
+    _thickness: torch.Tensor
+
+    def __post_init__(self) -> None:
+        grid = self.wet.shape[-2:]
+        for name in ("lat", "lon", "area"):
+            tensor = getattr(self, name)
+            if tensor.ndim != 3 or tensor.shape[-2:] != grid:
+                raise ValueError(
+                    f"{name} must be (1 or windows, y, x) on the wet mask's grid "
+                    f"{tuple(grid)}, got {tuple(tensor.shape)}"
+                )
+        if self.wet.ndim != 4 or self.wet.dtype != torch.bool:
+            raise ValueError(
+                "wet must be a bool (1 or windows, levels, y, x) tensor, got "
+                f"{self.wet.dtype} {tuple(self.wet.shape)}"
+            )
+        if self._thickness.shape != (self.wet.shape[1],):
+            raise ValueError(
+                f"one thickness per level ({self.wet.shape[1]}), got "
+                f"{tuple(self._thickness.shape)}"
+            )
+
+    @classmethod
+    def from_grid(
+        cls,
+        *,
+        lat: torch.Tensor,
+        lon: torch.Tensor,
+        wet: torch.Tensor,
+        thickness: Sequence[float] | torch.Tensor,
+        grid_type: GridType,
+        area: torch.Tensor | None = None,
+    ) -> Self:
+        """The geometry of a whole grid, shared by every window (leading 1).
+
+        ``lat`` and ``lon`` are 1-D axes on a rectilinear grid (branching on
+        ``is_rectilinear(grid_type)``), whose cell areas are then exact
+        spherical areas between the midpoints of neighbouring centers; or the
+        grid's own 2-D coordinates on a curved grid, which must come with the
+        store's ``area``. ``wet`` is ``(levels, y, x)`` and ``thickness`` each
+        level's thickness in m.
+        """
+        if lat.ndim == 1 and lon.ndim == 1:
+            if not is_rectilinear(grid_type):
+                raise ValueError(
+                    f"a {grid_type} grid needs its 2-D lat and lon, not 1-D axes"
+                )
+            if area is None:
+                area = torch.from_numpy(_rectilinear_area(lat, lon))
+            lat, lon = torch.meshgrid(lat, lon, indexing="ij")
+        elif lat.ndim == 2 and lon.ndim == 2:
+            if area is None:
+                raise ValueError(
+                    f"a {grid_type} grid's cell areas must come from its store "
+                    "(areacello): they can't be computed from cell centers"
+                )
+        else:
+            raise ValueError(
+                "lat and lon must both be 1-D axes or both 2-D, got "
+                f"{tuple(lat.shape)} and {tuple(lon.shape)}"
+            )
+        return cls(
+            lat=lat.float().unsqueeze(0),
+            lon=lon.float().unsqueeze(0),
+            area=area.float().unsqueeze(0),
+            wet=wet.bool().unsqueeze(0),
+            _thickness=torch.as_tensor(thickness, dtype=torch.float32),
+        )
+
+    def to(self, device: torch.device) -> Self:
+        """The same geometry with its tensors on ``device``."""
+        return dataclasses.replace(
+            self,
+            **{
+                field.name: getattr(self, field.name).to(device, non_blocking=True)
+                for field in dataclasses.fields(self)
+            },
+        )
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        """Every tensor it holds, for a CUDA stream to keep alive."""
+        return tuple(getattr(self, field.name) for field in dataclasses.fields(self))
+
+    def wet_at(self, levels: Sequence[int]) -> torch.Tensor:
+        """The wet masks of ``levels``, one per channel: ``(1|B, C, y, x)``."""
+        return self.wet[:, list(levels)]
+
+    def _weighted(
+        self, x: torch.Tensor, levels: Sequence[int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``x`` times each wet cell's area, zero elsewhere (land's values,
+        NaN included, never reach a sum), and the weights: both float32,
+        ``(B|1, C, y, x)``.
+        """
+        wet = self.wet_at(levels)
+        weights = self.area.unsqueeze(1) * wet
+        if x.ndim != 4 or x.shape[1] != len(levels) or x.shape[-2:] != wet.shape[-2:]:
+            raise ValueError(
+                f"expected (batch, {len(levels)} channels, {tuple(wet.shape[-2:])}), "
+                f"one channel per level, got {tuple(x.shape)}"
+            )
+        return torch.where(wet, x.float(), 0.0) * weights, weights
+
+    def integral(
+        self,
+        x: torch.Tensor,
+        *,
+        over: Literal["area", "volume"],
+        levels: Sequence[int],
+    ) -> torch.Tensor:
+        """``x`` summed over each channel's wet cells, by area (units of x
+        times m²) or by volume (times m³): ``(B, C)``.
+
+        ``x`` is ``(B, C, y, x)`` with ``C == len(levels)``.
+        """
+        if over not in ("area", "volume"):
+            raise ValueError(f"over must be 'area' or 'volume', got {over!r}")
+        weighted, _ = self._weighted(x, levels)
+        total = weighted.sum(dim=(-2, -1))
+        if over == "volume":
+            total = total * self._thickness[list(levels)]
+        return total
+
+    def mean(self, x: torch.Tensor, *, levels: Sequence[int]) -> torch.Tensor:
+        """``x``'s area-weighted mean over each channel's wet cells: ``(B, C)``.
+
+        A channel with no wet cell (a level below a tile's sea floor) has a
+        mean of 0.
+        """
+        weighted, weights = self._weighted(x, levels)
+        total = weighted.sum(dim=(-2, -1))
+        area = weights.sum(dim=(-2, -1))
+        return total / area.clamp_min(torch.finfo(total.dtype).tiny)
+
+    def volume(self, levels: Sequence[int]) -> torch.Tensor:
+        """The ocean volume of each of ``levels``, m³: ``(1|B, C)``."""
+        wet_area = (self.area.unsqueeze(1) * self.wet_at(levels)).sum(dim=(-2, -1))
+        return wet_area * self._thickness[list(levels)]
+
+
+def _rectilinear_area(lat: torch.Tensor, lon: torch.Tensor) -> np.ndarray:
+    """Exact spherical cell areas of a rectilinear grid, from its centers.
+
+    Cell edges lie midway between neighbouring centers; the outermost
+    latitude edges are the poles, and longitude wraps around the globe.
+    """
+    lat_c = lat.double().numpy()
+    lon_c = lon.double().numpy()
+    lat_edges = np.concatenate([[-90.0], (lat_c[:-1] + lat_c[1:]) / 2, [90.0]])
+    if lat_c[0] > lat_c[-1]:  # north to south
+        lat_edges = np.concatenate([[90.0], (lat_c[:-1] + lat_c[1:]) / 2, [-90.0]])
+    wrapped = np.concatenate([lon_c, [lon_c[0] + 360.0]])
+    mid = (wrapped[:-1] + wrapped[1:]) / 2
+    lon_edges = np.concatenate([[mid[-1] - 360.0], mid])
+    lat_b, lon_b = np.meshgrid(lat_edges, lon_edges, indexing="ij")
+    return rectilinear_cell_area(lat_b, lon_b, radius=EARTH_RADIUS_M)

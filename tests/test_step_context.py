@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The step context: the geometry a step predicts on, and what each channel is."""
+
+import math
+
+import pytest
+import torch
+
+from samudra.config import TrainConfig
+from samudra.geometry import Geometry
+from samudra.metrics.kernels import EARTH_RADIUS_M
+from samudra.variables import Variables, VariableView
+from tests.conftest import DEFAULT_CONFIG
+
+
+def _global_grid(ny: int = 6, nx: int = 8, levels: int = 2) -> Geometry:
+    lat = (torch.arange(ny) + 0.5) * (180.0 / ny) - 90.0
+    lon = torch.arange(nx) * (360.0 / nx)
+    wet = torch.ones(levels, ny, nx, dtype=torch.bool)
+    wet[1, :, : nx // 2] = False  # the deeper level is dry on half the grid
+    return Geometry.from_grid(
+        lat=lat, lon=lon, wet=wet, thickness=[10.0, 20.0], grid_type="gaussian"
+    )
+
+
+def test_a_rectilinear_grid_s_cells_tile_the_sphere():
+    geometry = _global_grid()
+
+    total = geometry.area.sum().item()
+
+    assert total == pytest.approx(4 * math.pi * EARTH_RADIUS_M**2, rel=1e-5)
+    assert geometry.lat.shape == geometry.lon.shape == geometry.area.shape == (1, 6, 8)
+
+
+def test_reductions_weight_by_area_over_each_level_s_wet_cells():
+    geometry = _global_grid()
+    levels = [0, 1]
+    # Uniform within each channel's wet cells; land holds NaN, which must not leak.
+    x = torch.tensor([3.0, 5.0]).view(1, 2, 1, 1).expand(2, 2, 6, 8).clone()
+    x[:, 1, :, :4] = float("nan")
+
+    mean = geometry.mean(x, levels=levels)
+    volume = geometry.volume(levels)
+    heat = geometry.integral(x, over="volume", levels=levels)
+
+    torch.testing.assert_close(mean, torch.tensor([[3.0, 5.0], [3.0, 5.0]]))
+    sphere = 4 * math.pi * EARTH_RADIUS_M**2
+    torch.testing.assert_close(
+        volume, torch.tensor([[sphere * 10.0, sphere / 2 * 20.0]]), rtol=1e-5, atol=0
+    )
+    torch.testing.assert_close(
+        heat, (volume * torch.tensor([3.0, 5.0])).expand(2, 2), rtol=1e-5, atol=0
+    )
+
+
+def test_a_channel_with_no_wet_cell_has_a_mean_of_zero():
+    geometry = _global_grid()
+    dry = Geometry(
+        lat=geometry.lat,
+        lon=geometry.lon,
+        area=geometry.area,
+        wet=torch.zeros_like(geometry.wet),
+        _thickness=torch.ones(2),
+    )
+
+    assert dry.mean(torch.ones(1, 1, 6, 8), levels=[1]).item() == 0.0
+
+
+def test_a_curved_grid_needs_its_store_s_cell_areas():
+    lat, lon = torch.meshgrid(torch.arange(3.0), torch.arange(4.0), indexing="ij")
+    wet = torch.ones(1, 3, 4, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="areacello"):
+        Geometry.from_grid(
+            lat=lat, lon=lon, wet=wet, thickness=[1.0], grid_type="tripolar"
+        )
+    with pytest.raises(ValueError, match="2-D lat and lon"):
+        Geometry.from_grid(
+            lat=torch.arange(3.0),
+            lon=torch.arange(4.0),
+            wet=wet,
+            thickness=[1.0],
+            grid_type="tripolar",
+        )
+
+
+def test_a_view_indexes_channels_by_variable_level_and_step():
+    variables = Variables.of(
+        prognostic=["thetao_0", "thetao_1", "zos"],
+        forcing=["tauuo", "hfds"],
+        input_steps=2,
+        output_steps=1,
+    )
+
+    assert variables.prediction.index("thetao", depth_level=1) == 1
+    assert variables.history.index("zos", step=-1) == 5  # newest step, after 3 channels
+    assert variables.history.indices("thetao") == [0, 1, 3, 4]
+    assert variables.forcing.index("hfds", step=0) == 1
+    assert variables.prediction.levels == (0, 1, 0)
+    assert variables.history.levels_of("thetao") == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "misuse",
+    [
+        lambda view: view.index("thetao", step=0),  # which depth?
+        lambda view: view.index("zos", depth_level=0, step=0),  # zos has no depth
+        lambda view: view.index("zos"),  # which of the two steps?
+        lambda view: view.index("so", depth_level=0, step=0),  # not a variable here
+        lambda view: view.index("zos", step=2),  # past the newest step
+    ],
+)
+def test_a_view_refuses_an_index_it_would_have_to_guess(misuse):
+    view = VariableView.of(["thetao_0", "thetao_1", "zos"], steps=2)
+
+    with pytest.raises(ValueError):
+        misuse(view)
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_the_data_s_context_masks_each_channel_as_its_source_does(
+    train_config: TrainConfig,
+):
+    cfg = train_config
+    data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=False)
+
+    ctx = data.context()
+
+    expected = data.primary_source.masks.prognostic_for_steps(data.output_steps)
+    assert ctx.label_mask.shape == (1, *expected.shape)
+    assert torch.equal(ctx.label_mask[0], expected)
+    assert ctx.variables.prediction.names[
+        : len(data.layout.prognostic_var_names)
+    ] == tuple(data.layout.prognostic_var_names)

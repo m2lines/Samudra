@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import xarray as xr
 
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.emulator import RolloutState
@@ -21,7 +21,7 @@ class ValBatchOutput:
         input_data: torch.Tensor,
         target_data: torch.Tensor,
         gen_data: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: StepContext,
     ):
         self.loss = loss
         self.loss_per_channel = loss_per_channel

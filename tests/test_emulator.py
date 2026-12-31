@@ -25,9 +25,9 @@ from samudra.emulator import (
     migrate_checkpoint,
 )
 from samudra.targets import Increments
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.writer import predictions_dataset
-from tests.conftest import DEFAULT_CONFIG
+from tests.conftest import DEFAULT_CONFIG, make_step_context
 
 
 class OnesNetwork(torch.nn.Module):
@@ -40,7 +40,7 @@ def test_step_zeroes_land_in_the_network_output():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1, output_steps=1)
 
-    ctx = BatchGrid(wet, resolution, resolution)
+    ctx = make_step_context(wet, resolution, resolution)
     out, _ = emulator.step(
         emulator.start(torch.zeros(1, 2, 2, 2), ctx), torch.zeros(1, 1, 2, 2), ctx
     )
@@ -256,7 +256,7 @@ def test_for_data_with_increments_predicts_increments_on_the_newest_state():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     history = torch.arange(16.0).reshape(1, 4, 2, 2)
 
-    ctx = BatchGrid(wet, resolution, resolution)
+    ctx = make_step_context(wet, resolution, resolution)
     out, _ = emulator.step(emulator.start(history, ctx), torch.zeros(1, 2, 2, 2), ctx)
 
     # A zero increment leaves the newest of the two input states.
@@ -352,10 +352,10 @@ class TakesNoise(torch.nn.Module):
 
 def test_step_passes_keyword_inputs_to_the_network():
     emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1, output_steps=1)
-    ctx = BatchGrid(
-        label_mask=torch.ones(1, 2, 2, dtype=torch.bool),
-        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
-        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+    ctx = make_step_context(
+        torch.ones(1, 2, 2, dtype=torch.bool),
+        (torch.zeros(2), torch.zeros(2)),
+        (torch.zeros(2), torch.zeros(2)),
     )
     state = emulator.start(torch.zeros(1, 1, 2, 2), ctx)
     boundary = torch.zeros(1, 0, 2, 2)
@@ -367,11 +367,11 @@ def test_step_passes_keyword_inputs_to_the_network():
         emulator.step(state, boundary, ctx, noise=torch.tensor(3.0), seed=1)
 
 
-def _ctx(channels: int = 1) -> BatchGrid:
-    return BatchGrid(
-        label_mask=torch.ones(channels, 2, 2, dtype=torch.bool),
-        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
-        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+def _ctx(channels: int = 1) -> StepContext:
+    return make_step_context(
+        torch.ones(channels, 2, 2, dtype=torch.bool),
+        (torch.zeros(2), torch.zeros(2)),
+        (torch.zeros(2), torch.zeros(2)),
     )
 
 

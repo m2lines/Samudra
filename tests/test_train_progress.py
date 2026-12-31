@@ -5,8 +5,8 @@
 import torch
 
 from samudra.datasets import ModelBatch
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.train_progress import TrainBatchProgress, TrainProgress
+from tests.conftest import make_step_context
 
 
 def make_model_batch(
@@ -19,10 +19,10 @@ def make_model_batch(
     output_grid: tuple[int, int] = (5, 6),
     num_model_steps: int = 2,
 ) -> ModelBatch:
-    ctx = BatchGrid(
-        label_mask=torch.ones(output_channels, *output_grid, dtype=torch.bool),
-        input_resolution_cpu=(torch.arange(input_grid[0]), torch.arange(input_grid[1])),
-        output_resolution_cpu=(
+    ctx = make_step_context(
+        torch.ones(output_channels, *output_grid, dtype=torch.bool),
+        (torch.arange(input_grid[0]), torch.arange(input_grid[1])),
+        (
             torch.arange(output_grid[0]),
             torch.arange(output_grid[1]),
         ),

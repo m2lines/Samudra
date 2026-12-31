@@ -17,6 +17,7 @@ from typing import Any
 import torch
 
 import samudra as sam
+from tests.conftest import make_step_context
 
 PAGE = Path(__file__).parents[1] / "docs/concepts/rollout-recipe.md"
 INPUT_STEPS, VARIABLES, FORCING, STEPS = 2, 2, 1, 3
@@ -68,7 +69,7 @@ def trajectory_batch(steps: int = STEPS) -> sam.ModelBatch:
     forcing = torch.randn(steps, 2, FORCING * INPUT_STEPS, 3, 4, generator=generator)
     wet = torch.rand(VARIABLES, 3, 4, generator=generator) > 0.3
     lat, lon = torch.linspace(-60, 60, 3), torch.linspace(0, 270, 4)
-    batch = sam.ModelBatch(sam.StepContext(wet, (lat, lon), (lat, lon)))
+    batch = sam.ModelBatch(make_step_context(wet, (lat, lon), (lat, lon)))
     for k in range(steps):
         history = states[k : k + INPUT_STEPS].transpose(0, 1).flatten(1, 2)
         batch.append(history, forcing[k], states[k + INPUT_STEPS])

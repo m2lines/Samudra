@@ -30,11 +30,12 @@ from samudra.objective import Rollout
 from samudra.stepper import validate_batch
 from samudra.targets import Increments, ResidualScale
 from samudra.train import build_trainer
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.location import LocalLocation, sibling_location
 from samudra.utils.loss import loss_fn_from_metric
 from samudra.utils.multiton import MultitonScope
+from tests.conftest import make_step_context
 
 TEST_CONFIGS_DIR = pathlib.Path(__file__).parent / "configs"
 B, H, W = 3, 6, 8
@@ -99,9 +100,9 @@ def reference_loss(anchor, d, label, wet, q):
     return wet_mse(d, target, wet)
 
 
-def grid(wet: torch.Tensor) -> BatchGrid:
+def grid(wet: torch.Tensor) -> StepContext:
     lat, lon = torch.linspace(-80, 80, H), torch.linspace(0, 359, W)
-    return BatchGrid(wet, (lat, lon), (lat, lon))
+    return make_step_context(wet, (lat, lon), (lat, lon))
 
 
 def test_matches_the_reference_normalized_delta_objective():

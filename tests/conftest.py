@@ -23,9 +23,12 @@ from samudra_verification.profiles import (
 
 import samudra.constants as c
 from samudra.config import Om4DataSourceConfig, TrainBackendConfig, TrainConfig
+from samudra.geometry import Geometry
 from samudra.train import Trainer
+from samudra.utils.ctx import BatchGrid, StepContext
 from samudra.utils.data import CanonicalSource, Masks, SourceTree, compact_dataset
 from samudra.utils.multiton import MultitonScope
+from samudra.variables import Variables
 
 configure_profiles(default_profile="unit")
 register_torch_random()
@@ -637,3 +640,51 @@ def dummy_source():
         data_layout=TEST_DATA_LAYOUT,
     )
     yield source
+
+
+def make_step_context(
+    label_mask: torch.Tensor,
+    input_resolution_cpu: tuple[torch.Tensor, torch.Tensor] | None = None,
+    output_resolution_cpu: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    output_steps: int = 1,
+    input_steps: int = 1,
+) -> StepContext:
+    """A ``StepContext`` whose ``label_mask`` is ``label_mask``, ``(output_steps *
+    channels, y, x)``, on a rectilinear grid with the given 1-D axes (evenly
+    spaced ones by default).
+
+    Each prognostic channel ``v_k`` sits on its own depth level ``k``, so any
+    per-channel mask fits; the steps' masks must repeat. Tests that build
+    batches by hand use it where the data would build the context.
+    """
+    channels, ny, nx = label_mask.shape
+    if channels % output_steps:
+        raise ValueError(f"{channels} channels aren't {output_steps} steps")
+    per_step = channels // output_steps
+    wet = label_mask.bool()[:per_step]
+    if not torch.equal(label_mask.bool(), wet.repeat(output_steps, 1, 1)):
+        raise ValueError("each output step's mask must be the same")
+    if input_resolution_cpu is None:
+        lat = torch.linspace(-80.0, 80.0, ny)
+        lon = torch.arange(nx) * (360.0 / nx)
+        input_resolution_cpu = (lat, lon)
+    output_resolution_cpu = output_resolution_cpu or input_resolution_cpu
+    lat, lon = output_resolution_cpu
+    names = [f"v_{k}" for k in range(per_step)]
+    return StepContext(
+        geometry=Geometry.from_grid(
+            lat=lat,
+            lon=lon,
+            wet=wet,
+            thickness=[1.0] * per_step,
+            grid_type="gaussian",
+        ),
+        variables=Variables.of(
+            prognostic=names,
+            forcing=["f"],
+            input_steps=input_steps,
+            output_steps=output_steps,
+        ),
+        grid=BatchGrid(input_resolution_cpu, output_resolution_cpu),
+    )

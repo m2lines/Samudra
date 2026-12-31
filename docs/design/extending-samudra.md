@@ -594,6 +594,14 @@ becomes `ctx.grid.…`. Because `StepContext` is public, that change lands befor
 (see the order of work). The data builds the context, through a new `data.context()`, which
 tests call on the mock data as they build a batch today.
 
+*As built (step 4):* `StepContext` is keyword-only, so it can gain parts without breaking callers.
+`label_mask` stays on `ctx` (derived from `geometry` and `variables` when the context is built)
+rather than moving to the experimental `ctx.grid`, so its readers don't change. `geometry` is the
+grid the emulator predicts on; an input geometry for multi-resolution models can be added. `source`
+and `normalizer` come later, as parts with defaults, and so do `at`, `where=` on reductions and a
+public per-cell thickness (volumes use each level's nominal thickness until the stores publish
+theirs, #973).
+
 **Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
 batch size. The grid's parts (geometry and masks) have a leading 1 when every window covers the same
 whole grid, as for OM4 today: they are built once, travel by reference, cost nothing per batch, and
@@ -679,8 +687,10 @@ tensors these indices apply to have different layouts: a prediction holds output
 channels, a history input steps × prognostic channels, and forcing its own channels. So `Variables`
 gives a view per layout (`prediction`, `history`, `forcing`, `static`), each with its channels'
 depth levels (`levels`, and `levels_of(variable)`), and an index is always taken from the view of
-the tensor it indexes. An index carries its layout, so the normalizer knows whether it indexes a
-prediction or forcing. `Normalizer` converts between normalized and physical units with the batch's
+the tensor it indexes. *As built:* an index is a plain `int`. A layout-typed index would be
+checked only where Samudra's own functions take one, not where users index tensors, which accept
+any int; asking the view of the tensor you index is the safeguard. So the normalizer will take the
+view, not infer it from the index. `Normalizer` converts between normalized and physical units with the batch's
 statistics (`to_physical(x, index)`, and `replace(tensor, index, physical)`, which writes physical
 values back in normalized units), so a loss or correction in physical units works with any number of
 sources; a task that normalizes every source the same way, as the observation task does, gives them
@@ -1108,9 +1118,8 @@ that use them. The rest only adds to public types.
    `start(members=M)` makes carries M, so `repeat` and `loss_coordinates` can't disagree about it
    (see "Invariants in types" below).
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
-   This touches `data/` too. Each `Variables` view returns indices typed by its layout (a
-   prediction's index is not a forcing index), so indexing a tensor with another layout's index is a
-   type error rather than a silent wrong channel.
+   This touches `data/` too. Each `Variables` view gives the indices of its own layout (a
+   prediction's index is not a forcing index); the indices are plain ints (see 2.3).
 5. Time intervals, declared step inputs, forcing over the predicted interval, the optional label,
    and origins, including the Rust loader's step inputs (2.4); then correctors (2.6), which use
    them.
@@ -1132,8 +1141,8 @@ objective's `metric_names` into `DeclaredMetrics`, which holds only valid names,
 is what keeps the default loop free of a collective. An objective that reports metrics implements
 a `ReportsMetrics` protocol, and one that also reports them in validation implements `Validates`,
 which extends it; both are checked once, when the trainer is built. A loader's own batch type
-(3.3) follows the same form. Steps 3 and 4
-use the same pattern for ensemble members and channel indices. The other optional members of an
+(3.3) follows the same form. Step 3
+uses the same pattern for ensemble members. The other optional members of an
 objective (`after_batch`, `state_dict`) stay duck-typed: a base class with typed defaults (#1163)
 cost more than it caught. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a

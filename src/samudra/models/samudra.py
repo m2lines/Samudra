@@ -12,7 +12,7 @@ from samudra.constants import Boundary, Prognostic
 from samudra.models.modules.padding import Padding, as_padding
 from samudra.models.modules.unet_backbone import UNetBackbone
 from samudra.models.network_spec import NetworkSpec
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.data import OceanData
@@ -55,12 +55,12 @@ class Samudra(nn.Module):
         self.decoder = nn.Conv2d(unet.out_channels, out_channels, last_kernel_size)
 
     def forward(
-        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> Prognostic:
         return self.head(self.unet(self.embed(history, forcing, ctx)))
 
     def embed(
-        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> torch.Tensor:
         """The U-Net's input: the states and forcing stacked by channel, with
         any positional and coordinate channels.
@@ -73,7 +73,7 @@ class Samudra(nn.Module):
             fts = torch.cat([fts, pos], dim=1)
 
         if self.add_3d_coordinates is not None:
-            fts = self.add_3d_coordinates(fts, ctx.input_resolution_cpu)
+            fts = self.add_3d_coordinates(fts, ctx.grid.input_resolution_cpu)
         return fts
 
     def head(self, fts: torch.Tensor) -> Prognostic:

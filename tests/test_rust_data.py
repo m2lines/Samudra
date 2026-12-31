@@ -339,7 +339,7 @@ def test_training_windows_overlapping_history_targets_and_last_window(flat_om4_s
         plan.steps[1].input.request.time_indices, [[2, 4, 6], [13, 15, 17]]
     )
     np.testing.assert_array_equal(plan.steps[1].label.request.time_indices, [[8], [19]])
-    assert dataset.windows.ctx.label_mask.shape == (1, 3, 4)
+    assert dataset.windows.ctx.label_mask.shape == (1, 1, 3, 4)
     with pytest.raises(IndexError, match="out of range"):
         dataset.windows.window_plan([12])
 

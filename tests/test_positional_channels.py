@@ -6,8 +6,8 @@ import torch
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
 from samudra.models import NetworkSpec, Samudra
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
+from tests.conftest import make_step_context
 
 
 def test_positional_parameters_update(dummy_source: CanonicalSource):
@@ -54,7 +54,7 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
     out = model(
         prog,
         boundary,
-        BatchGrid(masks.prognostic, source.resolution, source.resolution),
+        make_step_context(masks.prognostic, source.resolution, source.resolution),
     )
     loss = out.sum()
     loss.backward()

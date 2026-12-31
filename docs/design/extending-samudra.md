@@ -302,9 +302,18 @@ channel by which an objective's numbers reach the logs and checkpoint selection:
 - An objective declares its metric names up front (`metric_names`) and reports every one on every
   batch, so every rank reduces the same keys in the same order, in one `all_reduce` per step (none
   for an objective that declares none). Ranks that disagree would hang in the reduction, so a
-  missing, undeclared or non-scalar metric is an error. Vector metrics, and metrics a batch may
-  have no value for (an SST term on a batch without SST observations, which would need a sum and a
-  count per metric), are additions for when a task needs them.
+  missing, undeclared or non-scalar metric is an error. Vector metrics are an addition for when a
+  task needs them.
+- **Metrics a batch has no value for** come next, and the LLC4320 port (1.8) already needs them in
+  two ways. Its steps alternate between fine and coarse together, fine only and coarse only, so a
+  fine-only step has no coarse loss. And it logs each parameter group's gradient norm before
+  clipping, which exists only in `before_update` (1.8), after `loss` has returned, and with gradient
+  accumulation only on the batch that ends in an update. Both fit one addition: the trainer keeps a
+  sum and a count per declared metric, a batch leaves a metric out explicitly and doesn't count
+  toward its mean, and a `GatesUpdates` objective can report metrics from `before_update` under
+  names it declares. Every rank still reduces the same keys, with a count of zero where a metric
+  was left out. Both relax today's contract, so an objective written now keeps working, and they
+  can land after the freeze. Until then the port logs these through its own callback.
 - An optional `Objective.validate(emulator, batch) -> dict[str, Tensor]` adds to today's one-step
   validation, which keeps logging `val/mean/loss` and the one-step RMSE that checkpointing and the
   search runner read. The diffusion objective adds its cheap denoising loss; an ensemble objective
@@ -515,8 +524,9 @@ class LearnedGaussianConfig(LikelihoodConfig):
 gradients of its fine, coarse and bridging parameters separately, and skips an update after a loss
 spike. Only the trainer knows to leave the weights, the EMA, a per-step schedule and the update count
 alone when an update is skipped, so this is a seam in the trainer, but the rule belongs to the
-objective: it needs the loss, which the objective sees in `after_batch`, and its running statistics
-must survive a resume, which the objective's `state_dict` already gives. An objective that
+objective: it needs the loss, which the objective records when the trainer calls its `loss` (the
+trainer calls `after_batch` only after the update), and its running statistics must survive a
+resume, which the objective's `state_dict` already gives. An objective that
 implements an optional `GatesUpdates` protocol gets `before_update(emulator, optimizer) -> bool`
 once the gradients are accumulated and averaged across GPUs. It clips in place and returns whether
 to apply the update. The trainer checks for the protocol once, when it is built, and compares the
@@ -1103,8 +1113,8 @@ that use them. The rest only adds to public types.
    when Otter's Swin blocks mask land inside Samudra's U-Net.
 7. `Emulator.rollout` and `forecast(forcing=)` (4.1), then the loading seam (4.2).
 8. Window reads (3.1), then source mixtures and windows defined by a rule (3.2).
-9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5); parameter groups
-   by name (1.6); and, when the observation task moves onto the library, `step.observations`
+9. After the freeze: ensemble evaluation in `forecast` and `samudra eval` (1.5); metrics a batch
+   leaves out, and metrics from `before_update` (1.3); parameter groups by name (1.6); and, when the observation task moves onto the library, `step.observations`
    (2.4), a sampler that can be chosen, and fine-tunes that say what they keep (3.2).
 
 ### Invariants in types
@@ -1220,6 +1230,14 @@ These have no design yet. Each is recorded so that decisions made now don't clos
 - **Several resolutions at once.** One network trained on 1°, ½° and ¼° together. 2.1's per-batch
   contexts and 2.5's `ctx.at(shape)` keep this possible; batching across resolutions is the open
   part.
+- **Resuming partway through an epoch.** The LLC4320 port's epochs are long and its cluster jobs
+  get stopped, so it saves on SIGTERM, SIGUSR1 and a timer, then finishes the interrupted epoch on
+  resume. It works around three gaps: data has no saved state, so the port keeps its count of
+  yielded batches in the objective's `state_dict` (an optional `state_dict` / `load_state_dict` on
+  the trainer's data protocol, 3.3, would be the right home); `Checkpoint`'s `mid_epoch` saves are
+  for evaluation and fine-tuning, and the trainer refuses to resume from them; and a callback can't
+  end `fit` (see "A design-space check"), so the port exits the process. Each can be added
+  compatibly.
 - **A full LLC4320 globe.** Native training uses tiles (held-out experiment 4). A model over all 13
   faces needs the faces in the tensor shape, a connectivity object that says which face edges meet
   and how they are rotated, halo exchange that rotates vector pairs (2.3) across those edges, and

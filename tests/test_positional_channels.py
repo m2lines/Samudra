@@ -31,6 +31,7 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
             forcing_channels=1,
             out_channels=1,
             input_steps=1,
+            output_steps=1,
             grid_shapes=(source.grid_size,),
             grid_type="gaussian",
         )

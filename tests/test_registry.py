@@ -590,7 +590,9 @@ def test_a_plugin_network_is_built_for_the_data_s_channels_steps_and_grid(
     class PointwiseConfig(BaseModelConfig):
         def build_network(self, spec):
             specs.append(spec)
-            return torch.nn.Conv2d(spec.in_channels, spec.out_channels, 1)
+            return torch.nn.Conv2d(
+                spec.history_channels + spec.forcing_channels, spec.out_channels, 1
+            )
 
     cfg = TrainConfig.model_validate(
         {
@@ -612,11 +614,64 @@ def test_a_plugin_network_is_built_for_the_data_s_channels_steps_and_grid(
             forcing_channels=2 * forcing,
             out_channels=data.output_steps * prognostic,
             input_steps=2,
-            grid_shapes=(data.primary_source.grid_size,),
+            output_steps=data.output_steps,
+            grid_shapes=(
+                (data.primary_source.grid_size[0], data.primary_source.grid_size[1]),
+            ),
             grid_type=data.layout.grid_type,
         )
     ]
     assert isinstance(emulator.network, torch.nn.Conv2d)
+
+
+def test_a_spec_for_data_takes_its_steps_and_grid_from_the_data():
+    layout = SimpleNamespace(
+        prognostic_var_names=["thetao_0", "so_0"],
+        boundary_var_names=["tauuo"],
+        grid_type="tripolar",
+    )
+    data = SimpleNamespace(
+        layout=layout,
+        input_steps=2,
+        output_steps=2,
+        in_channels=6,
+        out_channels=4,
+        train_sources=[SimpleNamespace(grid_size=[3, 5])],
+    )
+
+    spec = sam.NetworkSpec.for_data(data)  # type: ignore[arg-type]
+
+    assert (spec.history_channels, spec.forcing_channels, spec.out_channels) == (
+        4,
+        2,
+        4,
+    )
+    assert (spec.input_steps, spec.output_steps) == (2, 2)
+    assert spec.grid_shapes == ((3, 5),)
+    assert spec.grid_type == "tripolar"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"out_channels": 3},  # not two whole states
+        {"grid_shapes": ((4, 8, 2),)},
+        {"grid_type": "healpix"},
+    ],
+    ids=["out-channels", "grid-shape", "grid-type"],
+)
+def test_a_spec_refuses_fields_that_disagree(change):
+    fields = dict(
+        history_channels=2,
+        forcing_channels=1,
+        out_channels=2,
+        input_steps=1,
+        output_steps=2,
+        grid_shapes=((4, 8),),
+        grid_type="gaussian",
+    )
+    with pytest.raises(ValueError):
+        sam.NetworkSpec(**{**fields, **change})
 
 
 def test_a_registered_padding_is_built_for_the_network_s_grid_and_reaches_every_block():
@@ -640,6 +695,7 @@ def test_a_registered_padding_is_built_for_the_network_s_grid_and_reaches_every_
         forcing_channels=1,
         out_channels=1,
         input_steps=1,
+        output_steps=1,
         grid_shapes=((4, 8),),
         grid_type="tripolar",
     )

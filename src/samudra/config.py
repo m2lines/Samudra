@@ -1627,7 +1627,9 @@ class SamudraConfig(BaseModelConfig):
                 "Samudra only supports training at a single scale! Please configure exactly one data source."
             )
         total_in_channels = (
-            spec.in_channels + self.pos_channels + (3 if self.add_3d_coordinates else 0)
+            (spec.history_channels + spec.forcing_channels)
+            + self.pos_channels
+            + (3 if self.add_3d_coordinates else 0)
         )
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
         padding = self.pad.build(spec)
@@ -1695,7 +1697,9 @@ class SamudraMultiConfig(BaseModelConfig):
                 "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
-        total_in_channels = spec.in_channels + (3 if self.add_3d_coordinates else 0)
+        total_in_channels = (spec.history_channels + spec.forcing_channels) + (
+            3 if self.add_3d_coordinates else 0
+        )
 
         encoder = self.encoder.build(
             total_in_channels,
@@ -1776,7 +1780,7 @@ class SamudraMiniConfig(BaseModelConfig):
             impl,
         )
         return SamudraMini(
-            in_channels=spec.in_channels,
+            in_channels=(spec.history_channels + spec.forcing_channels),
             input_embedding_dim=self.embedding_dim,
             coordinate_embedding_dim=self.coordinate_embedding_dim,
             queries_dim=self.queries_dim,

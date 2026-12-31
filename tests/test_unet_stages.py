@@ -32,6 +32,7 @@ SPEC = NetworkSpec(
     forcing_channels=1,
     out_channels=2,
     input_steps=1,
+    output_steps=1,
     grid_shapes=((16, 32),),
     grid_type="gaussian",
 )

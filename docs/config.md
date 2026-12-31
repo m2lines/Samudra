@@ -136,16 +136,19 @@ network is built for:
 | Field | What it is |
 | --- | --- |
 | `history_channels` | channels of the `history` tensor the network takes: `input_steps` states of the prognostic variables |
-| `forcing_channels` | channels of the `forcing` tensor: the boundary variables at each of those steps |
+| `forcing_channels` | channels of the `forcing` tensor, whatever it holds (today the boundary variables at each input step) |
 | `out_channels` | channels the network returns: `output_steps` prognostic states |
 | `input_steps` | how many states the history holds |
-| `grid_shapes` | the horizontal shape `(y, x)` of each training source's tensors, in source order |
+| `output_steps` | how many states the network predicts |
+| `grid_shapes` | the horizontal shape `(y, x)` of the tensors the network receives from each training source, in source order |
 | `grid_type` | the grid every source is on (`gaussian`, `tripolar` or `llc`) |
 
-`spec.in_channels` is `history_channels + forcing_channels`, for an input layer that stacks the two. On a
-curvilinear grid `y` and `x` are index axes, not latitude and longitude; branch with
+An input layer that stacks `history` and `forcing` takes `history_channels + forcing_channels`. On a curvilinear
+grid `y` and `x` are index axes, not latitude and longitude; branch with
 `samudra.constants.is_rectilinear(spec.grid_type)` rather than assume they are. Read the fields by name: the spec
-gains fields as the library learns more about the data, and a network that reads the ones it needs keeps building.
+(`samudra.NetworkSpec`) gains fields as the library learns more about the data, every new field has a default, and a
+network that reads the ones it needs keeps building. A padding (`PaddingConfig.build(spec)`) runs at every resolution
+the network reaches, so it sizes itself from the tensor it pads and reads only `spec.grid_type`.
 
 ```python
 import torch
@@ -172,7 +175,9 @@ class TinyConvConfig(BaseModelConfig):
     width: int = 64
 
     def build_network(self, spec: sam.NetworkSpec) -> nn.Module:
-        return TinyConv(spec.in_channels, spec.out_channels, self.width)
+        return TinyConv(
+            spec.history_channels + spec.forcing_channels, spec.out_channels, self.width
+        )
 ```
 
 A model that builds its emulator some other way overrides `build` itself.

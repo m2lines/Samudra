@@ -55,19 +55,19 @@ class Samudra(nn.Module):
         self.decoder = nn.Conv2d(unet.out_channels, out_channels, last_kernel_size)
 
     def forward(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
     ) -> Prognostic:
-        return self.head(self.unet(self.embed(prognostic, boundary, ctx)))
+        return self.head(self.unet(self.embed(history, forcing, ctx)))
 
     def embed(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
     ) -> torch.Tensor:
         """The U-Net's input: the states and forcing stacked by channel, with
         any positional and coordinate channels.
         """
-        # Samudra is a single-scale model; fuse prognostic + boundary into
+        # Samudra is a single-scale model; fuse the history and forcing into
         # the single channel-stacked input its backbone expects.
-        fts = torch.cat((prognostic, boundary), dim=1)
+        fts = torch.cat((history, forcing), dim=1)
         if self.positional_params is not None:
             pos = self.positional_params.unsqueeze(0).expand(fts.shape[0], -1, -1, -1)
             fts = torch.cat([fts, pos], dim=1)

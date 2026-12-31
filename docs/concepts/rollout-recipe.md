@@ -76,9 +76,9 @@ class MyRollout(sam.Rollout):
 ```
 
 A subclass keeps the rest of `Rollout`: `window`, which asks the data for as many steps as the curriculum's rollout
-length; `after_batch`, which refreshes the weights of a *dynamic loss* (one that weights each channel by its recent
-error, as Samudra 2 trains with); and the checkpointing of the loss's state. `self.loss_fn` and `self.detach_every`
-are the objective's settings.
+length; `after_batch(emulator, batch, output, progress)`, which refreshes the weights of a *dynamic loss* (one that
+weights each channel by its recent error, as Samudra 2 trains with); and the checkpointing of the loss's state.
+`self.loss_fn` and `self.detach_every` are the objective's settings.
 
 Two additions to the recipe are planned, for data that supplies inputs to the first state and for steps that have no
 label: `start` will take `**batch.start_inputs`, and the comparison will sit under `if step.label is not None:`. A copy

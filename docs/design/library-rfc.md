@@ -12,6 +12,7 @@ SPDX-License-Identifier: CC-BY-4.0
 | Authors | Alex Merose, with Claude (Opus 5.5) |
 | Date | 2026-12-18; revised 2026-12-21 |
 | Target | Public API frozen by 2027-01-08, a week before the 2027-01-16 hackathon |
+| Follow-up | [Extending Samudra](extending-samudra.md): changes proposed after ten experiments were ported onto this API. Where the two disagree, the follow-up supersedes this RFC |
 
 ## Executive summary: the experiments this enables
 

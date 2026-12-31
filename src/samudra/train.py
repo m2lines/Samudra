@@ -494,7 +494,7 @@ class Trainer[B: TrainBatch]:
                 )
 
             with self.train_progress.batch(
-                batch, world_size=self.world_size, device=self.device
+                batch, epoch=epoch, world_size=self.world_size, device=self.device
             ) as batch_progress:
                 is_last = batch_index + 1 == total_batches
                 should_step = (batch_index + 1) % accumulation == 0 or is_last
@@ -600,7 +600,7 @@ class Trainer[B: TrainBatch]:
             if (
                 after_batch := getattr(self.objective, "after_batch", None)
             ) is not None:
-                after_batch(self.model, batch, batch_output)
+                after_batch(self.model, batch, batch_output, batch_progress)
 
             if (
                 max_optimizer_steps is not None

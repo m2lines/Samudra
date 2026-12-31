@@ -24,6 +24,7 @@ from samudra import (
     Emulator,
     OceanData,
     TrainBatchOutput,
+    TrainBatchProgress,
     Trainer,
 )
 from samudra.callbacks import BatchEnd, Validation
@@ -180,6 +181,47 @@ class LoadTimes(Callback):
 
     def on_batch_end(self, trainer: Trainer, end: BatchEnd) -> None:
         self.logged.append(end.logs.get("train/batch/data_load_time"))
+
+
+class CountsUpdates(DoubleOnBothGrids):
+    """Records what the trainer tells ``after_batch`` about each batch."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[int, bool]] = []
+
+    def after_batch(
+        self,
+        emulator: Emulator,
+        batch: TwoGrids,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
+    ) -> None:
+        self.seen.append((progress.epoch, progress.optimizer_stepped))
+
+
+def test_after_batch_knows_the_epoch_and_which_batches_end_an_update():
+    objective = CountsUpdates()
+    trainer = Trainer(
+        Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
+        objective,
+        TwoGridData(),
+        curriculum=Curriculum.constant(1, batch_size=2, gradient_accumulation_steps=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+
+    trainer.fit(2)
+
+    # Three batches an epoch, accumulated in twos: the second ends an update,
+    # and so does the third, the epoch's last.
+    assert objective.seen == [
+        (1, False),
+        (1, True),
+        (1, True),
+        (2, False),
+        (2, True),
+        (2, True),
+    ]
+    assert trainer.train_progress.optimizer_steps == 4
 
 
 def test_a_batch_without_load_stats_logs_no_load_time():

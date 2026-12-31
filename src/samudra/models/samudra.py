@@ -8,9 +8,10 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint
 
-from samudra.constants import Boundary, GridSize, Prognostic
+from samudra.constants import Boundary, Prognostic
 from samudra.models.modules.padding import Padding, as_padding
 from samudra.models.modules.unet_backbone import UNetBackbone
+from samudra.models.network_spec import NetworkSpec
 from samudra.utils.ctx import BatchGrid
 
 if TYPE_CHECKING:
@@ -35,7 +36,7 @@ class Samudra(nn.Module):
         unet: UNetBackbone,
         pos_channels: int,
         add_3d_coordinates: nn.Module | None,
-        grid_size: GridSize,
+        grid_size: tuple[int, ...],
     ):
         super().__init__()
         if last_kernel_size % 2 == 0:
@@ -133,13 +134,6 @@ def samudra2(data: "OceanData", **overrides: Any) -> Samudra:
             "the target belongs to the emulator: for increments, pass "
             "target=sam.targets.Increments.for_data(data) to Emulator.for_data"
         )
-    layout = data.layout
-    network = config.build_network(
-        prog_channels=data.input_steps * len(layout.prognostic_var_names),
-        boundary_channels=data.input_steps * len(layout.boundary_var_names),
-        out_channels=data.out_channels,
-        input_steps=data.input_steps,
-        grid_sizes=[source.grid_size for source in data.train_sources],
-    )
+    network = config.build_network(NetworkSpec.for_data(data))
     assert isinstance(network, Samudra)
     return network

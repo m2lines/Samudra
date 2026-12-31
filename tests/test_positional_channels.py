@@ -5,7 +5,7 @@
 import torch
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
-from samudra.models import Samudra
+from samudra.models import NetworkSpec, Samudra
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
 
@@ -26,11 +26,14 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
         pos_channels=1,
     )
     model = config.build_network(
-        prog_channels=1,
-        boundary_channels=1,
-        out_channels=1,
-        input_steps=1,
-        grid_sizes=[source.grid_size],
+        NetworkSpec(
+            history_channels=1,
+            forcing_channels=1,
+            out_channels=1,
+            input_steps=1,
+            grid_shapes=(source.grid_size,),
+            grid_type="gaussian",
+        )
     )
     assert isinstance(model, Samudra)
 

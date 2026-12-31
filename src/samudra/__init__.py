@@ -35,6 +35,7 @@ _OBJECTS = {
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
     "ModelBatch": "samudra.datasets",
+    "NetworkSpec": "samudra.models.network_spec",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
@@ -105,6 +106,7 @@ if TYPE_CHECKING:
     from samudra.data import OceanData
     from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, RolloutState
+    from samudra.models.network_spec import NetworkSpec
     from samudra.objective import TrainBatchOutput
     from samudra.registry import new_registry
     from samudra.train import Trainer

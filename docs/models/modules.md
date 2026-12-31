@@ -115,14 +115,16 @@ class OpenBoundaries(sam.models.Padding):
 block = sam.models.ConvNeXtBlock(in_channels=64, out_channels=64, pad=OpenBoundaries())
 ```
 
-To pick it from a config, register a padding config that builds it; `model.pad` then reaches every block:
+To pick it from a config, register a padding config that builds it; `model.pad` then reaches every block.
+`build` receives the `sam.NetworkSpec` the network is built for (see
+[Extending Samudra](../config.md#extending-samudra)), whose `grid_type` says which grid the data is on:
 
 ```python
 from samudra.config import PaddingConfig
 
 @sam.register_padding("open")
 class OpenBoundariesConfig(PaddingConfig):
-    def build(self):
+    def build(self, spec):
         return OpenBoundaries()
 ```
 

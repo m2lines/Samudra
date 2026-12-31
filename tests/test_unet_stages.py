@@ -15,11 +15,26 @@ from torch import nn
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
 from samudra.emulator import Emulator
-from samudra.models import CoreBlock, Samudra, UNetBackbone, UNetFeatures, Upsample
+from samudra.models import (
+    CoreBlock,
+    NetworkSpec,
+    Samudra,
+    UNetBackbone,
+    UNetFeatures,
+    Upsample,
+)
 from samudra.models.samudra import samudra2
 from samudra.utils.ctx import BatchGrid
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
+SPEC = NetworkSpec(
+    history_channels=2,
+    forcing_channels=1,
+    out_channels=2,
+    input_steps=1,
+    grid_shapes=((16, 32),),
+    grid_type="gaussian",
+)
 
 
 def unet() -> UNetBackbone:
@@ -168,13 +183,7 @@ def test_checkpoints_keep_the_unets_parameter_names(config: UNetBackboneConfig):
 
 def test_a_network_is_its_head_after_its_unet_after_its_embedding():
     torch.manual_seed(0)
-    network = SamudraConfig(unet=CONFIG).build_network(
-        prog_channels=2,
-        boundary_channels=1,
-        out_channels=2,
-        input_steps=1,
-        grid_sizes=[(16, 32)],
-    )
+    network = SamudraConfig(unet=CONFIG).build_network(SPEC)
     assert isinstance(network, Samudra)
     network.eval()
     prognostic, boundary = torch.randn(2, 2, 16, 32), torch.randn(2, 1, 16, 32)
@@ -185,13 +194,7 @@ def test_a_network_is_its_head_after_its_unet_after_its_embedding():
 
 
 def test_a_bf16_samudra_runs_its_unet_in_bfloat16_and_its_head_in_float32():
-    network = SamudraConfig(unet=CONFIG).build_network(
-        prog_channels=2,
-        boundary_channels=1,
-        out_channels=2,
-        input_steps=1,
-        grid_sizes=[(16, 32)],
-    )
+    network = SamudraConfig(unet=CONFIG).build_network(SPEC)
     emulator = Emulator(network, out_channels=2, input_steps=1, precision="bf16")
     dtypes: dict[str, torch.dtype] = {}
     for name in ("unet", "decoder"):

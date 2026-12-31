@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import builtins
+import contextlib
 import datetime
 import logging
 import os
 import random
+from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,22 @@ def set_seed(seed):
     )
     # cudnn.deterministic = True
     # torch.use_deterministic_algorithms(True)
+
+
+@contextlib.contextmanager
+def seeded_rng(seed: int, device: torch.device) -> Iterator[None]:
+    """Run the block with torch's random state seeded with ``seed``, on the
+    CPU and on ``device``, then restore the state from before it.
+
+    The library runs its own rollouts (validation, ``samudra eval``) in one,
+    so a stochastic network, which draws from torch's random state as dropout
+    does, draws the same noise each time: scores compare across epochs, and
+    validating doesn't change the noise training draws afterwards.
+    """
+    devices = [] if device.type == "cpu" else [device]
+    with torch.random.fork_rng(devices=devices, device_type=device.type):
+        torch.manual_seed(seed)
+        yield
 
 
 builtin_print = builtins.print

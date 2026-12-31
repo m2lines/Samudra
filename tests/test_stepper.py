@@ -2,15 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import dataclasses
-
 import numpy as np
 import pytest
 import torch
 import xarray as xr
 
 from samudra.datasets import InferenceDataset, ModelBatch
-from samudra.emulator import Emulator
+from samudra.emulator import Emulator, RolloutState
 from samudra.stepper import _get_rollout_step_chunks, validate_batch
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
@@ -428,9 +426,8 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
     class Counter(Emulator):
         """Predicts how many steps it has taken, a count it keeps in memory."""
 
-        def start(self, history, ctx, **settings):
-            state = super().start(history, ctx, **settings)
-            return dataclasses.replace(state, memory=torch.zeros(()))
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
 
         def predict(self, state, forcing, ctx, **inputs):
             count = state.memory + 1

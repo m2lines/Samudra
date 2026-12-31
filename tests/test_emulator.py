@@ -196,9 +196,8 @@ def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
         newest state: step k predicts the previous prediction plus k.
         """
 
-        def start(self, history, ctx, **settings):
-            state = super().start(history, ctx, **settings)
-            return dataclasses.replace(state, memory=torch.zeros(()))
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
 
         def predict(self, state, forcing, ctx, **inputs):
             output, _ = super().predict(state, forcing, ctx)
@@ -398,77 +397,6 @@ def test_detach_keeps_a_subclass_s_fields():
     detached = state.detach()
 
     assert isinstance(detached, TaggedState) and detached.tag == 7
-
-
-class AddsForcingAndShift(torch.nn.Module):
-    def forward(self, prognostic, boundary, ctx, *, shift):
-        return prognostic + boundary + shift.view(-1, 1, 1, 1)
-
-
-def test_a_deterministic_ensemble_repeats_each_window_s_rollout():
-    emulator = Emulator(
-        AddsForcingAndShift(), out_channels=1, input_steps=1, output_steps=1
-    )
-    ctx = _ctx()
-    # Two windows, each with its own history, forcing, input and label.
-    history = torch.tensor([1.0, 2.0]).view(2, 1, 1, 1).expand(2, 1, 2, 2)
-    forcing = torch.tensor([10.0, 20.0]).view(2, 1, 1, 1).expand(2, 1, 2, 2)
-    shift = torch.tensor([100.0, 200.0])
-    label = torch.tensor([5.0, 6.0]).view(2, 1, 1, 1).expand(2, 1, 2, 2)
-    generator = torch.Generator()
-
-    def two_steps(members):
-        state = emulator.start(history, ctx, members=members, generator=generator)
-        prediction, next_state = emulator.step(state, forcing, ctx, shift=shift)
-        coordinates = emulator.loss_coordinates(state, prediction, label, ctx)
-        prediction, state = emulator.step(next_state, forcing, ctx, shift=shift)
-        return prediction, coordinates[1], state
-
-    one, _, _ = two_steps(members=1)
-    three, label_per_member, state = two_steps(members=3)
-
-    # Rows are window-major: each window's three members together.
-    torch.testing.assert_close(three, one.repeat_interleave(3, dim=0))
-    torch.testing.assert_close(label_per_member, label.repeat_interleave(3, dim=0))
-    assert state.members == 3 and state.generator is generator
-
-
-@pytest.mark.parametrize(
-    "misuse",
-    [
-        lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=0),
-        lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=4),
-        lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=3).repeat(
-            torch.zeros(4, 1, 1, 1)
-        ),
-        lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=3).repeat(
-            torch.tensor(1.0)
-        ),
-        # Teacher forcing with a per-window label in place of a per-member one
-        # would otherwise turn 2 windows of 3 members into 2 windows of 1.
-        lambda: dataclasses.replace(
-            RolloutState(torch.zeros(6, 1, 1, 1), _members=3),
-            history=torch.zeros(2, 1, 1, 1),
-        ),
-    ],
-    ids=[
-        "no members",
-        "rows not a multiple",
-        "a tensor of neither size",
-        "a 0-d tensor",
-        "a history with a row per window",
-    ],
-)
-def test_an_ensemble_state_rejects_rows_that_do_not_fit_its_members(misuse):
-    with pytest.raises(ValueError):
-        misuse()
-
-
-def test_the_default_start_takes_no_inputs():
-    emulator = Emulator(OnesNetwork(), out_channels=1, input_steps=1, output_steps=1)
-
-    with pytest.raises(TypeError, match="takes no inputs"):
-        emulator.start(torch.zeros(1, 1, 2, 2), _ctx(), observations=torch.zeros(1))
 
 
 def _three_in_two_out() -> Emulator:

@@ -18,7 +18,7 @@ from samudra.emulator import migrate_checkpoint
 from samudra.metrics.run import open_predictions, run_observation_metrics
 from samudra.stepper import run_rollout
 from samudra.utils.data import BatchPreprocessor, get_inference_steps
-from samudra.utils.distributed import is_main_process, set_seed
+from samudra.utils.distributed import is_main_process, seeded_rng, set_seed
 from samudra.utils.logging import get_model_summary, handle_logging, handle_warnings
 from samudra.utils.wandb import MetricsDict, WandBLogger
 
@@ -225,19 +225,20 @@ class Eval:
             self.prognostic_var_names,
         )
 
-        run_rollout(
-            model=self.model,
-            dataset=self.inference_dataset,
-            inf_aggregator=inf_aggregator,
-            epoch=0,
-            output_dir=self.output_dir,
-            model_path=self.model_path,
-            num_model_steps_forward=self.num_model_steps_forward,
-            save_zarr=self.save_zarr,
-            data_layout=self.data_layout,
-            preprocessor=self.preprocessor,
-            generator=torch.Generator(self.device).manual_seed(self.seed),
-        )
+        # Seeded, so a stochastic network's forecast repeats.
+        with seeded_rng(self.seed, self.device):
+            run_rollout(
+                model=self.model,
+                dataset=self.inference_dataset,
+                inf_aggregator=inf_aggregator,
+                epoch=0,
+                output_dir=self.output_dir,
+                model_path=self.model_path,
+                num_model_steps_forward=self.num_model_steps_forward,
+                save_zarr=self.save_zarr,
+                data_layout=self.data_layout,
+                preprocessor=self.preprocessor,
+            )
         logs = inf_aggregator.get_summary_logs()
         return {f"inference/{k}": v for k, v in logs.items()}
 

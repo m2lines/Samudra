@@ -83,49 +83,18 @@ coordinates), so it lines up with the truth.
 An *objective* (`samudra.objective`) turns an emulator and a batch into the
 loss training minimizes. `Rollout` rolls the emulator out over the batch's
 steps, sums the per-step losses, and cuts the gradient every `detach_every`
-steps.
+steps. It also refreshes the dynamic loss's channel weights after each batch.
 
-Every objective has two methods: `window(stage)`, described below, and
-`loss(emulator, batch)`, which returns a `TrainBatchOutput` holding the loss.
-That is all most objectives need. Two kinds of addition are declared, and
-the trainer checks them once, when it is built:
-
-- **Named metrics.** An objective can report named scalar metrics, such as
-  each term of its loss. It declares their names in `metric_names` (the
-  `ReportsMetrics` protocol) and returns a 0-d tensor for each in
-  `TrainBatchOutput.metrics` on every batch. They are logged as
-  `train/batch/<name>` and `train/mean/<name>`. An objective that also
-  defines `validate(emulator, batch)` (`Validates`) returns the same names
-  from it; one-step validation calls it on each batch and logs them as
-  `val/<name>`. Checkpoints are chosen once an epoch, so the
-  `validation_score` that selects them can be `train/mean/<name>` or
-  `val/<name>`, not a per-batch metric.
-- **State, and work after each batch.** An objective with state of its own
-  subclasses `ObjectiveModule`, an `nn.Module`. Its state is a module's
-  state: parameters and buffers (a learned loss weight, a teacher network, a
-  counter) are in its `state_dict`, which checkpoints save and restore, and
-  anything that isn't a tensor goes through PyTorch's `get_extra_state` and
-  `set_extra_state`. Its trainable parameters are trained with the
-  emulator's. It receives the emulator as an argument and must not hold it.
-  Its `after_batch(emulator, end)` runs after every training batch, after the
-  callbacks, with the same `BatchEnd` they get: the batch, what `loss`
-  returned, the batch's logs and its `progress`, whose `optimizer_stepped`
-  says whether the optimizer stepped after it (with gradient accumulation,
-  only every few batches). It does nothing unless overridden.
-
-The base class gives these defaults, so the trainer never asks whether an
-objective has a hook, and a type checker checks an override's signature. An
-objective that is an `nn.Module` must subclass `ObjectiveModule`, and one
-that isn't mustn't define `after_batch` or `state_dict`; the trainer refuses
-either, so state can't be left out of a checkpoint by accident. Every GPU
-must hold the same state, since checkpoints save the main process's.
-
-`Rollout` is an `ObjectiveModule`. With the dynamic loss (`loss: dynamic`),
-its `after_batch` re-estimates the channel weights, which are its extra
-state. That `after_batch` is final, so a subclass can't drop the update; a
-variant that also acts after each batch holds a `Rollout` and calls its
-`after_batch`. A dynamic loss needs a `Rollout`: building a trainer from a
-config that pairs it with another objective fails.
+An objective can report named scalar metrics, such as each term of its loss.
+It declares their names in `metric_names` and returns a 0-d tensor for each in
+`TrainBatchOutput.metrics` on every batch. To report them in validation too,
+it implements the `Validates` protocol: a `validate(emulator, batch)` that
+returns the same names, which one-step validation calls on each batch. The
+trainer checks the declaration once, when it is built, so a bad one fails
+before any data loads. They are logged as
+`train/batch/<name>`, `train/mean/<name>` and `val/<name>`. Checkpoints are
+chosen once an epoch, so the `validation_score` that selects them can be
+`train/mean/<name>` or `val/<name>`, not a per-batch metric.
 
 The trainer's `Curriculum` (`samudra.curriculum`) sets the rollout length,
 batch size and gradient accumulation for each epoch. The objective's

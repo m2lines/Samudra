@@ -4,9 +4,8 @@
 
 """Objectives: what training minimizes, given an emulator and a batch."""
 
-import abc
 import dataclasses
-from typing import Any, ClassVar, Protocol, final, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
 
@@ -14,7 +13,6 @@ from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
-from samudra.utils.train_progress import TrainBatchProgress
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,13 +99,16 @@ class Objective[B: TrainBatch](Protocol):
     forward, so gradients synchronize across ranks however the objective calls
     the emulator.
 
-    These two methods are all an objective needs. One that reports named
-    metrics declares them (:class:`ReportsMetrics`, and :class:`Validates` to
-    report them in validation too), and one whose loss breaks down by channel
-    sets ``reports_loss_per_channel = True`` (see
-    :func:`reports_loss_per_channel`). One with state of its own, or that acts
-    after each batch, subclasses :class:`ObjectiveModule`, whose hooks do
-    nothing until overridden and whose state checkpoints keep.
+    An objective with state of its own may also define
+    ``after_batch(emulator, batch, output)``, which the trainer calls after
+    every micro-batch's backward pass to update that state, and
+    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
+    save and restore it. Objectives with no state leave all three out.
+
+    An objective that reports metrics implements :class:`ReportsMetrics`, and
+    one that also reports them in validation implements :class:`Validates`.
+    One whose loss breaks down by channel sets
+    ``reports_loss_per_channel = True`` (see :func:`reports_loss_per_channel`).
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -142,7 +143,7 @@ class ReportsMetrics(Protocol):
 
 
 @runtime_checkable
-class Validates[B: TrainBatch](ReportsMetrics, Protocol):
+class Validates(ReportsMetrics, Protocol):
     """An objective that also reports its metrics in validation.
 
     The one-step validation calls ``validate`` for each validation batch,
@@ -152,116 +153,14 @@ class Validates[B: TrainBatch](ReportsMetrics, Protocol):
     ``val/<name>``. It returns the names it declares as a
     :class:`ReportsMetrics`, so an objective can't validate metrics it
     doesn't declare.
-
-    ``B`` is the batch type, as in :class:`Objective`. The library's
-    ``Validation`` callback reads ``ModelBatch``es; a run on a batch type of
-    its own validates with a callback of its own.
     """
 
-    def validate(self, emulator: Emulator, batch: B) -> dict[str, torch.Tensor]: ...
+    def validate(
+        self, emulator: Emulator, batch: ModelBatch
+    ) -> dict[str, torch.Tensor]: ...
 
 
-@dataclasses.dataclass(frozen=True)
-class BatchEnd[B: TrainBatch]:
-    """A training batch, once its gradients are accumulated.
-
-    ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
-    library's data, or a loader's own ``TrainBatch``. ``output`` is what the
-    objective's ``loss`` returned for it. ``logs`` holds the batch's metrics,
-    averaged across ranks, as they are sent to W&B. ``progress`` says how much
-    data the batch held, how long it took and whether the optimizer stepped
-    after it. Callbacks (``Callback.on_batch_end``) and objectives
-    (``ObjectiveModule.after_batch``) receive the same one; a field added later
-    reaches both without changing a signature.
-    """
-
-    batch: B
-    output: TrainBatchOutput
-    progress: TrainBatchProgress
-    logs: dict[str, Any]
-
-
-class ObjectiveModule[B: TrainBatch](torch.nn.Module, abc.ABC):
-    """A base for an objective with state of its own or work after each batch.
-
-    It is an ``nn.Module``, so what it holds is saved the PyTorch way: its
-    parameters and buffers (a learned loss weight, a teacher network, a
-    counter kept as a buffer) are in its ``state_dict``, which checkpoints
-    save and restore, and anything that isn't a tensor goes through
-    ``get_extra_state`` and ``set_extra_state``. Its trainable parameters are
-    trained with the emulator's. It doesn't hold the emulator: it receives it
-    as an argument, and the trainer refuses one that shares the emulator's
-    parameters or buffers.
-
-    ``after_batch`` runs after every training batch, on every rank, after the
-    callbacks' ``on_batch_end``, with the same :class:`BatchEnd`. It does
-    nothing unless overridden. ``end.progress.optimizer_stepped`` says whether
-    the optimizer stepped after the batch: with gradient accumulation it steps
-    only every few batches, so an update that should follow each optimizer
-    step, such as a teacher network's moving average, checks it.
-
-    An objective that is an ``nn.Module`` must subclass this, so that its state
-    is never left out of a checkpoint by accident.
-    """
-
-    metric_names: ClassVar[tuple[str, ...]] = ()
-    reports_loss_per_channel: ClassVar[bool] = False
-
-    @abc.abstractmethod
-    def window(self, stage: TrainStage) -> Window: ...
-
-    @abc.abstractmethod
-    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput: ...
-
-    def after_batch(self, emulator: Emulator, end: BatchEnd[B]) -> None:
-        """Act after a training batch; does nothing unless overridden."""
-
-
-# Methods an objective defined under the contract before ObjectiveModule.
-_OLD_HOOKS = ("after_batch", "state_dict", "load_state_dict")
-
-
-def objective_module[B: TrainBatch](
-    objective: Objective[B], emulator: torch.nn.Module
-) -> ObjectiveModule[B] | None:
-    """``objective`` if it is an :class:`ObjectiveModule`, checked; else ``None``.
-
-    Raises if an objective is an ``nn.Module`` without subclassing
-    ``ObjectiveModule``, since its state would be left out of checkpoints;
-    if one that isn't defines ``after_batch``, ``state_dict`` or
-    ``load_state_dict``, which the trainer would never call; or if an
-    objective module shares a parameter or buffer with ``emulator``.
-    """
-    name = type(objective).__name__
-    if isinstance(objective, ObjectiveModule):
-        emulator_tensors = {id(t) for t in emulator.state_dict(keep_vars=True).values()}
-        shared = [
-            key
-            for key, tensor in objective.state_dict(keep_vars=True).items()
-            if id(tensor) in emulator_tensors
-        ]
-        if shared:
-            raise TypeError(
-                f"{name} holds the emulator's {shared[0]!r}: an objective receives "
-                "the emulator as an argument rather than holding it, so that "
-                "checkpoints save each once"
-            )
-        return objective
-    if isinstance(objective, torch.nn.Module):
-        raise TypeError(
-            f"{name} is an nn.Module: subclass samudra.ObjectiveModule, so that "
-            "checkpoints save its state"
-        )
-    if old := [hook for hook in _OLD_HOOKS if hasattr(objective, hook)]:
-        raise TypeError(
-            f"{name} defines {old[0]}, which the trainer doesn't call: subclass "
-            "samudra.ObjectiveModule, override after_batch(emulator, end), and keep "
-            "state in its parameters and buffers, or get_extra_state"
-        )
-    return None
-
-
-class Rollout(ObjectiveModule[ModelBatch]):
+class Rollout:
     """Roll the emulator out over the batch, summing the per-step losses.
 
     Each step's prediction becomes the next step's input, and each step
@@ -271,13 +170,9 @@ class Rollout(ObjectiveModule[ModelBatch]):
     Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
     target they compare increments.
 
-    A ``DynamicLoss`` re-estimates its channel weights after every batch, in
-    ``after_batch``: from this batch's loss when ``delayed_loss_estimate`` is
-    set, and otherwise from a fresh one-step prediction. Its weights are the
-    rollout's extra state, which checkpoints keep. ``after_batch`` is final,
-    so a subclass can't drop the update; a variant that needs to act after
-    each batch too is an ``ObjectiveModule`` that holds a ``Rollout`` and
-    calls its ``after_batch``.
+    A ``DynamicLoss`` re-estimates its channel weights after every batch: from
+    this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
+    a fresh one-step prediction.
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ()
@@ -292,7 +187,6 @@ class Rollout(ObjectiveModule[ModelBatch]):
     ) -> None:
         if detach_every < 0:
             raise ValueError(f"detach_every must be >= 0, got {detach_every}")
-        super().__init__()
         self.loss_fn = loss_fn
         self.detach_every = detach_every
         self.delayed_loss_estimate = delayed_loss_estimate
@@ -323,11 +217,11 @@ class Rollout(ObjectiveModule[ModelBatch]):
             torch.mean(loss_per_channel), loss_per_channel=loss_per_channel
         )
 
-    @final
-    def after_batch(self, emulator: Emulator, end: BatchEnd[ModelBatch]) -> None:
-        if not isinstance(self.loss_fn, DynamicLoss):
+    def after_batch(
+        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
+    ) -> None:
+        if (update := getattr(self.loss_fn, "update", None)) is None:
             return
-        batch, output, update = end.batch, end.output, self.loss_fn.update
 
         if self.delayed_loss_estimate:
             # Use the already-computed per-channel loss from the training
@@ -337,11 +231,16 @@ class Rollout(ObjectiveModule[ModelBatch]):
             # The trainer checks every batch against reports_loss_per_channel.
             assert loss_per_channel is not None, "Rollout reports loss_per_channel"
             # Undo the dynamic scaling to recover the raw per-channel loss.
-            per_channel_scale = self.loss_fn.loss_scale_per_channel()
-            raw_loss = (
-                loss_per_channel.detach().reshape(-1, per_channel_scale.shape[0])
-                / per_channel_scale
-            ).reshape(-1)
+            if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
+                per_channel_scale = get_scales()
+                raw_loss = (
+                    loss_per_channel.detach().reshape(-1, per_channel_scale.shape[0])
+                    / per_channel_scale
+                ).reshape(-1)
+            else:
+                raise RuntimeError(
+                    "no `loss_scale_per_channel` — cannot recover unscaled per-channel loss."
+                )
             update(raw_loss)
         else:
             # Run a fresh single-step forward pass so DynamicLoss sees an
@@ -356,31 +255,29 @@ class Rollout(ObjectiveModule[ModelBatch]):
                 )
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.
+                if not isinstance(self.loss_fn, DynamicLoss):
+                    raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
                     *emulator.loss_coordinates(first.prognostic, pred, first.label),
                     batch.ctx,
                 )
             update(raw_loss)
 
-    def get_extra_state(self) -> dict[str, Any] | None:
-        """A ``DynamicLoss``'s channel weights, or ``None`` for another loss."""
-        if isinstance(self.loss_fn, DynamicLoss):
-            return self.loss_fn.state_dict()
-        return None
+    def state_dict(self) -> dict[str, Any] | None:
+        """The loss's state, such as a ``DynamicLoss``'s channel weights."""
+        if (state_dict := getattr(self.loss_fn, "state_dict", None)) is None:
+            return None
+        return state_dict()
 
-    def set_extra_state(self, state: dict[str, Any] | None) -> None:
-        if isinstance(self.loss_fn, DynamicLoss):
-            if state is None:
-                raise ValueError(
-                    "This checkpoint holds no dynamic loss weights, but this "
-                    "rollout's loss is a DynamicLoss"
-                )
-            self.loss_fn.load_state_dict(state)
-        elif state is not None:
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if (load_state_dict := getattr(self.loss_fn, "load_state_dict", None)) is None:
+            return
+        if state is None:
             raise ValueError(
-                "This checkpoint holds dynamic loss weights, but this rollout's "
-                f"loss is a {type(self.loss_fn).__name__}"
+                f"Expected to load loss state for {self.loss_fn} but no state "
+                "found in checkpoint"
             )
+        load_state_dict(state)
 
 
 class ObjectiveLoss[B: TrainBatch](torch.nn.Module):

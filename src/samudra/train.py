@@ -40,12 +40,9 @@ from samudra.emulator import Emulator
 from samudra.objective import (
     Objective,
     ObjectiveLoss,
-    ObjectiveModule,
-    Rollout,
     TrainBatchOutput,
     Validates,
     Window,
-    objective_module,
     reports_loss_per_channel,
 )
 from samudra.utils.distributed import (
@@ -63,7 +60,6 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from samudra.utils.loss import DynamicLoss
 from samudra.utils.metrics import DeclaredMetrics, declare
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
@@ -267,7 +263,7 @@ class Trainer[B: TrainBatch]:
             },
             self.device,
         )
-        self.validates: Validates[B] | None = (
+        self.validates: Validates | None = (
             objective if isinstance(objective, Validates) else None
         )
         if self.validates is not None and self.metrics is None:
@@ -275,10 +271,6 @@ class Trainer[B: TrainBatch]:
                 f"{type(objective).__name__} defines validate but declares no "
                 "metric_names; declare the names validate returns"
             )
-        # Checked once: a module objective must be an ObjectiveModule, holding
-        # none of the emulator, and a plain one mustn't define hooks the
-        # trainer wouldn't call.
-        objective_module(objective, self.model)
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -605,13 +597,16 @@ class Trainer[B: TrainBatch]:
             batch_end = BatchEnd(batch, batch_output, batch_progress, metrics)
             for callback in self.callbacks:
                 callback.on_batch_end(self, batch_end)
-            if (module := self._objective_module) is not None:
-                module.after_batch(self.model, batch_end)
             # Don't keep this batch on the device through the next one's forward pass.
             del batch_end
 
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
+
+            if (
+                after_batch := getattr(self.objective, "after_batch", None)
+            ) is not None:
+                after_batch(self.model, batch, batch_output)
 
             if (
                 max_optimizer_steps is not None
@@ -688,36 +683,15 @@ class Trainer[B: TrainBatch]:
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
         }
-        if (module := self._objective_module) is not None:
-            state["objective"] = module.state_dict()
+        objective_state_dict = getattr(self.objective, "state_dict", None)
+        if objective_state_dict is not None and (
+            (objective_state := objective_state_dict()) is not None
+        ):
+            state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()
             state["scheduler_interval"] = self._schedule_interval
         return state
-
-    @property
-    def _objective_module(self) -> ObjectiveModule[B] | None:
-        """The objective, if it has hooks and state (an ``ObjectiveModule``)."""
-        objective = self.objective
-        return objective if isinstance(objective, ObjectiveModule) else None
-
-    def _load_objective_state(self, checkpoint: dict[str, Any]) -> None:
-        """Restore the objective's state, strictly."""
-        module = self._objective_module
-        state = checkpoint.get("objective")
-        # Before ObjectiveModule, a Rollout saved only its dynamic loss's
-        # weights, as loss_fn_state: its extra state now.
-        legacy = checkpoint.get("loss_fn_state")
-        if module is None:
-            if state is not None or legacy is not None:
-                raise ValueError(
-                    "This checkpoint saved its objective's state, but this trainer's "
-                    f"objective ({type(self.objective).__name__}) keeps none: "
-                    "resume it with the objective it was trained with"
-                )
-            return
-        # Strict, so an objective whose state the checkpoint lacks fails here.
-        module.load_state_dict({"_extra_state": legacy} if state is None else state)
 
     def load_state_dict(self, checkpoint: dict[str, Any], *, finetune: bool = False):
         """Restore a saved state.
@@ -771,7 +745,15 @@ class Trainer[B: TrainBatch]:
                     f"scheduler.interval: {saved_interval}, or fine-tune instead"
                 )
             self.scheduler.load_state_dict(checkpoint["scheduler"])
-        self._load_objective_state(checkpoint)
+        objective_state = checkpoint.get("loss_fn_state")
+        if (load := getattr(self.objective, "load_state_dict", None)) is not None:
+            load(objective_state)
+        elif objective_state is not None:
+            raise ValueError(
+                "This checkpoint saved its objective's state, but this trainer's "
+                f"objective ({type(self.objective).__name__}) keeps no state: "
+                "resume it with the objective it was trained with"
+            )
 
         self.start_epoch = checkpoint["epoch"] + 1
         self.num_batches_seen = checkpoint.get("num_batches_seen", 0)
@@ -851,15 +833,6 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     emulator = cfg.model.build(data)
     loss_fn = cfg.loss.build(data, cfg.model, device)
     objective = cfg.objective.build(loss_fn, data)
-    if isinstance(loss_fn, DynamicLoss) and not isinstance(objective, Rollout):
-        # Rollout.after_batch re-estimates the weights from the rollout's
-        # first step or its per-channel loss; another objective has neither.
-        raise ValueError(
-            f"loss: dynamic re-estimates its channel weights in a Rollout's "
-            f"after_batch, but objective {cfg.objective.type!r} built a "
-            f"{type(objective).__name__}, so the weights would never change. "
-            "Use another loss, or an objective that subclasses Rollout."
-        )
 
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798676762735,
+  "lastUpdate": 1798676769858,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -31665,6 +31665,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.014767198485958494",
             "extra": "mean: 12.108049993599991 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "5a46e88ee6c0ebf168667fbfb0a1954da4a75e70",
+          "message": "Let a data loader yield its own batch type, paired with an objective by type (#1157)\n\nA data loader can now yield a batch type of its own (a step over two\ngrids, say), paired with an objective that reads it. When the objective\nand the loader are annotated, mypy accepts `Trainer(emulator, objective,\ndata)` only if they agree on the batch type. `ModelBatch` stays the\ndefault: configs and existing code that builds a trainer need no\nchanges. This replaces the batch half of #1154 with types in place of\n`getattr`, `cast` and a `SimpleNamespace`; #1154's `grad_clip` half is\nleft for a separate PR. Written by Claude Opus 5.5 through Claude Code;\nthe second commit addresses an adversarial review.\n\n<details>\n<summary>Design, what fails loudly, and tests</summary>\n\n### The protocols\n\nThese are structural types: a class with the right members fits without\nsubclassing them or importing them. So they stay in their modules and\naren't exported from `samudra`.\n\n- **`TrainBatch`** (`samudra.datasets`): what the trainer needs of a\nbatch.\n- `load_stats`: a read-only property, `LoadStats | None`. A batch\nwithout it logs no `train/batch/data_load_time`, rather than repeating\nan earlier batch's time.\n  - `counts(world_size) -> BatchCounts`: how much data the batch holds.\n\n`ModelBatch` implements it. `TrainBatchProgress.from_model_batch` became\n`ModelBatch.counts`, so there is one code path.\n`samudra.utils.train_progress` no longer imports `samudra.datasets` at\nruntime, so there is no import cycle.\n- **`BatchCounts`** (`samudra.utils.train_progress`, exported as\n`sam.BatchCounts`): the only new public name, because it is the one\nthing a custom batch has to build. It holds sample windows, model\nexamples, output grid cells and target values, plus optional\n`input_grid` and `output_grid` `(lat, lon)` pairs. `ModelBatch` fills in\nthe grid sizes; a batch over several grids leaves them out, and then\n`progress/*_grid_*` isn't logged. Timing and the optimizer-stepped flag\nstay inside the trainer, in `TrainBatchProgress(counts,\noptimizer_stepped, batch_seconds)`, which batches never construct. The\ndefault path logs the same metric names as before.\n- **`TrainBatchLoader[B]`**: now generic, covariant in `B`. The\nlibrary's loaders are `TrainBatchLoader[ModelBatch]`.\n`TorchBatchLoader.__iter__` is now annotated; unannotated, it would have\nmatched any batch type.\n- **`StageLoaders[B]`** and **`TrainerData[B]`** (`samudra.data`): the\nwhole surface the trainer and built-in callbacks read from `data`.\n- `TrainerData` has `layout` and `loaders(window, *, batch_size,\nval_batch_size, device, seed, distributed)`. `StageLoaders` has `train`,\n`val`, `set_epoch` and `close`.\n- The members are read-only properties, so they are covariant and a\ndataclass satisfies them.\n- The docstrings say what `seed` is for, that `layout` sets the\nper-channel loss logging (so a custom objective's `loss_per_channel`\nmust follow it), and that under DDP every rank must yield the same\nnumber of batches and reshuffle alike.\n- `OceanData` and `Loaders` satisfy them unchanged. I named it\n`TrainerData`: `TrainData` was a removed class with another meaning\n(#823), and `Data` would sit confusingly beside the `sam.data` module.\n- **`Objective[B]`**, **`ObjectiveLoss[B]`**, **`Trainer[B]`**:\n`loss(emulator, batch: B)`. `Trainer` takes `objective: Objective[B]`\nand `data: TrainerData[B]`. The library's objective configs build an\n`Objective[ModelBatch]`, and `build_trainer`, `from_config` and\n`from_yaml` return `Trainer[ModelBatch]`.\n\nChecked with mypy 1.15:\n- `Rollout` with `OceanData` infers `Trainer[ModelBatch]`.\n- A two-grid objective with `OceanData`, or `Rollout` with two-grid\ndata, is rejected (\"Cannot infer type argument 1 of Trainer\").\n- An objective that reads any `TrainBatch` pairs with both.\n\n**Limit of the check:** an unannotated `loss` or `__iter__`, a bare\n`Objective`, or the bare `\"Trainer\"` in callback hooks reads as `Any`\nand isn't checked. The docstrings and the architecture doc say so.\n\n### What needs a `ModelBatch`, and what happens otherwise\n\n- **`Validation`** (one-step) scores the trainer's validation batches\nwith its own `OceanData`'s area weights, preprocessor and layout. In\n`on_fit_start`, which sees the final callback list and runs before any\ndata loads, it raises a `ValueError` unless `trainer.data is self.data`.\nThe error tells you to pass the data the trainer was built with, or to\nvalidate a custom batch type with your own callback. This catches both a\ncustom batch type and a different `OceanData`, which would otherwise\ngive silently wrong `val/*`. Every construction in the repo passes the\ntrainer's own data.\n- **The model summary** traces the network only for a `ModelBatch`; for\nother batches it lists the parameters.\n- **`RolloutValidation`** reads only its own `OceanData` and the\nemulator, so it works with any batch type.\n- **The other built-in callbacks** read only the output, logs, progress\nor trainer state. `SearchStatus` records `data_load_seconds` as `None`\nfor a batch without load stats. `BatchEnd.batch` is now typed\n`TrainBatch`.\n\n### Known cost\n\n`trainer.data` is typed `TrainerData[B]` and `BatchEnd.batch` is typed\n`TrainBatch`. So typed code on the default path that reads\n`trainer.data.primary_source` or `end.batch.ctx` now narrows, for\nexample with `assert isinstance(trainer.data, OceanData)`. Nine test\nsites do. Runtime behavior is unchanged.\n\nA second type parameter for the data's own type would avoid the\nnarrowing, but Python's type system can't tie it to `B`, so the pairing\ncheck would be lost.\n\n### Tests\n\n`tests/test_train_batch.py` defines a two-grid batch, its loader, its\ndata and an objective that reads both grids, with no `cast` and no\n`SimpleNamespace`. It checks that:\n\n1. `Trainer.fit` lowers the loss on a held-out batch, and progress comes\nfrom the batch's own `counts`.\n2. Batches whose load stats are `None`, then known, then `None` log\ntheir load time as absent, `0.5`, absent. The old code raised\n`IndexError` on the first batch.\n3. `Validation` on other data stops `fit` before any batch.\n4. A mismatched pairing stays a type error. This is a static check:\n`pyproject.toml` turns on `warn_unused_ignores` for this module, so the\n`# type: ignore[misc]` on a never-run `Trainer(...)` that pairs\n`Rollout` with two-grid data fails mypy if the mismatch ever stops being\nan error.\n\n`test_train_progress.py` now uses `ModelBatch.counts`. The library RFC's\nas-built `Objective` and callback sections are updated.\n\nLocally I ran these new tests, `test_train_progress.py`,\n`test_public_names.py`, and a few `test_trainer.py` tests that `fit` a\nconfigured trainer with `Validation` and `SearchStatus`. I also ran mypy\non `src`, `tests` and `scripts`; its only errors were the local-only\n`samudra_verification` imports. CI runs the rest.\n\n### Merges\n\n`main` is merged in, including #1151. That needed one more `isinstance`\nnarrowing in a new test. #1151's `Validates.validate(emulator, batch:\nModelBatch)` stays typed for `ModelBatch`, since only the one-step\n`Validation` calls it, and that callback reads `ModelBatch`es. #1152\nalso edits `src/samudra/train.py`, so expect a conflict there.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T23:53:39Z",
+          "tree_id": "0eb16647d68cb00a32cf13fdb64307d6798c708e",
+          "url": "https://github.com/m2lines/Samudra/commit/5a46e88ee6c0ebf168667fbfb0a1954da4a75e70"
+        },
+        "date": 1798676769416,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0028628718379429,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004084821349518931",
+            "extra": "mean: 997.1453008000026 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3424674510780356,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010427918867086751",
+            "extra": "mean: 2.9199855251999907 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0838074365442271,
+            "unit": "iter/sec",
+            "range": "stddev: 0.024403943808598276",
+            "extra": "mean: 11.932115349599997 sec\nrounds: 5"
           }
         ]
       }

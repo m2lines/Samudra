@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from samudra.datasets import ModelBatch
@@ -9,6 +10,7 @@ from samudra.emulator import Emulator, RolloutState
 from samudra.objective import Rollout
 from samudra.targets import Increments
 from samudra.utils.ctx import BatchGrid
+from samudra.utils.metrics import DeclaredMetrics, declare
 
 
 def squared_error(prediction, label, ctx):
@@ -167,3 +169,38 @@ def test_rollout_passes_each_step_its_own_inputs():
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]
+
+
+@pytest.mark.parametrize(
+    "metrics,problem",
+    [
+        ({"a": torch.tensor(1.0)}, "missing \\['b'\\]"),
+        (
+            {"a": torch.tensor(1.0), "b": torch.tensor(1.0), "c": torch.tensor(1.0)},
+            "undeclared \\['c'\\]",
+        ),
+        ({"a": torch.tensor(1.0), "b": torch.ones(2)}, "0-d"),
+    ],
+)
+def test_an_objective_reports_exactly_its_declared_scalars(metrics, problem):
+    with pytest.raises(ValueError, match=problem):
+        DeclaredMetrics(("a", "b")).stack(metrics, "cpu")
+
+
+def test_metrics_move_to_the_trainer_s_device():
+    # An objective may report a CPU constant while training runs elsewhere;
+    # "meta" stands in for the trainer's GPU.
+    metrics = {"a": torch.tensor(1.0), "b": torch.tensor(2, dtype=torch.int64)}
+    stacked = DeclaredMetrics(("a", "b")).stack(metrics, "meta")
+    assert stacked.device.type == "meta" and stacked.dtype == torch.float32
+
+
+@pytest.mark.parametrize("names", [("a", "a"), ("a/b",), ("",), ["a"]])
+def test_declared_metrics_hold_only_valid_names(names):
+    with pytest.raises(ValueError):
+        DeclaredMetrics(names)
+
+
+def test_an_objective_without_metrics_declares_none():
+    # None is what keeps the default objective's loop free of a collective.
+    assert declare(Rollout(lambda *_: torch.zeros(1))) is None

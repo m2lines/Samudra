@@ -29,6 +29,10 @@ The decorator gives the class its ``type`` field, so a subclass of a registered
 class doesn't redeclare it. A name that's already registered raises, naming
 where it came from; ``replace=True`` replaces it on purpose, a built-in too.
 
+A plugin whose own parts vary makes a registry for them with
+:func:`new_registry` (``samudra.new_registry``), from a config base class
+that may be abstract, and registers classes with its ``register`` decorator.
+
 A registration runs when its module is imported, which happens in one of three
 ways:
 
@@ -111,24 +115,35 @@ class Registry(Generic[C]):
     """A category's registered config classes, by name.
 
     ``base`` is the category's config base class; it declares ``type: str``,
-    which each registered class narrows to its own name. ``infer_type`` names
-    the type of a mapping that has no ``type:``, so configs written before the
-    category had a registry still load.
+    which each registered class narrows to its own name. It may be abstract.
+    ``infer_type`` names the type of a mapping that has no ``type:``, so
+    configs written before the category had a registry still load.
+    ``decorator`` names the decorator that registers a class, for error
+    messages; without it they name the registry's ``register``.
     """
 
     def __init__(
         self,
         category: str,
-        base: type[C],
+        # Not ``type[C]``: mypy rejects an abstract class there (python/mypy#4717).
+        base: Callable[..., C],
         *,
         infer_type: Callable[[dict[str, Any]], str] | None = None,
+        decorator: str | None = None,
     ) -> None:
+        if not (isinstance(base, type) and issubclass(base, BaseModel)):
+            raise TypeError(f"A registry's base must be a config class; got {base!r}")
         if "type" not in base.model_fields:
             raise TypeError(f"{base.__name__} must declare `type: str` to register")
         self.category = category
-        self.base = base
+        self.base = cast(type[C], base)
         self.slot = Slot(self)
         self._infer_type = infer_type
+        self._decorator = (
+            f"@{decorator}"
+            if decorator is not None
+            else f"the {category} registry's `register` decorator"
+        )
         self._entries: dict[str, tuple[type[C], Source]] = {}
         self._discriminator = pydantic.Field(discriminator="type")
 
@@ -213,7 +228,7 @@ class Registry(Generic[C]):
             return value
         raise ValueError(
             f"No {self.category} types are registered; register one with "
-            f"@samudra.register_{self.category}"
+            f"{self._decorator}"
         )
 
     def _check(self, value: Any) -> Any:
@@ -231,7 +246,7 @@ class Registry(Generic[C]):
             raise ValueError(
                 f"Unknown {self.category} type {value['type']!r}; registered "
                 f"types are {self.names()}. A {self.category} from other code "
-                f"registers with @samudra.register_{self.category} when its module "
+                f"registers with {self._decorator} when its module "
                 "is imported: import it in your script, list it under `plugins:` "
                 f"in the config, or install a package that names it as a "
                 f"{ENTRY_POINT_GROUP!r} entry point. A saved run's config lists "
@@ -273,11 +288,24 @@ def _importing(caller: types.FrameType) -> list[str]:
 
 def new_registry(
     category: str,
-    base: type[C],
+    base: Callable[..., C],
     *,
     infer_type: Callable[[dict[str, Any]], str] | None = None,
+    decorator: str | None = None,
 ) -> Registry[C]:
-    registry = Registry(category, base, infer_type=infer_type)
+    """A registry for a new category of config, chosen by ``type:``.
+
+    ``base`` is the category's config base class, which declares ``type: str``
+    and may be abstract (see :class:`Registry`). A field annotated
+    ``Annotated[Base, REGISTRY.slot]`` then takes any class registered with
+    ``@REGISTRY.register(name)``. A plugin makes a registry for parts of its
+    own that vary, as Samudra does for models and losses.
+    """
+    if any(registry.category == category for registry in _REGISTRIES):
+        raise ValueError(
+            f"A registry for {category!r} already exists; pick another category name."
+        )
+    registry = Registry(category, base, infer_type=infer_type, decorator=decorator)
     _REGISTRIES.append(registry)
     return registry
 
@@ -386,6 +414,7 @@ def _loading_from(source: Source) -> Iterator[None]:
     global _loading
     previous, _loading = _loading, source
     before = [(registry, dict(registry._entries)) for registry in _REGISTRIES]
+    registries_before = len(_REGISTRIES)
     registering = dict(_registering)
     try:
         yield
@@ -396,6 +425,7 @@ def _loading_from(source: Source) -> Iterator[None]:
         for module in set(_registering) - set(registering):
             if module.partition(".")[0] != "samudra":
                 sys.modules.pop(module, None)
+        del _REGISTRIES[registries_before:]  # registries the plugin made
         for registry, entries in before:
             registry._entries = entries
         _registering.clear()

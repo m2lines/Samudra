@@ -5,12 +5,12 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
 
 from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
+from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 
@@ -22,10 +22,13 @@ class TrainBatchOutput:
     ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
     breaks it down for logging and for the dynamic loss's weights: one value
     per channel, ``output_steps × prognostic channels``, time-major.
+    ``metrics`` holds other named scalars to log, such as each term of the
+    loss: one 0-d tensor for each of the objective's ``metric_names``.
     """
 
     loss: torch.Tensor
     loss_per_channel: torch.Tensor
+    metrics: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,8 +50,15 @@ class Window:
             raise ValueError(f"a window needs at least one step, got {self.steps}")
 
 
-class Objective(Protocol):
-    """Turns an emulator and a batch into a loss to minimize.
+class Objective[B: TrainBatch](Protocol):
+    """Turns an emulator and a batch of type ``B`` into a loss to minimize.
+
+    ``B`` is the batch type the objective reads: a ``ModelBatch``, as the
+    library's data yields, or a data loader's own ``TrainBatch``. A type
+    checker infers it from the annotation of ``loss``'s ``batch``, and accepts
+    a trainer only if the objective and the data agree on it. An unannotated
+    ``loss``, or a bare ``Objective``, reads as ``Any`` and pairs with any
+    data unchecked.
 
     ``window`` tells the data side what each sample must hold during a stage
     of the curriculum (a rollout ``length``, and whatever else a stage
@@ -61,11 +71,58 @@ class Objective(Protocol):
     every micro-batch's backward pass to update that state, and
     ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
     save and restore it. Objectives with no state leave all three out.
+
+    An objective that reports metrics implements :class:`ReportsMetrics`, and
+    one that also reports them in validation implements :class:`Validates`.
     """
 
     def window(self, stage: TrainStage) -> Window: ...
 
-    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
+    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput: ...
+
+
+@runtime_checkable
+class ReportsMetrics(Protocol):
+    """An objective that reports named scalar metrics.
+
+    ``metric_names`` is a tuple of names without ``/``, and ``loss`` returns a
+    0-d tensor for every one of them on every batch, in
+    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
+    is an error. Like the loss, a metric is averaged over ranks and then over
+    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
+    ``train/mean/<name>``. Declare it as a plain class attribute,
+    ``metric_names = ("skill",)``: the protocol reads it as a property, so a
+    type checker accepts the narrower tuple type. The trainer checks the
+    declaration once, when it is built.
+
+    Return each metric as a tensor already on the training device, built from
+    tensors there (``loss.new_tensor(c)``, ``loss.detach().neg()``), or as a
+    CPU tensor, which the trainer moves after the step. Building one with
+    ``torch.tensor(x, device="cuda")`` inside ``loss`` copies from the host
+    mid-step, which stalls the GPU's queue: on a 1° model that cost about 2 ms
+    a step, 1.5%.
+    """
+
+    @property
+    def metric_names(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class Validates(ReportsMetrics, Protocol):
+    """An objective that also reports its metrics in validation.
+
+    The one-step validation calls ``validate`` for each validation batch,
+    under the evaluation weights and without gradients, alongside the one-step
+    loss and RMSE. It returns the objective's ``metric_names``, each as a 0-d
+    tensor, which are averaged over batches and ranks and logged as
+    ``val/<name>``. It returns the names it declares as a
+    :class:`ReportsMetrics`, so an objective can't validate metrics it
+    doesn't declare.
+    """
+
+    def validate(
+        self, emulator: Emulator, batch: ModelBatch
+    ) -> dict[str, torch.Tensor]: ...
 
 
 class Rollout:
@@ -82,6 +139,8 @@ class Rollout:
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
     a fresh one-step prediction.
     """
+
+    metric_names: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -181,17 +240,17 @@ class Rollout:
         load_state_dict(state)
 
 
-class ObjectiveLoss(torch.nn.Module):
+class ObjectiveLoss[B: TrainBatch](torch.nn.Module):
     """An objective's loss as a module's forward, for DDP to wrap.
 
     DDP synchronizes gradients only for work done inside its own forward, so
     the trainer gives it this module rather than the emulator.
     """
 
-    def __init__(self, emulator: Emulator, objective: Objective) -> None:
+    def __init__(self, emulator: Emulator, objective: Objective[B]) -> None:
         super().__init__()
         self.emulator = emulator
         self.objective = objective
 
-    def forward(self, batch: ModelBatch) -> TrainBatchOutput:
+    def forward(self, batch: B) -> TrainBatchOutput:
         return self.objective.loss(self.emulator, batch)

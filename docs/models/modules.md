@@ -50,8 +50,9 @@ y = unet.decode(features)  # == unet(x)
 
 `UNetFeatures` is a pytree, so a rollout can carry it, or a latent state built
 from it, as memory. `Samudra` splits the same way: `embed` (inputs, positional and
-coordinate channels), its `unet` under `network.autocast()`, and `head` (the output
-convolution).
+coordinate channels), its `unet`, and `head` (the output convolution, which
+always runs in float32). The emulator sets the precision: code that calls these
+stages itself runs them under `emulator.autocast()`.
 
 The stages are views of `unet.layers`, which keeps checkpoints' parameter names.
 Wrapping a block in `nn.Sequential` moves its parameters under `.0.`, so load a
@@ -112,6 +113,22 @@ class OpenBoundaries(sam.models.Padding):
         return F.pad(x, (n, n, n, n), mode="replicate") if n else x
 
 block = sam.models.ConvNeXtBlock(in_channels=64, out_channels=64, pad=OpenBoundaries())
+```
+
+To pick it from a config, register a padding config that builds it; `model.pad` then reaches every block:
+
+```python
+from samudra.config import PaddingConfig
+
+@sam.register_padding("open")
+class OpenBoundariesConfig(PaddingConfig):
+    def build(self):
+        return OpenBoundaries()
+```
+
+```yaml
+model:
+  pad: {type: open}
 ```
 
 **A gated update.** `branch` is the block's update without its input, so a model

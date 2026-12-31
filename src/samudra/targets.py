@@ -17,7 +17,7 @@ state, so a checkpoint loads only into the target it was trained with.
 """
 
 import abc
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 import torch
 from jaxtyping import Float
@@ -28,6 +28,16 @@ if TYPE_CHECKING:
     from samudra.data import OceanData
 
 ResidualScale = Literal["none", "increment_rms"]
+
+
+class LandValues(Protocol):
+    """How data sets land cells: ``OceanData``, or a config's ``DataConfig``."""
+
+    @property
+    def masked_fill_value(self) -> float: ...
+
+    @property
+    def normalize_before_mask(self) -> bool: ...
 
 
 class Target(torch.nn.Module, abc.ABC):
@@ -71,6 +81,16 @@ class Target(torch.nn.Module, abc.ABC):
     ) -> tuple[Prognostic, Prognostic]:
         """The prediction and label in the coordinates a loss compares."""
 
+    @classmethod
+    def check_land(cls, data: LandValues) -> None:
+        """Check the land values ``data`` feeds the network suit this target.
+
+        The emulator zeroes land in the network's output before ``decode``, so
+        a target whose decoded land differs from the data's would show the
+        network land values from the second step of a rollout on that it never
+        saw in the data. ``Emulator.for_data`` and the configs call it.
+        """
+
     def get_extra_state(self) -> dict[str, Any]:
         return {"target": self._kind()}
 
@@ -97,6 +117,23 @@ class States(Target):
 
     def describe(self) -> str:
         return target_config_yaml(None)
+
+    @classmethod
+    def check_land(cls, data: LandValues) -> None:
+        """Predicted states are 0 on land, in normalized units, so the data's
+        land must be too: a fill of 0, applied after normalizing.
+        """
+        if data.masked_fill_value != 0 or not data.normalize_before_mask:
+            raise ValueError(
+                "A states target writes 0 on land (in normalized units), but this "
+                f"data has masked_fill_value={data.masked_fill_value} with "
+                f"normalize_before_mask={data.normalize_before_mask}, so land "
+                "isn't 0 there: from the second step of a rollout on, the network "
+                "would see land values it never saw in the data. Use "
+                "masked_fill_value: 0 with normalize_before_mask: true, or predict "
+                "increments (`model.target: increments`, or "
+                "`sam.targets.Increments`), which keep the input's land values."
+            )
 
     def decode(self, prognostic: Prognostic, output: Prognostic) -> Prognostic:
         return output

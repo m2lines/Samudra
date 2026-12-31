@@ -33,6 +33,7 @@ from samudra.utils.data import (
 )
 from samudra.utils.device import using_gpu
 from samudra.utils.logging import elapsed
+from samudra.utils.train_progress import BatchCounts
 
 logger = logging.getLogger(__name__)
 
@@ -372,11 +373,62 @@ class ModelBatch:
             for tensor in step.tensors():
                 tensor.record_stream(stream)
 
+    def counts(self, world_size: int) -> BatchCounts:
+        """How much data this batch holds, summed over ``world_size`` ranks.
 
-class TrainBatchLoader(Protocol):
-    """Training-loop contract shared by Torch and native batch loaders."""
+        Every step's label is one model example for each sample, on the
+        output grid; the input grid is the grid of the steps' inputs.
+        """
+        local_batch_size, output_channels, *output_grid = self.get_label(0).shape
+        sample_windows = local_batch_size * world_size
+        model_examples = sample_windows * len(self)
+        output_grid_cells = model_examples * output_grid[0] * output_grid[1]
+        return BatchCounts(
+            sample_windows=sample_windows,
+            model_examples=model_examples,
+            output_grid_cells=output_grid_cells,
+            target_values=output_grid_cells * output_channels,
+            input_grid=(
+                self.ctx.input_resolution_cpu[0].shape[0],
+                self.ctx.input_resolution_cpu[1].shape[0],
+            ),
+            output_grid=(output_grid[0], output_grid[1]),
+        )
 
-    def __iter__(self) -> Iterator[ModelBatch]: ...
+
+class TrainBatch(Protocol):
+    """What the trainer needs of a training batch; the objective reads the rest.
+
+    A ``ModelBatch`` is one. A data loader may yield a batch type of its own
+    when a ``ModelBatch`` can't hold what a step needs (two grids, say), with
+    an objective that reads that type. The trainer passes the batch to the
+    objective and the callbacks as it is, and needs only two things of it:
+
+    - ``load_stats``, how long the batch took to load, or ``None`` if unknown,
+      in which case the batch's logs leave out ``train/batch/data_load_time``;
+    - ``counts(world_size)``, how much data it holds summed over
+      ``world_size`` ranks, for the ``progress/*`` metrics (see
+      ``BatchCounts``).
+
+    It is a protocol: a class with these members is one, without subclassing.
+    """
+
+    @property
+    def load_stats(self) -> LoadStats | None: ...
+
+    def counts(self, world_size: int) -> BatchCounts: ...
+
+
+class TrainBatchLoader[B: TrainBatch](Protocol):
+    """Training-loop contract shared by Torch and native batch loaders: an
+    iterable of batches of type ``B`` with a length, which can be reshuffled for
+    an epoch and closed.
+
+    The library's loaders yield ``ModelBatch``es; a loader of one's own may
+    yield another ``TrainBatch``.
+    """
+
+    def __iter__(self) -> Iterator[B]: ...
 
     def __len__(self) -> int: ...
 
@@ -755,7 +807,7 @@ class TorchBatchLoader:
         self._datasets = {dataset.id: dataset for dataset in datasets}
         self._device = device
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[ModelBatch]:
         """Iterate over the dataloader, converting HostBatch to ModelBatch."""
         for host_batch in self._host_loader:
             dataset = self._datasets[host_batch.dataset_id]

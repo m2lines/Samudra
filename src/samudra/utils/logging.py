@@ -11,7 +11,7 @@ import time
 import traceback
 import warnings
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 _SAMUDRA_HANDLER = "_samudra_managed_handler"
 
 if TYPE_CHECKING:
-    from samudra.datasets import ModelBatch, TrainBatchLoader
+    from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
     from samudra.emulator import Emulator
     from samudra.utils.ctx import BatchGrid
 
@@ -164,18 +164,21 @@ class MetricLogger:
     def __str__(self):
         loss_str = []
         for name, meter in self.meters.items():
-            loss_str.append(f"{name}: {str(meter)}")
+            # A meter with no values yet, such as the load time of batches that
+            # don't know it, has nothing to show.
+            if meter.count:
+                loss_str.append(f"{name}: {str(meter)}")
         return self.delimiter.join(loss_str)
 
     def add_meter(self, name, meter):
         self.meters[name] = meter
 
-    def log_every(
+    def log_every[B: "TrainBatch"](
         self,
-        data_loader: "TrainBatchLoader",
+        data_loader: "TrainBatchLoader[B]",
         print_freq,
         header=None,
-    ):
+    ) -> Iterator[B]:
         i = 0
         if not header:
             header = ""

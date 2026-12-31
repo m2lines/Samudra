@@ -29,21 +29,26 @@ except PackageNotFoundError:  # not installed (e.g. running from a bare source t
 
 # Each public name, and the module that defines it.
 _OBJECTS = {
+    "BatchCounts": "samudra.utils.train_progress",
     "Callback": "samudra.callbacks",
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "ModelBatch": "samudra.datasets",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
+    "TrainBatchOutput": "samudra.objective",
     "Trainer": "samudra.train",
+    "new_registry": "samudra.registry",
     "register_callback": "samudra.config",
     "register_data_source": "samudra.config",
     "register_loss": "samudra.config",
     "register_model": "samudra.config",
     "register_objective": "samudra.config",
     "register_optimizer": "samudra.config",
+    "register_padding": "samudra.config",
     "register_target": "samudra.config",
     "register_schedule": "samudra.utils.schedule",
 }
@@ -92,13 +97,18 @@ if TYPE_CHECKING:
         register_model,
         register_objective,
         register_optimizer,
+        register_padding,
         register_target,
     )
     from samudra.constants import RolloutStep
     from samudra.curriculum import Curriculum
     from samudra.data import OceanData
+    from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, RolloutState
+    from samudra.objective import TrainBatchOutput
+    from samudra.registry import new_registry
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext
     from samudra.utils.ema import EMA
     from samudra.utils.schedule import register_schedule
+    from samudra.utils.train_progress import BatchCounts

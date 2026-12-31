@@ -42,7 +42,6 @@ def make_model(query_chunk_size: int | None) -> SamudraMini:
         query_chunk_size=query_chunk_size,
         perceiver_io=make_perceiver_io(12, 6, 10),
         checkpointing=None,
-        use_bfloat16=False,
     )
 
 

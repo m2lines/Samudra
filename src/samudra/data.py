@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 
 from samudra.constants import DataLayout
-from samudra.datasets import InferenceDataset, TrainBatchLoader, TrainingWindows
+from samudra.datasets import (
+    InferenceDataset,
+    ModelBatch,
+    TrainBatch,
+    TrainBatchLoader,
+    TrainingWindows,
+)
 from samudra.objective import Window
 from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
 from samudra.utils.samplers import (
@@ -43,18 +49,86 @@ class LoaderBackend(Protocol):
         device: torch.device,
         *,
         seed: int,
-    ) -> TrainBatchLoader: ...
+    ) -> TrainBatchLoader[ModelBatch]: ...
 
 
 Sampler = EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
+
+
+class StageLoaders[B: TrainBatch](Protocol):
+    """The loaders the trainer uses for one curriculum stage: ``train`` and
+    ``val`` yield batches of type ``B``.
+
+    The trainer trains on ``train``. It doesn't read ``val`` itself; it hands
+    it to the callbacks, as ``Trainer.val_loader``, for validation.
+
+    Under distributed data parallel (DDP), every rank must yield the same
+    number of batches in an epoch, since each optimizer step waits for every
+    rank's gradients, and ``set_epoch`` must reshuffle the same way on every
+    rank, so that the ranks' shares of the data stay disjoint.
+    """
+
+    @property
+    def train(self) -> TrainBatchLoader[B]: ...
+
+    @property
+    def val(self) -> TrainBatchLoader[B]: ...
+
+    def set_epoch(self, epoch: int) -> None:
+        """Reshuffle for ``epoch``, the same way on every rank."""
+        ...
+
+    def close(self) -> None: ...
+
+
+class TrainerData[B: TrainBatch](Protocol):
+    """What the trainer needs of its data: the layout of its variables, and
+    loaders of batches of type ``B`` for each curriculum stage.
+
+    ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can
+    be another, of its own ``TrainBatch`` type, paired with an objective that
+    reads that type. It is a protocol: a class with these members is one,
+    without subclassing.
+
+    ``layout`` sets the per-channel loss logging: the trainer logs the
+    objective's ``loss_per_channel`` under each of
+    ``layout.prognostic_var_names`` (``train/loss/channel/<name>_loss``, and
+    by depth and by variable), indexing it by position. So a custom
+    objective's ``loss_per_channel`` must follow ``layout``: one value per
+    prognostic channel, in that order, for each output step (see
+    ``TrainBatchOutput``).
+
+    ``loaders`` builds a stage's loaders (see ``StageLoaders``) for samples of
+    ``window``, in batches of ``batch_size`` (``val_batch_size`` for
+    validation), on ``device``. ``seed`` is the trainer's seed, the same on
+    every rank: shuffle with it, so that a run with the same seed sees the same
+    batches, and every rank shuffles alike. ``distributed`` is the trainer's
+    DDP configuration, or ``None`` on a single process; with it, give each rank
+    its own share of the data (``distributed.rank`` of
+    ``distributed.world_size``).
+    """
+
+    @property
+    def layout(self) -> DataLayout: ...
+
+    def loaders(
+        self,
+        window: Window,
+        *,
+        batch_size: int,
+        val_batch_size: int,
+        device: torch.device,
+        seed: int,
+        distributed: "DistributedConfig | None",
+    ) -> StageLoaders[B]: ...
 
 
 @dataclasses.dataclass
 class Loaders:
     """The training and validation loaders for one curriculum stage."""
 
-    train: TrainBatchLoader
-    val: TrainBatchLoader
+    train: TrainBatchLoader[ModelBatch]
+    val: TrainBatchLoader[ModelBatch]
     train_sampler: Sampler
     val_sampler: Sampler
 
@@ -209,20 +283,13 @@ class OceanData:
         """
         train_windows = self.training_windows(window)
         val_windows = self.validation_windows(window.inputs)
-        train_sampler: Sampler
+        train_sampler = self._train_sampler(
+            train_windows, batch_size=batch_size, seed=seed, distributed=distributed
+        )
         val_sampler: Sampler
         if distributed is not None:
             assert distributed.world_size is not None
             assert distributed.rank is not None
-            train_sampler = DistributedEquivalenceGroupBatchSampler(
-                datasets=train_windows,
-                batch_size=batch_size,
-                num_replicas=distributed.world_size,
-                rank=distributed.rank,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = DistributedEquivalenceGroupBatchSampler(
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -234,13 +301,6 @@ class OceanData:
             )
             worker_seed = seed + 2 * distributed.rank
         else:
-            train_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
-                datasets=train_windows,
-                batch_size=batch_size,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -258,6 +318,54 @@ class OceanData:
             ),
             train_sampler=train_sampler,
             val_sampler=val_sampler,
+        )
+
+    def train_batches(
+        self,
+        window: Window,
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None" = None,
+    ) -> int:
+        """How many training batches of ``window`` each rank's loader gives an
+        epoch, without building the loader.
+        """
+        return len(
+            self._train_sampler(
+                self.training_windows(window),
+                batch_size=batch_size,
+                seed=seed,
+                distributed=distributed,
+            )
+        )
+
+    @staticmethod
+    def _train_sampler(
+        train_windows: list[TrainingWindows],
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None",
+    ) -> Sampler:
+        if distributed is not None:
+            assert distributed.world_size is not None
+            assert distributed.rank is not None
+            return DistributedEquivalenceGroupBatchSampler(
+                datasets=train_windows,
+                batch_size=batch_size,
+                num_replicas=distributed.world_size,
+                rank=distributed.rank,
+                shuffle=True,
+                drop_last=True,
+                seed=seed,
+            )
+        return EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
+            datasets=train_windows,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=True,
+            seed=seed,
         )
 
 

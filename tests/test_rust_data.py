@@ -19,6 +19,7 @@ pytest.importorskip("samudra_rust_loader")
 
 import samudra.native_loader as native_loader
 import samudra.rust_reader as rust_reader
+from samudra.callbacks import Callback
 from samudra.config import (
     InferenceDataLoadingConfig,
     Om4DataSourceConfig,
@@ -26,8 +27,10 @@ from samudra.config import (
     RolloutCurriculum,
     RustDataLoadingConfig,
     TrainConfig,
+    ValidationEvery,
 )
 from samudra.constants import build_om4_layout
+from samudra.data import Loaders, OceanData
 from samudra.datasets import TorchTrainDataset
 from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 from samudra.native_reader import NativeOm4Reader, PhysicalVariable, build_om4_reader
@@ -861,12 +864,13 @@ def test_trainer_selects_rust_loader_with_no_pytorch_workers(
         trainer.init_data_loaders(config.stage_at(1))
         batch = next(iter(trainer.train_loader))
 
+    assert isinstance(trainer.data, OceanData)
     assert trainer.data.bundle.inference_source is None
     assert isinstance(trainer.train_loader, NativeBatchLoader)
     assert isinstance(trainer.val_loader, NativeBatchLoader)
     assert not hasattr(trainer.train_loader, "_dataloader")
     assert len(trainer.train_loader._batch_readers) == 2
-    assert trainer.loaders is not None
+    assert isinstance(trainer.loaders, Loaders)
     for batch_indices in trainer.loaders.train_sampler:
         trainer.train_loader._resolve_batch(batch_indices)
     for batch_indices in trainer.loaders.val_sampler:
@@ -923,6 +927,61 @@ def test_trainer_selects_rust_loader_for_compact_om4(compact_om4_source, tmp_pat
         for dataset in trainer.train_loader._batch_readers
     )
     assert len(batch) == 1
+
+
+def test_rust_loader_validates_mid_epoch_while_training_is_paused(tmp_path):
+    # Large enough for the test config's two-level U-Net.
+    make_flat_om4_source(tmp_path, prefix="grid8-", lat_size=8, lon_size=8)
+    config_path = Path(__file__).resolve().parent / "configs/train_default.yaml"
+    config = TrainConfig.from_yaml_and_cli(
+        [
+            str(config_path),
+            "--experiment.data_root",
+            str(tmp_path),
+            "--experiment.base_output_dir",
+            str(tmp_path / "outputs"),
+            "--backend",
+            "cpu",
+        ]
+    )
+    config.data.sources = [
+        Om4DataSourceConfig(
+            train_time=Om4TimeConfig.model_validate(
+                {"start": "2000-01-01", "end": "2000-02-10"}
+            ),
+            val_time=Om4TimeConfig.model_validate(
+                {"start": "2000-02-15", "end": "2000-03-20"}
+            ),
+            data_location=UnresolvedLocation(path="grid8-data.zarr"),
+            data_means_location=UnresolvedLocation(path="grid8-means.zarr"),
+            data_stds_location=UnresolvedLocation(path="grid8-stds.zarr"),
+            prognostic_vars_key="thetao_1",
+            boundary_vars_key="hfds",
+        )
+    ]
+    config.data.loading = RustDataLoadingConfig(
+        prefetch_batches=2, max_concurrent_reads=2
+    )
+    config.batch_size = 1
+    config.epochs = 1
+    config.debug = True
+    config.steps = RolloutCurriculum.model_validate(1)
+    config.validation_every = ValidationEvery(updates=1)
+
+    class ValidatedBatches(Callback):
+        count = 0
+
+        def on_batch_end(self, trainer, end):
+            self.count += "val/mean/loss" in end.logs
+
+    validated = ValidatedBatches()
+    with MultitonScope():
+        trainer = build_trainer(config)
+        trainer.callbacks.append(validated)
+        trainer.fit()
+
+    # A debug epoch trains up to 4 batches, each one update.
+    assert validated.count == trainer.train_progress.optimizer_steps > 1
 
 
 def test_rust_loader_prefetches_next_batch_during_consumption(

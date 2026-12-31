@@ -5,6 +5,7 @@
 import torch
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
+from samudra.models import Samudra
 from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
 
@@ -31,6 +32,7 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
         input_steps=1,
         grid_sizes=[source.grid_size],
     )
+    assert isinstance(model, Samudra)
 
     # Verify we have created the positional embeddings
     assert model.positional_params is not None

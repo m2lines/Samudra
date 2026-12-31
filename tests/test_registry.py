@@ -36,6 +36,7 @@ from samudra.config import (
     DynamicLossConfig,
     MAELossConfig,
     MSELossConfig,
+    ObjectiveConfig,
     Om4DataSourceConfig,
     OptimizerConfig,
     PaddingConfig,
@@ -49,7 +50,7 @@ from samudra.config import (
 from samudra.config_base import TopLevelConfig
 from samudra.emulator import Emulator
 from samudra.models import Padding
-from samudra.objective import Rollout
+from samudra.objective import Rollout, Window
 from samudra.targets import States
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
@@ -140,6 +141,42 @@ def test_a_registered_model_takes_its_fields_from_yaml_and_the_command_line(
     assert type(cfg.model) is config
     assert cast(Any, cfg.model).gain == 3.0
     assert cast(Any, cfg.model).unet.ch_width == [2, 2]  # Samudra's own fields
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_dynamic_loss_fails_at_build_with_an_objective_that_cannot_update_it(
+    train_config,
+):
+    class Plain:
+        def __init__(self, loss_fn):
+            self.loss_fn = loss_fn
+
+        def window(self, stage):
+            return Window(steps=stage.length)
+
+        def loss(self, emulator, batch):
+            raise AssertionError("not called")
+
+    @sam.register_objective("plain")
+    class PlainConfig(ObjectiveConfig):
+        def build(self, loss, data):
+            return Plain(loss)
+
+    cfg = TrainConfig.model_validate(
+        {
+            **train_config.model_dump(),
+            "loss": {"type": "dynamic"},
+            "objective": {"type": "plain"},
+            "validation_score": "one_step_rmse",
+        }
+    )
+
+    with MultitonScope(), pytest.raises(ValueError, match="never change"):
+        build_trainer(cfg)
 
 
 @pytest.mark.parametrize(

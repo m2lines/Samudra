@@ -36,6 +36,10 @@ The `DynamicLoss` class implements the variance-weighted loss used in Samudra 2.
 - A configurable `limit` parameter clamps the ratio between channel weights; the shipped presets use 20, while the class default is no limit
 
 - Uses a rolling window of 25 steps to smooth scale estimates
+- Its weights change only when something calls its `update`. The `Rollout` objective does, after every training
+  batch, so a training config that pairs `loss: dynamic` with an objective that isn't a `Rollout` fails when the
+  trainer is built. An objective of your own that needs a dynamic loss holds a `Rollout` and calls its
+  `after_batch` from its own (see `docs/concepts/architecture.md`).
 
 **Configuration (choose one alternative):**
 

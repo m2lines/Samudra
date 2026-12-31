@@ -30,11 +30,13 @@ except PackageNotFoundError:  # not installed (e.g. running from a bare source t
 # Each public name, and the module that defines it.
 _OBJECTS = {
     "BatchCounts": "samudra.utils.train_progress",
+    "BatchEnd": "samudra.objective",
     "Callback": "samudra.callbacks",
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
     "ModelBatch": "samudra.datasets",
+    "ObjectiveModule": "samudra.objective",
     "OceanData": "samudra.data",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
@@ -105,7 +107,7 @@ if TYPE_CHECKING:
     from samudra.data import OceanData
     from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, RolloutState
-    from samudra.objective import TrainBatchOutput
+    from samudra.objective import BatchEnd, ObjectiveModule, TrainBatchOutput
     from samudra.registry import new_registry
     from samudra.train import Trainer
     from samudra.utils.ctx import StepContext

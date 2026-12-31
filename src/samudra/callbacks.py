@@ -40,9 +40,8 @@ from samudra.aggregator.validate.rollout import RolloutValidationAggregator
 from samudra.constants import DataLayout
 from samudra.curriculum import TrainStage
 from samudra.data import OceanData
-from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
-from samudra.objective import TrainBatchOutput
+from samudra.objective import BatchEnd
 from samudra.stepper import validate_batch, validate_rollout
 from samudra.utils.distributed import all_reduce_mean, is_main_process
 from samudra.utils.logging import MetricLogger
@@ -54,7 +53,6 @@ from samudra.utils.rollout_validation import (
 )
 from samudra.utils.score import ScoreMode, rank_score, worst_score
 from samudra.utils.train import CheckpointPaths
-from samudra.utils.train_progress import TrainBatchProgress
 from samudra.utils.training_summary import (
     write_search_metrics,
     write_search_worker_status,
@@ -67,23 +65,6 @@ if TYPE_CHECKING:
     from samudra.train import Trainer
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class BatchEnd:
-    """A training batch, once its gradients are accumulated.
-
-    ``batch`` is what the trainer's loader yielded: a ``ModelBatch`` with the
-    library's data, or a loader's own ``TrainBatch``. ``logs`` holds the
-    batch's metrics, averaged across ranks, as they are sent to W&B.
-    ``progress`` says how much data the batch held, how long it took and
-    whether the optimizer stepped after it.
-    """
-
-    batch: TrainBatch
-    output: TrainBatchOutput
-    progress: TrainBatchProgress
-    logs: dict[str, Any]
 
 
 @dataclass(frozen=True)

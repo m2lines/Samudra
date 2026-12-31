@@ -43,11 +43,16 @@ from samudra.data import OceanData, StageLoaders, TrainerData
 from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
 from samudra.emulator import Emulator
 from samudra.objective import (
+    KeepsState,
     Objective,
     ObjectiveLoss,
+    Rollout,
     TrainBatchOutput,
+    UpdatesAfterBatch,
     Validates,
     Window,
+    after_batch_hook,
+    state_hook,
 )
 from samudra.utils.distributed import (
     all_reduce_mean,
@@ -63,6 +68,7 @@ from samudra.utils.logging import (
     handle_logging,
     handle_warnings,
 )
+from samudra.utils.loss import DynamicLoss
 from samudra.utils.metrics import DeclaredMetrics, declare
 from samudra.utils.train import CheckpointPaths
 from samudra.utils.train_progress import TrainProgress
@@ -251,7 +257,7 @@ class Trainer[B: TrainBatch]:
         # Checked once, so a bad declaration fails here rather than mid-run.
         # None means the objective reports no metrics, and so no collective.
         self.metrics: DeclaredMetrics | None = declare(objective)
-        self.validates: Validates | None = (
+        self.validates: Validates[B] | None = (
             objective if isinstance(objective, Validates) else None
         )
         if self.validates is not None and self.metrics is None:
@@ -259,6 +265,12 @@ class Trainer[B: TrainBatch]:
                 f"{type(objective).__name__} defines validate but declares no "
                 "metric_names; declare the names validate returns"
             )
+        # The objective's optional hooks, each checked once; None means the
+        # objective doesn't implement it, and the loop skips it.
+        self.updates_after_batch: UpdatesAfterBatch[B] | None = after_batch_hook(
+            objective
+        )
+        self.keeps_state: KeepsState | None = state_hook(objective, self.model)
         self.curriculum = curriculum
         self.callbacks: list[Callback] = list(callbacks)
 
@@ -597,10 +609,8 @@ class Trainer[B: TrainBatch]:
             metric_logger.update(loss=loss_value_reduce.item())
             metric_logger.update(lr=lr)
 
-            if (
-                after_batch := getattr(self.objective, "after_batch", None)
-            ) is not None:
-                after_batch(self.model, batch, batch_output)
+            if (updates := self.updates_after_batch) is not None:
+                updates.after_batch(self.model, batch, batch_output, batch_progress)
 
             if (
                 max_optimizer_steps is not None
@@ -661,9 +671,10 @@ class Trainer[B: TrainBatch]:
             "num_batches_seen": self.num_batches_seen,
             "train_progress": self.train_progress.state_dict(),
         }
-        objective_state_dict = getattr(self.objective, "state_dict", None)
-        if objective_state_dict is not None and (
-            (objective_state := objective_state_dict()) is not None
+        # Saved under the name it had when the dynamic loss's weights were the
+        # only objective state, so checkpoints load across versions.
+        if self.keeps_state is not None and (
+            (objective_state := self.keeps_state.checkpoint_state()) is not None
         ):
             state["loss_fn_state"] = objective_state
         if self.scheduler:
@@ -724,8 +735,8 @@ class Trainer[B: TrainBatch]:
                 )
             self.scheduler.load_state_dict(checkpoint["scheduler"])
         objective_state = checkpoint.get("loss_fn_state")
-        if (load := getattr(self.objective, "load_state_dict", None)) is not None:
-            load(objective_state)
+        if self.keeps_state is not None:
+            self.keeps_state.load_checkpoint_state(objective_state)
         elif objective_state is not None:
             raise ValueError(
                 "This checkpoint saved its objective's state, but this trainer's "
@@ -811,6 +822,15 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     emulator = cfg.model.build(data)
     loss_fn = cfg.loss.build(data, cfg.model, device)
     objective = cfg.objective.build(loss_fn, data)
+    if isinstance(loss_fn, DynamicLoss) and not isinstance(objective, Rollout):
+        # Rollout.after_batch re-estimates the weights from the rollout's
+        # first step or its per-channel loss; another objective has neither.
+        raise ValueError(
+            f"loss: dynamic re-estimates its channel weights in a Rollout's "
+            f"after_batch, but objective {cfg.objective.type!r} built a "
+            f"{type(objective).__name__}, so the weights would never change. "
+            "Use another loss, or an objective that subclasses Rollout."
+        )
 
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())

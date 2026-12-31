@@ -5,6 +5,7 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
+import inspect
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
@@ -13,6 +14,7 @@ from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.train_progress import TrainBatchProgress
 
 
 @dataclasses.dataclass(frozen=True)
@@ -66,14 +68,18 @@ class Objective[B: TrainBatch](Protocol):
     forward, so gradients synchronize across ranks however the objective calls
     the emulator.
 
-    An objective with state of its own may also define
-    ``after_batch(emulator, batch, output)``, which the trainer calls after
-    every micro-batch's backward pass to update that state, and
-    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
-    save and restore it. Objectives with no state leave all three out.
+    Beyond these two methods, an objective can implement optional protocols,
+    each for one more thing it does:
 
-    An objective that reports metrics implements :class:`ReportsMetrics`, and
-    one that also reports them in validation implements :class:`Validates`.
+    - :class:`ReportsMetrics`: it reports named scalar metrics, and
+      :class:`Validates`: it reports them in validation too;
+    - :class:`UpdatesAfterBatch`: it updates state of its own after each
+      training batch;
+    - :class:`KeepsState`: checkpoints save and restore its state.
+
+    The trainer checks which of them an objective implements once, when it is
+    built, so a hook with the wrong signature fails there rather than partway
+    through a run.
     """
 
     def window(self, stage: TrainStage) -> Window: ...
@@ -108,7 +114,7 @@ class ReportsMetrics(Protocol):
 
 
 @runtime_checkable
-class Validates(ReportsMetrics, Protocol):
+class Validates[B: TrainBatch](ReportsMetrics, Protocol):
     """An objective that also reports its metrics in validation.
 
     The one-step validation calls ``validate`` for each validation batch,
@@ -118,11 +124,124 @@ class Validates(ReportsMetrics, Protocol):
     ``val/<name>``. It returns the names it declares as a
     :class:`ReportsMetrics`, so an objective can't validate metrics it
     doesn't declare.
+
+    ``B`` is the batch type, as in :class:`Objective`. The library's
+    ``Validation`` callback reads ``ModelBatch``es; a run on a batch type of
+    its own validates with a callback of its own.
     """
 
-    def validate(
-        self, emulator: Emulator, batch: ModelBatch
-    ) -> dict[str, torch.Tensor]: ...
+    def validate(self, emulator: Emulator, batch: B) -> dict[str, torch.Tensor]: ...
+
+
+@runtime_checkable
+class UpdatesAfterBatch[B: TrainBatch](Protocol):
+    """An objective that updates state of its own after each training batch.
+
+    The trainer calls ``after_batch`` after every batch, on every rank: after
+    the batch's backward pass, after the optimizer step if one was due, and
+    after the callbacks' ``on_batch_end``. It gets the emulator, the batch
+    (of type ``B``, as in :class:`Objective`), what ``loss`` returned for it,
+    and the batch's :class:`~samudra.utils.train_progress.TrainBatchProgress`,
+    the same one callbacks get. ``progress.optimizer_stepped`` says whether
+    the optimizer stepped after this batch: with gradient accumulation it
+    steps only after every few batches, so an update that should follow each
+    optimizer step, such as a teacher network's moving average, checks it.
+
+    ``Rollout`` uses it to re-estimate a dynamic loss's channel weights; a
+    subclass that overrides ``after_batch`` calls ``super().after_batch``.
+    """
+
+    def after_batch(
+        self,
+        emulator: Emulator,
+        batch: B,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
+    ) -> None: ...
+
+
+@runtime_checkable
+class KeepsState(Protocol):
+    """An objective whose state checkpoints save and restore.
+
+    ``checkpoint_state`` returns the state, or ``None`` when there is none
+    (``Rollout`` has state only when its loss does); ``load_checkpoint_state``
+    restores it from what ``checkpoint_state`` returned, or from ``None`` when
+    the checkpoint saved none. An objective that needs its state can raise
+    there.
+
+    The names differ from ``torch.nn.Module``'s ``state_dict``, so an
+    objective that is a module doesn't keep state by accident. A module's
+    trainable parameters are trained with the emulator's, so an objective
+    module that has trainable parameters of its own must implement this
+    protocol to save them; the trainer refuses one that doesn't when it is
+    built.
+
+    The state must be the same on every rank, as the dynamic loss's weights
+    are (they are averaged over ranks): checkpoints save the main process's.
+    State that differs between ranks, such as a replay buffer, would need a
+    protocol of its own, saved to a file per rank; it can be added alongside
+    this one.
+    """
+
+    def checkpoint_state(self) -> dict[str, Any] | None: ...
+
+    def load_checkpoint_state(self, state: dict[str, Any] | None) -> None: ...
+
+
+def _check_hook(objective: object, name: str, params: str, count: int) -> None:
+    """Fail unless ``objective.name`` can be called with ``count`` positional
+    arguments, described by ``params``.
+    """
+    hook = getattr(objective, name)
+    try:
+        inspect.signature(hook).bind(*([None] * count))
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"{type(objective).__name__}.{name} must take ({params}): {error}"
+        ) from None
+
+
+def after_batch_hook[B: TrainBatch](
+    objective: Objective[B],
+) -> UpdatesAfterBatch[B] | None:
+    """``objective``, if it updates state after each batch, checked; else ``None``."""
+    if not isinstance(objective, UpdatesAfterBatch):
+        return None
+    _check_hook(objective, "after_batch", "emulator, batch, output, progress", 4)
+    return objective
+
+
+def state_hook(objective: object, emulator: torch.nn.Module) -> KeepsState | None:
+    """``objective``, if it keeps state for checkpoints, checked; else ``None``.
+
+    An objective that defines one of the two state methods but not the other,
+    or that is a module with trainable parameters besides ``emulator``'s but
+    keeps no state, is an error, since a checkpoint would silently leave its
+    state out.
+    """
+    names = ("checkpoint_state", "load_checkpoint_state")
+    if (defined := [n for n in names if hasattr(objective, n)]) and len(
+        defined
+    ) != len(names):
+        raise TypeError(
+            f"{type(objective).__name__} defines {defined[0]} but not the other "
+            f"of {names}; a checkpoint needs both"
+        )
+    if isinstance(objective, KeepsState):
+        _check_hook(objective, "checkpoint_state", "", 0)
+        _check_hook(objective, "load_checkpoint_state", "state", 1)
+        return objective
+    saved = {id(p) for p in emulator.parameters()}
+    if isinstance(objective, torch.nn.Module) and any(
+        p.requires_grad and id(p) not in saved for p in objective.parameters()
+    ):
+        raise TypeError(
+            f"{type(objective).__name__} is a module with trainable parameters, "
+            "which training updates, but checkpoints wouldn't save them: "
+            "implement KeepsState (checkpoint_state and load_checkpoint_state)"
+        )
+    return None
 
 
 class Rollout:
@@ -135,9 +254,11 @@ class Rollout:
     Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
     target they compare increments.
 
-    A ``DynamicLoss`` re-estimates its channel weights after every batch: from
-    this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
-    a fresh one-step prediction.
+    A ``DynamicLoss`` re-estimates its channel weights after every batch, in
+    ``after_batch``: from this batch's loss when ``delayed_loss_estimate`` is
+    set, and otherwise from a fresh one-step prediction. Its weights are the
+    rollout's state, which checkpoints keep. A subclass that overrides
+    ``after_batch`` calls ``super().after_batch`` to keep the update.
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ()
@@ -180,7 +301,11 @@ class Rollout:
         return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
 
     def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
+        self,
+        emulator: Emulator,
+        batch: ModelBatch,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
     ) -> None:
         if (update := getattr(self.loss_fn, "update", None)) is None:
             return
@@ -223,13 +348,13 @@ class Rollout:
                 )
             update(raw_loss)
 
-    def state_dict(self) -> dict[str, Any] | None:
+    def checkpoint_state(self) -> dict[str, Any] | None:
         """The loss's state, such as a ``DynamicLoss``'s channel weights."""
         if (state_dict := getattr(self.loss_fn, "state_dict", None)) is None:
             return None
         return state_dict()
 
-    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+    def load_checkpoint_state(self, state: dict[str, Any] | None) -> None:
         if (load_state_dict := getattr(self.loss_fn, "load_state_dict", None)) is None:
             return
         if state is None:

@@ -63,43 +63,73 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 * Write Zarr **v2**. Every project pins `zarr<3` (zarr-python 3 reads ~1.4x slower in the loader benchmarks), except
   `data/ocean_preprocessing/virtualize_om4.py`, which has its own environment for VirtualiZarr.
 
-**Extending the library: find the seam before changing a contract**
-
-The public contracts (`Emulator.start`, `step`, `predict` and `RolloutState`; the objective protocol; `StepContext`;
-the signatures of losses, targets and callbacks) are what every user's network, objective and plugin is written
-against. After the API freeze on 2027-01-08 they change only compatibly. A feature that changes one of them to serve
-one experiment usually means the feature is in the wrong place. Before adding a parameter or a field to a contract:
-
-* Ask which *category* of change the feature belongs to, not which experiment wants it, and find the component that
-  already owns that category. `docs/design/extending-samudra.md` maps them. The usual seams:
-  * The batch, its shape and the rollout loop (ensemble members, scheduled sampling, multi-step losses): the
-    objective, which owns the batch and the loss. Start from the recipe in `docs/concepts/rollout-recipe.md`.
-  * What one model call computes (noise, a sampling loop, recurrent memory): the network, or an `Emulator` subclass
-    that overrides `predict` or `start`.
-  * What the network's output means, and what the loss compares (states or increments): a target.
-  * What every step of a batch shares (the grid, masks, variables): the step context.
-  * Things that happen around training (validation, checkpoints, logging): callbacks.
-  * Choosing any of these from YAML: registries and plugins (`docs/config.md`).
-* Reuse the conventions PyTorch already has. A stochastic network draws from torch's random state, as dropout
-  does, and the library seeds its own rollouts (`seeded_rng`).
-* Watch for the signs of a feature in the wrong place: an optional parameter threaded through several layers; a
-  field on a shared type that only one model reads; library code that branches on the kind of model; a component
-  reshaping or repeating tensors whose batch it doesn't own.
-* If no seam fits, say so, propose the smallest new seam that serves the whole category, and ask before building it.
-  Record it in the design note.
-
-A worked example: ensembles (#1169). The first version added a member count and a random generator to
-`Emulator.start`, and member bookkeeping to the rollout state, `step` and `loss_coordinates`. The version that merged
-changes no Emulator signature. The objective repeats the batch (`batch.repeat_interleave(M)`) and folds the members
-for its loss, the network draws noise from torch's random state, and validation and `samudra eval` seed that state.
-The first version answered one experiment; the second used seams that already existed.
-
 **Writing** (docs, docstrings, PRs, reports)
 
 * Introduce anything before you refer to it. Readers are users or future maintainers, and either may be new to the
   project.
 * PR descriptions: a few-sentence summary, then the bulk inside `<details>` with a `<summary>`. Say in the summary
   which agent or model you are.
+
+## Extending Samudra
+
+`samudra` is a library that other projects build on (an LLC4320 emulator, observation training, experiments).
+Change it the way a user would extend it: through the parts it already has. The design behind those parts, and why
+each is shaped as it is, is in `docs/design/extending-samudra.md`.
+
+### What is public
+
+* **Public:** the names `import samudra as sam` exports (`sam.__all__`: `sam.Emulator`, `sam.Trainer`,
+  `sam.ModelBatch`, `sam.TrainBatchOutput`, the `sam.register_*` decorators, …) and the submodules it exports
+  (`sam.callbacks`, `sam.objective`, `sam.losses`, `sam.models`, `sam.targets`, `sam.data`, `sam.config`,
+  `sam.registry`). Each public name's docstring states its contract.
+* **Frozen on 2027-01-08**, after which they change only compatibly (new optional arguments and fields, never
+  removed or reordered ones): the network signature; `Emulator.start`, `predict`, `step` and `forecast`;
+  `RolloutState` and `RolloutStep`; `StepContext`; the objective protocol and `Rollout`; `Curriculum`; and
+  `Trainer.fit` with its callbacks. Other public names are provisional until a release says otherwise.
+* **Experimental:** a public name whose docstring says so, such as `ctx.grid`. It may change in any release.
+* **Internal:** everything else, notably `samudra.utils.*`, `samudra.models.modules.*` and `samudra.aggregator.*`.
+  Code outside `src/samudra` (tests excepted) imports only public names. When it needs an internal one, that is a
+  request to make it public: open an issue saying what for, rather than importing it.
+
+A change to a frozen contract needs the human's approval first, and its PR summary says what breaks and how to
+migrate.
+
+### Where a change goes
+
+| To change | Extend | Start from |
+| --- | --- | --- |
+| The network | a `torch.nn.Module` with the network signature, registered with `sam.register_model` | `docs/models/emulator.md` |
+| What one model call computes: noise, a sampling loop, recurrent memory | the network, or an `Emulator` subclass that overrides `predict` or `start` | `docs/models/emulator.md` |
+| What the network's output means, and what the loss compares (states or increments) | a target (`sam.register_target`) | `samudra.targets` |
+| How a prediction is scored | a loss, `(prediction, label, ctx) -> per-channel losses` (`sam.register_loss`) | `samudra.losses` |
+| The training loop: multi-step losses, scheduled sampling, ensembles, write-back to a replay | an objective (`sam.register_objective`), copied from the recipe | `docs/concepts/rollout-recipe.md` |
+| Work around training: validation, checkpoints, logging, EMA snapshots | a callback (`sam.register_callback`) | `samudra.callbacks` |
+| Where batches come from, and what they hold | a data source (`sam.register_data_source`), with its own batch type if a `ModelBatch` can't hold it | `docs/config.md` |
+| How parameters update | an optimizer or schedule (`sam.register_optimizer`, `sam.register_schedule`) | `docs/config.md` |
+| A grid's topology at the network's edges | a `Padding` (`sam.register_padding`) | `docs/models/modules.md` |
+| What every step of a batch shares: the grid, masks, variables | the step context | `samudra.utils.ctx` |
+| Choosing any of these from YAML | its registry; a plugin registers its own | `docs/config.md` |
+
+### Find the seam before changing a contract
+
+A feature that changes a public contract to serve one experiment is usually in the wrong place. Before adding a
+parameter or a field to one:
+
+* Ask which *category* of change the feature belongs to, not which experiment wants it, and extend the part the table
+  above gives for that category.
+* Reuse the conventions PyTorch already has. A stochastic network draws from torch's random state, as dropout does,
+  and the library seeds its own rollouts (`seeded_rng`).
+* Watch for the signs of a feature in the wrong place: an optional parameter threaded through several layers; a field
+  on a shared type that only one model reads; library code that branches on the kind of model; a component reshaping
+  or repeating tensors whose batch it doesn't own.
+* If no part fits, say so, propose the smallest new one that serves the whole category, and ask before building it.
+  Record it in the design note.
+
+A worked example: ensembles (#1169). The first version added a member count and a random generator to
+`Emulator.start`, and member bookkeeping to the rollout state, `step` and `loss_coordinates`. The version that merged
+changes no `Emulator` signature. The objective repeats the batch (`batch.repeat_interleave(M)`) and folds the members
+for its loss, the network draws noise from torch's random state, and validation and `samudra eval` seed that state.
+The first version answered one experiment; the second used parts that already existed.
 
 ## Definition of done
 

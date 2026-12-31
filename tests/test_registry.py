@@ -104,6 +104,7 @@ def register_gained(name: str = "gained", **kwargs: Any) -> type[SamudraConfig]:
                 gain=self.gain,
                 out_channels=data.out_channels,
                 input_steps=data.input_steps,
+                output_steps=data.output_steps,
                 target=target,
                 precision=self.precision,
             )
@@ -253,6 +254,7 @@ def test_an_emulator_built_without_the_model_s_precision_fails(train_config):
                 gain=1.0,
                 out_channels=data.out_channels,
                 input_steps=data.input_steps,
+                output_steps=data.output_steps,
                 target=target,
             )
 

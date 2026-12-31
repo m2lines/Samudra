@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -36,7 +37,7 @@ class OnesNetwork(torch.nn.Module):
 def test_step_zeroes_land_in_the_network_output():
     wet = torch.tensor([[[True, False], [False, True]], [[True, True], [False, False]]])
     resolution = (torch.arange(2.0), torch.arange(2.0))
-    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
+    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1, output_steps=1)
 
     ctx = BatchGrid(wet, resolution, resolution)
     out, _ = emulator.step(
@@ -68,6 +69,7 @@ def _persistence(data: OceanData) -> Emulator:
         Persistence(channels, data.output_steps),
         out_channels=channels * data.output_steps,
         input_steps=data.input_steps,
+        output_steps=data.output_steps,
     )
 
 
@@ -167,7 +169,11 @@ def test_forecast_runs_the_network_in_the_emulators_precision(
 def test_autocast_is_bfloat16_for_a_bf16_emulator_and_does_nothing_for_fp32():
     def emulator(precision):
         return Emulator(
-            OnesNetwork(), out_channels=1, input_steps=1, precision=precision
+            OnesNetwork(),
+            out_channels=1,
+            input_steps=1,
+            output_steps=1,
+            precision=precision,
         )
 
     x = torch.ones(2, 2)
@@ -304,7 +310,7 @@ class TakesNoise(torch.nn.Module):
 
 
 def test_step_passes_keyword_inputs_to_the_network():
-    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1)
+    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1, output_steps=1)
     ctx = BatchGrid(
         label_mask=torch.ones(1, 2, 2, dtype=torch.bool),
         input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
@@ -338,6 +344,77 @@ def test_detaching_a_rollout_state_detaches_its_memory():
     assert not any(leaf.requires_grad for leaf in leaves)
 
 
+@dataclasses.dataclass(frozen=True)
+class TaggedState(RolloutState):
+    """A state with a field of its own, as a subclass may add."""
+
+    tag: int = 0
+
+
+def test_detach_keeps_a_subclass_s_fields():
+    state = TaggedState(torch.zeros(1, 2, 1, 1), memory={"c": torch.ones(1)}, tag=7)
+
+    detached = state.detach()
+
+    assert isinstance(detached, TaggedState) and detached.tag == 7
+
+
+def _three_in_two_out() -> Emulator:
+    """Three input steps of two variables; each call predicts two steps."""
+    return Emulator(torch.nn.Identity(), out_channels=4, input_steps=3, output_steps=2)
+
+
+def test_advance_history_appends_one_call_and_newest_reads_any_states():
+    emulator = _three_in_two_out()
+    history = torch.arange(6.0).view(1, 6, 1, 1)
+    states = torch.arange(10.0, 14.0).view(1, 4, 1, 1)
+
+    advanced = emulator.advance_history(history, states)
+
+    assert advanced.shape == history.shape
+    # The call's states are the newest; before them, the history's newest state.
+    torch.testing.assert_close(advanced[:, 2:], states)
+    torch.testing.assert_close(advanced[:, :2], emulator.newest(history))
+    # A call's states hold two states, not three: newest takes one state.
+    torch.testing.assert_close(emulator.newest(states), states[:, 2:])
+
+
+@pytest.mark.parametrize(
+    "misuse",
+    [
+        # One output step's channels where a call predicts two.
+        lambda: _three_in_two_out().advance_history(
+            torch.zeros(1, 6, 1, 1), torch.zeros(1, 2, 1, 1)
+        ),
+        # Three channels aren't a whole number of two-channel states.
+        lambda: _three_in_two_out().newest(torch.zeros(1, 3, 1, 1)),
+        # A history of two states where the emulator takes three, as a
+        # dataclasses.replace with the wrong tensor would make.
+        lambda: _three_in_two_out().step(
+            RolloutState(torch.zeros(1, 4, 2, 2)), torch.zeros(1, 0, 2, 2), _ctx(4)
+        ),
+        # Two output steps from one input step would grow the history.
+        lambda: Emulator(
+            torch.nn.Identity(), out_channels=4, input_steps=1, output_steps=2
+        ),
+        # Five channels aren't two states of the same size.
+        lambda: Emulator(
+            torch.nn.Identity(), out_channels=5, input_steps=3, output_steps=2
+        ),
+    ],
+    ids=[
+        "advance_history-not-one-call",
+        "newest-not-whole-states",
+        "step-history-not-input-steps-states",
+        "more-outputs-than-inputs",
+        "outputs-not-whole-states",
+    ],
+)
+def test_rollout_helpers_reject_a_tensor_of_another_layout(misuse):
+    with pytest.raises(ValueError):
+        misuse()
+
+
 def test_an_emulator_cannot_override_step():
     with pytest.raises(TypeError, match="override predict instead"):
 
@@ -351,7 +428,7 @@ def test_predict_must_return_the_output_and_the_memory():
         def predict(self, state, forcing, ctx, **inputs):  # type: ignore[override]
             return state.history
 
-    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1)
+    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1)
     ctx = _ctx()
 
     with pytest.raises(TypeError, match="returns `output, state.memory`"):

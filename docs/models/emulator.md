@@ -53,10 +53,9 @@ baseline keeps the memory as it is:
 ```python
 class Persistence(Emulator):
     def predict(self, state, forcing, ctx, **inputs):
-        # The history holds input_steps states; repeat the newest for each output step.
-        per_state = state.history.shape[1] // self.input_steps
-        newest = state.history[:, -per_state:]
-        states = newest.repeat(1, self.out_channels // per_state, 1, 1)
+        # Repeat the history's newest state for each output step.
+        newest = self.newest(state.history)
+        states = newest.repeat(1, self.output_steps, 1, 1)
         return self.target.encode(state.history, states), state.memory
 ```
 
@@ -67,7 +66,9 @@ tensors, so a rollout can detach and move it without knowing what it holds.
 Training rollouts belong to an *objective*, not to the emulator: `Rollout`
 (`samudra.objective`) steps the emulator over a batch and sums the per-step
 losses, comparing them in `Emulator.loss_coordinates`, the target's coordinates, so
-that an `Increments` target trains on increments.
+that an `Increments` target trains on increments. A training loop that changes
+what the next step takes uses `advance_history` and `dataclasses.replace`; see
+[the rollout recipe](../concepts/rollout-recipe.md).
 
 ::: samudra.emulator
 

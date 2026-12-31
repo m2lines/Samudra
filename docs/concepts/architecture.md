@@ -84,6 +84,10 @@ An *objective* (`samudra.objective`) turns an emulator and a batch into the
 loss training minimizes. `Rollout` rolls the emulator out over the batch's
 steps, sums the per-step losses, and cuts the gradient every `detach_every`
 steps. It also refreshes the dynamic loss's channel weights after each batch.
+`Rollout.loss` is a short recipe built from public parts, meant to be copied
+into a subclass and edited (scheduled sampling, a label at some steps only,
+a start from a stored state); [the rollout recipe](rollout-recipe.md) walks
+through it.
 
 An objective can report named scalar metrics, such as each term of its loss.
 It declares their names in `metric_names` and returns a 0-d tensor for each in

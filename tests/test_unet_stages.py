@@ -196,7 +196,9 @@ def test_a_network_is_its_head_after_its_unet_after_its_embedding():
 
 def test_a_bf16_samudra_runs_its_unet_in_bfloat16_and_its_head_in_float32():
     network = SamudraConfig(unet=CONFIG).build_network(SPEC)
-    emulator = Emulator(network, out_channels=2, input_steps=1, precision="bf16")
+    emulator = Emulator(
+        network, out_channels=2, input_steps=1, output_steps=1, precision="bf16"
+    )
     dtypes: dict[str, torch.dtype] = {}
     for name in ("unet", "decoder"):
         getattr(network, name).register_forward_hook(

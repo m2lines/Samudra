@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798747658502,
+  "lastUpdate": 1798747665040,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32025,6 +32025,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.03855563364220964",
             "extra": "mean: 12.123941827800001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "ebec4710d134b35790fe862e92c1dca37ad22ff9",
+          "message": "Model and padding builds take a NetworkSpec (#1165)\n\nA model config's `build_network` and a padding config's `build` now take\none argument, a frozen `sam.NetworkSpec` that describes what the network\nis built for: its history, forcing and output channels, its input and\noutput steps, the shape of each training source's grid, and the grid\ntype. Plugins read its fields by name, so step 4 of the extension design\n(static channels, `Variables`, `Geometry`) can add fields without\nbreaking any registered model or padding, and a padding for a tripolar\nor LLC grid can now see which grid it is padding. Every preset builds a\nnetwork identical to `main`'s. Written by Claude Opus 5.5 through Claude\nCode. Later commits apply two adversarial reviews.\n\n<details>\n<summary>Why, what changed, how it was checked, and what a plugin must\nchange</summary>\n\n## Why\n\nBefore this PR, `BaseModelConfig.build_network(self, prog_channels,\nboundary_channels, out_channels, input_steps, grid_sizes)` took five\ncounts, and `PaddingConfig.build(self)` took nothing. Neither could gain\nan argument without breaking every registered model or padding, and the\nextension design's step 4 needs more information at build time.\n`GridSize = tuple[int, int]` was also named for latitude and longitude.\nA padding is registered so that tripolar or lat-lon-cap padding can plug\nin, but it had no way to learn which grid the data is on. The public\nextension API freezes on 2027-01-08, so this has to change before then.\n\n## What changed\n\n- `samudra.models.network_spec.NetworkSpec`, exported as\n`sam.NetworkSpec` and `sam.models.NetworkSpec`, is a frozen,\nkeyword-only dataclass:\n\n  | Field | Meaning |\n  | --- | --- |\n| `history_channels` | channels of the `history` the network takes\n(`input_steps` × prognostic variables) |\n| `forcing_channels` | channels of the `forcing` tensor, whatever it\nholds (today `input_steps` × boundary variables) |\n| `out_channels` | channels the network returns (`output_steps` ×\nprognostic variables) |\n  | `input_steps` | states in the history |\n  | `output_steps` | how many states the network predicts |\n| `grid_shapes` | horizontal shape `(y, x)` of each training source, in\nsource order (on a curvilinear grid, from its 2-D lat/lon) |\n| `grid_type` | `gaussian`, `tripolar` or `llc`; shared by every source,\nas the data layout already requires |\n\nA network that stacks `history` and `forcing` takes `history_channels +\nforcing_channels`; there's no `in_channels`, since a network that treats\nthem apart shouldn't be offered one. `NetworkSpec.for_data(data)` builds\nthe spec for a `sam.OceanData`, and checks the sum against the data's\n`in_channels`. `BaseModelConfig.build` and `samudra2` both call it, so\nthe channel arithmetic that was written out twice now lives in one\nplace. The constructor raises on an impossible spec: a count that isn't\na plain positive `int`, a `grid_type` that isn't a `GridType`, or a grid\nshape that isn't a positive `(y, x)` pair. It doesn't require history or\noutput channels to be whole states, so a network conditioned on more\n(the diffusion experiment's noisy target) builds from\n`dataclasses.replace(spec, history_channels=...)`. Fields stay immutable\nand hashable, so specs compare by value. The globe padding and\n`samudra_multi` refuse a curvilinear grid rather than misread it; no\nsource produces one yet. New fields will have defaults, so a spec built\nby hand keeps working.\n- The channel names follow the arguments a network receives,\n`network(history, forcing, ctx)`, and the per-layout `Variables` views\nin the design note (`history`, `forcing`). They don't use the older\n`prog_channels` and `boundary_channels`. `grid_shapes` holds `(y, x)`\npairs (converted to tuples, so a spec built from lists stays hashable).\nThe stock networks' `forward` now takes `(history, forcing, ctx)` to\nmatch. On a curvilinear grid these are index axes, and code should\nbranch on `is_rectilinear(spec.grid_type)`.\n- `build_network(self, spec)` on `BaseModelConfig`, `SamudraConfig`,\n`SamudraMultiConfig` and `SamudraMiniConfig`. `PaddingConfig.build(self,\nspec)` and `GlobePaddingConfig.build(self, spec)`.\n- **One spec, not a separate padding spec.** A padding is part of the\nnetwork and is built for the same data, so it receives the same object.\nPlugin authors learn one type, and when step 4 adds the grid's geometry\nor connectivity, it reaches models and paddings together. A padding spec\nwith only `grid_type` would have to grow in parallel and stay in sync.\nThe drawback is that `samudra_multi`'s processor pads a latent patch\ngrid, not the data grid, so its padding gets the data's spec. Today's\nglobe padding ignores the spec, so nothing changes. A future curvilinear\nmulti-resolution model would pass its processor a spec for the latent\ngrid (`dataclasses.replace(spec, grid_type=..., grid_shapes=...)`).\n- `GlobePaddingConfig` ignores `spec.grid_type`, so behavior doesn't\nchange. It does not yet refuse a tripolar grid (see \"Open questions\").\n- Docs: `docs/config.md` introduces `NetworkSpec` with a field table and\na minimal registered model before the padding section uses it, and its\ntable of registered types now says padding takes the spec.\n`docs/models/emulator.md` introduces the spec and renders its API docs.\n`docs/models/modules.md` updates the padding example.\n\n## How it was checked\n\n**Identity with `main`.** A script built every model preset in\n`src/samudra/configs/samudra*/model.yaml`, the default `samudra` and\n`samudra_mini` configs, and two variants: Samudra with positional\nchannels, 3-D coordinates and reflect padding, and samudra-multi with\n3-D coordinates and `{type: globe, mode: reflect}`. It built each with 1\nand 2 input steps, once with `main`'s code (`origin/main` 5a46e88ee) and\nonce with this branch's, using the OM4 `thermo_dynamic_all`/`tau_hfds`\nchannel counts. For each build it saved the module repr, parameter names\nand shapes, the full state dict, and a seeded forward pass. U-Nets ran\non a 180 × 360 grid and SamudraMini on 90 × 180. The samudra-multi\nbuilds also ran on 90 × 180 with `patch_extent: [12, 20]` and\n`decoder.window_patches: 3`, so the CPU forward pass stays quick.\n`samudra_multi`'s default config was left out, because its default\nprocessor is too deep for any latent grid a CPU forward can handle.\n**All 20 builds were identical** (`torch.equal` on every state tensor\nand on the output; state dicts of 1.6 M to 135 M values). This needs\n`main`'s code next to the branch's, so it ran once and isn't a test.\n\n**Tests** (`tests/test_registry.py`):\n- A plugin model registered with `build_network(self, spec)` is built\nthrough the registry from a training config and receives the spec for\nthe data. The config sets two input steps, so history and output channel\ncounts differ.\n- A registered padding receives the exact spec the network was built\nwith (here `grid_type=\"tripolar\"`), and its module reaches every block.\nThis extends the existing padding test.\n\n`tests/test_unet_stages.py` and `tests/test_positional_channels.py` were\nupdated to call the new signature.\n\n## What a plugin or experiment branch must change\n\nExperiment branches aren't on `main`. Porting one changes only the\nsignature, plus reading fields from `spec`:\n\n```diff\n-    def build_network(self, prog_channels, boundary_channels, out_channels, input_steps, grid_sizes):\n+    def build_network(self, spec):\n+        prog_channels, boundary_channels, out_channels, input_steps, grid_sizes = spec.history_channels, spec.forcing_channels, spec.out_channels, spec.input_steps, spec.grid_shapes\n```\n\nA subclass that calls `super().build_network(...)` with altered counts\npasses `dataclasses.replace(spec, forcing_channels=spec.forcing_channels\n+ k)`. A registered padding changes `def build(self):` to `def\nbuild(self, spec):`. A padding runs at every resolution a network\nreaches (a U-Net's coarser levels too), so it sizes itself from the\ntensor it pads and reads only `spec.grid_type`. The sketches in\n`docs/design/extending-samudra.md` on `design/extension-seams` still\nshow the old five-argument signature and should take `spec`.\n\n## Open questions\n\n- Should `GlobePaddingConfig.build` refuse a non-rectilinear\n`grid_type`? Its zeros in `y` are wrong at a tripolar north fold.\nRefusing would be the fail-loudly choice, but it would stop any tripolar\nrun that uses today's default padding. I left behavior unchanged.\n- The observation task's `SurfaceInitializedConfig` still takes `pad` as\na mode string and isn't a registered model, so it's out of scope here.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T19:42:24Z",
+          "tree_id": "ea8b28e242d07b3e61686ea42790b91b3945a549",
+          "url": "https://github.com/m2lines/Samudra/commit/ebec4710d134b35790fe862e92c1dca37ad22ff9"
+        },
+        "date": 1798747664653,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9994353068585008,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0021814961365005923",
+            "extra": "mean: 1.0005650122000134 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3377287010819164,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008262690903951373",
+            "extra": "mean: 2.960956521600008 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08090763958926414,
+            "unit": "iter/sec",
+            "range": "stddev: 0.42945508187613035",
+            "extra": "mean: 12.359772267200004 sec\nrounds: 5"
           }
         ]
       }

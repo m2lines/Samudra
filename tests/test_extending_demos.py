@@ -244,7 +244,13 @@ def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data):
     emulator = NoisyEmulator.for_data(
         NoisyConv(data.in_channels, data.out_channels), data
     )
-    fit(emulator, EnsembleCRPS(members=4), data)
+    # The library's own validation rolls the noisy emulator out too, so it
+    # must pass it a generator.
+    validation = [
+        sam.callbacks.Validation(data, sam.losses.mse, max_batches=1),
+        sam.callbacks.RolloutValidation(data, model_steps=1),
+    ]
+    fit(emulator, EnsembleCRPS(members=4), data, callbacks=validation)
 
     def forecast(seed):
         generator = torch.Generator(emulator.device).manual_seed(seed)

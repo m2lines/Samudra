@@ -419,9 +419,9 @@ def test_a_deterministic_ensemble_repeats_each_window_s_rollout():
 
     def two_steps(members):
         state = emulator.start(history, ctx, members=members, generator=generator)
-        prediction, state = emulator.step(state, forcing, ctx, shift=shift)
+        prediction, next_state = emulator.step(state, forcing, ctx, shift=shift)
         coordinates = emulator.loss_coordinates(state, prediction, label, ctx)
-        prediction, state = emulator.step(state, forcing, ctx, shift=shift)
+        prediction, state = emulator.step(next_state, forcing, ctx, shift=shift)
         return prediction, coordinates[1], state
 
     one, _, _ = two_steps(members=1)
@@ -441,8 +441,23 @@ def test_a_deterministic_ensemble_repeats_each_window_s_rollout():
         lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=3).repeat(
             torch.zeros(4, 1, 1, 1)
         ),
+        lambda: RolloutState(torch.zeros(6, 1, 1, 1), _members=3).repeat(
+            torch.tensor(1.0)
+        ),
+        # Teacher forcing with a per-window label in place of a per-member one
+        # would otherwise turn 2 windows of 3 members into 2 windows of 1.
+        lambda: dataclasses.replace(
+            RolloutState(torch.zeros(6, 1, 1, 1), _members=3),
+            history=torch.zeros(2, 1, 1, 1),
+        ),
     ],
-    ids=["no members", "rows not a multiple", "a tensor of neither size"],
+    ids=[
+        "no members",
+        "rows not a multiple",
+        "a tensor of neither size",
+        "a 0-d tensor",
+        "a history with a row per window",
+    ],
 )
 def test_an_ensemble_state_rejects_rows_that_do_not_fit_its_members(misuse):
     with pytest.raises(ValueError):

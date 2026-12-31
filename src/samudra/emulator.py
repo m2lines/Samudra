@@ -78,19 +78,33 @@ class RolloutState:
 
     history: Prognostic
     memory: Any = None
-    generator: torch.Generator | None = None
-    # Set by Emulator.start only; read it as ``members``. The underscore makes
-    # dataclasses.replace(state, _members=...) look as wrong as it is.
-    _members: int = 1
+    generator: torch.Generator | None = dataclasses.field(default=None, kw_only=True)
+    # Set by Emulator.start only; read them as ``members`` and ``windows``. The
+    # underscores make dataclasses.replace(state, _members=...) look as wrong
+    # as it is. ``_windows`` defaults to the history's rows over ``_members``.
+    _members: int = dataclasses.field(default=1, kw_only=True)
+    _windows: int | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         members = self._members
         if isinstance(members, bool) or not isinstance(members, int) or members < 1:
             raise ValueError(f"members must be a positive int, got {members!r}")
-        if len(self.history) % members:
+        rows = len(self.history)
+        if self._windows is None:
+            if rows % members:
+                raise ValueError(
+                    f"a history of {rows} rows can't hold {members} members of "
+                    "each window"
+                )
+            object.__setattr__(self, "_windows", rows // members)
+        elif rows != self._windows * members:
+            # dataclasses.replace(state, history=...) keeps the windows and
+            # members, so a history with a row per window (a label, say) fails
+            # here rather than collapsing the ensemble.
             raise ValueError(
-                f"a history of {len(self.history)} rows can't hold {members} "
-                "members of each window"
+                f"this state holds {self._windows} windows of {members} members, "
+                f"{self._windows * members} rows, but the history has {rows}; "
+                "give a per-window tensor one row per member with state.repeat"
             )
 
     @property
@@ -98,24 +112,31 @@ class RolloutState:
         """Ensemble members per window, set by ``Emulator.start``."""
         return self._members
 
+    @property
+    def windows(self) -> int:
+        """The windows (samples) the state holds, each with ``members`` rows."""
+        assert self._windows is not None  # set in __post_init__
+        return self._windows
+
     def repeat(self, x: torch.Tensor) -> torch.Tensor:
         """``x``, one row per member: each window's row repeated ``members``
         times, each window's copies together, to line up with the history.
 
         ``x`` has a row per window (forcing, a label) or already a row per
-        member, which it returns as it is; anything else raises a
-        ``ValueError``. With one member it returns ``x`` unchanged.
+        member, which it returns as it is; anything else, a 0-d tensor
+        included, raises a ``ValueError``. With one member the two are the
+        same, and it returns ``x`` unchanged.
         """
-        rows = len(self.history)
-        windows = rows // self._members
+        rows = self.windows * self._members
+        if x.ndim == 0 or len(x) not in (self.windows, rows):
+            shape = tuple(x.shape)
+            raise ValueError(
+                f"expected a tensor with a row per window ({self.windows}) or per "
+                f"member ({rows}), got shape {shape}"
+            )
         if len(x) == rows:
             return x
-        if len(x) == windows:
-            return x.repeat_interleave(self._members, dim=0)
-        raise ValueError(
-            f"expected a tensor with a row per window ({windows}) or per member "
-            f"({rows}), got {len(x)} rows"
-        )
+        return x.repeat_interleave(self._members, dim=0)
 
     def detach(self) -> Self:
         """The same state, cut from the autograd graph.
@@ -155,7 +176,9 @@ class Emulator(torch.nn.Module):
     and stacked by time into channels, ``(batch, steps * channels, lat,
     lon)``, and it returns ``(batch, output_steps * prognostic_channels, lat,
     lon)``. Keyword inputs to ``step`` (the time, say) pass through to the
-    network. A network doesn't mask land, add a residual or roll out.
+    network; each tensor among them has a row per window, which an ensemble
+    repeats per member like the forcing. A network doesn't mask land, add a
+    residual or roll out.
 
     The emulator does those, and sets the network's precision: with
     ``precision="bf16"``, ``step`` runs ``predict`` under ``autocast()``, so
@@ -457,8 +480,9 @@ class Emulator(torch.nn.Module):
         lat, lon)``, both normalized and time-major: ``states`` is a
         prediction from ``step``, which advances its history this way, or a
         step's ``label``, which feeds the next step the truth instead (teacher
-        forcing). Gradients flow through both inputs. It raises a
-        ``ValueError`` if either has another number of channels.
+        forcing; in an ensemble, ``state.repeat(label)``, so it has a row per
+        member like the history). Gradients flow through both inputs. It
+        raises a ``ValueError`` if either has another number of channels.
         """
         self._check_history(history)
         if states.shape[1] != self.out_channels:

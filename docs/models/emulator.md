@@ -60,8 +60,9 @@ class Persistence(Emulator):
 ```
 
 A recurrent network (an LSTM, a state-space model) also overrides `start` to
-build its first memory. It calls `super().start(...)` with the same arguments
-and adds its memory with `dataclasses.replace`. Memory is a tensor, or a
+build its first memory. It calls `super().start(...)` with the same arguments,
+builds its memory from the returned `state.history` (repeated for an
+ensemble's members), and adds it with `dataclasses.replace`. Memory is a tensor, or a
 tuple, list or dict of tensors, so a rollout can detach and move it without
 knowing what it holds.
 
@@ -70,7 +71,10 @@ knowing what it holds.
 `start(history, ctx, members=M, generator=g)` begins an ensemble of M members
 per window. The members are rows of the batch, each window's together, so the
 network sees an ordinary batch; `step` repeats each window's forcing and inputs
-to match, and `loss_coordinates` repeats its label. A deterministic emulator
+to match (each tensor step input has a row per window), and
+`loss_coordinates` repeats its label. A loop that feeds the next step the truth
+repeats the label first, `state.repeat(label)`; a history with a row per window
+in place of one per member raises. A deterministic emulator
 gives M identical members. A stochastic one draws its noise in `predict` from
 the state's generator, and raises without one rather than use PyTorch's global
 random state:
@@ -83,7 +87,7 @@ class Noisy(Emulator):
         noise = torch.randn(
             state.history.shape, generator=state.generator, device=state.history.device
         )
-        return self.network(state.history + noise, forcing, ctx), state.memory
+        return self.network(state.history + noise, forcing, ctx, **inputs), state.memory
 ```
 
 `forecast(data, steps, generator=g)` passes a generator to `start`, so the same

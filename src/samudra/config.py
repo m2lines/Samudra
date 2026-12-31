@@ -1583,9 +1583,10 @@ def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], t
     The class subclasses ``BaseModelConfig``, or a registered model such as
     ``SamudraConfig`` to reuse its fields. It implements
     ``build_network(spec)``, which builds the network for the channels, steps
-    and grid a ``NetworkSpec`` describes, and overrides ``build_emulator`` to wrap the network in an ``Emulator``
-    subclass, or overrides ``build(data)`` to make its emulator another way. A
-    name that's taken raises; ``replace=True`` replaces it, a built-in too.
+    and grid a ``NetworkSpec`` describes. It may override ``build_emulator``
+    to wrap the network in an ``Emulator`` subclass, or ``build(data)`` to
+    make its emulator another way. A name that's taken raises;
+    ``replace=True`` replaces it, a built-in too.
     See ``samudra.registry`` for how plugins load.
     """
     return MODELS.register(name, replace=replace)

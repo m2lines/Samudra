@@ -44,7 +44,7 @@ schedule or callback, and a config picks it by name with `type:`:
 | `data.sources`, a list | `sam.register_data_source` | `BaseDataSourceConfig` | the data root and the loader's source backend | the source's splits |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
-| `model.pad` | `sam.register_padding` | `PaddingConfig` | nothing | the `Padding` every block uses |
+| `model.pad` | `sam.register_padding` | `PaddingConfig` | the network's `sam.NetworkSpec` | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
 | `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
@@ -130,8 +130,58 @@ class GainedConfig(SamudraConfig):
         )
 ```
 
-A model with a network of its own subclasses `BaseModelConfig` and implements `build_network`, which returns any
-`torch.nn.Module`. A model that builds its emulator some other way overrides `build` itself.
+A model with a network of its own subclasses `BaseModelConfig` and implements `build_network(spec)`, which returns
+any `torch.nn.Module`. The stock `build` passes it a `sam.NetworkSpec`, a frozen dataclass that describes what the
+network is built for:
+
+| Field | What it is |
+| --- | --- |
+| `history_channels` | channels of the `history` tensor the network takes: `input_steps` states of the prognostic variables |
+| `forcing_channels` | channels of the `forcing` tensor, whatever it holds (today the boundary variables at each input step) |
+| `out_channels` | channels the network returns: `output_steps` prognostic states |
+| `input_steps` | how many states the history holds |
+| `output_steps` | how many states the network predicts |
+| `grid_shapes` | the horizontal shape `(y, x)` of each training source's tensors, in source order |
+| `grid_type` | the grid every source is on (`gaussian`, `tripolar` or `llc`) |
+
+An input layer that stacks `history` and `forcing` takes `history_channels + forcing_channels`. On a curvilinear
+grid `y` and `x` are index axes, not latitude and longitude; branch with
+`samudra.constants.is_rectilinear(spec.grid_type)` rather than assume they are. Read the fields by name: the spec
+(`samudra.NetworkSpec`) gains fields as the library learns more about the data, every new field has a default, and a
+network that reads the ones it needs keeps building. A padding (`PaddingConfig.build(spec)`) runs at every resolution
+the network reaches, so it sizes itself from the tensor it pads and reads only `spec.grid_type`.
+
+```python
+import torch
+from torch import nn
+
+import samudra as sam
+from samudra.config import BaseModelConfig
+
+
+class TinyConv(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, width: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, width, 3, padding=1), nn.GELU(),
+            nn.Conv2d(width, out_channels, 3, padding=1),
+        )
+
+    def forward(self, history, forcing, ctx):
+        return self.net(torch.cat([history, forcing], dim=1))
+
+
+@sam.register_model("tiny_conv")
+class TinyConvConfig(BaseModelConfig):
+    width: int = 64
+
+    def build_network(self, spec: sam.NetworkSpec) -> nn.Module:
+        return TinyConv(
+            spec.history_channels + spec.forcing_channels, spec.out_channels, self.width
+        )
+```
+
+A model that builds its emulator some other way overrides `build` itself.
 
 Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, `pad`, …). The decorator adds the `type` field, so the
 YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
@@ -205,7 +255,9 @@ when every model had them still load: a model that doesn't read one ignores it a
 
 `pad` takes a registered padding type, so a grid's topology reaches every block of the network: `pad: {type: globe,
 mode: circular}`, or a padding a plugin registers with `sam.register_padding`. A longitude mode alone (`circular`,
-`constant`, `reflect` or `replicate`) is short for the globe padding with that mode.
+`constant`, `reflect` or `replicate`) is short for the globe padding with that mode. A padding config's
+`build(spec)` receives the same `NetworkSpec` as the network, so a padding for a curvilinear grid can check
+`spec.grid_type` and refuse a grid it doesn't fit.
 
 A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
 Samudra's. To rerun it, install those packages.

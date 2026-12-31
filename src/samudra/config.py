@@ -40,14 +40,14 @@ from torch.nn import GELU
 from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.constants import (
     DataLayout,
-    GridSize,
     GridType,
     build_llc_layout,
     build_om4_layout,
+    is_rectilinear,
 )
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.emulator import Emulator, Precision
-from samudra.models import Samudra, SamudraMini, SamudraMulti
+from samudra.models import NetworkSpec, Samudra, SamudraMini, SamudraMulti
 from samudra.models.modules import (
     AvgPool,
     BilinearUpsample,
@@ -1208,14 +1208,18 @@ class PaddingConfig(BaseConfig, abc.ABC):
     Each registers under a name (``samudra.register_padding``), which a model
     config's ``pad.type`` picks. ``build`` returns the ``Padding`` module every
     block of the model uses, so a grid's topology (tripolar, say, or a
-    lat-lon-cap face with its neighbours) reaches the whole network.
+    lat-lon-cap face with its neighbours) reaches the whole network. It
+    receives the network's ``NetworkSpec``, whose ``grid_type`` says which
+    grid the data is on.
     """
 
     type: str = Field(default="", description="The padding type.")
 
     @abc.abstractmethod
-    def build(self) -> Padding:
-        """The padding module the model's blocks share."""
+    def build(self, spec: NetworkSpec) -> Padding:
+        """The padding module the blocks of a network built for ``spec``
+        share.
+        """
 
 
 PADDINGS = new_registry(
@@ -1234,7 +1238,7 @@ def register_padding(
 ) -> Callable[[type[PC]], type[PC]]:
     """Register a padding config under ``name``, which ``model.pad.type`` then
     picks. The class subclasses ``PaddingConfig`` and returns a
-    ``samudra.models.Padding`` from ``build()``. See ``samudra.registry`` for
+    ``samudra.models.Padding`` from ``build(spec)``. See ``samudra.registry`` for
     how plugins load.
     """
     return PADDINGS.register(name, replace=replace)
@@ -1256,7 +1260,12 @@ class GlobePaddingConfig(PaddingConfig):
         ),
     )
 
-    def build(self) -> Padding:
+    def build(self, spec: NetworkSpec) -> Padding:
+        if not is_rectilinear(spec.grid_type):
+            raise ValueError(
+                f"The globe padding wraps a rectilinear grid's longitude; a "
+                f"{spec.grid_type} grid needs a padding registered for it"
+            )
         return GlobePadding(self.mode)
 
 
@@ -1534,14 +1543,7 @@ class BaseModelConfig(BaseConfig, abc.ABC):
 
         A model that builds its emulator some other way overrides this instead.
         """
-        layout = data.layout
-        network = self.build_network(
-            prog_channels=data.input_steps * len(layout.prognostic_var_names),
-            boundary_channels=data.input_steps * len(layout.boundary_var_names),
-            out_channels=data.out_channels,
-            input_steps=data.input_steps,
-            grid_sizes=[source.grid_size for source in data.train_sources],
-        )
+        network = self.build_network(NetworkSpec.for_data(data))
         emulator = self.build_emulator(
             network, data=data, target=self.target.build(data)
         )
@@ -1565,15 +1567,9 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         """
         return Emulator.for_data(network, data, target=target, precision=self.precision)
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> torch.nn.Module:
-        """The network alone: stacked state and forcing to the next state.
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
+        """The network alone, for the channels, steps and grid in ``spec``:
+        ``network(history, forcing, ctx)`` returns the next states.
 
         The stock ``build`` passes it to ``build_emulator``. A model that
         overrides ``build`` needn't implement it.
@@ -1597,12 +1593,14 @@ def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], t
     """Register a model config under ``name``, which ``model.type`` then picks.
 
     The class subclasses ``BaseModelConfig``, or a registered model such as
-    ``SamudraConfig`` to reuse its fields. It implements ``build_network``,
-    and overrides ``build_emulator`` to wrap the network in an ``Emulator``
-    subclass, or overrides ``build(data)`` to make its emulator another way. A
-    name that's taken raises, unless the class is the same definition run
-    again (a notebook cell run twice), which replaces it; ``replace=True``
-    replaces any, a built-in too. See ``samudra.registry`` for how plugins load.
+    ``SamudraConfig`` to reuse its fields. It implements
+    ``build_network(spec)``, which builds the network for the channels, steps
+    and grid a ``NetworkSpec`` describes. It may override ``build_emulator``
+    to wrap the network in an ``Emulator`` subclass, or ``build(data)`` to
+    make its emulator another way. A name that's taken raises, unless the
+    class is the same definition run again (a notebook cell run twice), which
+    replaces it; ``replace=True`` replaces any, a built-in too. See
+    ``samudra.registry`` for how plugins load.
     """
     return MODELS.register(name, replace=replace)
 
@@ -1636,27 +1634,21 @@ class SamudraConfig(BaseModelConfig):
         description="""Number of channels used for a learned positional embedding""",
     )
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> torch.nn.Module:
-        if len(grid_sizes) != 1:
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
+        if len(spec.grid_shapes) != 1:
             raise ValueError(
                 "Samudra only supports training at a single scale! Please configure exactly one data source."
             )
-        in_channels = prog_channels + boundary_channels
         total_in_channels = (
-            in_channels + self.pos_channels + (3 if self.add_3d_coordinates else 0)
+            (spec.history_channels + spec.forcing_channels)
+            + self.pos_channels
+            + (3 if self.add_3d_coordinates else 0)
         )
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
-        padding = self.pad.build()
+        padding = self.pad.build(spec)
         return Samudra(
             in_channels=total_in_channels,
-            out_channels=out_channels,
+            out_channels=spec.out_channels,
             last_kernel_size=self.last_kernel_size,
             pad=padding,
             unet=self.unet.build(
@@ -1666,7 +1658,7 @@ class SamudraConfig(BaseModelConfig):
             ),
             pos_channels=self.pos_channels,
             add_3d_coordinates=add_3d_coordinates,
-            grid_size=grid_sizes[0],
+            grid_size=spec.grid_shapes[0],
         )
 
 
@@ -1702,20 +1694,13 @@ class SamudraMultiConfig(BaseModelConfig):
         default=False, description=_ADD_3D_COORDINATES_DESCRIPTION
     )
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> torch.nn.Module:
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
 
         max_lat_size, max_lon_size = (
-            max(g[0] for g in grid_sizes),
-            max(g[1] for g in grid_sizes),
+            max(g[0] for g in spec.grid_shapes),
+            max(g[1] for g in spec.grid_shapes),
         )
 
         impl = self.perceiver_implementation
@@ -1725,8 +1710,9 @@ class SamudraMultiConfig(BaseModelConfig):
                 "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
-        in_channels = prog_channels + boundary_channels
-        total_in_channels = in_channels + (3 if self.add_3d_coordinates else 0)
+        total_in_channels = (spec.history_channels + spec.forcing_channels) + (
+            3 if self.add_3d_coordinates else 0
+        )
 
         encoder = self.encoder.build(
             total_in_channels,
@@ -1736,14 +1722,20 @@ class SamudraMultiConfig(BaseModelConfig):
             max_lon_size,
             impl,
         )
+        if not is_rectilinear(spec.grid_type):
+            # Its processor pads a latent patch grid, which a padding built
+            # for the data's curvilinear grid would misread.
+            raise ValueError(
+                f"samudra_multi supports only rectilinear grids, not {spec.grid_type}"
+            )
         processor = self.processor.build(
             self.embedding_dim,
-            self.pad.build(),
+            self.pad.build(spec),
             self.checkpointing,
         )
         decoder = self.decoder.build(
             processor.out_channels,
-            out_channels,
+            spec.out_channels,
             extent,
             impl,
         )
@@ -1792,14 +1784,7 @@ class SamudraMiniConfig(BaseModelConfig):
         ),
     )
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> torch.nn.Module:
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
         impl = self.perceiver_implementation
         if impl == "flash" and self.precision != "bf16":
             raise ValueError(
@@ -1807,15 +1792,14 @@ class SamudraMiniConfig(BaseModelConfig):
                 "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
-        in_channels = prog_channels + boundary_channels
         perceiver_io = self.perceiver.build_io(
             self.embedding_dim,
             self.queries_dim,
-            out_channels,
+            spec.out_channels,
             impl,
         )
         return SamudraMini(
-            in_channels=in_channels,
+            in_channels=(spec.history_channels + spec.forcing_channels),
             input_embedding_dim=self.embedding_dim,
             coordinate_embedding_dim=self.coordinate_embedding_dim,
             queries_dim=self.queries_dim,
@@ -2137,8 +2121,10 @@ class LossConfig(BaseConfig, abc.ABC):
     ) -> LossFnWithContext:
         """The loss function, for ``data`` and the model ``model`` describes."""
 
-    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
-        """Callbacks the built ``loss`` needs during training; none by default."""
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
+        """Callbacks the built ``loss`` needs while training on ``data``; none
+        by default.
+        """
         return []
 
 
@@ -2238,11 +2224,11 @@ class DynamicLossConfig(LossConfig):
             num_channels=len(data.layout.prognostic_var_names),
         )
 
-    def callbacks(self, loss: LossFnWithContext) -> list["Callback"]:
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
         from samudra.callbacks import LossScales
 
         assert isinstance(loss, DynamicLoss)
-        return [LossScales(loss)]
+        return [LossScales(loss, data.layout)]
 
 
 @register_loss("gradient")

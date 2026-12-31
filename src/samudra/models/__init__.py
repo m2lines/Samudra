@@ -12,6 +12,7 @@ from .modules.unet_backbone import (
     UNetFeatures,
     UpLevel,
 )
+from .network_spec import NetworkSpec
 from .samudra import Samudra, samudra2
 from .samudra_mini import SamudraMini
 from .samudra_multi import SamudraMulti
@@ -23,6 +24,7 @@ __all__ = [
     "DownLevel",
     "GlobePadding",
     "MiddleStage",
+    "NetworkSpec",
     "NormFactory",
     "Padding",
     "Samudra",

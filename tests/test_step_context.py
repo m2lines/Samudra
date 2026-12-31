@@ -86,7 +86,7 @@ def test_a_store_s_nan_area_on_land_never_reaches_a_sum():
     wet[:, :, 0, 0] = False
     area = geometry.area.clone()
     area[:, 0, 0] = float("nan")  # as areacello often is on land
-    land = dataclasses.replace(geometry, wet=wet, area=area)
+    land = dataclasses.replace(geometry, wet=wet, _area=area)
 
     assert torch.isfinite(land.mean(torch.ones(1, 2, 6, 8), levels=[0, 1])).all()
     assert torch.isfinite(land.volume([0, 1])).all()
@@ -99,22 +99,29 @@ def test_a_channel_with_no_wet_cell_has_a_mean_of_zero():
     assert dry.mean(torch.ones(1, 1, 6, 8), levels=[1]).item() == 0.0
 
 
-def test_a_curved_grid_needs_its_store_s_cell_areas():
-    lat, lon = torch.meshgrid(torch.arange(3.0), torch.arange(4.0), indexing="ij")
-    wet = torch.ones(1, 3, 4, dtype=torch.bool)
+_CURVED = torch.meshgrid(torch.arange(3.0), torch.arange(4.0), indexing="ij")
 
-    with pytest.raises(ValueError, match="areacello"):
-        Geometry.from_grid(
-            lat=lat, lon=lon, wet=wet, thickness=[1.0], grid_type="tripolar"
-        )
-    with pytest.raises(ValueError, match="2-D lat and lon"):
-        Geometry.from_grid(
-            lat=torch.arange(3.0),
-            lon=torch.arange(4.0),
-            wet=wet,
-            thickness=[1.0],
-            grid_type="tripolar",
-        )
+
+@pytest.mark.parametrize(
+    "lat, lon, grid_type, unknown",
+    [
+        (*_CURVED, "tripolar", "areacello"),  # 2-D coordinates, no store areas
+        (torch.arange(3.0), torch.arange(4.0), "tripolar", "indices"),  # x/y axes
+        (torch.zeros(1), torch.arange(4.0), "gaussian", "one cell"),  # a strip
+    ],
+)
+def test_a_grid_it_can_t_measure_still_masks_and_says_why_when_asked(
+    lat, lon, grid_type, unknown
+):
+    wet = torch.ones(1, len(lat), 4, dtype=torch.bool)
+
+    geometry = Geometry.from_grid(
+        lat=lat, lon=lon, wet=wet, thickness=[1.0], grid_type=grid_type
+    )
+
+    assert geometry.wet_at([0]).shape == (1, 1, len(lat), 4)
+    with pytest.raises(ValueError, match=unknown):
+        geometry.mean(torch.ones(1, 1, len(lat), 4), levels=[0])
 
 
 def test_a_view_indexes_channels_by_variable_level_and_step():

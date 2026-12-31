@@ -21,8 +21,8 @@ from tests.conftest import TEST_DATA_LAYOUT, canonicalize_mock_om4, make_step_co
 def inf_data_init(hist: int):
     with MultitonScope():
         levels = 19
-        lats = 2
-        lons = 2
+        lats = 1
+        lons = 1
         total_time_steps = 100
 
         data_layout = TEST_DATA_LAYOUT
@@ -179,13 +179,13 @@ def test_two_input_one_output_dataset_advances_one_timestep(
     assert hist == 1
     dataset = two_input_one_output_dataset
     prognostic, boundary, target = dataset[0]
-    assert prognostic[..., 0, 0].flatten().tolist() == [0.0, 2.0]
-    assert boundary[..., 0, 0].flatten().tolist() == [1.0, 3.0]
-    assert target[..., 0, 0].flatten().tolist() == [4.0]
+    assert prognostic.flatten().tolist() == [0.0, 2.0]
+    assert boundary.flatten().tolist() == [1.0, 3.0]
+    assert target.flatten().tolist() == [4.0]
 
     next_prognostic, _, next_target = dataset[1]
-    assert next_prognostic[..., 0, 0].flatten().tolist() == [2.0, 4.0]
-    assert next_target[..., 0, 0].flatten().tolist() == [6.0]
+    assert next_prognostic.flatten().tolist() == [2.0, 4.0]
+    assert next_target.flatten().tolist() == [6.0]
 
 
 @pytest.mark.parametrize("hist", [1])
@@ -211,9 +211,9 @@ def test_two_input_one_output_residual_rollout_anchors_latest_state(
 
     # Starting from [0, 2], each one-step residual is anchored to the latest
     # state and the history shifts: [0,2] -> [2,3] -> [3,4] -> [4,5].
-    assert output.prediction[..., 0, 0].flatten().tolist() == [3.0, 4.0, 5.0]
-    assert output.final_prognostic[..., 0, 0].flatten().tolist() == [4.0, 5.0]
-    assert output.target[..., 0, 0].flatten().tolist() == [4.0, 6.0, 8.0]
+    assert output.prediction.flatten().tolist() == [3.0, 4.0, 5.0]
+    assert output.final_prognostic.flatten().tolist() == [4.0, 5.0]
+    assert output.target.flatten().tolist() == [4.0, 6.0, 8.0]
     assert output.time.values.tolist() == [2, 3, 4]
 
 
@@ -246,40 +246,40 @@ def test_inference_dataset(inf_data_init, hist):
     # Index 0 test
     # For hist = 0, input is [0, 1]
     # For hist = 1, input is [0, 2, 1, 3]
-    assert input_0.shape == (1, num_input_channels, 2, 2)
+    assert input_0.shape == (1, num_input_channels, 1, 1)
     expected_input = torch.tensor(
         [2 * i for i in range(hist + 1)] + [2 * i + 1 for i in range(hist + 1)],
         device=input_0.device,
     )
-    assert torch.equal(input_0[..., 0, 0].flatten(), expected_input)
+    assert torch.equal(input_0.flatten(), expected_input)
 
     # For hist = 0, target is [2]
     # For hist = 1, target is [4, 6]
-    assert target_0.shape == (1, num_prognostic_channels, 2, 2)
+    assert target_0.shape == (1, num_prognostic_channels, 1, 1)
     expected_target = torch.tensor(
         [2 * i for i in range(hist + 1, (hist + 1) * 2)], device=target_0.device
     )
-    assert torch.equal(target_0[..., 0, 0].flatten(), expected_target)
+    assert torch.equal(target_0.flatten(), expected_target)
 
     # Loop test
     for cur_step in range(1, len(inference_dataset)):
         base_step = cur_step * (hist + 1)
         prog_cur, boundary_cur, target_cur = inference_dataset[cur_step]
         input_cur = torch.cat((prog_cur, boundary_cur), dim=1)
-        assert input_cur.shape == (1, num_input_channels, 2, 2)
+        assert input_cur.shape == (1, num_input_channels, 1, 1)
         expected_input = torch.tensor(
             [2 * i for i in range(base_step, base_step + hist + 1)]
             + [2 * i + 1 for i in range(base_step, base_step + hist + 1)],
             device=input_0.device,
         )
-        assert torch.equal(input_cur[..., 0, 0].flatten(), expected_input)
+        assert torch.equal(input_cur.flatten(), expected_input)
 
-        assert target_cur.shape == (1, num_prognostic_channels, 2, 2)
+        assert target_cur.shape == (1, num_prognostic_channels, 1, 1)
         expected_target = torch.tensor(
             [2 * i for i in range(base_step + hist + 1, base_step + 2 * (hist + 1))],
             device=target_0.device,
         )
-        assert torch.equal(target_cur[..., 0, 0].flatten(), expected_target)
+        assert torch.equal(target_cur.flatten(), expected_target)
 
 
 @pytest.mark.parametrize("hist", [0, 1, 2, 3, 4])
@@ -310,7 +310,7 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
         [2 * i for i in range(hist + 1, hist + 1 + num_steps * (hist + 1))],
         device=target.device,
     )
-    assert torch.equal(target[..., 0, 0].flatten(), expected_target)
+    assert torch.equal(target.flatten(), expected_target)
 
     # Test if we are extracting the correct boundary values
     # The model returns the boundary condition at the latest step for each step
@@ -328,7 +328,7 @@ def test_inference_rollout(inf_data_init, hist, num_steps):
         base = 10 * base + cur_acc
         expected_prediction = torch.cat((expected_prediction, base))
 
-    assert torch.equal(prediction[..., 0, 0].flatten(), expected_prediction)
+    assert torch.equal(prediction.flatten(), expected_prediction)
 
 
 # These tests will fail with OHC PR
@@ -349,12 +349,12 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
     prog_tensor, boundary_tensor = inference_dataset.get_initial_input()
     input_tensor = torch.cat((prog_tensor, boundary_tensor), dim=1)
 
-    assert input_tensor.shape == (1, num_input_channels, 2, 2)
+    assert input_tensor.shape == (1, num_input_channels, 1, 1)
     expected_input = torch.tensor(
         [2 * i for i in range(hist + 1)] + [2 * i + 1 for i in range(hist + 1)],
         device=input_tensor.device,
     )
-    assert torch.equal(input_tensor[..., 0, 0].flatten(), expected_input)
+    assert torch.equal(input_tensor.flatten(), expected_input)
 
     pred = model.network(
         prog_tensor,
@@ -365,16 +365,16 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
             inference_dataset.input_resolution,
         ),
     )
-    assert pred.shape == (1, num_prognostic_channels, 2, 2)
+    assert pred.shape == (1, num_prognostic_channels, 1, 1)
     expected_pred = torch.tensor(
         [2 * hist + 1 + 2 * i * 10 for i in range(hist + 1)], device=pred.device
     )
-    assert torch.equal(pred[..., 0, 0].flatten(), expected_pred)
+    assert torch.equal(pred.flatten(), expected_pred)
 
     merged_prog = pred
     merged_boundary = inference_dataset.get_boundary(merge_step)
     merged_input_tensor = torch.cat((merged_prog, merged_boundary), dim=1)
-    assert merged_input_tensor.shape == (1, num_input_channels, 2, 2)
+    assert merged_input_tensor.shape == (1, num_input_channels, 1, 1)
 
     # For hist = 0, merge_step = 1, need to merge [3]
     # 0, 1 -> 2, 3
@@ -394,7 +394,7 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
         + [2 * (hist + 1) * merge_step - 1 + 2 * (i + 1) for i in range(hist + 1)],
         device=merged_input_tensor.device,
     )
-    assert torch.equal(merged_input_tensor[..., 0, 0].flatten(), expected_merged_input)
+    assert torch.equal(merged_input_tensor.flatten(), expected_merged_input)
 
 
 @pytest.mark.parametrize("hist", [0, 1, 2, 3])
@@ -444,4 +444,4 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
         dataset, first.final_state, steps_completed=2, num_steps=1
     )
 
-    assert second.prediction[..., 0, 0].flatten().tolist() == [3.0]
+    assert second.prediction.flatten().tolist() == [3.0]

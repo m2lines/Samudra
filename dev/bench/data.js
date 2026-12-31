@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798752899117,
+  "lastUpdate": 1798761148889,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16098,6 +16098,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.10688633478258346",
             "extra": "mean: 17.297095536999997 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "473c40d7acf7ebae26e88aec0f1f6d539c3c0383",
+          "message": "Ensembles without changing the Emulator: the objective repeats the batch, the library seeds its rollouts (#1169)\n\nEnsembles and noise, without changing the `Emulator`'s contract. The\nobjective owns the batch, so it makes an ensemble:\n`batch.repeat_interleave(M)` repeats each window M times on the batch\naxis, and the objective folds the members for its loss. A stochastic\nnetwork draws its noise from torch's random state, as dropout does. The\nlibrary's own rollouts (one-step and rollout validation, `samudra eval`)\nrun inside a new `seeded_rng(seed, device)`, so their noise repeats from\none validation to the next, and validating doesn't change what training\ndraws next. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>Why this replaces the first version, and what changed</summary>\n\n**The first version** of this PR changed the contract that every\nemulator is written against:\n- `start(members=, generator=)`;\n- a rollout state that recorded its members, windows and generator, with\n`state.repeat`;\n- `step` and `loss_coordinates` repeating forcing, step inputs and\nlabels.\n\nThat served one experiment (a CRPS ensemble) by changing a contract. As\nAlex pointed out in review, each concern already had an owner:\n- **Members belong to the objective**, which owns the batch. The\nemulator sees an ordinary batch. Memory built from the repeated history\nis per member, so recurrent emulators need nothing either.\n- **Noise belongs to torch's random state**, as it does for dropout. A\nmodel that wants an explicit generator can carry one in an extended step\ncontext; #1170 is where the context becomes extensible.\n\nThe diff against main no longer touches `emulator.py` or `stepper.py`.\n\n**Library**\n- `ModelBatch.repeat_interleave(repeats)`: window `w`'s copies are rows\n`w*M` … `(w+1)*M - 1` of every step's prognostic, forcing, label and\ninputs. The context is shared. It raises unless `repeats` is a positive\nint.\n- `samudra.utils.distributed.seeded_rng(seed, device)`: forks torch's\nrandom state on the CPU and on `device`, seeds it, and restores it on\nexit. `Validation`, `RolloutValidation` and `Eval` run their rollouts\ninside it, with the run's seed.\n\n**Docs**\n- Design note §1.5 is rewritten, with the reasoning and a sketch. The\n§1.2 parts list and scheduled-sampling sketch no longer mention\n`state.repeat`, and the order of work is updated.\n- The emulator page has a paragraph on noise and ensembles.\n- The rollout recipe lists `batch.repeat_interleave`.\n\n**Tests**\n- `tests/test_ensembles.py` covers two things:\n- a repeated batch keeps each window's members together in every field,\nand folds back to the window;\n- `seeded_rng` repeats its draws and leaves the outer random stream as\nit was.\n- The CRPS demo trains a network that draws its own noise on a repeated\nbatch, with one-step and rollout validation on, and a seed repeats its\nforecast.\n\n**Known limitation, unchanged by this PR:** every rank is seeded alike,\nso ranks draw the same noise, as they already draw the same dropout.\nSeeding each rank apart would fix both. It waits until a run needs it.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T23:25:42Z",
+          "tree_id": "a8c5204f6a854ee4fb3c4f9180c5a440a3f29ec4",
+          "url": "https://github.com/m2lines/Samudra/commit/473c40d7acf7ebae26e88aec0f1f6d539c3c0383"
+        },
+        "date": 1798761146144,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0090818439619578,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004195151383613108",
+            "extra": "mean: 990.9998936000079 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3319177885158375,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022491342797178078",
+            "extra": "mean: 3.012794235800004 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.057150935370747495,
+            "unit": "iter/sec",
+            "range": "stddev: 0.048090736594558835",
+            "extra": "mean: 17.497526392399983 sec\nrounds: 5"
           }
         ]
       }

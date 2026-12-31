@@ -20,7 +20,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 import yaml
-from pydantic import AfterValidator, BeforeValidator, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    TypeAdapter,
+    ValidationError,
+)
 
 import samudra as sam
 from samudra import registry
@@ -46,7 +52,7 @@ from samudra.config import (
     TargetConfig,
     TrainConfig,
 )
-from samudra.config_base import TopLevelConfig
+from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.emulator import Emulator
 from samudra.models import Padding
 from samudra.objective import Rollout
@@ -65,20 +71,8 @@ from tests.conftest import DEFAULT_CONFIG, TEST_CONFIGS_DIR
 @pytest.fixture(autouse=True)
 def registrations():
     """Undo the registrations a test makes, and the plugins it loads."""
-    registries = list(registry._REGISTRIES)
-    saved = [dict(r._entries) for r in registries]
-    registering = dict(registry._registering)
-    modules = set(sys.modules)
-    yield
-    registry._REGISTRIES[:] = registries
-    for r, entries in zip(registry._REGISTRIES, saved, strict=True):
-        r._entries = entries
-    registry._registering.clear()
-    registry._registering.update(registering)
-    registry._rebuild_configs()
-    for module in set(sys.modules) - modules:
-        if module.startswith("samudra_test_plugin"):
-            del sys.modules[module]
+    with registry.isolated():
+        yield
 
 
 class Gained(Emulator):
@@ -332,15 +326,191 @@ def test_a_model_without_a_type_is_the_built_in_its_fields_name(
     assert type(cfg.model) is expected
 
 
-def test_a_taken_name_raises_unless_replaced():
+def run_cell(source: str, namespace: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run ``source`` as a notebook runs a cell: as module ``__main__``, in the
+    notebook's ``namespace``.
+    """
+    namespace = {"__name__": "__main__"} if namespace is None else namespace
+    exec(textwrap.dedent(source), namespace)
+    return namespace
+
+
+SGD_CELL = """
+from functools import partial
+
+import torch
+
+import samudra as sam
+from samudra.config import OptimizerConfig
+
+
+@sam.register_optimizer("sgd")
+class SGDConfig(OptimizerConfig):
+    momentum: float = {momentum}
+
+    def build(self, learning_rate):
+        return partial(torch.optim.SGD, lr=learning_rate, momentum=self.momentum)
+"""
+
+
+def test_a_notebook_cell_run_again_replaces_its_type_for_yaml_configs(tmp_path):
+    run_cell(SGD_CELL.format(momentum=0.9))
+    cell = run_cell(SGD_CELL.format(momentum=0.5))
+
+    cfg = TrainConfig.from_yaml(write_config(tmp_path, optimizer="sgd"))
+
+    assert type(cfg.optimizer) is cell["SGDConfig"]
+    assert cast(Any, cfg.optimizer).momentum == 0.5
+
+
+def test_another_definition_under_a_taken_name_raises_unless_replaced():
     register_gained()
+    # A class made in a function is a new definition each call.
     with pytest.raises(ValueError, match="already registered by module tests"):
         register_gained()
-    replacement = register_gained(replace=True)
-    assert MODELS["gained"] is replacement
+    # A notebook's class named like a built-in isn't the built-in run again.
+    with pytest.raises(ValueError, match="as samudra.config.AdamConfig"):
+        cell = SGD_CELL.format(momentum=0.9).replace('"sgd"', '"adam"')
+        run_cell(cell.replace("SGDConfig", "AdamConfig"))
+    assert OPTIMIZERS["adam"] is AdamConfig
+
+    other = type("GainedConfig", (SamudraConfig,), {})
+    assert sam.register_model("gained", replace=True)(other) is MODELS["gained"]
     with pytest.raises(ValueError, match="already registered as 'gained'"):
-        sam.register_model("alias")(replacement)
-    assert MODELS["gained"] is replacement
+        sam.register_model("alias")(other)
+
+
+def test_a_registry_made_again_in_a_notebook_takes_the_types_registered_after():
+    notebook: dict[str, Any] = {"__name__": "__main__"}
+    make_registry = """
+        import samudra as sam
+        from samudra.config_base import BaseConfig
+
+        class PenaltyConfig(BaseConfig):
+            type: str = ""
+
+        PENALTIES = sam.new_registry("samudra_test_penalty", PenaltyConfig)
+    """
+    register_power = """
+        @PENALTIES.register("power")
+        class PowerConfig(PenaltyConfig):
+            exponent: float = {exponent}
+    """
+    run_cell(make_registry, notebook)
+    run_cell(register_power.format(exponent=2.0), notebook)
+    # A config holding the registry's slot, whose cell doesn't run again.
+    run_cell(
+        """
+        from typing import Annotated
+        from samudra.config import LossConfig
+
+        @sam.register_loss("pointwise")
+        class PointwiseConfig(LossConfig):
+            penalty: Annotated[PenaltyConfig, PENALTIES.slot]
+
+            def build(self, data, model, device): ...
+
+        @sam.register_loss("pointwise_power")
+        class DefaultedConfig(LossConfig):
+            penalty: Annotated[PenaltyConfig, PENALTIES.slot] = PowerConfig()
+
+            def build(self, data, model, device): ...
+        """,
+        notebook,
+    )
+    pointwise = notebook["PointwiseConfig"]
+    defaulted = notebook["DefaultedConfig"]
+
+    run_cell(make_registry, notebook)
+    with pytest.raises(ValidationError, match="registered types are \\[\\]"):
+        pointwise.model_validate({"penalty": "power"})
+    # The default's type is gone too, whether the field is left out or set.
+    for value in ({}, {"penalty": {"type": "power"}}):
+        with pytest.raises(ValueError, match="registered types are \\[\\]"):
+            defaulted.model_validate(value)
+    run_cell(register_power.format(exponent=3.0), notebook)
+
+    penalty = pointwise.model_validate({"penalty": "power"}).penalty
+    assert type(penalty) is notebook["PowerConfig"] and penalty.exponent == 3.0
+
+
+def test_isolated_restores_a_replaced_type_and_its_class_s_name():
+    class PartConfig(BaseConfig):
+        type: str = ""
+
+    with registry.isolated():
+        parts = sam.new_registry("samudra_test_part", PartConfig)
+
+        @parts.register("original")
+        class Original(PartConfig):
+            pass
+
+        with registry.isolated():
+            parts.register("original", replace=True)(type("Other", (PartConfig,), {}))
+            parts.register("renamed")(Original)
+
+        assert (
+            type(TypeAdapter(parts.annotation()).validate_python({"type": "original"}))
+            is Original
+        )
+
+
+def test_a_module_that_makes_an_existing_registry_again_does_so_in_each_block(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "samudra_test_plugin_defs.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from pydantic import BaseModel
+
+            class StyleConfig(BaseModel):
+                type: str
+
+            STYLES = sam.new_registry("samudra_test_remade", StyleConfig)
+            STYLES.register("kept")(type("KeptConfig", (StyleConfig,), {}))
+            """
+        )
+    )
+    (tmp_path / "samudra_test_plugin_remakes.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from samudra_test_plugin_defs import StyleConfig
+
+            STYLES = sam.new_registry("samudra_test_remade", StyleConfig)
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    with registry.isolated():
+        import samudra_test_plugin_defs as defs  # type: ignore
+
+        for _ in range(2):
+            with registry.isolated():
+                import samudra_test_plugin_remakes  # type: ignore  # noqa: F401
+
+                assert defs.STYLES.names() == []
+            assert defs.STYLES.names() == ["kept"]
+
+
+def test_isolated_undoes_its_block_even_if_it_raises():
+    class PartConfig(BaseConfig):
+        type: str = ""
+
+    with pytest.raises(RuntimeError, match="in the block"), registry.isolated():
+        register_gained()
+        sam.register_optimizer("adam", replace=True)(type("Tuned", (AdamConfig,), {}))
+        sam.new_registry("samudra_test_part", PartConfig)
+        raise RuntimeError("in the block")
+
+    assert "gained" not in MODELS
+    assert "samudra_test_part" not in [r.category for r in registry.registries()]
+    # Configs see the restored types again.
+    assert type(TrainConfig.from_yaml(TEST_CONFIGS_DIR / DEFAULT_CONFIG).optimizer) is (
+        AdamConfig
+    )
 
 
 def test_an_unknown_type_names_the_registered_types_and_how_to_add_one(tmp_path):
@@ -419,6 +589,57 @@ def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="already exists"):
         existing = registry.registries()[0]
         sam.new_registry(existing.category, existing.base)
+
+
+def test_plugins_loaded_in_an_isolated_block_load_again_in_the_next(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "samudra_test_plugin_pkg").mkdir()
+    (tmp_path / "samudra_test_plugin_pkg/__init__.py").write_text("")
+    (tmp_path / "samudra_test_plugin_pkg/models.py").write_text(
+        textwrap.dedent(PLUGIN.format(name="packaged"))
+    )
+    write_plugin(tmp_path, monkeypatch, "samudra_test_plugin_installed", "installed")
+    entry_point = SimpleNamespace(
+        module="samudra_test_plugin_installed",
+        dist=None,
+        load=lambda: importlib.import_module("samudra_test_plugin_installed"),
+    )
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [entry_point])
+    monkeypatch.setattr(registry, "_entry_points_loaded", False)
+
+    for _ in range(2):
+        with registry.isolated():
+            # The form that reads the package's attribute before sys.modules.
+            from samudra_test_plugin_pkg import models  # type: ignore  # noqa: F401
+
+            registry.load_entry_points()
+            assert "packaged" in MODELS and "installed" in MODELS
+
+
+def test_a_module_that_only_makes_a_registry_makes_it_again_in_the_next_block(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "samudra_test_plugin_declares.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from pydantic import BaseModel
+
+            class StyleConfig(BaseModel):
+                type: str
+
+            STYLES = sam.new_registry("samudra_test_style", StyleConfig)
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    for _ in range(2):
+        with registry.isolated():
+            import samudra_test_plugin_declares as declares  # type: ignore
+
+            assert declares.STYLES in registry.registries()
 
 
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(

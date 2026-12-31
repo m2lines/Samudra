@@ -539,6 +539,31 @@ def test_plugins_loaded_in_an_isolated_block_load_again_in_the_next(
             assert "packaged" in MODELS and "installed" in MODELS
 
 
+def test_a_module_that_only_makes_a_registry_makes_it_again_in_the_next_block(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "samudra_test_plugin_declares.py").write_text(
+        textwrap.dedent(
+            """
+            import samudra as sam
+            from pydantic import BaseModel
+
+            class StyleConfig(BaseModel):
+                type: str
+
+            STYLES = sam.new_registry("samudra_test_style", StyleConfig)
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    for _ in range(2):
+        with registry.isolated():
+            import samudra_test_plugin_declares as declares  # type: ignore
+
+            assert declares.STYLES in registry.registries()
+
+
 def test_an_installed_package_s_entry_point_registers_and_is_recorded(
     tmp_path, monkeypatch
 ):

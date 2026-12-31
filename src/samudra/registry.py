@@ -161,6 +161,8 @@ class Registry(Generic[C]):
         self.slot = Slot(self)
         # Whether Samudra made it; see new_registry.
         self._builtin = False
+        # The module that made it, and those whose imports led to it.
+        self._made_in: list[str] = []
         self._configure(base, infer_type, decorator)
 
     def _configure(
@@ -377,9 +379,12 @@ def new_registry(
         _rebuild_configs()
         return existing
     registry = Registry(category, base, infer_type=infer_type, decorator=decorator)
+    frame = sys._getframe(1)
     # Made by Samudra's own modules, as its built-in registries are.
-    caller = sys._getframe(1).f_globals.get("__name__", "")
-    registry._builtin = caller.partition(".")[0] == "samudra"
+    registry._builtin = (
+        frame.f_globals.get("__name__", "").partition(".")[0] == "samudra"
+    )
+    registry._made_in = _importing(frame)
     _REGISTRIES.append(registry)
     return registry
 
@@ -453,10 +458,12 @@ def _snapshot() -> Callable[[], None]:
 
     def restore() -> None:
         global _entry_points_loaded
-        # Python keeps a module that imported, though it registered types
-        # that are now taken back: forget those that registered types, or
-        # imported one that did, so importing them again registers them again.
-        for module in set(_registering) - set(registering) - modules:
+        # Python keeps a module that imported, though what it registered or
+        # made is now taken back: forget those that registered types or made a
+        # registry, or imported one that did, so importing them again does it
+        # again.
+        made = {m for r in _REGISTRIES if r not in registries for m in r._made_in}
+        for module in (set(_registering) - set(registering) | made) - modules:
             if module.partition(".")[0] != "samudra":
                 _forget(module)
         _REGISTRIES[:] = registries

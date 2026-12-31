@@ -100,11 +100,11 @@ class SamudraMini(nn.Module):
         return torch.cat(out_chunks, dim=1)
 
     def forward(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
     ) -> Prognostic:
-        # SamudraMini is a single-scale pixel-token model; fuse prognostic +
-        # boundary into the single channel-stacked input it expects.
-        fts = torch.cat((prognostic, boundary), dim=1)
+        # SamudraMini is a single-scale pixel-token model; fuse the history and
+        # forcing into the single channel-stacked input it expects.
+        fts = torch.cat((history, forcing), dim=1)
         B, _, H, W = fts.shape
         lat, lon = ctx.input_resolution_cpu
         if H != len(lat) or W != len(lon):

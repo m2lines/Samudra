@@ -64,13 +64,13 @@ class SamudraMulti(nn.Module):
             )
 
     def forward(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
     ) -> Prognostic:
-        # Prognostic and boundary are carried as separate tensors through the
+        # The history and forcing are carried as separate tensors through the
         # data pipeline, but this encoder still expects a single concatenated
         # input.  The dual-perceiver encoder that fuses them at the token level
         # (enabling cross-resolution) lands in a follow-up PR.
-        fts = torch.cat((prognostic, boundary), dim=1)
+        fts = torch.cat((history, forcing), dim=1)
         if self.maybe_add_3d_coordinates is not None:
             fts = self.maybe_add_3d_coordinates(fts, ctx.input_resolution_cpu)
         fts = self.encoder(fts, ctx.input_resolution_cpu)

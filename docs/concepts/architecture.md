@@ -150,9 +150,9 @@ against that protocol rather than against `ModelBatch`. It reads the data the sa
 
 - A *batch loader* (`samudra.datasets.TrainBatchLoader[B]`) iterates over batches of type `B`, has a length, and can
   be reshuffled each epoch (`set_epoch`) and closed.
-- *Trainer data* (`samudra.data.TrainerData[B]`) has a `layout`, the variables and channels the model predicts, and
-  builds a stage's training and validation loaders of `B` from an objective's window. `OceanData` is
-  `TrainerData[ModelBatch]`.
+- *Trainer data* (`samudra.data.TrainerData[B]`) builds a stage's training and validation loaders of `B` from an
+  objective's window. `OceanData` is `TrainerData[ModelBatch]`, and also has the `layout` of the variables the model
+  predicts.
 
 These are structural types: a class fits by having the right attributes and methods, without subclassing or
 importing them.
@@ -196,9 +196,13 @@ class TwoGridObjective:
     def window(self, stage: TrainStage) -> Window:
         return Window(steps=stage.length)
 
-    def loss(self, emulator: sam.Emulator, batch: TwoGrids) -> sam.TrainBatchOutput: ...
+    def loss(self, emulator: sam.Emulator, batch: TwoGrids) -> sam.TrainBatchOutput:
+        # One loss over both grids, with no breakdown by channel.
+        loss = self.error(emulator, batch.fine) + self.error(emulator, batch.coarse)
+        return sam.TrainBatchOutput(loss)
 
 
+# two_grid_data's loaders yield TwoGrids, and its layout is None.
 trainer = sam.Trainer(emulator, TwoGridObjective(), two_grid_data, curriculum=curriculum)
 ```
 
@@ -207,8 +211,16 @@ trainer = sam.Trainer(emulator, TwoGridObjective(), two_grid_data, curriculum=cu
 - **The type checker checks the pairing.** `Trainer` is generic in the batch type. When the objective's `loss` and the
   loader's `__iter__` are annotated, mypy accepts `Trainer(emulator, objective, data)` only if they agree on it. An
   unannotated method, or a bare `Objective`, reads as `Any` and isn't checked.
-- **The layout names the channels.** The trainer logs the objective's `loss_per_channel` by the data's
-  `layout.prognostic_var_names`, so it must have one entry for each.
+- **A per-channel loss is optional.** This applies to any objective, whatever its batch type. A `TrainBatchOutput`
+  holds the `loss`, and, as keywords, the `metrics` the objective declares and an optional `loss_per_channel`: one
+  value per output step and prognostic channel, time-major. An objective whose loss breaks down by channel says so
+  once, with a class attribute `reports_loss_per_channel = True` (`Rollout` does), and returns `loss_per_channel` on
+  every batch. One whose loss doesn't, such as a JEPA-style loss in a latent space, leaves both out. The trainer raises
+  on a batch that disagrees with the declaration, before any update. A declared per-channel loss is averaged over
+  ranks, and it unlocks two callbacks, each given the layout that names the channels: `PerChannelLoss` logs it by
+  channel, depth and variable (`train/loss/channel/<name>_loss`, and so on), and `LossScales` logs the dynamic loss's
+  channel weights. Each stops a fit before it starts if the objective reports no per-channel loss. `build_trainer`
+  adds `PerChannelLoss` for an objective that reports one.
 - **Every GPU sees the same number of batches.** Under distributed training each rank's loader must yield as many
   batches as the others, and reshuffle alike in `set_epoch`.
 - **Some built-in parts read `ModelBatch`es.** The one-step `Validation` callback scores the trainer's validation

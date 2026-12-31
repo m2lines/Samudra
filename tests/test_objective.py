@@ -63,6 +63,7 @@ def test_two_input_one_output_rollout_feeds_predictions_into_the_history():
 
     output = Rollout(squared_error).loss(emulator, batch)
 
+    assert output.loss_per_channel is not None
     assert output.loss_per_channel.tolist() == [0.0]
 
 

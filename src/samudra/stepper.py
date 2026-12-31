@@ -41,7 +41,7 @@ def validate_batch(
     state = model.start(first.prognostic, batch.ctx)
     outs, _ = model.step(state, first.forcing, batch.ctx, **first.inputs)
     loss_per_channel = loss_fn(
-        *model.loss_coordinates(first.prognostic, outs, first.label), batch.ctx
+        *model.loss_coordinates(state, outs, first.label, batch.ctx)
     )
     loss = torch.mean(loss_per_channel)
     # `input_data` in ValBatchOutput is used for val visualization; pass the

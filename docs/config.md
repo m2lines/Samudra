@@ -124,6 +124,7 @@ class GainedConfig(SamudraConfig):
             gain=self.gain,
             out_channels=data.out_channels,
             input_steps=data.input_steps,
+            output_steps=data.output_steps,
             target=target,
             precision=self.precision,
         )

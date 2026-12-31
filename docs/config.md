@@ -140,7 +140,7 @@ network is built for:
 | `out_channels` | channels the network returns: `output_steps` prognostic states |
 | `input_steps` | how many states the history holds |
 | `output_steps` | how many states the network predicts |
-| `grid_shapes` | the horizontal shape `(y, x)` of the tensors the network receives from each training source, in source order |
+| `grid_shapes` | the horizontal shape `(y, x)` of each training source's tensors, in source order |
 | `grid_type` | the grid every source is on (`gaussian`, `tripolar` or `llc`) |
 
 An input layer that stacks `history` and `forcing` takes `history_channels + forcing_channels`. On a curvilinear

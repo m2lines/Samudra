@@ -38,7 +38,13 @@ from torch import nn
 from torch.nn import GELU
 
 from samudra.config_base import BaseConfig, TopLevelConfig
-from samudra.constants import DataLayout, GridType, build_llc_layout, build_om4_layout
+from samudra.constants import (
+    DataLayout,
+    GridType,
+    build_llc_layout,
+    build_om4_layout,
+    is_rectilinear,
+)
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.emulator import Emulator, Precision
 from samudra.models import NetworkSpec, Samudra, SamudraMini, SamudraMulti
@@ -1254,6 +1260,11 @@ class GlobePaddingConfig(PaddingConfig):
     )
 
     def build(self, spec: NetworkSpec) -> Padding:
+        if not is_rectilinear(spec.grid_type):
+            raise ValueError(
+                f"The globe padding wraps a rectilinear grid's longitude; a "
+                f"{spec.grid_type} grid needs a padding registered for it"
+            )
         return GlobePadding(self.mode)
 
 
@@ -1709,6 +1720,12 @@ class SamudraMultiConfig(BaseModelConfig):
             max_lon_size,
             impl,
         )
+        if not is_rectilinear(spec.grid_type):
+            # Its processor pads a latent patch grid, which a padding built
+            # for the data's curvilinear grid would misread.
+            raise ValueError(
+                f"samudra_multi supports only rectilinear grids, not {spec.grid_type}"
+            )
         processor = self.processor.build(
             self.embedding_dim,
             self.pad.build(spec),

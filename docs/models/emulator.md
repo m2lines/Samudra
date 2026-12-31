@@ -24,8 +24,8 @@ SamudraMini are networks; their configs build them wrapped in an `Emulator`.
 
 A model config builds its network with `build_network(spec)`. The
 `NetworkSpec` it receives says what the network is built for: the channels of
-the history, the forcing and the output, the number of input steps, and the
-shape and type of the grid. `NetworkSpec.for_data(data)` makes the one for a
+the history, the forcing and the output, the numbers of input and output
+steps, and the shape and type of the grid. `NetworkSpec.for_data(data)` makes the one for a
 `sam.OceanData`. Plugins read its fields by name, so it can gain fields
 without breaking them; [Extending Samudra](../config.md#extending-samudra)
 lists them and registers a model that uses it.

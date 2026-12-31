@@ -654,11 +654,12 @@ def test_a_spec_for_data_takes_its_steps_and_grid_from_the_data():
 @pytest.mark.parametrize(
     "change",
     [
-        {"out_channels": 3},  # not two whole states
+        {"input_steps": True},
         {"grid_shapes": ((4, 8, 2),)},
+        {"grid_shapes": ((4.5, 8),)},
         {"grid_type": "healpix"},
     ],
-    ids=["out-channels", "grid-shape", "grid-type"],
+    ids=["bool-steps", "3d-shape", "float-size", "grid-type"],
 )
 def test_a_spec_refuses_fields_that_disagree(change):
     fields = dict(

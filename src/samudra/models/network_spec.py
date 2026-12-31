@@ -22,7 +22,9 @@ class NetworkSpec:
     ``build(spec)`` receive one. Read its fields by name. It gains fields as
     the library learns more about the data (the variables, the grid's
     geometry), and every field added later has a default, so code that reads
-    the fields it needs, or builds a spec by hand, keeps working.
+    the fields it needs, or builds a spec by hand, keeps working. Every field
+    is immutable and hashable (tuples, never tensors), so specs compare and
+    hash by value.
 
     A network is called as ``network(history, forcing, ctx)`` and returns the
     next states, so its channels are:
@@ -34,11 +36,12 @@ class NetworkSpec:
     - ``out_channels``: the prediction's, ``output_steps`` prognostic states.
 
     A network that stacks ``history`` and ``forcing`` takes their sum; one that
-    treats them apart reads each.
+    treats them apart reads each. A network conditioned on more (a diffusion
+    model's noisy target, say) builds from
+    ``dataclasses.replace(spec, history_channels=...)`` with its own count.
 
-    ``grid_shapes`` has the horizontal shape ``(y, x)`` of the tensors the
-    network receives from each training source, in the order of
-    ``data.sources``. On a curvilinear grid (``grid_type`` other than
+    ``grid_shapes`` has the horizontal shape ``(y, x)`` of each training
+    source's tensors, in the order of ``data.train_sources``. On a curvilinear grid (``grid_type`` other than
     ``gaussian``) ``y`` and ``x`` are index axes, not latitude and longitude,
     so branch with ``samudra.constants.is_rectilinear`` rather than assume they
     are. Every source shares ``grid_type``.
@@ -57,37 +60,28 @@ class NetworkSpec:
     grid_type: GridType
 
     def __post_init__(self) -> None:
-        if self.input_steps < 1 or self.output_steps < 1:
-            raise ValueError(
-                "input_steps and output_steps must be at least 1, got "
-                f"{self.input_steps} and {self.output_steps}"
-            )
-        if self.history_channels < 1 or self.history_channels % self.input_steps:
-            raise ValueError(
-                f"history_channels={self.history_channels} must be input_steps="
-                f"{self.input_steps} states of the same size"
-            )
-        if self.out_channels < 1 or self.out_channels % self.output_steps:
-            raise ValueError(
-                f"out_channels={self.out_channels} must be output_steps="
-                f"{self.output_steps} states of the same size"
-            )
-        if self.forcing_channels < 0:
-            raise ValueError(
-                f"forcing_channels must be >= 0, got {self.forcing_channels}"
-            )
+        for name in ("history_channels", "out_channels", "input_steps", "output_steps"):
+            _require_int(name, getattr(self, name), minimum=1)
+        _require_int("forcing_channels", self.forcing_channels, minimum=0)
         if self.grid_type not in get_args(GridType):
             raise ValueError(
                 f"grid_type must be one of {get_args(GridType)}, got {self.grid_type!r}"
             )
-        shapes = tuple(tuple(shape) for shape in self.grid_shapes)
-        if not shapes or any(len(shape) != 2 or min(shape) < 1 for shape in shapes):
+        shapes = self.grid_shapes
+        if not isinstance(shapes, (tuple, list)) or not shapes:
             raise ValueError(
-                "grid_shapes must hold a positive (y, x) shape for each source, "
-                f"got {self.grid_shapes}"
+                "grid_shapes must be a tuple with a (y, x) shape for each source, "
+                f"in order, got {shapes!r}"
             )
-        # A list given by hand would make the frozen spec unhashable.
-        object.__setattr__(self, "grid_shapes", shapes)
+        for shape in shapes:
+            if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+                raise ValueError(f"each grid shape must be (y, x), got {shape!r}")
+            for size in shape:
+                _require_int("a grid size", size, minimum=1)
+        # Tuples of ints, so the frozen spec stays hashable.
+        object.__setattr__(
+            self, "grid_shapes", tuple((int(y), int(x)) for y, x in shapes)
+        )
 
     @classmethod
     def for_data(cls, data: "OceanData") -> "NetworkSpec":
@@ -95,7 +89,7 @@ class NetworkSpec:
         training sources.
         """
         layout = data.layout
-        spec = cls(
+        return cls(
             history_channels=data.input_steps * len(layout.prognostic_var_names),
             forcing_channels=data.input_steps * len(layout.boundary_var_names),
             out_channels=data.out_channels,
@@ -106,10 +100,9 @@ class NetworkSpec:
             ),
             grid_type=layout.grid_type,
         )
-        if spec.history_channels + spec.forcing_channels != data.in_channels:
-            raise ValueError(
-                f"the data takes {data.in_channels} input channels, but its "
-                f"history and forcing have {spec.history_channels} and "
-                f"{spec.forcing_channels}"
-            )
-        return spec
+
+
+def _require_int(name: str, value: object, *, minimum: int) -> None:
+    # bool is an int, and a numpy integer isn't one; neither belongs here.
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an int >= {minimum}, got {value!r}")

@@ -647,10 +647,7 @@ class Checkpoint(Callback):
     then ``monitor_every`` is ``None``) is scored the same way, and saved as
     the best with the weights after that update; its checkpoint records the
     last whole epoch and is marked ``mid_epoch``, so it can be evaluated or
-    fine-tuned from, but training can't resume from it. With
-    ``monitor_every`` ``None``, a batch that logs other metrics of the
-    monitor's group (the part of its name before the first ``/``) but not
-    the monitor raises, rather than never scoring it.
+    fine-tuned from, but training can't resume from it.
 
     A checkpoint holds the trainer's ``state_dict()``, the epoch, ``extra``
     (such as the W&B run a resumed run continues), and the best score so far
@@ -680,11 +677,7 @@ class Checkpoint(Callback):
         self.best_score = worst_score(mode)
 
     def on_batch_end(self, trainer: "Trainer", end: BatchEnd) -> None:
-        if self.monitor not in end.logs:
-            if self.monitor_every is None:
-                self._require_monitor_with_its_group(end.logs)
-            return
-        if not is_main_process():
+        if self.monitor not in end.logs or not is_main_process():
             return
         self._keep_if_best(
             trainer,
@@ -692,20 +685,6 @@ class Checkpoint(Callback):
             trainer.start_epoch - 1,
             mid_epoch=True,
         )
-
-    def _require_monitor_with_its_group(self, logs: Mapping[str, Any]) -> None:
-        """Raise if ``logs`` hold metrics of the monitor's group (``val/`` for
-        ``val/mean/loss``) but not the monitor, which would otherwise never be
-        scored. Every rank's logs have the same keys, so every rank raises.
-        """
-        group = self.monitor.split("/", 1)[0] + "/"
-        if others := sorted(key for key in logs if key.startswith(group)):
-            raise KeyError(
-                f"The checkpoint monitors {self.monitor!r}, which a batch didn't "
-                f"log, though it logged {others[0]!r} and other {group} metrics. "
-                "Check validation_score, and that the callback or objective "
-                "that reports it runs before the checkpoint."
-            )
 
     def on_epoch_end(self, trainer: "Trainer", end: EpochEnd) -> None:
         if not is_main_process():

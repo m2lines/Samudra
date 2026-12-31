@@ -27,21 +27,13 @@ from samudra import (
     TrainBatchOutput,
     Trainer,
 )
-from samudra.callbacks import (
-    BatchEnd,
-    Checkpoint,
-    EpochEnd,
-    LossScales,
-    PerChannelLoss,
-    Validation,
-)
+from samudra.callbacks import BatchEnd, EpochEnd, LossScales, PerChannelLoss, Validation
 from samudra.config import CpuDataLoadingConfig, DistributedConfig
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
 from samudra.utils.data import DataBundle, LoadStats
 from samudra.utils.loss import DynamicLoss
-from samudra.utils.train import CheckpointPaths
 from tests.conftest import TEST_DATA_LAYOUT
 
 CHANNELS = len(TEST_DATA_LAYOUT.prognostic_var_names)
@@ -258,23 +250,6 @@ def test_a_per_channel_callback_stops_a_fit_without_per_channel_losses(callback)
     with pytest.raises(ValueError, match="doesn't report one"):
         trainer.fit(1)
     assert trainer.num_batches_seen == 0
-
-
-def test_a_checkpoint_raises_on_a_batch_that_logs_its_group_but_not_its_metric(
-    tmp_path,
-):
-    checkpoint = Checkpoint(
-        CheckpointPaths(tmp_path),
-        monitor="train/loss/channel/zos_loss",
-        identity={},
-        monitor_every=None,
-        save_every=1,
-    )
-    trainer = two_grid_trainer(callbacks=[checkpoint])
-
-    with pytest.raises(KeyError, match="train/loss/channel/zos_loss"):
-        trainer.fit(1)
-    assert trainer.num_batches_seen == 1
 
 
 def test_fields_after_the_loss_are_keyword_only():

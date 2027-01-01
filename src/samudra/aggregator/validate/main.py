@@ -48,9 +48,15 @@ class ValidateAggregator(TrainAggregator):
         if not self._aggregators:
             return
 
-        # Translate the BatchGrid mask by removing repeated output-step channels.
+        # Translate the context's mask by removing repeated output-step channels.
         target_data = batch.target_data  # [B, C*output_steps, H, W]
-        wet = batch.ctx.label_mask  # [C*output_steps, H, W]
+        wet = batch.ctx.label_mask  # [1 or B, C*output_steps, H, W]
+        if wet.shape[0] != 1:
+            raise NotImplementedError(
+                "validation images need one grid shared by the batch, not a "
+                "mask per window"
+            )
+        wet = wet[0]  # [C*output_steps, H, W]
         assert wet.shape == target_data.shape[1:], (
             "The wetmask must match the target data shape excluding batch."
         )

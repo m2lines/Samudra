@@ -11,6 +11,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from samudra.datasets import (
     HostBatch,
+    ModelBatch,
     TorchBatchLoader,
     TorchTrainDataset,
     TrainBatchLoader,
@@ -30,7 +31,7 @@ def build_torch_batch_loader(
     pin_memory: bool,
     worker_seed: int,
     concurrent_compute: bool,
-) -> TrainBatchLoader:
+) -> TrainBatchLoader[ModelBatch]:
     """Build a PyTorch loader from explicit settings supplied by its config."""
     datasets = [
         TorchTrainDataset(window, concurrent_compute_=concurrent_compute)

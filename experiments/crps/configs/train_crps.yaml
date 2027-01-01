@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../../../src/samudra/configs/schemas/TrainConfig.json
+
+# The CRPS arm: the control's recipe and data, with the noise-conditioned model,
+# two free-running members per sample, and the almost-fair CRPS summed over the
+# rollout. Each batch holds 4 samples, as the control's, so 8 members: twice the
+# control's compute per step. Run with this directory on PYTHONPATH.
+plugins: [crps]
+debug: false
+disk_mode: true
+save_freq: 5
+# Rollout validation runs one member (one draw of the noise), so its RMSE is
+# not the ensemble's; README.md evaluates the latest EMA weights instead.
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 70
+batch_size: 4
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: { type: cosine }
+# One-step validation calls the loss with one prediction: its absolute error.
+loss:
+  type: crps
+  alpha: 0.95
+objective:
+  type: crps_ensemble
+  members: 2
+finetune: false
+resume_ckpt_path: null
+steps: 4
+preemptible: true
+
+backend: auto
+
+experiment:
+  name: crps-ensemble
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include models/crps.yaml

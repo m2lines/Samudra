@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../../../src/samudra/configs/schemas/EvalConfig.json
+
+# Shared by `samudra eval` (the eight-year rollout from 2014-10, one member) and
+# `python crps.py` (an ensemble through the validation year). The model is the
+# control unless the command line picks the CRPS one:
+#   --model=@configs/models/crps.yaml --ckpt_path=RUN_DIR/saved_nets/ema_ckpt.pt
+plugins: [crps]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+experiment:
+  name: crps-eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include models/control.yaml

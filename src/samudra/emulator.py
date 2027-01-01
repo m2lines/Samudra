@@ -4,10 +4,12 @@
 
 """The emulator: a network, plus what turns one forward pass into a forecast."""
 
+import contextlib
 import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, final
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, final, get_args
 
 import cftime
 import numpy as np
@@ -19,7 +21,7 @@ from torch.utils import _pytree as pytree
 from samudra.constants import Boundary, Prognostic
 from samudra.datasets import InferenceDataset
 from samudra.targets import Increments, States, Target, describe_saved
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
@@ -33,29 +35,64 @@ logger = logging.getLogger(__name__)
 # model's state; `migrate_checkpoint` reads it.
 CHECKPOINT_FORMAT = 1
 
+#: The precision an emulator runs its network in: float32, or bfloat16 mixed
+#: precision under autocast.
+Precision = Literal["fp32", "bf16"]
+
 
 @dataclasses.dataclass(frozen=True)
 class RolloutState:
     """What a rollout carries from one step to the next.
 
     ``history`` holds the newest ``input_steps`` states, normalized and stacked
-    by time into channels, ``(batch, input_steps * channels, lat, lon)``.
-    ``memory`` is anything else the emulator carries forward: an LSTM's hidden
-    and cell states, say. It is ``None`` for an emulator whose next state
-    depends only on the history. Memory is a tensor, or a tuple, list or dict
-    of them (what PyTorch calls a pytree), so a rollout can detach it from the
-    graph and move it between devices without knowing what it holds.
+    by time into channels, oldest first: ``(batch, input_steps * channels,
+    lat, lon)``. ``memory`` is anything else the emulator carries forward: an
+    LSTM's hidden and cell states, say. It is ``None`` for an emulator whose
+    next state depends only on the history. Memory is a tensor, or a tuple,
+    list or dict of them (what PyTorch calls a pytree), so a rollout can
+    detach it from the graph and move it between devices without knowing what
+    it holds.
+
+    ``Emulator.start`` makes the first state and ``Emulator.step`` each next
+    one. A training loop that changes a state between steps (feeding the next
+    step the truth rather than the prediction, say) uses
+    ``dataclasses.replace(state, history=...)`` or ``detach``, which keep
+    every other field the state has, a subclass's included. ``step`` raises a
+    ``ValueError`` on a history that isn't ``input_steps`` states, so a
+    replacement of the wrong shape fails before the network runs.
     """
 
     history: Prognostic
     memory: Any = None
 
-    def detach(self) -> "RolloutState":
-        """The same state, cut from the autograd graph."""
-        return RolloutState(
-            self.history.detach(),
-            pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
+    def detach(self) -> Self:
+        """The same state, cut from the autograd graph.
+
+        Gradients of anything computed from the result stop here: they don't
+        reach the steps, or the data, that made this state.
+        """
+        return dataclasses.replace(
+            self,
+            history=self.history.detach(),
+            memory=pytree.tree_map_only(torch.Tensor, torch.Tensor.detach, self.memory),
         )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ForecastStep:
+    """One step of a forecast, as ``Emulator.forecast``'s ``on_step`` sees it.
+
+    ``index`` counts model steps from 0. ``time`` holds the times of the
+    states the step predicts (``output_steps`` of them). ``prediction`` is what
+    ``Emulator.step`` returned: normalized, depth-stacked channels, for a batch
+    of one. ``state`` is the rollout state after the step, memory included.
+    Read them; changing them in place changes the forecast.
+    """
+
+    index: int
+    time: np.ndarray
+    prediction: Prognostic
+    state: RolloutState
 
 
 class Emulator(torch.nn.Module):
@@ -69,7 +106,15 @@ class Emulator(torch.nn.Module):
     the network unchanged. A network doesn't mask land, add a residual or roll
     out.
 
-    The emulator does those. A rollout begins from ``start``, and each
+    The emulator does those, and sets the network's precision: with
+    ``precision="bf16"``, ``step`` runs ``predict`` under ``autocast()``, so
+    training, validation and forecasts all run the network in bfloat16 mixed
+    precision. A module inside the network can opt out locally with
+    ``torch.autocast(..., enabled=False)``, as Samudra's output convolution
+    does. Code that calls ``network`` itself, outside ``step``, runs it under
+    ``autocast()`` to match.
+
+     A rollout begins from ``start``, and each
     ``step`` calls ``predict``, zeroes land in its output, turns the output
     into states through the target (``States`` by default, or ``Increments``
     on the newest input; see ``samudra.targets``) and advances the rollout
@@ -100,15 +145,32 @@ class Emulator(torch.nn.Module):
         *,
         out_channels: int,
         input_steps: int,
+        output_steps: int,
         target: Target | None = None,
+        precision: Precision = "fp32",
     ) -> None:
         super().__init__()
-        if input_steps < 1:
-            raise ValueError(f"input_steps must be positive, got {input_steps}")
+        if not 1 <= output_steps <= input_steps:
+            raise ValueError(
+                "an emulator needs 1 <= output_steps <= input_steps, since each "
+                "call's states replace as many in a history of input_steps "
+                f"states; got output_steps={output_steps}, input_steps={input_steps}"
+            )
+        if out_channels % output_steps:
+            raise ValueError(
+                f"out_channels ({out_channels}) must be output_steps "
+                f"({output_steps}) states of the same size"
+            )
+        if precision not in get_args(Precision):
+            raise ValueError(
+                f"precision must be one of {get_args(Precision)}, got {precision!r}"
+            )
         self.network = network
         self.out_channels = out_channels
         self.input_steps = input_steps
+        self.output_steps = output_steps
         self.target: Target = States() if target is None else target
+        self.precision: Precision = precision
 
     @classmethod
     def for_data(
@@ -117,20 +179,27 @@ class Emulator(torch.nn.Module):
         data: "OceanData",
         *,
         target: Target | None = None,
+        precision: Precision = "fp32",
     ) -> "Emulator":
         """An emulator of ``network`` that fits ``data``'s variables and steps.
 
-        It reads the channel counts and input history from ``data``; the
+        It reads the channel counts and steps from ``data``; the
         network should take ``data.in_channels`` and return
         ``data.out_channels``. ``target`` says what the network predicts:
         states by default, or ``Increments.for_data(data)`` for increments on
-        the newest input. The emulator doesn't keep ``data``.
+        the newest input. ``precision`` is ``"fp32"`` or ``"bf16"``; see
+        ``autocast``. The emulator doesn't keep ``data``. It fails if the
+        target doesn't suit the data's land values (``Target.check_land``).
         """
+        target = States() if target is None else target
+        target.check_land(data)
         return cls(
             network,
             out_channels=data.out_channels,
             input_steps=data.input_steps,
+            output_steps=data.output_steps,
             target=target,
+            precision=precision,
         )
 
     @property
@@ -144,7 +213,21 @@ class Emulator(torch.nn.Module):
             return tensor.device
         return torch.device("cpu")
 
-    def start(self, history: Prognostic, ctx: BatchGrid) -> RolloutState:
+    def autocast(self) -> contextlib.AbstractContextManager[Any]:
+        """A context that runs the network in the emulator's precision.
+
+        For ``precision="bf16"`` it is ``torch.autocast`` to bfloat16 on the
+        emulator's device; for ``"fp32"`` it does nothing, so an autocast the
+        caller entered still applies. ``step`` runs ``predict`` inside it. An
+        objective that calls ``network`` directly (a diffusion objective's
+        denoising loss, say) enters it too, so the network trains in the
+        precision it predicts in.
+        """
+        if self.precision == "fp32":
+            return contextlib.nullcontext()
+        return torch.autocast(self.device.type, dtype=torch.bfloat16)
+
+    def start(self, history: Prognostic, ctx: StepContext) -> RolloutState:
         """The state a rollout begins from, given its input history.
 
         An emulator with memory overrides this to build its first memory, from
@@ -156,7 +239,7 @@ class Emulator(torch.nn.Module):
         self,
         state: RolloutState,
         forcing: Boundary,
-        ctx: BatchGrid,
+        ctx: StepContext,
         **inputs: Any,
     ) -> tuple[torch.Tensor, Any]:
         """The next output, in the target's coordinates, and the new memory.
@@ -165,7 +248,8 @@ class Emulator(torch.nn.Module):
         it is. ``inputs`` pass through to the network, which raises a
         ``TypeError`` for any it doesn't take. ``step`` masks land in the
         output and decodes it, so an override returns raw output: an emulator
-        with no memory returns ``output, state.memory``.
+        with no memory returns ``output, state.memory``. ``step`` calls it
+        under ``autocast()``, in the emulator's precision.
         """
         return self.network(state.history, forcing, ctx, **inputs), state.memory
 
@@ -174,7 +258,7 @@ class Emulator(torch.nn.Module):
         self,
         state: RolloutState,
         forcing: Boundary,
-        ctx: BatchGrid,
+        ctx: StepContext,
         **inputs: Any,
     ) -> tuple[Prognostic, RolloutState]:
         """One model call: the next ``output_steps`` states, and the next state.
@@ -185,8 +269,15 @@ class Emulator(torch.nn.Module):
         zero: zero for ``States``, the newest input's land value for
         ``Increments``. Losses and forecasts mask land themselves. Every
         rollout calls this; subclasses override ``predict`` instead.
+
+        ``predict`` runs under ``autocast()``, so an override runs in the
+        emulator's precision too; the land mask and the target's decoding run
+        outside it, in the output's dtype. It raises a ``ValueError`` before
+        the network runs if ``state.history`` isn't ``input_steps`` states.
         """
-        predicted = self.predict(state, forcing, ctx, **inputs)
+        self._check_history(state.history)
+        with self.autocast():
+            predicted = self.predict(state, forcing, ctx, **inputs)
         if not (isinstance(predicted, tuple) and len(predicted) == 2):
             raise TypeError(
                 f"{type(self).__name__}.predict returned "
@@ -196,7 +287,7 @@ class Emulator(torch.nn.Module):
         output, memory = predicted
         output = torch.where(ctx.label_mask, output, 0.0)
         prediction = self.target.decode(state.history, output)
-        history = self._advance_history(state.history, prediction)
+        history = self.advance_history(state.history, prediction)
         return prediction, RolloutState(history, memory)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
@@ -243,20 +334,76 @@ class Emulator(torch.nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def loss_coordinates(
-        self, prognostic: Prognostic, prediction: Prognostic, label: Prognostic
-    ) -> tuple[Prognostic, Prognostic]:
-        """The prediction and label in the coordinates the target compares.
+        self,
+        state: RolloutState,
+        prediction: Prognostic,
+        label: Prognostic,
+        ctx: StepContext,
+    ) -> tuple[Prognostic, Prognostic, StepContext]:
+        """The loss's arguments: the prediction, label and context, in the
+        coordinates the target compares.
 
-        These are the target's increments, or the states themselves for
-        ``States``. Training and validation losses compare these.
+        ``state`` is the one the prediction was made from (the state passed
+        to ``step``), and ``prediction`` and ``label`` are one call's states,
+        ``(batch, output_steps * channels, lat, lon)``. It returns them as the
+        target's increments, or as the states themselves for ``States``, with
+        the same shape, and the context the loss reads them with. Training
+        and validation losses compare these: ``loss_fn(*emulator.
+        loss_coordinates(state, prediction, label, ctx))``.
         """
-        return self.target.loss_coordinates(prognostic, prediction, label)
+        prediction, label = self.target.loss_coordinates(
+            state.history, prediction, label
+        )
+        return prediction, label, ctx
 
-    def _advance_history(
-        self, prognostic: Prognostic, prediction: Prognostic
-    ) -> Prognostic:
-        """Drop the oldest predicted span and append the new prediction block."""
-        return torch.cat((prognostic[:, self.out_channels :], prediction), dim=1)
+    def advance_history(self, history: Prognostic, states: Prognostic) -> Prognostic:
+        """``history`` moved on by one model call.
+
+        The oldest ``output_steps`` states drop out and ``states`` join as the
+        newest, so the result has ``history``'s shape. ``history`` is
+        ``input_steps`` states, ``(batch, input_steps * channels, lat, lon)``,
+        and ``states`` one call's worth, ``(batch, output_steps * channels,
+        lat, lon)``, both normalized and time-major: ``states`` is a
+        prediction from ``step``, which advances its history this way, or a
+        step's ``label``, which feeds the next step the truth instead (teacher
+        forcing). Gradients flow through both inputs. It raises a
+        ``ValueError`` if either has another number of channels.
+        """
+        self._check_history(history)
+        if states.shape[1] != self.out_channels:
+            raise ValueError(
+                f"advance_history takes one model call's states, {self.out_channels} "
+                f"channels, but got {states.shape[1]}"
+            )
+        return torch.cat((history[:, self.out_channels :], states), dim=1)
+
+    def newest(self, states: Prognostic) -> Prognostic:
+        """The newest state in ``states``, ``(batch, channels, lat, lon)``.
+
+        ``states`` is any number of prognostic states, normalized and stacked
+        by time into channels, oldest first: a history (a ``RolloutState``'s,
+        or a ``RolloutStep``'s ``prognostic``), or a call's ``label`` or
+        prediction. A state has ``out_channels // output_steps`` channels, and
+        the result is the last that many. It raises a ``ValueError`` unless
+        ``states`` holds a whole, positive number of states.
+        """
+        channels = self.out_channels // self.output_steps
+        if not states.shape[1] or states.shape[1] % channels:
+            raise ValueError(
+                f"a state has {channels} channels, but this tensor has "
+                f"{states.shape[1]}, which isn't a whole number of states"
+            )
+        return states[:, -channels:]
+
+    def _check_history(self, history: Prognostic) -> None:
+        """Raise unless ``history`` is ``input_steps`` states."""
+        expected = self.input_steps * (self.out_channels // self.output_steps)
+        if history.shape[1] != expected:
+            raise ValueError(
+                f"a history holds {self.input_steps} states, {expected} channels, "
+                f"but this one has {history.shape[1]}. A history made with "
+                "advance_history keeps the right shape"
+            )
 
     def _inference(
         self,
@@ -265,6 +412,7 @@ class Emulator(torch.nn.Module):
         steps_completed=0,
         num_steps=None,
         epoch=None,
+        on_step: Callable[[ForecastStep], None] | None = None,
     ) -> ModelInferenceOutput:
         """A free-running rollout of ``num_steps`` model steps through ``dataset``,
         for its first sample.
@@ -302,6 +450,16 @@ class Emulator(torch.nn.Module):
             pred, state = self.step(state, boundary_tensor, dataset.ctx, **inputs)
 
             pred_tensor[step] = pred[0]
+            if on_step is not None:
+                n = dataset.output_steps
+                on_step(
+                    ForecastStep(
+                        index=step,
+                        time=target_time.values[step * n : (step + 1) * n].copy(),
+                        prediction=pred,
+                        state=state,
+                    )
+                )
 
         target_tensor = dataset.inference_target(
             slice(steps_completed, steps_completed + num_steps)
@@ -317,7 +475,12 @@ class Emulator(torch.nn.Module):
 
     @torch.no_grad()
     def forecast(
-        self, data: "OceanData", steps: int, *, start: Any = None
+        self,
+        data: "OceanData",
+        steps: int,
+        *,
+        start: Any = None,
+        on_step: Callable[[ForecastStep], None] | None = None,
     ) -> xr.Dataset:
         """A free-running forecast through ``data``'s validation split.
 
@@ -335,6 +498,13 @@ class Emulator(torch.nn.Module):
         with the truth. It is held in memory. The emulator runs in eval mode
         with its current weights; for a trainer's EMA weights, call it inside
         ``trainer.eval_weights()``.
+
+        ``on_step``, if given, is called after each model step with a
+        ``ForecastStep``: the step's prediction and the rollout state after
+        it. Use it to watch a forecast as it runs, such as an emulator's
+        memory, without changing the emulator. It runs in eval mode, without
+        gradients, with tensors on the emulator's device; copy (or ``.item()``)
+        what you keep, as an emulator may update its memory in place.
         """
         dataset = data.validation_rollout()
         if steps < 1 or steps % dataset.output_steps:
@@ -361,6 +531,7 @@ class Emulator(torch.nn.Module):
                 dataset[window][0],
                 steps_completed=window,
                 num_steps=model_steps,
+                on_step=on_step,
             )
         finally:
             for module, training in modes:

@@ -33,6 +33,7 @@ from samudra.config import (
     RustDataLoadingConfig,
     SearchRunConfig,
     TrainConfig,
+    ValidationScoreConfig,
 )
 from samudra.curriculum import Curriculum
 from samudra.data import OceanData
@@ -40,7 +41,6 @@ from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.train import Trainer, build_trainer, checkpoint_monitor, run_training
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import CanonicalSource
 from samudra.utils.ema import EMATracker
 from samudra.utils.logging import handle_logging
@@ -58,6 +58,7 @@ from tests.conftest import (
     TEST_DATA_LAYOUT,
     TrainPair,
     cache_dir,
+    make_step_context,
 )
 
 
@@ -525,18 +526,19 @@ def test_checkpoint_prediction(trainer_pair: TrainPair, caplog):
     _, trainer = trainer_pair
 
     data = trainer.data
+    assert isinstance(data, OceanData)
     source = data.primary_source
     resolution = source.resolution
     wet = source.masks.prognostic_for_steps(data.output_steps)
-    ctx = BatchGrid(wet, resolution, resolution).to(trainer.device)
+    ctx = make_step_context(wet, resolution, resolution).to(trainer.device)
     dataset = InferenceDataset(
         source=source,
         prognostic_var_names=data.layout.prognostic_var_names,
         boundary_var_names=data.layout.boundary_var_names,
         input_steps=data.input_steps,
         output_steps=data.output_steps,
-        normalize_before_mask=trainer.data.normalize_before_mask,
-        masked_fill_value=trainer.data.masked_fill_value,
+        normalize_before_mask=data.normalize_before_mask,
+        masked_fill_value=data.masked_fill_value,
         long_rollout=True,
     )
     prog, boundary, _label = dataset[0]
@@ -815,12 +817,14 @@ def test_multiscale_training_validates_primary_source_and_logs_reduced_metrics(
         assert len(trainer.train_loader._datasets) == 2
         assert len(trainer.val_loader._datasets) == 1
         val_dataset = next(iter(trainer.val_loader._datasets.values()))
-        assert val_dataset.sources[0].grid_size == trainer.data.primary_source.grid_size
+        data = trainer.data
+        assert isinstance(data, OceanData)
+        assert val_dataset.sources[0].grid_size == data.primary_source.grid_size
 
-        trainer.model = Persistence(len(trainer.data.layout.prognostic_var_names))
+        trainer.model = Persistence(len(data.layout.prognostic_var_names))
         trainer.eval_with_ema = False
         loss_fn = cast(Rollout, trainer.objective).loss_fn
-        val_logs = Validation(trainer.data, loss_fn).validate(trainer, 1)
+        val_logs = Validation(data, loss_fn).validate(trainer, 1)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in val_logs)
 
@@ -843,6 +847,7 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         trainer.init_data_loaders(train_config.stage_at(1))
         batch = next(iter(trainer.train_loader))
         prognostic, label = batch[0].prognostic, batch[0].label
+        assert isinstance(trainer.data, OceanData)
         n_prog = len(trainer.data.layout.prognostic_var_names)
 
         assert prognostic.shape[1] == 2 * n_prog
@@ -850,9 +855,10 @@ def test_trainer_supports_two_input_one_output_batches(train_config):
         assert trainer.model.input_steps == 2
         assert trainer.model.out_channels == label.shape[1]
 
-        trainer.model = Persistence(n_prog)
+        trainer.model = Persistence(n_prog, input_steps=2)
         trainer.eval_with_ema = False
         loss_fn = cast(Rollout, trainer.objective).loss_fn
+        assert isinstance(trainer.data, OceanData)
         validation_logs = Validation(trainer.data, loss_fn).validate(trainer, 2)
 
     assert any(key.startswith("val/reduced/weighted_rmse/") for key in validation_logs)
@@ -877,6 +883,7 @@ def test_data_loaders_enable_persistent_workers_on_positive_num_workers(
         assert context.get_start_method() == "spawn"
     assert trainer.train_loader._host_loader.persistent_workers is True
     assert trainer.val_loader._host_loader.persistent_workers is True
+    assert isinstance(trainer.data, OceanData)
     assert trainer.data.bundle.inference_source is None
 
 
@@ -914,15 +921,20 @@ def checkpoint_of(trainer: Trainer) -> Checkpoint:
 class Persistence(Emulator):
     """Predicts that the newest state persists."""
 
-    def __init__(self, channels):
-        super().__init__(torch.nn.Identity(), out_channels=channels, input_steps=1)
+    def __init__(self, channels, input_steps=1):
+        super().__init__(
+            torch.nn.Identity(),
+            out_channels=channels,
+            input_steps=input_steps,
+            output_steps=1,
+        )
 
     def predict(self, state, forcing, ctx, **inputs):
         return state.history[:, -self.out_channels :], state.memory
 
 
 def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
-    monitor, every, identity = checkpoint_monitor(validation_score, rollout_validation)
+    monitor = checkpoint_monitor(validation_score, rollout_validation)
     paths = SimpleNamespace(
         best_validation_checkpoint_path="best",
         latest_checkpoint_path="latest",
@@ -931,9 +943,10 @@ def checkpoint_for(validation_score, rollout_validation=None, **kwargs):
     )
     return Checkpoint(
         cast(Any, paths),
-        monitor=monitor,
-        identity=identity,
-        monitor_every=every,
+        monitor=monitor.metric,
+        identity=monitor.identity,
+        monitor_every=monitor.every,
+        mode=monitor.mode,
         save_every=kwargs.get("save_every", 100),
     )
 
@@ -1009,6 +1022,62 @@ def test_rollout_checkpoint_selection_and_skipped_epochs(monkeypatch):
     # A scheduled rollout epoch without its score fails loudly.
     with pytest.raises(KeyError):
         checkpoint.on_epoch_end(trainer, EpochEnd(9, {}, {"val/mean/loss": 0.0}))
+
+
+@pytest.mark.parametrize(
+    "mode,best_epochs", [("max", [1, 2]), ({"target": 2.2}, [1, 2, 3])]
+)
+def test_checkpoint_keeps_the_best_score_for_its_mode(mode, best_epochs, monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr("samudra.callbacks.is_main_process", lambda: True)
+    checkpoint = checkpoint_for(
+        ValidationScoreConfig.model_validate({"metric": "val/skill", "mode": mode})
+    )
+    trainer = cast(Any, object.__new__(Trainer))
+    trainer.eval_weights = contextlib.nullcontext
+    saved = []
+    checkpoint.save = lambda trainer, epoch, path, **kwargs: saved.append((epoch, path))
+    for epoch, value in enumerate([1.0, 3.0, 2.0], start=1):
+        checkpoint.on_epoch_end(trainer, EpochEnd(epoch, {}, {"val/skill": value}))
+
+    assert [epoch for epoch, path in saved if path == "best"] == best_epochs
+    # The checkpoint keeps the raw score, not its rank.
+    assert checkpoint.best_score == [1.0, 3.0, 2.0][best_epochs[-1] - 1]
+
+
+def test_a_named_rollout_metric_resets_its_best_when_its_horizon_changes():
+    from samudra.config import RolloutValidationConfig
+
+    score = ValidationScoreConfig(metric="rollout_val/normalized_rmse/channel_mean")
+    before = checkpoint_for(score, RolloutValidationConfig(model_steps=20))
+    after = checkpoint_for(score, RolloutValidationConfig(model_steps=10))
+
+    after.restore(
+        {
+            "best_validation_score": 2.5,
+            "validation_checkpoint_identity": before.identity,
+        }
+    )
+
+    assert after.best_score == float("inf")
+
+
+def test_a_per_batch_metric_cannot_select_checkpoints():
+    with pytest.raises(ValueError, match="train/mean/skill"):
+        checkpoint_monitor(ValidationScoreConfig(metric="train/batch/skill"), None)
+
+
+def test_a_named_rollout_metric_must_be_a_configured_horizon():
+    from samudra.config import RolloutValidationConfig
+
+    with pytest.raises(ValueError, match="rollout_val/90d/"):
+        checkpoint_monitor(
+            ValidationScoreConfig(
+                metric="rollout_val/30d/normalized_rmse/channel_mean"
+            ),
+            RolloutValidationConfig(days=[90]),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1120,6 +1189,7 @@ def test_rollout_day_horizon_starts_at_newest_input(
     with MultitonScope():
         trainer = build_trainer(train_config)
         data = trainer.data
+        assert isinstance(data, OceanData)
         times = data.validation_source.time
         assert times.size == 6  # Five-day records.
         if time_type == "numpy":
@@ -1163,8 +1233,11 @@ def test_rollout_day_horizon_starts_at_newest_input(
 
 
 def test_one_step_rmse_selection_ignores_weighted_loss():
-    monitor, every, _ = checkpoint_monitor("one_step_rmse", None)
-    assert (monitor, every) == ("val/reduced/normalized_rmse/channel_mean", 1)
+    monitor = checkpoint_monitor("one_step_rmse", None)
+    assert (monitor.metric, monitor.every) == (
+        "val/reduced/normalized_rmse/channel_mean",
+        1,
+    )
 
 
 @pytest.mark.parametrize("backend", ["cpu"], indirect=True)
@@ -1312,6 +1385,7 @@ def test_a_stateless_objective_checkpoints_without_objective_state(
 def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPair):
     _, trainer = trainer_pair
     data = trainer.data
+    assert isinstance(data, OceanData)
     loaders = data.loaders(
         Window(steps=2, inputs=("time",)),
         batch_size=2,
@@ -1349,6 +1423,8 @@ def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():
 class WeightedRollout(torch.nn.Module):
     """A rollout whose loss carries a learned scale, as learned loss weights do."""
 
+    reports_loss_per_channel = True
+
     def __init__(self, loss_fn):
         super().__init__()
         self.rollout = Rollout(loss_fn)
@@ -1361,7 +1437,7 @@ class WeightedRollout(torch.nn.Module):
         output = self.rollout.loss(emulator, batch)
         return TrainBatchOutput(
             output.loss * self.log_scale.exp() - self.log_scale,
-            output.loss_per_channel,
+            loss_per_channel=output.loss_per_channel,
         )
 
 
@@ -1397,3 +1473,261 @@ def test_progress_bar_ignores_a_batch_outside_an_epoch():
     # The optimizer-step probe a search runs ends a batch without an epoch.
     end = SimpleNamespace(logs={"train/batch/loss": 1.0})
     ProgressBar().on_batch_end(cast(Any, None), cast(Any, end))
+
+
+def test_validation_every_updates_runs_after_every_nth_update_in_training_mode():
+    validation = Validation(cast(Any, None), cast(Any, None), every_updates=2)
+    trainer = cast(Any, SimpleNamespace(train_progress=TrainProgress(), start_epoch=1))
+    trainer.model = torch.nn.Linear(1, 1)
+    ran = []
+
+    def validate(trainer, epoch, *, images):
+        trainer.model.eval()
+        ran.append(trainer.train_progress.optimizer_steps)
+        return {"val/mean/loss": 0.0}
+
+    validation.validate = validate  # type: ignore[method-assign,assignment]
+    logged = []
+    # Updates 1, 1 (accumulating), 2, 3, 3 (accumulating), 4.
+    for stepped in [True, False, True, True, False, True]:
+        trainer.train_progress.optimizer_steps += stepped
+        end = SimpleNamespace(
+            progress=SimpleNamespace(optimizer_stepped=stepped), logs={}
+        )
+        validation.on_batch_end(trainer, cast(Any, end))
+        logged.append("val/mean/loss" in end.logs)
+        assert trainer.model.training
+    validation.on_epoch_end(trainer, EpochEnd(1, {}, {}))
+
+    assert ran == [2, 4]
+    assert logged == [False, False, True, False, False, True]
+
+
+@pytest.mark.parametrize(
+    "score,best",
+    [("validation_loss", 1.0), ({"metric": "val/mean/loss", "mode": "max"}, 3.0)],
+)
+def test_updates_validation_selects_the_best_checkpoint_at_its_batch(
+    monkeypatch, score, best
+):
+    import contextlib
+
+    from samudra.config import ValidationEvery
+
+    monkeypatch.setattr("samudra.callbacks.is_main_process", lambda: True)
+    if isinstance(score, dict):
+        score = ValidationScoreConfig(**score)
+    monitor = checkpoint_monitor(score, None, ValidationEvery(updates=2))
+    assert monitor.every is None
+    checkpoint = Checkpoint(
+        cast(Any, SimpleNamespace(best_validation_checkpoint_path="best")),
+        monitor=monitor.metric,
+        identity=monitor.identity,
+        monitor_every=monitor.every,
+        mode=monitor.mode,
+        save_every=100,
+    )
+    trainer = cast(Any, SimpleNamespace(start_epoch=3))
+    trainer.eval_weights = contextlib.nullcontext
+    saved = []
+    marked = []
+
+    def save(trainer, epoch, path, *, mid_epoch=False, **kwargs):
+        saved.append((epoch, path))
+        marked.append(mid_epoch)
+
+    checkpoint.save = save  # type: ignore[method-assign]
+    for loss in [2.0, None, 1.0, 3.0]:
+        logs = {} if loss is None else {"val/mean/loss": loss}
+        checkpoint.on_batch_end(trainer, cast(Any, SimpleNamespace(logs=logs)))
+
+    # Each better score, by the score's mode, saves the weights after its
+    # update, as of the last whole epoch; an epoch end without a score is not
+    # an error.
+    assert saved == [(2, "best"), (2, "best")]
+    assert marked == [True, True]
+    assert checkpoint.best_score == best
+    checkpoint.paths = cast(
+        Any, SimpleNamespace(latest_checkpoint_path="latest", ema_checkpoint_path="ema")
+    )
+    checkpoint.on_epoch_end(trainer, EpochEnd(3, {}, {}))
+    assert [path for _, path in saved[2:]] == ["latest", "ema"]
+
+
+def test_a_val_score_is_compared_when_one_step_validation_runs():
+    from samudra.config import ValidationEvery
+
+    def every(metric, cadence):
+        score = ValidationScoreConfig(metric=metric)
+        return checkpoint_monitor(score, None, ValidationEvery(**cadence)).every
+
+    assert every("val/skill", {"epochs": 2}) == 2
+    assert every("val/skill", {"updates": 5}) is None
+    # Epoch logs carry training means every epoch, whatever validation does.
+    assert every("train/mean/skill", {"updates": 5}) == 1
+
+
+def test_find_unused_parameters_reaches_distributed_data_parallel(monkeypatch):
+    from samudra.config import DistributedConfig
+
+    seen = {}
+
+    def ddp(module, **kwargs):
+        seen.update(kwargs)
+        return module
+
+    monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", ddp)
+    Trainer(
+        Emulator(torch.nn.Linear(1, 1), out_channels=1, input_steps=1, output_steps=1),
+        cast(Any, StatelessObjective()),
+        cast(Any, SimpleNamespace(layout=TEST_DATA_LAYOUT)),
+        curriculum=Curriculum.constant(length=1, batch_size=1),
+        distributed=DistributedConfig(gpu=0),
+        find_unused_parameters=True,
+    )
+
+    assert seen["find_unused_parameters"] is True
+
+
+class ReportingRollout(Rollout):
+    """A rollout that reports a metric in training and in validation."""
+
+    metric_names = ("skill",)
+
+    def loss(self, emulator, batch):
+        output = super().loss(emulator, batch)
+        return dataclasses.replace(output, metrics={"skill": torch.tensor(2.0)})
+
+    def validate(self, emulator, batch):
+        return {"skill": torch.tensor(5.0)}
+
+
+class LogRecorder(Callback):
+    def __init__(self) -> None:
+        self.batch_logs: list[dict[str, Any]] = []
+        self.epoch_logs: list[dict[str, Any]] = []
+
+    def on_batch_end(self, trainer, end):
+        self.batch_logs.append(dict(end.logs))
+
+    def on_epoch_end(self, trainer, end):
+        self.epoch_logs.append(dict(end.logs))
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_a_per_step_schedule_steps_after_each_update_and_spans_the_run(train_config):
+    from samudra.utils.schedule import LinearCooldownSchedulerConfig
+
+    # A debug epoch trains 4 batches: 2 updates of 2 accumulated batches each.
+    train_config.debug = True
+    train_config.epochs = 2
+    train_config.gradient_accumulation_steps = 2
+    train_config.data.loading.num_workers = 0
+    train_config.scheduler = LinearCooldownSchedulerConfig(
+        final_lr=train_config.learning_rate / 10, interval="step"
+    )
+    with MultitonScope():
+        trainer = build_trainer(train_config)
+        trainer.fit()
+
+    assert trainer.train_progress.optimizer_steps == 4
+    assert trainer.scheduler is not None
+    assert trainer.scheduler.last_epoch == 4
+    # The cooldown reaches its final rate exactly at the run's last update.
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(
+        train_config.learning_rate / 10
+    )
+
+
+def test_a_mid_epoch_checkpoint_fine_tunes_but_does_not_resume(checkpoint_trainer):
+    from samudra.utils.ema import EMA
+
+    checkpoint_trainer.ema = EMA()
+    saved = {**checkpoint_trainer.state_dict(), "epoch": 1, "mid_epoch": True}
+    with pytest.raises(ValueError, match="partway through an epoch"):
+        checkpoint_trainer.load_state_dict(saved)
+    checkpoint_trainer.load_state_dict(saved, finetune=True)
+
+
+@pytest.mark.parametrize(
+    "saved_interval,interval,resumes",
+    [("step", "step", True), ("step", "epoch", False), (None, "step", False)],
+)
+def test_resume_keeps_the_schedules_interval(
+    checkpoint_trainer, saved_interval, interval, resumes
+):
+    trainer = checkpoint_trainer
+    trainer.scheduler = torch.optim.lr_scheduler.ConstantLR(trainer.optimizer)
+    trainer._schedule_interval = saved_interval
+    saved = {**trainer.state_dict(), "epoch": 1}
+    if saved_interval is None:  # saved before schedules recorded it
+        del saved["scheduler_interval"]
+    trainer._schedule_interval = interval
+    if resumes:
+        trainer.load_state_dict(saved)
+    else:
+        with pytest.raises(ValueError, match="stepped per"):
+            trainer.load_state_dict(saved)
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_an_objective_reports_its_metrics_in_training_and_validation(
+    trainer_pair: TrainPair,
+):
+    _, base = trainer_pair
+    assert isinstance(base.data, OceanData)
+    loss_fn = cast(Rollout, base.objective).loss_fn
+    recorder = LogRecorder()
+    trainer = Trainer(
+        base.model,
+        ReportingRollout(loss_fn),
+        base.data,
+        curriculum=Curriculum.constant(1, batch_size=2),
+        eval_with_ema=False,
+        max_train_batches=1,
+        callbacks=[Validation(base.data, loss_fn, max_batches=1), recorder],
+    )
+
+    trainer.fit(1)
+
+    (batch,) = recorder.batch_logs
+    (epoch,) = recorder.epoch_logs
+    assert batch["train/batch/skill"] == 2.0
+    assert epoch["train/mean/skill"] == 2.0
+    assert epoch["val/skill"] == 5.0
+    # Validation keeps the logs checkpointing and the search read.
+    assert "val/mean/loss" in epoch
+    assert "val/reduced/normalized_rmse/channel_mean" in epoch
+
+
+class BadlyDeclared(Rollout):
+    metric_names = ("val/skill",)
+
+
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default.yaml")],
+    indirect=True,
+)
+def test_a_bad_metric_declaration_fails_when_the_trainer_is_built(
+    trainer_pair: TrainPair,
+):
+    _, base = trainer_pair
+    with pytest.raises(ValueError, match="without '/'"):
+        Trainer(
+            base.model,
+            BadlyDeclared(cast(Rollout, base.objective).loss_fn),
+            base.data,
+            curriculum=Curriculum.constant(1, batch_size=2),
+        )

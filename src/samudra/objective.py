@@ -5,27 +5,74 @@
 """Objectives: what training minimizes, given an emulator and a batch."""
 
 import dataclasses
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
 
 from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
+from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
+from samudra.utils.train_progress import TrainBatchProgress
+
+__all__ = [
+    "Objective",
+    "reports_loss_per_channel",
+    "ReportsMetrics",
+    "Rollout",
+    "TrainBatchOutput",
+    "Validates",
+    "Window",
+]
 
 
 @dataclasses.dataclass(frozen=True)
 class TrainBatchOutput:
     """What an objective's ``loss`` returns for one batch.
 
-    ``loss`` is the scalar the trainer backpropagates. ``loss_per_channel``
-    breaks it down for logging and for the dynamic loss's weights: one value
-    per channel, ``output_steps × prognostic channels``, time-major.
+    ``loss`` is the scalar the trainer backpropagates. The other fields are
+    keyword-only. ``metrics`` holds other named scalars to log, such as each
+    term of the loss: one 0-d tensor for each of the objective's
+    ``metric_names``.
+
+    ``loss_per_channel`` breaks the loss down by prognostic channel, for a
+    loss that has channels: ``output_steps × prognostic channels`` values,
+    time-major. An objective that sets ``reports_loss_per_channel = True``
+    returns it on every batch, and one that doesn't leaves it ``None``, such
+    as a loss in a latent space. The trainer averages it over ranks, in
+    place, before callbacks and ``after_batch`` read it. See
+    :func:`reports_loss_per_channel` for what it unlocks.
     """
 
     loss: torch.Tensor
-    loss_per_channel: torch.Tensor
+    loss_per_channel: torch.Tensor | None = dataclasses.field(
+        default=None, kw_only=True
+    )
+    metrics: dict[str, torch.Tensor] = dataclasses.field(
+        default_factory=dict, kw_only=True
+    )
+
+
+def reports_loss_per_channel(objective: object) -> bool:
+    """Whether ``objective`` breaks its loss down by channel.
+
+    An objective says so with a class attribute,
+    ``reports_loss_per_channel = True``, and then returns
+    ``TrainBatchOutput.loss_per_channel`` on every batch; without it, it
+    returns none. ``Rollout`` sets it. The trainer reads it once, when it is
+    built, so every rank runs the same collectives, and raises on a batch that
+    disagrees. The parts that read per-channel losses need it, and refuse to
+    start a fit without it: ``PerChannelLoss``, which logs them by channel,
+    depth and variable, and ``LossScales``, which logs the dynamic loss's
+    channel weights.
+    """
+    value = getattr(objective, "reports_loss_per_channel", False)
+    if not isinstance(value, bool):
+        raise TypeError(
+            f"{type(objective).__name__}.reports_loss_per_channel must be a bool, "
+            f"got {value!r}"
+        )
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,8 +94,15 @@ class Window:
             raise ValueError(f"a window needs at least one step, got {self.steps}")
 
 
-class Objective(Protocol):
-    """Turns an emulator and a batch into a loss to minimize.
+class Objective[B: TrainBatch](Protocol):
+    """Turns an emulator and a batch of type ``B`` into a loss to minimize.
+
+    ``B`` is the batch type the objective reads: a ``ModelBatch``, as the
+    library's data yields, or a data loader's own ``TrainBatch``. A type
+    checker infers it from the annotation of ``loss``'s ``batch``, and accepts
+    a trainer only if the objective and the data agree on it. An unannotated
+    ``loss``, or a bare ``Objective``, reads as ``Any`` and pairs with any
+    data unchecked.
 
     ``window`` tells the data side what each sample must hold during a stage
     of the curriculum (a rollout ``length``, and whatever else a stage
@@ -57,31 +111,97 @@ class Objective(Protocol):
     the emulator.
 
     An objective with state of its own may also define
-    ``after_batch(emulator, batch, output)``, which the trainer calls after
-    every micro-batch's backward pass to update that state, and
-    ``state_dict()`` and ``load_state_dict(state)``, through which checkpoints
-    save and restore it. Objectives with no state leave all three out.
+    ``after_batch(emulator, batch, output, progress)``, which the trainer calls
+    after every micro-batch's backward pass, and after the callbacks'
+    ``on_batch_end``, to update that state; and ``state_dict()`` and
+    ``load_state_dict(state)``, through which checkpoints save and restore it.
+    Objectives with no state leave all three out. ``progress`` is the
+    :class:`~samudra.utils.train_progress.TrainBatchProgress` that callbacks
+    get as ``BatchEnd.progress``: its ``epoch``, and whether the optimizer
+    stepped after this micro-batch (``optimizer_stepped``), so state that
+    should change once per update, under gradient accumulation too, can.
+    When it did, the update has already happened: the emulator holds the new
+    weights (a teacher copies those), the gradients are zeroed, and a
+    schedule that steps per update has stepped.
+
+    An objective that reports metrics implements :class:`ReportsMetrics`, and
+    one that also reports them in validation implements :class:`Validates`.
+    One whose loss breaks down by channel sets
+    ``reports_loss_per_channel = True`` (see :func:`reports_loss_per_channel`).
     """
 
     def window(self, stage: TrainStage) -> Window: ...
 
-    def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput: ...
+    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput: ...
+
+
+@runtime_checkable
+class ReportsMetrics(Protocol):
+    """An objective that reports named scalar metrics.
+
+    ``metric_names`` is a tuple of names without ``/``, and ``loss`` returns a
+    0-d tensor for every one of them on every batch, in
+    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
+    is an error. Like the loss, a metric is averaged over ranks and then over
+    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
+    ``train/mean/<name>``. Declare it as a plain class attribute,
+    ``metric_names = ("skill",)``: the protocol reads it as a property, so a
+    type checker accepts the narrower tuple type. The trainer checks the
+    declaration once, when it is built.
+
+    Return each metric as a tensor already on the training device, built from
+    tensors there (``loss.new_tensor(c)``, ``loss.detach().neg()``), or as a
+    CPU tensor, which the trainer moves after the step. Building one with
+    ``torch.tensor(x, device="cuda")`` inside ``loss`` copies from the host
+    mid-step, which stalls the GPU's queue: on a 1° model that cost about 2 ms
+    a step, 1.5%.
+    """
+
+    @property
+    def metric_names(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class Validates(ReportsMetrics, Protocol):
+    """An objective that also reports its metrics in validation.
+
+    The one-step validation calls ``validate`` for each validation batch,
+    under the evaluation weights and without gradients, alongside the one-step
+    loss and RMSE. It returns the objective's ``metric_names``, each as a 0-d
+    tensor, which are averaged over batches and ranks and logged as
+    ``val/<name>``. It returns the names it declares as a
+    :class:`ReportsMetrics`, so an objective can't validate metrics it
+    doesn't declare.
+    """
+
+    def validate(
+        self, emulator: Emulator, batch: ModelBatch
+    ) -> dict[str, torch.Tensor]: ...
 
 
 class Rollout:
     """Roll the emulator out over the batch, summing the per-step losses.
 
-    Each step's prediction becomes the next step's input, and each step
-    passes the batch's inputs for it (``RolloutStep.inputs``) to the emulator.
+    ``loss`` is the reference recipe for a training rollout, short enough to
+    copy into a subclass and edit. It starts from the data's input history,
+    steps the emulator under each step's forcing and inputs, compares each
+    prediction with the step's label through ``emulator.loss_coordinates``
+    (so with an ``Increments`` target it compares increments), feeds the
+    prediction to the next step, and sums the per-channel losses over the
+    steps. ``docs/concepts/rollout-recipe.md`` walks through it and shows
+    variants.
+
+    ``loss_fn(prediction, label, ctx)`` returns one loss per channel.
     ``detach_every`` cuts the gradient through the rollout state every that
     many steps (0 never does).
-    Losses compare ``emulator.loss_coordinates``, so with an ``Increments``
-    target they compare increments.
 
     A ``DynamicLoss`` re-estimates its channel weights after every batch: from
     this batch's loss when ``delayed_loss_estimate`` is set, and otherwise from
     a fresh one-step prediction.
     """
+
+    metric_names: ClassVar[tuple[str, ...]] = ()
+    reports_loss_per_channel: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -101,27 +221,28 @@ class Rollout:
         return Window(steps=stage.length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        loss_per_channel = torch.tensor(torch.nan)
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+        loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
-                state = state.detach()
-
-            pred, next_state = emulator.step(
+                state = state.detach()  # where gradients flow
+            prediction, next_state = emulator.step(  # what drives each step
                 state, step.forcing, batch.ctx, **step.inputs
             )
-
-            step_loss = self.loss_fn(
-                *emulator.loss_coordinates(state.history, pred, step.label),
-                batch.ctx,
+            loss_per_channel = loss_per_channel + self.loss_fn(  # compared with what
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
-            loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
-            state = next_state
-
-        return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
+            state = next_state  # what the next step takes
+        return TrainBatchOutput(  # combined
+            loss_per_channel.mean(), loss_per_channel=loss_per_channel
+        )
 
     def after_batch(
-        self, emulator: Emulator, batch: ModelBatch, output: TrainBatchOutput
+        self,
+        emulator: Emulator,
+        batch: ModelBatch,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
     ) -> None:
         if (update := getattr(self.loss_fn, "update", None)) is None:
             return
@@ -131,6 +252,8 @@ class Rollout:
             # rollout to update DynamicLoss scales, avoiding a second forward
             # pass.  This introduces a delayed estimate but is more efficient.
             loss_per_channel = output.loss_per_channel
+            # The trainer checks every batch against reports_loss_per_channel.
+            assert loss_per_channel is not None, "Rollout reports loss_per_channel"
             # Undo the dynamic scaling to recover the raw per-channel loss.
             if get_scales := getattr(self.loss_fn, "loss_scale_per_channel", None):
                 per_channel_scale = get_scales()
@@ -148,19 +271,14 @@ class Rollout:
             # up-to-date, unscaled loss signal
             with torch.no_grad():
                 first = batch[0]
-                pred, _ = emulator.step(
-                    emulator.start(first.prognostic, batch.ctx),
-                    first.forcing,
-                    batch.ctx,
-                    **first.inputs,
-                )
+                state = emulator.start(first.prognostic, batch.ctx)
+                pred, _ = emulator.step(state, first.forcing, batch.ctx, **first.inputs)
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.
                 if not isinstance(self.loss_fn, DynamicLoss):
                     raise TypeError(f"Expected loss_fn to be DynamicLoss")
                 raw_loss = self.loss_fn.loss_fn(
-                    *emulator.loss_coordinates(first.prognostic, pred, first.label),
-                    batch.ctx,
+                    *emulator.loss_coordinates(state, pred, first.label, batch.ctx)
                 )
             update(raw_loss)
 
@@ -181,17 +299,17 @@ class Rollout:
         load_state_dict(state)
 
 
-class ObjectiveLoss(torch.nn.Module):
+class ObjectiveLoss[B: TrainBatch](torch.nn.Module):
     """An objective's loss as a module's forward, for DDP to wrap.
 
     DDP synchronizes gradients only for work done inside its own forward, so
     the trainer gives it this module rather than the emulator.
     """
 
-    def __init__(self, emulator: Emulator, objective: Objective) -> None:
+    def __init__(self, emulator: Emulator, objective: Objective[B]) -> None:
         super().__init__()
         self.emulator = emulator
         self.objective = objective
 
-    def forward(self, batch: ModelBatch) -> TrainBatchOutput:
+    def forward(self, batch: B) -> TrainBatchOutput:
         return self.objective.loss(self.emulator, batch)

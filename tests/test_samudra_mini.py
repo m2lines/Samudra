@@ -8,7 +8,8 @@ from test_encoder import make_resolution  # type: ignore
 
 from samudra.models.modules import PerceiverIO
 from samudra.models.samudra_mini import SamudraMini
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
+from tests.conftest import make_step_context
 
 
 def make_perceiver_io(
@@ -26,11 +27,11 @@ def make_perceiver_io(
     )
 
 
-def make_ctx(out_channels: int, H: int, W: int) -> BatchGrid:
+def make_ctx(out_channels: int, H: int, W: int) -> StepContext:
     mask = torch.ones(out_channels, H, W, dtype=torch.bool)
     dummy = torch.randn(1, 1, H, W)
     res = make_resolution(dummy)
-    return BatchGrid(mask, res, res)
+    return make_step_context(mask, res, res)
 
 
 def make_model(query_chunk_size: int | None) -> SamudraMini:
@@ -42,7 +43,6 @@ def make_model(query_chunk_size: int | None) -> SamudraMini:
         query_chunk_size=query_chunk_size,
         perceiver_io=make_perceiver_io(12, 6, 10),
         checkpointing=None,
-        use_bfloat16=False,
     )
 
 

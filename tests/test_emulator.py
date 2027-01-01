@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,14 +19,15 @@ from samudra.datasets import encode_times
 from samudra.emulator import (
     CHECKPOINT_FORMAT,
     Emulator,
+    ForecastStep,
     RolloutState,
     _start_window,
     migrate_checkpoint,
 )
 from samudra.targets import Increments
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.writer import predictions_dataset
-from tests.conftest import DEFAULT_CONFIG
+from tests.conftest import DEFAULT_CONFIG, make_step_context
 
 
 class OnesNetwork(torch.nn.Module):
@@ -36,9 +38,9 @@ class OnesNetwork(torch.nn.Module):
 def test_step_zeroes_land_in_the_network_output():
     wet = torch.tensor([[[True, False], [False, True]], [[True, True], [False, False]]])
     resolution = (torch.arange(2.0), torch.arange(2.0))
-    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1)
+    emulator = Emulator(OnesNetwork(), out_channels=2, input_steps=1, output_steps=1)
 
-    ctx = BatchGrid(wet, resolution, resolution)
+    ctx = make_step_context(wet, resolution, resolution)
     out, _ = emulator.step(
         emulator.start(torch.zeros(1, 2, 2, 2), ctx), torch.zeros(1, 1, 2, 2), ctx
     )
@@ -68,6 +70,7 @@ def _persistence(data: OceanData) -> Emulator:
         Persistence(channels, data.output_steps),
         out_channels=channels * data.output_steps,
         input_steps=data.input_steps,
+        output_steps=data.output_steps,
     )
 
 
@@ -136,6 +139,93 @@ def test_forecast_gives_each_step_the_times_it_predicts(train_config):
     )
 
 
+class RecordsMatmulDtype(Persistence):
+    """Persistence that records the dtype autocast gives a matrix product."""
+
+    def __init__(self, channels: int, output_steps: int) -> None:
+        super().__init__(channels, output_steps)
+        self.dtypes: list[torch.dtype] = []
+
+    def forward(self, prognostic, boundary, ctx):
+        self.dtypes.append((prognostic @ prognostic.transpose(-1, -2)).dtype)
+        return super().forward(prognostic, boundary, ctx)
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+@pytest.mark.parametrize(
+    "precision,dtype", [("fp32", torch.float32), ("bf16", torch.bfloat16)]
+)
+def test_forecast_runs_the_network_in_the_emulators_precision(
+    train_config, precision, dtype
+):
+    data = _validation_data(train_config)
+    network = RecordsMatmulDtype(len(data.layout.prognostic_var_names), 1)
+    emulator = Emulator.for_data(network, data, precision=precision)
+
+    emulator.forecast(data, steps=data.output_steps)
+
+    assert network.dtypes == [dtype]
+
+
+def test_autocast_is_bfloat16_for_a_bf16_emulator_and_does_nothing_for_fp32():
+    def emulator(precision):
+        return Emulator(
+            OnesNetwork(),
+            out_channels=1,
+            input_steps=1,
+            output_steps=1,
+            precision=precision,
+        )
+
+    x = torch.ones(2, 2)
+    with emulator("bf16").autocast():
+        assert (x @ x).dtype == torch.bfloat16
+    with emulator("fp32").autocast():
+        assert (x @ x).dtype == torch.float32
+    # fp32 leaves an autocast the caller entered in place.
+    with torch.autocast("cpu", dtype=torch.bfloat16), emulator("fp32").autocast():
+        assert (x @ x).dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
+    data = _validation_data(train_config)
+
+    class Counts(Emulator):
+        """Counts its steps in its memory, and adds the count so far to its
+        newest state: step k predicts the previous prediction plus k.
+        """
+
+        def start(self, history, ctx):
+            return RolloutState(history, memory=torch.zeros(()))
+
+        def predict(self, state, forcing, ctx, **inputs):
+            output, _ = super().predict(state, forcing, ctx)
+            return output + state.memory, state.memory + 1
+
+    emulator = Counts.for_data(
+        Persistence(len(data.layout.prognostic_var_names), data.output_steps), data
+    )
+    steps: list[ForecastStep] = []
+
+    # From the second window, so the steps' times aren't the split's first.
+    start = data.validation_source.time.values[data.input_steps]
+
+    forecast = emulator.forecast(
+        data, steps=3 * data.output_steps, start=start, on_step=steps.append
+    )
+
+    assert [step.index for step in steps] == [0, 1, 2]
+    assert [step.state.memory.item() for step in steps] == [1, 2, 3]
+    np.testing.assert_array_equal(
+        np.concatenate([step.time for step in steps]), forecast.time.values
+    )
+    # Over the ocean (land is masked), each prediction is the last plus k.
+    for k in (1, 2):
+        change = steps[k].prediction - steps[k - 1].prediction
+        assert change.amax().item() == pytest.approx(k)
+
+
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
 def test_forecast_rejects_a_start_or_length_outside_the_split(train_config):
     data = _validation_data(train_config)
@@ -165,11 +255,23 @@ def test_for_data_with_increments_predicts_increments_on_the_newest_state():
     resolution = (torch.arange(2.0), torch.arange(2.0))
     history = torch.arange(16.0).reshape(1, 4, 2, 2)
 
-    ctx = BatchGrid(wet, resolution, resolution)
+    ctx = make_step_context(wet, resolution, resolution)
     out, _ = emulator.step(emulator.start(history, ctx), torch.zeros(1, 2, 2, 2), ctx)
 
     # A zero increment leaves the newest of the two input states.
     torch.testing.assert_close(out, history[:, 2:])
+
+
+def test_for_data_rejects_states_on_data_whose_land_is_not_zero():
+    # Filled before normalizing, land is (0 - mean) / std, not 0.
+    data: Any = SimpleNamespace(
+        input_steps=1,
+        out_channels=1,
+        masked_fill_value=0.0,
+        normalize_before_mask=False,
+    )
+    with pytest.raises(ValueError, match="writes 0 on land"):
+        Emulator.for_data(ZerosNetwork(), data)
 
 
 def test_migrate_checkpoint_moves_format_0_weights_under_network():
@@ -248,11 +350,11 @@ class TakesNoise(torch.nn.Module):
 
 
 def test_step_passes_keyword_inputs_to_the_network():
-    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1)
-    ctx = BatchGrid(
-        label_mask=torch.ones(1, 2, 2, dtype=torch.bool),
-        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
-        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+    emulator = Emulator(TakesNoise(), out_channels=1, input_steps=1, output_steps=1)
+    ctx = make_step_context(
+        torch.ones(1, 2, 2, dtype=torch.bool),
+        (torch.zeros(2), torch.zeros(2)),
+        (torch.zeros(2), torch.zeros(2)),
     )
     state = emulator.start(torch.zeros(1, 1, 2, 2), ctx)
     boundary = torch.zeros(1, 0, 2, 2)
@@ -264,11 +366,11 @@ def test_step_passes_keyword_inputs_to_the_network():
         emulator.step(state, boundary, ctx, noise=torch.tensor(3.0), seed=1)
 
 
-def _ctx(channels: int = 1) -> BatchGrid:
-    return BatchGrid(
-        label_mask=torch.ones(channels, 2, 2, dtype=torch.bool),
-        input_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
-        output_resolution_cpu=(torch.zeros(2), torch.zeros(2)),
+def _ctx(channels: int = 1) -> StepContext:
+    return make_step_context(
+        torch.ones(channels, 2, 2, dtype=torch.bool),
+        (torch.zeros(2), torch.zeros(2)),
+        (torch.zeros(2), torch.zeros(2)),
     )
 
 
@@ -280,6 +382,77 @@ def test_detaching_a_rollout_state_detaches_its_memory():
 
     leaves = [detached.history, detached.memory[0], detached.memory[1]["c"]]
     assert not any(leaf.requires_grad for leaf in leaves)
+
+
+@dataclasses.dataclass(frozen=True)
+class TaggedState(RolloutState):
+    """A state with a field of its own, as a subclass may add."""
+
+    tag: int = 0
+
+
+def test_detach_keeps_a_subclass_s_fields():
+    state = TaggedState(torch.zeros(1, 2, 1, 1), memory={"c": torch.ones(1)}, tag=7)
+
+    detached = state.detach()
+
+    assert isinstance(detached, TaggedState) and detached.tag == 7
+
+
+def _three_in_two_out() -> Emulator:
+    """Three input steps of two variables; each call predicts two steps."""
+    return Emulator(torch.nn.Identity(), out_channels=4, input_steps=3, output_steps=2)
+
+
+def test_advance_history_appends_one_call_and_newest_reads_any_states():
+    emulator = _three_in_two_out()
+    history = torch.arange(6.0).view(1, 6, 1, 1)
+    states = torch.arange(10.0, 14.0).view(1, 4, 1, 1)
+
+    advanced = emulator.advance_history(history, states)
+
+    assert advanced.shape == history.shape
+    # The call's states are the newest; before them, the history's newest state.
+    torch.testing.assert_close(advanced[:, 2:], states)
+    torch.testing.assert_close(advanced[:, :2], emulator.newest(history))
+    # A call's states hold two states, not three: newest takes one state.
+    torch.testing.assert_close(emulator.newest(states), states[:, 2:])
+
+
+@pytest.mark.parametrize(
+    "misuse",
+    [
+        # One output step's channels where a call predicts two.
+        lambda: _three_in_two_out().advance_history(
+            torch.zeros(1, 6, 1, 1), torch.zeros(1, 2, 1, 1)
+        ),
+        # Three channels aren't a whole number of two-channel states.
+        lambda: _three_in_two_out().newest(torch.zeros(1, 3, 1, 1)),
+        # A history of two states where the emulator takes three, as a
+        # dataclasses.replace with the wrong tensor would make.
+        lambda: _three_in_two_out().step(
+            RolloutState(torch.zeros(1, 4, 2, 2)), torch.zeros(1, 0, 2, 2), _ctx(4)
+        ),
+        # Two output steps from one input step would grow the history.
+        lambda: Emulator(
+            torch.nn.Identity(), out_channels=4, input_steps=1, output_steps=2
+        ),
+        # Five channels aren't two states of the same size.
+        lambda: Emulator(
+            torch.nn.Identity(), out_channels=5, input_steps=3, output_steps=2
+        ),
+    ],
+    ids=[
+        "advance_history-not-one-call",
+        "newest-not-whole-states",
+        "step-history-not-input-steps-states",
+        "more-outputs-than-inputs",
+        "outputs-not-whole-states",
+    ],
+)
+def test_rollout_helpers_reject_a_tensor_of_another_layout(misuse):
+    with pytest.raises(ValueError):
+        misuse()
 
 
 def test_an_emulator_cannot_override_step():
@@ -295,7 +468,7 @@ def test_predict_must_return_the_output_and_the_memory():
         def predict(self, state, forcing, ctx, **inputs):  # type: ignore[override]
             return state.history
 
-    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1)
+    emulator = Bare(torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1)
     ctx = _ctx()
 
     with pytest.raises(TypeError, match="returns `output, state.memory`"):

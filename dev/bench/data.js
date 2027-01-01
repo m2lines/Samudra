@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798824633960,
+  "lastUpdate": 1798824640592,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32835,6 +32835,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.02897986575885464",
             "extra": "mean: 12.160130234000007 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fomobot640@gmail.com",
+            "name": "fomo-bot",
+            "username": "fomo-bot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "3f4efe6e7c76bc9a955b00cfa21e1987f204cf70",
+          "message": "Include the rollout recipe in PhysicsNeMo test images (#1178)\n\nCodex added the rollout recipe to the PhysicsNeMo image and runs its two\nexamples during the build. Both CPU test jobs on main currently fail\nwhen they try to read the missing page.\n\n<details>\n<summary>Failure and validation</summary>\n\nOn e7271e27, the [ARM64\njob](https://github.com/m2lines/Samudra/actions/runs/53116052481/job/164491803454)\nand [x86-64\njob](https://github.com/m2lines/Samudra/actions/runs/53116052481/job/164496577366)\nraised `FileNotFoundError` for\n`/workspace/docs/concepts/rollout-recipe.md`. #1161 added the page and\ntests. Collection succeeds because the tests read the page only when\nthey run.\n\nFollowing #1156, the sources stage copies the page and the build runs\nthe tests before publication.\n\n- Built a local ARM64 validation image with the updated sources stage\nand final smoke step on the published PhysicsNeMo 26.05 ARM64 image at\nd56aa49d. No checkout mount. Smoke passed, 1,397 tests collected and 22\npassed. The same 22 tests passed in a separate container run.\n- Staged pre-commit checks and `git diff --cached --check` passed.\n- The local build reused installed dependencies. Full builds from the\nNVIDIA base and both architectures’ CPU suites remain for merge queue or\nmain CI.\n\n</details>",
+          "timestamp": "2027-01-01T17:05:59Z",
+          "tree_id": "0ba78077d183bd32f06072d0aa66f412e6f20dca",
+          "url": "https://github.com/m2lines/Samudra/commit/3f4efe6e7c76bc9a955b00cfa21e1987f204cf70"
+        },
+        "date": 1798824640177,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.001513285372388,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0016754356292031944",
+            "extra": "mean: 998.4890011999937 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33758534696779485,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007693033207510589",
+            "extra": "mean: 2.962213878600005 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08194534974213773,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025940023602979513",
+            "extra": "mean: 12.203255012599971 sec\nrounds: 5"
           }
         ]
       }

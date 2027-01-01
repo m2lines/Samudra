@@ -438,7 +438,9 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     emulator = RecurrentEmulator.for_data(network, data)
     loaders = data.loaders(
         sam.objective.Window(steps=1),
-        batch_size=2,
+        stage=sam.TrainStage(
+            index=0, length=1, batch_size=2, gradient_accumulation_steps=1
+        ),
         val_batch_size=2,
         device=torch.device("cpu"),
         seed=0,

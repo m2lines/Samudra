@@ -92,22 +92,26 @@ class TwoGridLoaders:
 @dataclasses.dataclass
 class TwoGridData:
     """Random fields on both grids, one batch an epoch for each of
-    ``load_times``, which says how long each took to load, if known.
+    ``load_times``, which says how long each took to load, if known. It
+    records each stage it loads for.
     """
 
     load_times: tuple[float | None, ...] = (0.0, 0.0, 0.0)
+    stages: list[TrainStage] = dataclasses.field(default_factory=list)
 
     def loaders(
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: DistributedConfig | None,
     ) -> TwoGridLoaders:
+        self.stages.append(stage)
         generator = torch.Generator().manual_seed(seed)
+        batch_size = stage.batch_size
 
         def batch(seconds: float | None) -> TwoGrids:
             fine = torch.randn(batch_size, CHANNELS, *FINE, generator=generator)
@@ -244,6 +248,24 @@ def test_after_batch_knows_the_epoch_and_which_batches_end_an_update():
     assert trainer.train_progress.optimizer_steps == 4
 
 
+def test_the_data_loads_for_the_stage_the_trainer_enters():
+    data = TwoGridData()
+    trainer = Trainer(
+        Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
+        DoubleOnBothGrids(),
+        data,
+        curriculum=Curriculum.constant(1, batch_size=2, gradient_accumulation_steps=3),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+
+    trainer.fit(1)
+
+    # The data sees where each update ends: after 3 batches of 2 on this rank.
+    assert data.stages == [
+        TrainStage(index=0, length=1, batch_size=2, gradient_accumulation_steps=3)
+    ]
+
+
 def test_a_batch_without_load_stats_logs_no_load_time():
     logs = Logs()
     trainer = two_grid_trainer(TwoGridData((None, 0.5, None)), callbacks=[logs])
@@ -366,3 +388,32 @@ def test_an_objective_state_a_checkpoint_could_not_load_fails_when_saved():
 
     with pytest.raises(TypeError, match=r"Entry at state\['pools'\]\['obs'\]\[0\]"):
         trainer.state_dict()
+
+
+class Doubler(Emulator):
+    """An emulator with a method of its own, which an objective may need."""
+
+    def twice(self, x: torch.Tensor) -> torch.Tensor:
+        return 2 * self.network(x)
+
+
+class NeedsDoubler:
+    def window(self, stage: TrainStage) -> Window:
+        return Window(steps=stage.length)
+
+    def loss(self, emulator: Doubler, batch: TwoGrids) -> TrainBatchOutput:
+        error = emulator.twice(batch.fine) - 4 * batch.fine
+        return TrainBatchOutput(torch.mean(error**2))
+
+
+def _an_objective_s_emulator_type_is_checked() -> None:
+    # Never run: an objective that needs a Doubler type-checks with one, and
+    # not with a plain Emulator; one that reads any Emulator takes a Doubler.
+    doubler = Doubler(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1)
+    plain = Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1)
+    curriculum = Curriculum.constant(1, batch_size=2)
+    Trainer(doubler, NeedsDoubler(), TwoGridData(), curriculum=curriculum)
+    Trainer(doubler, DoubleOnBothGrids(), TwoGridData(), curriculum=curriculum)
+    Trainer(  # type: ignore[misc]
+        plain, NeedsDoubler(), TwoGridData(), curriculum=curriculum
+    )

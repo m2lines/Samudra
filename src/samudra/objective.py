@@ -98,8 +98,6 @@ class Window:
 # The batch an objective reads, and the emulator it needs. An objective that
 # needs more of an emulator than ``Emulator`` gives (a learned initializer's
 # own method, say) names its emulator type; most need only ``Emulator``.
-# (Python 3.12's class syntax can't give a type parameter a default, so these
-# are spelled as TypeVars.)
 B = TypeVar("B", bound=TrainBatch, contravariant=True)
 E = TypeVar("E", bound=Emulator, default=Emulator, contravariant=True)
 ValidationBatch = TypeVar(

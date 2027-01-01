@@ -12,9 +12,10 @@ were the design's training set; this one is part of its test set, because the de
 
 It holds two ports:
 
-- **`train_obs.py` runs.** It is the six-hour LLC + observation task on the API that landed in 0.6.0rc0, next
-  section. It is the start of the shipped `train_obs.py` that `samudra train` will run.
-- **`obs_task.py` does not run.** It is the five-day OM4 + observation task, written in December 2026 against the
+- **`train_obs.py` runs.** It is the six-hour LLC + observation task and the five-day OM4 + observation task,
+  each with an obs-only control, on the API that landed in 0.6.0rc0 (next section). It is the start of the shipped
+  `train_obs.py` that `samudra train` will run.
+- **`obs_task.py` does not run.** It is the five-day task, written in December 2026 against the
   API the design note then proposed, much of which never existed in that form. Its value is in how much code the
   design removes, how much it doesn't, and where the design falls short (sections (a), (b) and (d)).
 
@@ -22,37 +23,80 @@ Section (c) is the list of what the library doesn't yet cover, from both ports, 
 
 ## The runnable port (`train_obs.py`)
 
-The reference is the six-hour task's latest recipe, on `experiment/llc-obs-multistep-finetune` (#1179, code at
-3951a48a5; its head, cb8156ea4, adds only the results record), stacked on #1074, #1056 and #1037. Main's
-`samudra.observations` has no LLC source. #1179's README records the recipe, its results and provenance, and the
-day-30 rollout scores the port should match. The task: coarsened LLC4320 every six hours plus daily observed SST and
-SSH; a 29-step surface history; an initializer that infers two full states; a 2-in, 1-out evolution network.
+Two tasks, run side by side rather than combined: LLC and OM4 aren't mixed (yet). Each can train on its simulation
+plus observations, or on observations alone (the obs-only control), by its source mix.
 
-- `train_obs.py` is the whole task in one module: the networks (the library's, with a configurable history and
-  tasks), `ObsContext` (a `StepContext` with the batch's task and each channel's wet area), `ObservationEmulator`
-  (the evolution network as a `sam.Emulator`, plus the initializer that makes the first state), `SnapshotEvidence`
-  (the objective, written from the rollout recipe, which also keeps the replay pools), the data (the prepared
-  archive, read as a `TrainerData` of `SnapshotBatch`es and `ReplaySlot`s), callbacks for validation, post-training
-  and logs, and a `sam.Trainer` built around them. It covers the recipe's settings: whole states or increments
-  scaled by the six-hour increment RMS (the library's `Increments` target), forecast losses in state or increment
-  units, replay, training windows of any whole number of days, a start from another run's EMA weights (multi-step
-  fine-tuning stages), post-training, several GPUs (8 windows per update in all, dealt out to ranks as the reference
-  does), and resuming. It loads the reference's checkpoints (`evolution.*` becomes `network.*`; the residual head's
-  saved scale must equal the data's).
-- `configs/six-hour/`: the base recipe (`base.yaml`, Beta job 249899), arm A's first fine-tune stage (`stage1.yaml`)
-  and a short run through every part (`debug.yaml`).
-- `check_m0.py` and `check_m0.sbatch` check M0 against the reference's code on one checkpoint: for each source, a
-  training window and, with replay on, the trajectory's next window continued from the reference's stored states.
-  The windows must have the same checksums; the loss, its parts (forecast, completion, reconstruction), a few
-  gradient norms and the final states must match, in fp32 to 1e-5 relative and under bf16 autocast to 1e-2; and the
-  EMA weights a fine-tune starts from must load identically. Two checkpoints: the base recipe's `main-3000.pt` (replay
-  on) and arm A's stage 6 (`msft-A-stage6/endpoint.pt`, 120-step windows).
-- `export_reference.py` writes a port checkpoint in the reference's format, so #1179's `rollout_eval.py` scores it
-  and gives the same 30-day tables. `debug.sbatch` runs `debug.yaml` for two epochs, resumes it into post-training,
-  exports it and scores two days.
+| Task | Reference | Sources | Step, history | Window |
+| --- | --- | --- | --- | --- |
+| six-hour | `experiment/llc-obs-multistep-finetune` (#1179, code at 3951a48a5) | coarsened LLC4320, daily SST and SSH | 6 h, 29 steps | 3 days, or any whole number of days |
+| five-day | `experiment/om4-obs-best` (#1086, trained at cb83b5afd) | OM4, observed SST, SSH and IAP profiles | 5 days, 19 steps | a calendar month (6 or 7 steps) |
 
-Not ported yet: W&B logging, the reference's per-window persistence metrics, and a driver for the chain of fine-tune
-stages (each stage is a run with `init: {path: <parent>, weights: ema}`). Replay pools are kept per rank; see (c).
+In both, an initializer infers two full states from surface history where it was seen, and a 2-in, 1-out evolution
+network steps them forward, predicting increments in units of each channel's typical one-step change (the library's
+`Increments` target). #1179's README records the six-hour recipe, its results and the day-30 scores the port should
+match. #1086 does the same for the five-day arms. Main's `samudra.observations` has no LLC source, and its five-day
+recipe predates #1086's.
+
+The files:
+
+- `obs_common.py`: what both tasks share. The networks are the library's, with a configurable history, tasks and
+  forcing mode. `ObsContext` is a `StepContext` carrying the batch's task and each channel's loss weights.
+  `ObservationEmulator` is the evolution network as a `sam.Emulator`, plus the initializer that makes the first state
+  and a forcing encoder per task. In `per_source` mode, the five-day one, the encoder maps ERA5's 8 fields to OM4's
+  3. Also here: loading of the reference's checkpoints (`evolution.*` becomes `network.*`, and the residual head's
+  saved scale must equal the data's), a loader that reads a plan of examples in worker processes, and the
+  post-training and log callbacks.
+- `six_hour.py`:
+  - `SnapshotEvidence`, the objective, written from the rollout recipe; it also keeps the replay pools.
+  - The prepared archive, read as a `TrainerData` of `SnapshotBatch`es and `ReplaySlot`s.
+  - Snapshot validation.
+  - `SixHourTask`, the config's `task:` block.
+- `five_day.py`:
+  - `MonthlyEvidence`, written from #1086's `objective`. It covers:
+    - observed months, scored on SST, SSH and the monthly IAP profiles;
+    - OM4 months, scored on every field, with their initializer seeing only a random observed month's coverage;
+    - reconstruction and completion;
+    - replay into a trajectory's next month;
+    - post-training chains of several months, with gradients through the chain.
+  - The sources, read through `samudra.observations`' `Samples` and `ModelMonths` until that package goes.
+  - The year-long validation rollout that selects checkpoints.
+  - `FiveDayTask`.
+- `train_obs.py`: the config (`task:` is either block), the recipe and the entry point. The recipe is the same for
+  both tasks: AdamW at a constant rate, then optional post-training that changes the mix, cools the rate linearly
+  and restarts the EMA. It runs on several GPUs (8 examples per update in all, dealt out to ranks as the
+  references do) and resumes. A run may start from a reference checkpoint's weights or their EMA, and optionally
+  its Adam moments (a fork).
+
+Configs, one per reference arm:
+
+- `configs/six-hour/`:
+  - `base.yaml` (Beta job 249899) and its obs-only control `base-obs.yaml` (job 250358);
+  - arm A's first fine-tune stage `stage1.yaml`, and arm B's, `stage1-obs.yaml`, which starts from the obs-only base;
+  - `debug.yaml`.
+- `configs/five-day/`:
+  - `om4obs.yaml` and `obs.yaml`: 4,000 main updates, then 1,000 of post-training.
+  - `om4obs-ft.yaml` and `obs-ft.yaml`: #1086's fine-tunes, which replace post-training with chains of 2, 3, 4,
+    then 6 months. They fork the reference runs at update 4,000, with their weights and Adam moments.
+  - `debug.yaml`.
+
+Checks:
+
+- `check_m0.py` (six-hour) and `check_m0_five_day.py` check M0 against each reference's code on one checkpoint.
+  - The windows must have the same checksums.
+  - The loss, its parts, a few gradient norms and the final states must match: in fp32 to 1e-5 relative, and under
+    bf16 autocast to 1e-2.
+  - Six-hour cases: a training window, and the next window continued from the reference's stored states. It also
+    checks that the EMA weights a fine-tune starts from load identically.
+  - Five-day cases: a fresh month, the replayed next month, and the two months chained, for each source.
+- `export_reference.py` writes a six-hour port checkpoint in the reference's format, so #1179's `rollout_eval.py`
+  scores it and gives the same 30-day tables.
+- `debug.sbatch` and `debug_five_day.sbatch` each run their task's `debug.yaml`, then resume it into
+  post-training. The six-hour one also exports the checkpoint and scores two days.
+
+Not ported yet: W&B logging, the references' run manifests and per-window persistence metrics, a driver for the
+chain of six-hour fine-tune stages (each stage is a run with `init: {path: <parent>, weights: ema}`), the five-day
+scoring scripts, CM4, and shared-ERA5 forcing for OM4 (the five-day arms use `per_source`). Replay pools are kept
+per rank; see (c).
 
 ## The paper port (`obs_task.py`): the five-day task, briefly
 
@@ -227,7 +271,7 @@ extension the doc doesn't state; "misses" means the doc doesn't address it.
 ## (c) What the library doesn't cover
 
 Kept current; last revised in January 2027, against the landed API (0.6.0rc0 and `main`) and the runnable six-hour
-port. Some gaps came from the paper port (December 2026), the rest from running `train_obs.py`. They are grouped by
+port, then the five-day one. Some gaps came from the paper port (December 2026), the rest from the runnable ports. They are grouped by
 what closing them would take. Gaps in the first group change a public protocol or signature, so they are the ones
 to settle before the 0.6.0 freeze; the rest can be added after it.
 
@@ -237,8 +281,9 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
    the objective needs `ObservationEmulator.initialize`, so the port takes an `Emulator` and asserts. Closing it: a
    second type parameter for the emulator.
 2. **Validation assumes `OceanData`.** `Validates.validate` takes a `ModelBatch`, and the `Validation` callback
-   refuses other data, so the port writes its own callback (`SnapshotValidation`, every so many updates). Closing
-   it: `Validates` generic in its batch, as `Objective` is.
+   refuses other data, so the port writes its own callbacks (`SnapshotValidation`, every so many updates; the five-day
+   `AnnualValidation`, a year-long rollout from one origin, which hands the trainer an empty validation loader).
+   Closing it: `Validates` generic in its batch, as `Objective` is.
 3. **Declared metrics must be reported by every batch.** Reconstruction exists only for LLC batches, so the port
    doesn't log it at all. Closing it: metrics a batch may leave out, averaged over the batches that report them.
 4. **Loaders aren't told the update boundaries or the global batch.** `loaders(window, batch_size, ...)` receives
@@ -264,19 +309,20 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
 10. **`samudra train` builds only `OceanData`.** Running this task from `samudra train`, the end state, needs a way
     for a config to name a task's own data, objective and callbacks.
 11. **Windows of different lengths in one batch.** A calendar month has six or seven five-day steps, so the
-    five-day task trains on one window per batch (as today). Batching needs padded steps with a per-window step
+    five-day port trains on one month per batch, as the reference does. Batching needs padded steps with a per-window step
     mask, through the loader, the recipe and every operator. Six-hour windows all have one length.
 12. **Targets shaped unlike the state.** IAP is 28 channels at 14 of 19 depths, with monthly means spanning several
     steps. A task's own batch and objective carry such targets today; the library's named targets would need a
     channel layout, a scale and an interval, and a name that doesn't collide with `samudra.targets`. The six-hour
     task's targets are subsets of the state, so it doesn't need them.
 13. **Time bins anchored at a trajectory's origin.** A replayed month continues the original rollout's five-day
-    bins, which don't start on the month's first day. The five-day task needs it; six-hour windows continue by whole
-    windows.
+    bins, which don't start on the month's first day. The five-day port reuses `samudra.observations`'
+    `replay_month` and `states_at` for it, which must move with the task when that package goes; six-hour windows
+    continue by whole windows.
 
 **Open in the port, with no library change needed**
 
-14. **Replay planned across ranks.** The reference plans each update's windows globally, with one pool. The port
+14. **Replay planned across ranks.** Both references plan each update's examples globally, with one pool. The port
     deals the windows out the same way but keeps a pool per rank, so on several GPUs it replays different states
     than the reference, and which ones depends on the GPU count. A pool replicated on every rank (gathering each
     update's final states) would match.
@@ -298,13 +344,15 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
 
 18. **One normalization across sources.** A task's own data normalizes as it needs.
 19. **A batch comes from one source.** `ObsContext` carries the batch's task, which picks the input adapters.
+20. **Forcing of different widths per source.** Observations are forced by 8 ERA5 fields, OM4 by its own 3. The
+    task's data carries either, and `ObservationEmulator` owns an encoder per task that maps it to the networks'
+    width (the five-day port).
+21. **Reading another source for an example.** OM4 months borrow a random observed month's coverage as their
+    initializer's mask. The plan picks that month, so the loader reads it with the example, not mid-step.
+    (Shared-ERA5 forcing for OM4, which reads ERA5 at OM4's bins, isn't ported.)
 
-**Not exercised yet; the five-day task will**
+**Not exercised yet**
 
-20. **Forcing of different widths per source.** Observations are forced by 8 ERA5 fields, OM4 by its own 3. A
-    task's own data can carry either.
-21. **Reading another source mid-step.** OM4 windows borrow a random observed month's coverage as their
-    initializer's mask, and with shared ERA5 forcing they read ERA5 at OM4's bins from the observation archive.
 22. **Objective parameters with their own optimizer settings** (M1's learned noise levels shouldn't get weight
     decay), and **checks across configs** (M2's prior needs a Gaussian initializer).
 

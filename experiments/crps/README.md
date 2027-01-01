@@ -117,9 +117,13 @@ The score is taken in the target's coordinates relative to the *true* history. T
 every member, so every member has the same label. For a single trajectory this equals what the stock
 `Rollout` compares, for states and for increments alike.
 
-Noise comes from PyTorch's global generator in training, which `experiment.rand_seed` seeds.
-`EnsembleEmulator.set_noise_seed(seed)` switches to a generator of its own, which makes an evaluation's members
-reproducible.
+Noise comes from torch's random state, as dropout's does. Training seeds it from `experiment.rand_seed`, and the
+library seeds its own rollouts (validation, `samudra eval`) and restores the state afterwards. The ensemble script
+seeds it with `--seed` before its rollout, which makes an evaluation's members reproducible.
+
+The objective reports two metrics with every batch: `crps`, the ensemble's CRPS per step, and `spread`, the members'
+root-mean-square spread about their mean. One-step validation reports both for the first step, so
+`validation_score: {metric: crps, mode: min}` selects checkpoints by ensemble skill.
 
 The U-Net's own activation checkpointing (`checkpointing: all` or `simple`) recomputes single blocks in the
 backward pass, after the call's noise has been unset, so the CRPS model refuses it. Instead, `checkpoint_unet`
@@ -206,34 +210,44 @@ and scores ensembles of one and two members.
 
 ## Library gaps this experiment shows
 
+Revised in January 2027 against `main` after 0.6.0rc0 (the port was written in December 2026).
+
+**Still open**
+
 - **Blocks get only features.** The U-Net calls each block with one tensor, so per-call conditioning (noise, a
   flow time, a date) reaches the norms only through state shared around the U-Net call.
 - **Activation checkpointing can't replay conditioning.** Per-block checkpointing recomputes a block from its
   features after that shared state is gone, so a conditioned model must checkpoint the whole U-Net call instead.
 - **Norm factories don't reach configs.** `norm=` takes a function of the channel count only when blocks are
   built by hand. `core_block.norm` is a name, so the script swaps the built norms afterwards.
-- **A model config can't choose its emulator class.** The stock `build` wraps `build_network`'s network in a plain
-  `Emulator`, so the script builds that one and moves its network and target into its own emulator.
-- **Losses have no ensemble axis.** A loss maps one prediction and its label to per-channel values, and the trainer
-  calls it directly for one-step validation. The CRPS loss therefore has two entry points: `ensemble()` for the
-  objective, and a point-forecast call for validation.
+- **Losses have no ensemble axis.** A loss maps one prediction and its label to per-channel values, and one-step
+  validation calls it directly. The CRPS loss therefore has two entry points: `ensemble()` for the objective, and a
+  point-forecast call for the one-step loss.
 - **An objective gets its loss as an opaque callable.** The ensemble objective can only check the loss's type to
   make sure it's the CRPS.
-- **No area weights in the batch, and no area-weighted loss.** The batch context carries the wet mask but not cell
-  areas. The library's losses are unweighted, and the only weights on offer are cos(latitude) from 1-D axes,
-  which assume a rectilinear grid.
-- **No randomness control.** `step` and `forecast` take no seed or generator, so reproducible members need a
-  generator that the emulator owns.
 - **Evaluation assumes one trajectory.** `forecast()` and `samudra eval` run one member, with no ensemble metrics
-  (spread, spread/skill, CRPS). The script repeats `forecast`'s loop over `InferenceDataset`, with the members as
-  the batch, and only on the validation split.
-- **Validation and checkpoint selection score one member.** One-step validation scores one prediction with the loss,
-  and rollout validation runs one draw. `validation_score` therefore can't select by ensemble skill.
+  (spread, spread/skill, CRPS). The script repeats `forecast`'s loop over the validation rollout, with the members
+  as the batch. Rollout validation also runs one draw.
 - **No public checkpoint loader.** Loading an emulator's weights repeats `Eval.load_checkpoint`.
 - **No warm start across architectures.** The noise wrappers rename the norms' parameters, and `finetune` loads
   strictly. So the CRPS model can't start from a trained control, even though it starts as one.
 - **The mock OM4 data isn't public.** `tests/conftest.py` builds it, so a plugin's tests find its cache by
   convention and skip without it.
+- **`Target` isn't in `samudra`'s namespace**, though `build_emulator` takes one, and `Emulator.for_data` is typed
+  to return `Emulator`, not `Self`, so a subclass's `build_emulator` narrows what it gets.
+
+**Closed since the port**
+
+- **A model config chooses its emulator** (#1150): `build_emulator` returns `SamplingEmulator`, where the port
+  built a stock emulator and moved its parts.
+- **Area weights** (#1170): the context's geometry gives area-weighted means over each channel's wet cells, on any
+  grid whose areas the data knows, so the loss no longer takes cos(latitude) weights from 1-D axes.
+- **Ensembles** (#1169): the objective rolls out `batch.repeat_interleave(M)`, which repeats the start inputs too.
+- **Randomness** (#1169): the library seeds its own rollouts, so the emulator no longer owns a generator.
+- **Metrics and selection by ensemble skill** (#1151): the objective reports `crps` and `spread` in training and
+  validation, and `validation_score` can select on `crps`.
+- **Network builds take a `NetworkSpec`** (#1165), and precision is the emulator's (#1152), so the noisy network no
+  longer enters the U-Net's autocast itself.
 
 ## What went well
 
@@ -246,8 +260,8 @@ and scores ensembles of one and two members.
 - An objective drives `start` and `step`, so the ensemble axis can live in the objective, as batch rows, with no
   change to the model, the data loader or the trainer. The EMA, gradient clipping and checkpoints work as they do
   for a deterministic model. DDP should too, but this experiment hasn't run it.
-- `Samudra` exposes `embed`, `unet`, `head` and `autocast`, so the noisy network reuses the stock one whole. It
-  replaces only the U-Net call.
+- `Samudra` exposes `embed`, `unet` and `head`, so the noisy network reuses the stock one whole. It replaces only
+  the U-Net call.
 - `loss_coordinates` with the true history gives every member a common label, for states and increments alike,
   with no special case.
 - The plugin trains through the real config path (`plugins:`, `type:`, `samudra train`) with no glue code.

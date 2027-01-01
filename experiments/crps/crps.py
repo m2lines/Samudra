@@ -32,7 +32,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import ClassVar
 
 import pandas as pd
 import torch
@@ -42,6 +42,7 @@ from pydantic import Field, model_validator
 from torch import nn
 
 import samudra as sam
+from samudra import ModelBatch, TrainBatchOutput, TrainStage
 from samudra.backend import init_eval_backend
 from samudra.config import (
     BaseModelConfig,
@@ -50,37 +51,29 @@ from samudra.config import (
     ObjectiveConfig,
     SamudraConfig,
 )
-from samudra.constants import GridSize
-from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
 from samudra.emulator import migrate_checkpoint
-from samudra.objective import TrainBatchOutput, Window
-from samudra.utils.ctx import BatchGrid
+from samudra.models import NetworkSpec
+from samudra.objective import Window
+from samudra.targets import Target
 
 logger = logging.getLogger(__name__)
 
 # --- The fair CRPS ------------------------------------------------------------
 
 
-def area_mean(
-    values: torch.Tensor, area: torch.Tensor, wet: torch.Tensor
-) -> torch.Tensor:
-    """Per-channel mean of ``values`` (batch, channel, lat, lon) over ocean
-    cells, each weighted by its area; an all-land channel gives zero.
-
-    Land is filled before weighting, so non-finite land values can't leak in.
+def area_mean(values: torch.Tensor, ctx: sam.StepContext) -> torch.Tensor:
+    """Per-channel mean of ``values`` (batch, channel, lat, lon) over the wet
+    cells at each channel's depth, each weighted by its area, then over the
+    batch; an all-land channel gives zero.
     """
-    wet = torch.broadcast_to(wet.to(values.device, torch.bool), values.shape)
-    weights = area.to(values.device, values.dtype) * wet
-    total = (values.masked_fill(~wet, 0) * weights).sum(dim=(0, 2, 3))
-    return total / weights.sum(dim=(0, 2, 3)).clamp_min(torch.finfo(values.dtype).tiny)
+    levels = ctx.variables.prediction.levels
+    return ctx.geometry.mean(values, levels=levels).mean(dim=0)
 
 
 def fair_crps(
     members: torch.Tensor,
     label: torch.Tensor,
-    area: torch.Tensor,
-    wet: torch.Tensor,
+    ctx: sam.StepContext,
     alpha: float = 1.0,
 ) -> torch.Tensor:
     """Per-channel almost-fair CRPS of an ensemble, area-weighted over ocean.
@@ -105,19 +98,19 @@ def fair_crps(
     dtype = torch.promote_types(members.dtype, torch.float32)
     # Zero land first, so a non-finite land value reaches neither the score
     # nor its gradient.
-    land = ~torch.broadcast_to(wet.to(label.device, torch.bool), label.shape)
+    land = ~torch.broadcast_to(ctx.label_mask.to(label.device, torch.bool), label.shape)
     label = label.to(dtype).masked_fill(land, 0)
     members = members.to(dtype).masked_fill(land[:, None], 0)
     m = members.shape[1]
     skill = (members - label[:, None]).abs().mean(dim=1)
     if m == 1:
-        return area_mean(skill, area, wet)
+        return area_mean(skill, ctx)
     # sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k), over the sorted members.
     rank = torch.arange(m, device=members.device, dtype=dtype)
     weights = (2 * rank - m + 1).view(1, m, 1, 1, 1)
     pairwise = (weights * members.sort(dim=1).values).sum(dim=1)
     spread = (alpha / (m * (m - 1)) + (1 - alpha) / m**2) * pairwise
-    return area_mean(skill - spread, area, wet)
+    return area_mean(skill - spread, ctx)
 
 
 class CRPS:
@@ -135,17 +128,16 @@ class CRPS:
     # entry points, and only an objective that knows to call ``ensemble`` uses
     # the second.
 
-    def __init__(self, area: torch.Tensor, alpha: float) -> None:
-        self.area = area
+    def __init__(self, alpha: float) -> None:
         self.alpha = alpha
 
     def ensemble(
-        self, members: torch.Tensor, label: torch.Tensor, ctx: BatchGrid
+        self, members: torch.Tensor, label: torch.Tensor, ctx: sam.StepContext
     ) -> torch.Tensor:
-        return fair_crps(members, label, self.area, ctx.label_mask, self.alpha)
+        return fair_crps(members, label, ctx, self.alpha)
 
     def __call__(
-        self, pred: torch.Tensor, target: torch.Tensor, ctx: BatchGrid
+        self, pred: torch.Tensor, target: torch.Tensor, ctx: sam.StepContext
     ) -> torch.Tensor:
         return self.ensemble(pred[:, None], target, ctx)
 
@@ -168,14 +160,9 @@ class CRPSLossConfig(LossConfig):
     def build(
         self, data: sam.OceanData, model: BaseModelConfig, device: torch.device
     ) -> CRPS:
-        if len(data.train_sources) != 1:
-            raise ValueError("the crps loss weights one grid: use one data source")
-        # Library gap: the batch context carries the wet mask but no cell
-        # areas, and the library's losses aren't area-weighted. The only area
-        # weights on offer are cos(latitude) from 1-D axes, which assumes a
-        # rectilinear grid.
-        area = data.primary_source.spherical_area_weights.to(device)
-        return CRPS(area, self.alpha)
+        # Cell areas come with each batch's context (ctx.geometry), on any grid
+        # whose areas the data knows, and for every source.
+        return CRPS(self.alpha)
 
 
 # --- Noise-conditioned normalization -------------------------------------------
@@ -299,22 +286,22 @@ class NoisySamudra(nn.Module):
         self,
         prognostic: torch.Tensor,
         boundary: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         *,
         noise: torch.Tensor,
     ) -> torch.Tensor:
+        # Mixed precision is the emulator's (model.precision), around this call.
         fts = self.samudra.embed(prognostic, boundary, ctx)
-        with self.samudra.autocast():
-            if self.checkpoint_unet and torch.is_grad_enabled():
-                # Library gap: the U-Net's own checkpointing replays each block
-                # with its features only, after the noise is unset. Checkpoint
-                # the whole call instead, with the noise as an input, so the
-                # recomputation sees the same noise.
-                fts = torch.utils.checkpoint.checkpoint(
-                    self._unet, fts, noise, use_reentrant=False
-                )
-            else:
-                fts = self._unet(fts, noise)
+        if self.checkpoint_unet and torch.is_grad_enabled():
+            # Library gap: the U-Net's own checkpointing replays each block
+            # with its features only, after the noise is unset. Checkpoint the
+            # whole call instead, with the noise as an input, so the
+            # recomputation sees the same noise.
+            fts = torch.utils.checkpoint.checkpoint(
+                self._unet, fts, noise, use_reentrant=False
+            )
+        else:
+            fts = self._unet(fts, noise)
         return self.samudra.head(fts)
 
     def _unet(self, fts: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
@@ -322,41 +309,27 @@ class NoisySamudra(nn.Module):
             return self.samudra.unet(fts)
 
 
-class EnsembleEmulator(sam.Emulator):
-    """An emulator whose every step is a sample: it draws fresh noise per call.
+class SamplingEmulator(sam.Emulator):
+    """An emulator whose every step is a sample: it draws fresh noise per call,
+    from torch's random state, as dropout does.
 
-    Members are rows of the batch: a batch of ``B * M`` rows advances ``M``
-    members of ``B`` samples, each with its own noise. ``noise=`` passes a
-    field explicitly instead. ``set_noise_seed(seed)`` makes the draws
-    reproducible; with no seed they come from PyTorch's global generator,
-    which training seeds.
+    An ensemble is the objective's business: a batch repeated M times
+    (``batch.repeat_interleave(M)``) advances M members of each window, each
+    row with its own noise. The library seeds its own rollouts (validation,
+    ``samudra eval``); seed torch yourself before any other rollout you want
+    to repeat.
     """
 
-    def __init__(self, network: NoisySamudra, **kwargs: Any) -> None:
-        super().__init__(network, **kwargs)
-        self.noise_channels = network.noise_channels
-        # Library gap: step and forecast take no generator or seed, so
-        # reproducible members need a generator the emulator owns.
-        self.generator: torch.Generator | None = None
-
-    def set_noise_seed(self, seed: int | None) -> None:
-        """Draw noise from a generator seeded with ``seed`` (None: the global one)."""
-        if seed is None:
-            self.generator = None
-        else:
-            self.generator = torch.Generator(self.device).manual_seed(seed)
-
     def predict(self, state, forcing, ctx, **inputs):
-        noise = inputs.pop("noise", None)
-        if noise is None:
-            b, _, h, w = state.history.shape
-            noise = torch.randn(
-                (b, self.noise_channels, h, w),
-                generator=self.generator,
-                device=state.history.device,
-                dtype=state.history.dtype,
-            )
-        output = self.network(state.history, forcing, ctx, noise=noise, **inputs)
+        network = self.network
+        assert isinstance(network, NoisySamudra)
+        b, _, h, w = state.history.shape
+        noise = torch.randn(
+            (b, network.noise_channels, h, w),
+            device=state.history.device,
+            dtype=state.history.dtype,
+        )
+        output = network(state.history, forcing, ctx, noise=noise, **inputs)
         return output, state.memory
 
 
@@ -386,32 +359,20 @@ class CRPSSamudraConfig(SamudraConfig):
             )
         return self
 
-    def build_network(  # type: ignore[override]
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> NoisySamudra:
-        samudra = super().build_network(
-            prog_channels, boundary_channels, out_channels, input_steps, grid_sizes
-        )
+    def build_network(self, spec: NetworkSpec) -> NoisySamudra:
+        samudra = super().build_network(spec)
+        assert isinstance(samudra, sam.models.Samudra)
         return NoisySamudra(samudra, self.noise_channels, self.checkpoint_unet)
 
-    def build(self, data: sam.OceanData) -> EnsembleEmulator:
-        # Library gap: a model config can't choose the emulator class; the
-        # stock build wraps build_network's network in a plain Emulator. So
-        # this builds that one and moves its parts into the ensemble emulator.
-        stock = super().build(data)
-        network = stock.network
-        assert isinstance(network, NoisySamudra)
-        return EnsembleEmulator(
-            network,
-            out_channels=stock.out_channels,
-            input_steps=stock.input_steps,
-            target=stock.target,
+    def build_emulator(
+        self, network: nn.Module, *, data: sam.OceanData, target: Target
+    ) -> SamplingEmulator:
+        emulator = SamplingEmulator.for_data(
+            network, data, target=target, precision=self.precision
         )
+        # Library gap: for_data is typed to return Emulator, not Self.
+        assert isinstance(emulator, SamplingEmulator)
+        return emulator
 
 
 # --- The ensemble objective ---------------------------------------------------
@@ -425,6 +386,13 @@ class EnsembleRollout:
     cuts the gradient through the rollout state, as ``Rollout``'s does.
     """
 
+    #: ``crps`` is the ensemble's CRPS, the loss without its sum over steps;
+    #: ``spread`` the members' root-mean-square spread about their mean. Both
+    #: are reported in training and, for one step, in validation, so
+    #: ``validation_score: {metric: crps, mode: min}`` selects by ensemble skill.
+    metric_names: ClassVar[tuple[str, ...]] = ("crps", "spread")
+    reports_loss_per_channel: ClassVar[bool] = True
+
     def __init__(self, loss: CRPS, *, members: int, detach_every: int = 0) -> None:
         if members < 2:
             raise ValueError(f"an ensemble needs at least 2 members, got {members}")
@@ -436,29 +404,54 @@ class EnsembleRollout:
         return Window(steps=stage.length)
 
     def loss(self, emulator: sam.Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        def expand(x: torch.Tensor) -> torch.Tensor:
-            return x.repeat_interleave(self.members, dim=0)
+        crps, spread = self._rollout(emulator, batch, len(batch.steps))
+        total = crps.sum(dim=0)
+        return TrainBatchOutput(
+            total.mean(),
+            loss_per_channel=total,
+            metrics={
+                "crps": crps.detach().mean(),
+                "spread": spread.detach().mean().sqrt(),
+            },
+        )
 
-        per_step = []
-        state = emulator.start(expand(batch[0].prognostic), batch.ctx)
-        for index, step in enumerate(batch.steps):
+    def validate(
+        self, emulator: sam.Emulator, batch: ModelBatch
+    ) -> dict[str, torch.Tensor]:
+        crps, spread = self._rollout(emulator, batch, 1)
+        return {"crps": crps.mean(), "spread": spread.mean().sqrt()}
+
+    def _rollout(
+        self, emulator: sam.Emulator, batch: ModelBatch, steps: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each of the first ``steps`` steps' per-channel CRPS and members'
+        variance, ``(steps, channels)`` each.
+
+        The recipe over the batch repeated once per member, each window's
+        members together on the batch axis (docs/concepts/rollout-recipe.md).
+        """
+        batch = batch.repeat_interleave(self.members)
+        crps, variance = [], []
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
+        for index, step in enumerate(batch.steps[:steps]):
             if index > 0 and self.detach_every and index % self.detach_every == 0:
                 state = state.detach()
-            inputs = {name: expand(value) for name, value in step.inputs.items()}
-            prediction, state = emulator.step(
-                state, expand(step.forcing), batch.ctx, **inputs
+            prediction, next_state = emulator.step(
+                state, step.forcing, batch.ctx, **step.inputs
             )
             # Score in the target's coordinates, relative to the true history:
             # it is the same for every member, so all members share one label.
             # For one trajectory this equals what Rollout compares.
-            members, labels = emulator.loss_coordinates(
-                expand(step.prognostic), prediction, expand(step.label)
+            truth = sam.RolloutState(step.prognostic)
+            members, labels, ctx = emulator.loss_coordinates(
+                truth, prediction, step.label, batch.ctx
             )
             members = members.unflatten(0, (-1, self.members))
             label = labels.unflatten(0, (-1, self.members))[:, 0]
-            per_step.append(self.crps.ensemble(members, label, batch.ctx))
-        total = torch.stack(per_step).sum(dim=0)
-        return TrainBatchOutput(total.mean(), total)
+            crps.append(self.crps.ensemble(members, label, ctx))
+            variance.append(area_mean(members.detach().var(dim=1), ctx))
+            state = next_state
+        return torch.stack(crps), torch.stack(variance)
 
 
 @sam.register_objective("crps_ensemble")
@@ -504,16 +497,15 @@ def ensemble_scores(
     # Library gap: forecast() and `samudra eval` run one trajectory: no
     # members, no seeds, and no ensemble metrics. This repeats forecast's loop
     # over the validation rollout, with the members as the batch.
-    if not isinstance(emulator, EnsembleEmulator) and members != 1:
+    if not isinstance(emulator, SamplingEmulator) and members != 1:
         raise ValueError(f"{type(emulator).__name__} is deterministic: use members=1")
     dataset = data.validation_rollout()
     if not 1 <= steps <= len(dataset):
         raise ValueError(f"steps must be in [1, {len(dataset)}], got {steps}")
     device = emulator.device
     dataset.to(device)
-    if isinstance(emulator, EnsembleEmulator):
-        emulator.set_noise_seed(seed)
-    area = data.validation_source.spherical_area_weights.to(device)
+    torch.manual_seed(seed)
+    ctx = dataset.ctx
     names = data.layout.prognostic_var_names
     out_steps = data.output_steps
 
@@ -534,15 +526,14 @@ def ensemble_scores(
                     **{k: v.to(device).repeat(members, 1) for k, v in inputs.items()},
                 )
                 label = dataset.inference_target(step).to(device)
-                wet = dataset.ctx.label_mask
                 mean = prediction.mean(dim=0, keepdim=True)
-                mse = area_mean((mean - label).square(), area, wet)
+                mse = area_mean((mean - label).square(), ctx)
                 variance = (
-                    area_mean(prediction.var(dim=0, keepdim=True), area, wet)
+                    area_mean(prediction.var(dim=0, keepdim=True), ctx)
                     if members > 1
                     else torch.zeros_like(mse)
                 )
-                crps = fair_crps(prediction[None], label, area, wet, alpha=1.0)
+                crps = fair_crps(prediction[None], label, ctx, alpha=1.0)
                 for channel in range(mse.shape[0]):
                     rows.append(
                         {

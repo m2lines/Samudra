@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798791284559,
+  "lastUpdate": 1798792924434,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16278,6 +16278,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.2491310452898557",
             "extra": "mean: 17.767328053199993 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c8228b41d3eabde666728d8bee2e353f85cef705",
+          "message": "Extend the step context by subclassing, and build a context with a grid per window (#1175)\n\nWritten by Claude Code (Opus 5.5). This PR makes the step context the\nplace for what a network or loss needs that Samudra doesn't know about.\nUsers subclass `sam.StepContext` with keyword fields and derive an\nextended copy with `from_context`, and `to()` and `tensors()` carry the\nnew fields' tensors. `Geometry.from_grid` also takes a grid per window,\nas the LLC4320 port needs for the 13 faces of its lat-lon-cap grid on\nthe batch axis. A new concepts page covers what the context holds, how\nto build one, and how to extend it. Stacked on #1174 (the page uses\n`sam.BatchGrid`, which #1174 exports), which is stacked on #1170.\n\n<details>\n<summary>What changes, and what it doesn't do</summary>\n\n### Why\n\n#1169 settled that features go in the component that owns their category\nrather than changing a contract. The context owns \"what every step\nshares\". Before this PR a user couldn't add to it without copying it\ninto their own class. That meant losing `to()`, `tensors()` and\n`label_mask`, or reaching into private fields.\n\n### Extending the context\n\n```python\n@dataclasses.dataclass(frozen=True, kw_only=True)\nclass TidalContext(sam.StepContext):\n    tidal_phase: torch.Tensor\n\nctx = TidalContext.from_context(batch.ctx, tidal_phase=phase)\n```\n\n- `from_context(ctx, **fields)` keeps the base context's parts and\nshares their tensors; it doesn't copy them.\n- `to(device)` moves a subclass's tensors too: its fields, and tensors\ninside tuples, lists and dicts (via torch's pytree, as `RolloutState`\nalready does). Fields that aren't tensors, such as a `torch.Generator`,\nare kept as they are.\n- `tensors()` lists them as well, so the asynchronous loader's stream\nbookkeeping keeps their memory alive.\n\n### A grid per window\n\n`Geometry.from_grid` accepts `lat`, `lon` and `area` shaped `(windows,\ny, x)` and `wet` shaped `(windows, levels, y, x)`, and keeps them as\ngiven. Reductions then give one value per window. A test builds the\n13-face LLC context by hand: masks per face, `label_mask` per face, and\nmeans per face.\n\n### Limits (documented on the page)\n\n- The library's own contexts are the base class: `OceanData`'s batches,\nvalidation and `samudra eval`. An extension an objective adds reaches\nonly the rollouts that objective runs.\n- There is no data hook to build an extended context in the loader yet.\nNo user needs one today.\n- `batch.repeat_interleave(M)` shares the context between members.\nPer-window extension tensors must be repeated by the user.\n\n### Docs\n\n- `docs/concepts/step-context.md`, added to the Concepts nav: what the\ncontext holds, grids whose areas are unknown, building one by hand,\nextending it, and the limits.\n\n### Checks\n\n- `tests/test_step_context.py`, `test_public_names`, `test_ensembles`\nand `test_stepper` pass.\n- `pre-commit run --all-files` is clean.\n\nPublic API: adds `StepContext.from_context`. `Geometry.from_grid` also\naccepts per-window `(windows, y, x)` grids. Nothing changes for existing\ncallers.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T08:17:52Z",
+          "tree_id": "3d64345bb22371ac7123cfaad8ebdb2f0ef50e91",
+          "url": "https://github.com/m2lines/Samudra/commit/c8228b41d3eabde666728d8bee2e353f85cef705"
+        },
+        "date": 1798792921722,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.014108021939099,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00613320575418986",
+            "extra": "mean: 986.0882454000091 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3404561224103492,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006954992118691146",
+            "extra": "mean: 2.9372360612000024 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05792663922091462,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1421179702210922",
+            "extra": "mean: 17.263214532200003 sec\nrounds: 5"
           }
         ]
       }

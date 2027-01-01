@@ -543,8 +543,17 @@ class CanonicalSource:
 
     @cached_property
     def grid_size(self) -> GridSize:
-        res = self.resolution
-        return res[0].shape[0], res[1].shape[0]
+        """The horizontal shape ``(y, x)``: of the 2-D lat and lon a
+        curvilinear grid carries, or of the 1-D axes of a rectilinear one.
+        """
+        lat, lon = self.resolution
+        if lat.ndim == 2:
+            if lon.shape != lat.shape:
+                raise ValueError(
+                    f"2-D lat {tuple(lat.shape)} and lon {tuple(lon.shape)} differ"
+                )
+            return lat.shape[0], lat.shape[1]
+        return lat.shape[0], lon.shape[0]
 
     @cached_property
     def spherical_area_weights(self) -> Grid:

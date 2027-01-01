@@ -177,6 +177,8 @@ overrides = [
   # Copied verbatim from the implementation under comparison; rewriting it to
   # satisfy a type checker would stop it being that implementation.
   { module = [ "tests.reference.*" ], ignore_errors = true },
+  # Its ignores mark pairings that must stay type errors.
+  { module = [ "tests.test_train_batch" ], warn_unused_ignores = true },
   { module = [
     "cftime.*",
     "scipy.*",

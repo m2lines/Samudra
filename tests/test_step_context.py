@@ -13,8 +13,8 @@ import torch
 import samudra as sam
 from samudra.config import TrainConfig
 from samudra.geometry import Geometry
-from samudra.utils.ctx import BatchGrid
 from samudra.metrics.kernels import EARTH_RADIUS_M
+from samudra.utils.ctx import BatchGrid
 from samudra.variables import Variables, VariableView
 from tests.conftest import DEFAULT_CONFIG
 

@@ -370,7 +370,7 @@ class CRPSSamudraConfig(SamudraConfig):
         emulator = SamplingEmulator.for_data(
             network, data, target=target, precision=self.precision
         )
-        # Library gap: for_data is typed to return Emulator, not Self.
+        # Library gap: for_data is typed to return Emulator, not Self (#1185).
         assert isinstance(emulator, SamplingEmulator)
         return emulator
 

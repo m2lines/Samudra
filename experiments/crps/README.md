@@ -233,8 +233,8 @@ Revised in January 2027 against `main` after 0.6.0rc0 (the port was written in D
   strictly. So the CRPS model can't start from a trained control, even though it starts as one.
 - **The mock OM4 data isn't public.** `tests/conftest.py` builds it, so a plugin's tests find its cache by
   convention and skip without it.
-- **`Target` isn't in `samudra`'s namespace**, though `build_emulator` takes one, and `Emulator.for_data` is typed
-  to return `Emulator`, not `Self`, so a subclass's `build_emulator` narrows what it gets.
+- **`Emulator.for_data` is typed to return `Emulator`, not `Self`**, so a subclass's `build_emulator` narrows what
+  it gets (fixed in #1185).
 
 **Closed since the port**
 

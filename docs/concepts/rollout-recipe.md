@@ -226,8 +226,11 @@ Each is a small edit to a copy of the recipe.
     ```
 
 - **Noise on the initial state.** Start from `batch[0].prognostic + self.sigma * torch.randn_like(batch[0].prognostic)`.
-- **Starting from a stored state.** Start from a history the objective kept from an earlier rollout, in place of
-  `batch[0].prognostic` (replay).
+- **Starting from a stored state.** Start from a `RolloutState` the objective kept from an earlier rollout, in place of
+  `emulator.start(...)` (replay). The stored state stays the objective's: a `ModelBatch` never carries one, and the
+  library won't add one to it. So a copy of the recipe can't meet a stored state it doesn't check for, and silently
+  start from the history instead. Shared replay buffers, when they come, will hand states to the objective, not to
+  the batch.
 - **A term over the whole rollout.** Compute it in the loop, as a 0-d tensor `term`, and return
   `sam.TrainBatchOutput(loss_per_channel.mean() + self.term_weight * term, loss_per_channel=loss_per_channel, metrics={"term":
   term.detach()})`. Declare its name with `metric_names = ("term",)` on the class, so that it is logged.

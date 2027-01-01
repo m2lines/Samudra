@@ -366,3 +366,38 @@ def test_an_objective_state_a_checkpoint_could_not_load_fails_when_saved():
 
     with pytest.raises(TypeError, match=r"Entry at state\['pools'\]\['obs'\]\[0\]"):
         trainer.state_dict()
+
+
+class SometimesReconstructs(DoubleOnBothGrids):
+    """Reports ``reconstruction`` on its second batch of each epoch only."""
+
+    metric_names = ("skill", "reconstruction")
+    optional_metric_names = ("reconstruction",)
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    def loss(self, emulator: Emulator, batch: TwoGrids) -> TrainBatchOutput:
+        output = super().loss(emulator, batch)
+        self.batches += 1
+        metrics = {"skill": torch.tensor(float(self.batches))}
+        if self.batches == 2:
+            metrics["reconstruction"] = torch.tensor(5.0)
+        return TrainBatchOutput(output.loss, metrics=metrics)
+
+
+def test_a_batch_may_leave_out_an_optional_metric():
+    logs = Logs()
+    trainer = two_grid_trainer(objective=SometimesReconstructs(), callbacks=[logs])
+
+    trainer.fit(1)
+
+    assert [b.get("train/batch/reconstruction") for b in logs.batches] == [
+        None,
+        5.0,
+        None,
+    ]
+    (epoch,) = logs.epochs
+    # Each metric's mean is over the batches that reported it.
+    assert epoch["train/mean/reconstruction"] == 5.0
+    assert epoch["train/mean/skill"] == 2.0

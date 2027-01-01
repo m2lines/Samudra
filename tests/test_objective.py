@@ -194,6 +194,26 @@ def test_an_objective_reports_exactly_its_declared_scalars(metrics, problem):
         DeclaredMetrics(("a", "b")).stack(metrics, "cpu")
 
 
+def test_an_optional_metric_averages_over_the_batches_that_report_it():
+    declared = DeclaredMetrics(("skill", "reconstruction"), ("reconstruction",))
+    batches = [
+        {"skill": torch.tensor(1.0), "reconstruction": torch.tensor(4.0)},
+        {"skill": torch.tensor(3.0)},
+    ]
+    logs: dict = {}
+
+    totals = declared.stack(batches[0], "cpu") + declared.stack(batches[1], "cpu")
+    declared.log(logs, "train", totals)
+    declared.log(logs, "one", declared.stack(batches[1], "cpu"))
+
+    assert logs == {"train/skill": 2.0, "train/reconstruction": 4.0, "one/skill": 3.0}
+
+
+def test_optional_metrics_are_declared_metrics():
+    with pytest.raises(ValueError, match="optional_metric_names"):
+        DeclaredMetrics(("skill",), ("reconstruction",))
+
+
 def test_metrics_move_to_the_trainer_s_device():
     # An objective may report a CPU constant while training runs elsewhere;
     # "meta" stands in for the trainer's GPU.

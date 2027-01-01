@@ -200,7 +200,7 @@ copy and edit. This is today's `Rollout.loss`, with the parts it uses made publi
 
 ```python
 def loss(self, emulator, batch):
-    state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)  # where it starts
+    state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
     loss_per_channel = 0
     for index, step in enumerate(batch.steps):
         if self.detach_every and index and index % self.detach_every == 0:
@@ -225,7 +225,7 @@ their own:
 - replay starts from a stored state instead of `batch[0].prognostic`;
 - scheduled sampling advances the history with `step.label` instead of the prediction on a random
   fraction of steps;
-- supervision at some steps only skips the comparison when a step has no label.
+- supervision at some steps only weights each step's comparison by a mask of where truth exists.
 
 <details>
 <summary>Sketch: three variants, each a copy of the recipe with a line or two changed</summary>
@@ -235,7 +235,7 @@ class ScheduledSampling(sam.Rollout):
     """Feed the truth instead of the prediction on a shrinking fraction of steps."""
 
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
+        state = emulator.start(batch[0].prognostic, batch.ctx)
         loss_per_channel = 0
         for index, step in enumerate(batch.steps):
             prediction, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
@@ -250,8 +250,8 @@ class ScheduledSampling(sam.Rollout):
 # Error persistence: the comparison uses the label plus the error carried so far,
 #     error = emulator.newest(state.history) - emulator.newest(batch[index].prognostic)
 # (`newest` takes the latest state out of a history whose channels are flattened over input steps.)
-# Supervision at some steps only: the comparison is wrapped in
-#     if step.label is not None:
+# Supervision at some steps only: each step's comparison is weighted by a
+# mask of where truth exists (see 2.4).
 ```
 
 </details>
@@ -261,12 +261,11 @@ happen inside `step`, and an ensemble (1.5) is the same loop over a repeated bat
 gets them without changes. Keeping features in the parts is also what keeps copies from drifting as
 the library changes. The parts are:
 
-- `Emulator.start(history, ctx, **inputs)`. It takes inputs, like
-  `step`, so a learned initializer that builds the first state from observations, their masks and a
-  forcing history (as the observation task's does) is a `start` override. A training batch supplies
-  them as `batch.start_inputs`, empty unless something declares them (2.4); the inference dataset
-  behind `forecast`, rollout validation and `samudra eval` supplies the same declared inputs, and
-  every library caller of `start` (the dynamic loss's fresh estimate included) passes them.
+- `Emulator.start(history, ctx)`. A learned initializer that builds the first state is a `start`
+  override. After the freeze, `start` may also take inputs, as `step` does, so an initializer can
+  read observations, their masks and a forcing history (as the observation task's does). That is a
+  compatible change: they would arrive as `batch.start_inputs`, empty unless something declares them
+  (2.4).
 - `step`; `loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)`, which
   puts the prediction and the label in the coordinates the loss compares (increments, for an
   increments target); `advance_history` (made public);
@@ -725,23 +724,25 @@ their windows came from.**
   step length (5 days, or 6 across a leap-year boundary) follows from it. The Rust loader can't
   supply step inputs today, which the Otter port hit, so this needs a loader change.
 - Step inputs are declared by whatever uses them. Today only the emulator declares them (its
-  `inputs` class attribute), and the default `predict` hands all of them to the network. Instead,
-  the network, `start` and each corrector (2.6) declare their own, the emulator asks the data for
-  their union, and each component receives only what it declared. Inputs that `start` declares
-  arrive once per batch, as `batch.start_inputs`; the observation task's initializer reads 19 steps
-  of observed surface fields through them.
+  `inputs` class attribute), and the default `predict` hands all of them to the network. Later, the
+  network, `start` and each corrector (2.6) declare their own, the emulator asks the data for their
+  union, and each component receives only what it declared. Inputs that `start` declares arrive once
+  per batch, as `batch.start_inputs`; the observation task's initializer reads 19 steps of observed
+  surface fields through them. This waits for its first user, because it is compatible: a network
+  that declares nothing keeps receiving every input, as now, and `start` gains an optional
+  `**inputs` that stays empty unless something declares them (#1176).
 - The forcing over the interval a step predicts, as well as at its input times, is a step input
   like any other (`forcing_over_step`). A budget corrector needs the surface flux into the ocean
   during the step it corrects.
 
 *Labels, observations and origins.*
 
-- `step.label` becomes optional (`Tensor | None`) before the freeze, so code written against the
-  frozen API already handles a step without dense truth. The batch code that assumes a label is
-  updated with it: progress counting (which reads the first label's shape), pinning, collation, and
-  the stream bookkeeping that keeps the native loader from reusing memory too early. New batch
-  fields (`start_inputs`, and later observations and per-tile context tensors) join that
-  bookkeeping for the same reason.
+- `step.label` stays a tensor (#1176). Only one planned use has steps without dense truth (the
+  observation task), and it doesn't need an optional label. Supervision at some steps or cells is a
+  mask on the comparison. Training on observations alone is a loader's own batch type (3.3), which
+  carries observations and no label, with an objective that reads them. New batch fields
+  (`start_inputs`, and later observations and per-tile context tensors) join the stream bookkeeping
+  that keeps the native loader from reusing memory too early.
 - Later, when the observation task moves onto the library, a step also carries
   `step.observations`: named `Observation(values, mask, interval, channels)` entries, such as
   gridded SST and SSH at some steps, or a monthly mean of interior profiles that spans several
@@ -766,8 +767,7 @@ for step in batch.steps:
     interval = step.inputs["interval"]                     # a declared step input
     days = (interval.end - interval.start).days            # 5, or 6 across a leap year
 
-    if step.label is not None:                             # dense truth, when there is one
-        loss = loss + mse(prediction, step.label, ctx)
+    loss = loss + mse(prediction, step.label, ctx)         # dense truth
     if "sst" in step.observations:                         # later: observed at some steps only
         sst = step.observations["sst"]                     # an Observation
         err = surface_temperature(prediction) - sst.values
@@ -1105,9 +1105,10 @@ Each step is a small PR. After each, update the ports to drop the code it replac
 lines removed. Steps 1–4 change public signatures or contracts (among them `start`'s,
 `after_batch`'s new `progress` argument, precision moving to the emulator, `validation_score`'s
 form, `StepContext` becoming a class, and the horizontal axes
-named `y` and `x`), so they land before the API freeze on 2027-01-08, as do two parts of step 5: an
-optional `step.label` with the batch code that reads it, and step inputs declared by the components
-that use them. The rest only adds to public types.
+named `y` and `x`), so they land before the API freeze on 2027-01-08. The rest only adds to public
+types. Step 5 once had two parts planned before the freeze, an optional `step.label` and step
+inputs declared by the components that use them; neither is needed now, and the second is
+compatible when it is (#1176).
 
 1. The public batch types (1.4), `build_emulator`, the U-Net fields' move and registered padding
    (1.1), metrics with declared names, `validation_score` with a direction, and the callback order
@@ -1122,9 +1123,8 @@ that use them. The rest only adds to public types.
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
    This touches `data/` too. Each `Variables` view gives the indices of its own layout (a
    prediction's index is not a forcing index); the indices are plain ints (see 2.3).
-5. Time intervals, declared step inputs, forcing over the predicted interval, the optional label,
-   and origins, including the Rust loader's step inputs (2.4); then correctors (2.6), which use
-   them.
+5. Time intervals, declared step inputs, forcing over the predicted interval, and origins,
+   including the Rust loader's step inputs (2.4); then correctors (2.6), which use them.
 6. Grid-aware blocks and conditioning through the U-Net, with registered norm types (2.5), accepted
    when Otter's Swin blocks mask land inside Samudra's U-Net.
 7. `Emulator.rollout` and `forecast(forcing=)` (4.1), then the loading seam (4.2).

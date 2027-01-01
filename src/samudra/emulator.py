@@ -240,7 +240,7 @@ class Emulator(torch.nn.Module):
         return torch.autocast(self.device.type, dtype=torch.bfloat16)
 
     def start(
-        self, history: Prognostic, ctx: StepContext, **inputs: Any
+        self, history: Prognostic | None, ctx: StepContext, **inputs: Any
     ) -> RolloutState:
         """The state a rollout begins from, given its input history.
 
@@ -249,8 +249,20 @@ class Emulator(torch.nn.Module):
         what the emulator declared in ``start_inputs``, and empty unless it
         declared some. A rollout passes them on, as ``emulator.start(
         batch[0].prognostic, batch.ctx, **batch.start_inputs)``, so a learned
-        initializer can read data that isn't a history of states.
+        initializer can read data that isn't a history of states. An override
+        reads them from ``inputs``, as ``predict`` does.
+
+        ``history`` is ``None`` when the start inputs replace it: a learned
+        initializer that infers the first states from observations has no
+        history of states to take, and data of its own, whose batches hold
+        none, passes ``None``. The default start needs a history.
         """
+        if history is None:
+            raise ValueError(
+                f"{type(self).__name__} starts from a history of states, but "
+                "got None; an emulator whose start inputs replace the history "
+                "overrides start"
+            )
         return RolloutState(history)
 
     def predict(

@@ -200,6 +200,14 @@ def test_rollout_starts_from_the_batch_s_start_inputs():
     assert _predictions_seen(emulator, batch) == [7.0, 7.0]
 
 
+def test_the_default_start_refuses_a_missing_history():
+    emulator = Emulator(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
+    with pytest.raises(ValueError, match="got None"):
+        emulator.start(None, one_cell_grid())
+
+
 def test_declaring_start_inputs_needs_a_start_that_reads_them():
     with pytest.raises(TypeError, match="doesn't override start"):
 

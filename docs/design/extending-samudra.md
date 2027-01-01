@@ -265,7 +265,9 @@ the library changes. The parts are:
 - `Emulator.start(history, ctx, **inputs)`. A learned initializer that builds the first state is a
   `start` override. Like `step`, `start` takes inputs the emulator declares (`start_inputs`), so an
   initializer can read observations, their masks and a forcing history, as the observation task's
-  does. They arrive once per window as `batch.start_inputs`, which is empty unless something
+  does. The history may be `None` when those inputs replace it: the observation initializer infers
+  the first states from surface observations and has no history of states. They arrive once per
+  window as `batch.start_inputs`, which is empty unless something
   declares them (2.4). Adding it after the freeze would not break an existing emulator, but it would
   break copies of the recipe: the recipe is meant to be copied, and a copy made without
   `**batch.start_inputs` would never pass an initializer its inputs. So it lands before the freeze.

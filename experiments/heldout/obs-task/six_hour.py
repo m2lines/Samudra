@@ -611,7 +611,7 @@ class SnapshotArchive:
         )
         np.testing.assert_allclose(ds.lat.values, self.grid["lat"], atol=1e-8)
         np.testing.assert_allclose(ds.lon.values, self.grid["lon"], atol=1e-8)
-        self.thickness = self._thickness(ds)
+        self.thickness = self._thickness()
         self.llc_times = pd.DatetimeIndex(ds.time.values)
         self.times = pd.date_range(
             self.proof["time_start"],
@@ -645,17 +645,17 @@ class SnapshotArchive:
             raise ValueError(f"{path} has a nonpositive or nonfinite increment RMS")
         return torch.as_tensor(scale, dtype=torch.float32)
 
-    @staticmethod
-    def _thickness(ds: xr.Dataset) -> np.ndarray:
-        for name in ("drF", "dz", "thkcello"):
-            if name in ds:
-                values = np.asarray(ds[name].values, dtype=np.float64)
-                if values.shape == (LLC_LEVELS,):
-                    return values
-        raise ValueError(
-            "the LLC store has no per-level thickness (drF or dz) of "
-            f"{LLC_LEVELS} levels, which the geometry needs"
-        )
+    def _thickness(self) -> np.ndarray:
+        """Each level's thickness, from the preparation's grid (the coarsened
+        LLC store has no vertical coordinate).
+        """
+        values = np.asarray(self.grid.get("thickness"), dtype=np.float64)
+        if values.shape != (LLC_LEVELS,) or not (values > 0).all():
+            raise ValueError(
+                f"grid.npz needs {LLC_LEVELS} positive level thicknesses, got "
+                f"shape {values.shape}"
+            )
+        return values
 
     def offsets(self, steps: int) -> np.ndarray:
         """Each frame's offset from the initialized time, history then forecast."""

@@ -26,8 +26,13 @@ Each branch is stacked on the one before it:
 - Multi-step fine-tuning on top of it helps. It lowers day-30 observed SST error from
   0.69 to 0.62 °C against a control that trains just as long on the base recipe.
 - LLC still doesn't improve the observation forecast: the observations-only arm
-  is best on SST (0.53 °C at day 30). LLC training does keep LLC skill, for example
-  surface velocity 0.13 against 0.27 m/s.
+  is best on SST (0.53 °C at day 30).
+- But the observations-only arm's good surface hides a growing instability below
+  it. A small disturbance to its starting state grows 11× in temperature and salinity
+  by day 30, and still accelerating. Its velocity fields become 68× rougher at every depth.
+  The LLC-trained arm stays flat on every such measure. The recipe tames the surface;
+  LLC training still stabilizes the velocities and the interior (see
+  [Attribution](#attribution-what-keeps-the-rollouts-stable)).
 - All of this is one seed, on LLC targets that still contain tides (#1051).
 
 ## The recipes
@@ -115,7 +120,7 @@ of the base run.
 | Base recipe, mixed @4000 (after obs-only cooldown) | 1.17 | 0.175 |
 | C: base recipe continued | 1.25 | 0.124 |
 | A: multi-step, mixed | 1.02 | 0.126 |
-| B: multi-step, observations only | 1.33 | 0.269 |
+| B: multi-step, observations only (LLC input path untrained) | 1.33 | 0.269 |
 
 For scale, #1056's long runs (10,000+ updates, same script and origins) reached day-30
 observed SST of 0.79–1.27 °C and SSH of 30–35 cm when mixed, and 2.5–4.4 °C and
@@ -127,11 +132,74 @@ observed SST of 0.79–1.27 °C and SSH of 30–35 cm when mixed, and 2.5–4.4 
 - Multi-step fine-tuning beats the same number of updates on the base recipe
   (A against C) on observed SST and SSH from day 7, and on LLC surface temperature.
 - B is best on observed SST. LLC training is worth about 0.09 °C of day-30 SST in the
-  wrong direction, as in #1056. What LLC buys is LLC skill: A's surface velocity error
-  is half of B's, and the base run's obs-only cooldown erases it (0.122 → 0.175).
+  wrong direction, as in #1056.
+- On LLC start dates, the base run's obs-only cooldown erases its velocity skill
+  (0.122 → 0.175 m/s). B's LLC row isn't a fair comparison: B never trained its
+  LLC input adapter (an identity 1×1 convolution per task), so it sees LLC inputs
+  through an untrained path.
 - Mixed arms are worse than observation-trained ones on day-1 SSH (1.1–1.3 against
   0.5–0.6 cm). The cooldown removes that gap, so a short obs-only phase after
   multi-step fine-tuning may be worth testing.
+
+## Attribution: what keeps the rollouts stable?
+
+`llc-obs-attribution/rollout_attribution.py` rolls each checkpoint 30 days from the
+same origins and records, per day and channel:
+- **growth:** the RMS difference between a rollout from the initialized state and
+  one from that state plus white noise of 1 q per channel, divided by the noise RMS.
+  Below 1 means the model damps a disturbance.
+- **roughness:** the mean square of the prediction minus its 3×3 wet-neighbour mean,
+  a measure of grid-scale noise.
+- **drift:** the mean, RMS and largest value of the normalized prediction.
+
+On 16 December we ran it on #1056's long runs (β₂ 0.95, 10,000 and 11,000
+updates), whose observation-only run reached 4.4 °C SST error by day 30. There the
+observation-only model amplified a disturbance 17× within a day and became
+hundreds of times rougher everywhere, while the mixed one didn't. We credited
+LLC4320 with the stability. This section adds arms A and B.
+
+Observation origins (60). Values are medians over origins of each variable group's
+mean over channels. "Roughness ×" is day 30 over day 1. "Interior T structure" is
+the RMS of the normalized interior temperature (levels 10 and deeper) on day 1, where 0
+means the model predicts the mean everywhere.
+
+| Checkpoint | T/S growth, day 1 | T/S growth, day 30 | u/v growth, day 30 | T/S roughness × | u/v roughness × | SSH roughness × | Interior T structure | Largest \|u\| (σ), day 30 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| #1056 observations only @11000 | 17.1 | 215 | 3.46 | 563 | 536 | 243 | 0.142 | 21.9 |
+| #1056 mixed @11000 | 5.07 | 4.62 | 0.182 | 3.15 | 1.3 | 24.3 | 0.527 | 2.79 |
+| A: multi-step, mixed | 1.31 | 1.79 | 0.069 | 1.71 | 1.17 | 0.48 | 0.443 | 3.48 |
+| B: multi-step, observations only | 1.19 | 10.9 | 4.37 | 5.15 | 67.8 | 0.39 | 0.246 | 50.1 |
+
+The @10000 checkpoints of the long runs look the same as @11000.
+
+**What this says:**
+- **The new recipe removes the first-day amplification, with or without LLC.** Both
+  arms start at 1.2–1.3× against 5× and 17× for the long runs. Both damp and smooth
+  SSH, which roughened 24× even in the mixed long run.
+- **Without LLC, velocities are still unstable.** B's velocity perturbations grow
+  4.4× by day 30, against 0.07× for A. Its velocity fields get 68× rougher. For
+  eastward velocity that's 50–130× in every depth band, least at the surface, so
+  it isn't a surface problem spreading down. Its largest eastward velocity reaches 50 standard deviations by day 30.
+- **B's interior perturbation growth is still accelerating.** T/S growth goes 1.2, 2.9, 5.1
+  and 10.9 at days 1, 7, 16 and 30. That's a doubling time of about 13 days late in
+  the month, with no sign of leveling off. It is almost the same on every origin
+  (10.9–11.0 at day 30), so it looks like a mode of the model, not of the flow.
+- **None of this shows in B's surface scores yet.** SST and SSH are the only fields
+  scored on observation origins, and B is best on SST through day 30. We expect
+  longer rollouts to expose it; that is untested.
+- **A is the most stable checkpoint on every measure.** LLC
+  training now earns its keep in the velocities and the interior, not the surface.
+- **B infers a thinner interior** (structure 0.25, against 0.44 for A), though
+  more than the long observation-only run (0.14).
+
+Fields, error maps at days 1, 7, 14 and 30, and the per-day tables are on Beta under
+`attribution-20261215/{long-runs-beta0.95,msft-A,msft-B}/`. To reproduce the table,
+copy the three `rollout_daily.parquet` files and run:
+
+```bash
+uv run --with duckdb python experiments/llc-obs-attribution/summarize_attribution.py \
+  long-runs-beta0.95/rollout_daily.parquet msft-A/rollout_daily.parquet msft-B/rollout_daily.parquet
+```
 
 ## Caveats
 
@@ -143,9 +211,8 @@ observed SST of 0.79–1.27 °C and SSH of 30–35 cm when mixed, and 2.5–4.4 
 - A, B and C have no post-training phase; the base @4000 does. Compare A with C, not
   A with the base @4000.
 - The 24 LLC origins span under four weeks of 2012, so the LLC numbers are noisy.
-- Attribution rollouts (`llc-obs-attribution/rollout_attribution.py`, jobs 250518,
-  251497, 251498) ran and are on Beta under `attribution-20261215/`, but aren't
-  analysed here.
+- The attribution diagnostics are from observation origins, where there is no
+  interior truth: they measure how the forecast behaves, not whether it is right.
 
 ## What to port (#1147)
 
@@ -183,6 +250,10 @@ Stage jobs and their parent checkpoints are listed in
 | Base, mixed @3000 and @4000 | 250342 | 938f7589a | `residual-screen-20261212/rollouts/mixed-residual-state-replay/` |
 | Base, observations only @3000 and @4000 | 250840 | 3951a48a5 | `multistep-finetune-20261215/rollouts/twin/` |
 | Arms A, B, C | 250842, 250843, 250841 | 3951a48a5 | `multistep-finetune-20261215/rollouts/msft-{A,B,C}/` |
+| Attribution, #1056 long runs @10000 and @11000 | 250518 | 3951a48a5 | `attribution-20261215/long-runs-beta0.95/` |
+| Attribution, arms A and B | 251497, 251498 | 3951a48a5 | `attribution-20261215/msft-{A,B}/` |
+
+Attribution used white noise of 1 q from `increment_rms_tidal_v1.npz`, seeded per origin.
 
 Every rollout manifest records the same preparation hash (`3fb27c8f…`) and
 evaluation code hash (`bf1ec275…`). Each output directory has

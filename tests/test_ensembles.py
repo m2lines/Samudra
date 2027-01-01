@@ -18,9 +18,7 @@ from tests.conftest import make_step_context
 def _unmeasured(ctx):
     """``ctx`` on a grid whose coordinates and areas aren't known, as a curved
     grid without its store's areas is."""
-    geometry = dataclasses.replace(
-        ctx.geometry, _lat=None, _lon=None, _area=None, _unknown="not read"
-    )
+    geometry = dataclasses.replace(ctx.geometry, lat=None, lon=None, area=None)
     return dataclasses.replace(ctx, geometry=geometry)
 
 

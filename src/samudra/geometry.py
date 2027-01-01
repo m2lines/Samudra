@@ -28,14 +28,15 @@ class Geometry:
 
     - ``wet``: each depth level's wet mask, ``(1|B, levels, y, x)``; a
       variable without depth is on level 0. A channel's mask is its level's.
-    - ``lat``, ``lon``: each cell's center, in degrees, ``(1|B, y, x)``.
-    - ``area``: each cell's area in m², ``(1|B, y, x)``.
+    - ``lat``, ``lon``: each cell's center, in degrees, ``(1|B, y, x)``, or
+      None where unknown.
+    - ``area``: each cell's area in m², ``(1|B, y, x)``, or None where unknown.
 
-    A grid always knows its wet masks, which is all a training step needs. It
-    knows its coordinates and areas when they can be computed (a rectilinear
-    grid with at least two cells along each axis) or were read from the
-    store; otherwise reading them, or a reduction that needs them, raises
-    and says why. So data on a grid Samudra can't measure yet still trains.
+    Some grids' coordinates and areas are unknown. Samudra computes them for
+    a rectilinear grid, except its areas when an axis has one cell, and
+    doesn't yet read a curved grid's from its store. The wet masks are always
+    known, and they are all a training step needs, so data on such a grid
+    still trains; only the reductions, which need areas, can't be used.
 
     Reductions (``mean``, ``integral``, ``volume``) take each channel's depth
     level (``levels=``, from ``ctx.variables``), so a channel is reduced over
@@ -49,37 +50,15 @@ class Geometry:
     wet: torch.Tensor
     # Each level's nominal thickness in m, ``(levels,)``; see the class docs.
     _thickness: torch.Tensor
-    # None where unknown; ``_unknown`` says why, for the error reading it raises.
-    _lat: torch.Tensor | None = None
-    _lon: torch.Tensor | None = None
-    _area: torch.Tensor | None = None
-    _unknown: str = ""
-
-    @property
-    def lat(self) -> torch.Tensor:
-        return self._known("lat")
-
-    @property
-    def lon(self) -> torch.Tensor:
-        return self._known("lon")
-
-    @property
-    def area(self) -> torch.Tensor:
-        return self._known("area")
-
-    def _known(self, name: str) -> torch.Tensor:
-        value = getattr(self, f"_{name}")
-        if value is None:
-            raise ValueError(f"this grid's {name} isn't known: {self._unknown}")
-        return value
+    lat: torch.Tensor | None = None
+    lon: torch.Tensor | None = None
+    area: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         grid = self.wet.shape[-2:]
         for name in ("lat", "lon", "area"):
-            tensor = getattr(self, f"_{name}")
+            tensor = getattr(self, name)
             if tensor is None:
-                if not self._unknown:
-                    raise ValueError(f"say why {name} is unknown (_unknown)")
                 continue
             if tensor.ndim != 3 or tensor.shape[-2:] != grid:
                 raise ValueError(
@@ -125,40 +104,23 @@ class Geometry:
         On a rectilinear grid (``is_rectilinear(grid_type)``), ``lat`` and
         ``lon`` are its 1-D axes, and its cell areas are exact spherical areas
         between the midpoints of neighbouring centers. On a curved grid they
-        are its 2-D coordinates, and its areas must come from the store
-        (``area``); 1-D axes there are only cell indices, so its coordinates
-        are unknown. ``wet`` is ``(levels, y, x)`` and ``thickness`` each
-        level's thickness in m. What can't be known is left unknown (see the
-        class docs), not refused.
+        are its 2-D coordinates, and its areas come from the store (``area``);
+        1-D axes there are only cell indices. ``wet`` is ``(levels, y, x)``
+        and ``thickness`` each level's thickness in m. What it can't know it
+        leaves None (see the class docs).
         """
         # Coordinates may come in different dtypes (float64 lat, float32 lon).
         lat, lon = lat.double(), lon.double()
-        coords: tuple[torch.Tensor, torch.Tensor] | None
-        unknown = ""
+        coords: tuple[torch.Tensor, torch.Tensor] | None = None
         if lat.ndim == 1 and lon.ndim == 1:
             if is_rectilinear(grid_type):
-                if area is None and (len(lat) < 2 or len(lon) < 2):
-                    unknown = (
-                        f"a {len(lat)} x {len(lon)} grid has an axis of one cell, "
-                        "with no spacing to find its cells' edges from"
-                    )
-                elif area is None:
+                # An axis of one cell has no spacing to find cell edges from.
+                if area is None and len(lat) > 1 and len(lon) > 1:
                     area = torch.from_numpy(_rectilinear_area(lat, lon))
                 lat_2d, lon_2d = torch.meshgrid(lat, lon, indexing="ij")
                 coords = (lat_2d, lon_2d)
-            else:
-                unknown = (
-                    f"a {grid_type} grid's 1-D axes are cell indices; its 2-D "
-                    "coordinates and areas (areacello) aren't read from its store yet"
-                )
-                coords = None
         elif lat.ndim == 2 and lon.ndim == 2:
             coords = (lat, lon)
-            if area is None:
-                unknown = (
-                    f"a {grid_type} grid's cell areas must come from its store "
-                    "(areacello): they can't be computed from cell centers"
-                )
         else:
             raise ValueError(
                 "lat and lon must both be 1-D axes or both 2-D, got "
@@ -171,10 +133,9 @@ class Geometry:
         return cls(
             wet=wet.bool().unsqueeze(0),
             _thickness=torch.as_tensor(thickness, dtype=torch.float32),
-            _lat=leading(None if coords is None else coords[0]),
-            _lon=leading(None if coords is None else coords[1]),
-            _area=leading(area),
-            _unknown=unknown,
+            lat=leading(None if coords is None else coords[0]),
+            lon=leading(None if coords is None else coords[1]),
+            area=leading(area),
         )
 
     def _tensor_fields(self) -> dict[str, torch.Tensor]:
@@ -217,6 +178,8 @@ class Geometry:
         return torch.where(wet, x.float(), 0.0) * weights, weights
 
     def _wet_area(self, wet: torch.Tensor) -> torch.Tensor:
+        if self.area is None:
+            raise ValueError("this grid's cell areas are unknown (see Geometry)")
         # where, not a product: a store's area is often NaN on land.
         return torch.where(wet, self.area.unsqueeze(1), 0.0)
 

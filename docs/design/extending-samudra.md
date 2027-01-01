@@ -601,8 +601,8 @@ theirs, #973). Areas, too, are computed rather than read: a rectilinear grid's a
 areas between midpoints of its centers (they tile the sphere, but a polar row differs from the
 store's). A grid whose areas can't be computed (a curved grid, until sources carry their store's
 `areacello` and 2-D coordinates; an axis of one cell) still builds and trains: its wet masks are
-always known, and reading its areas or coordinates, or a reduction that needs them, raises and says
-why.
+always known, its unknown coordinates and areas are None, and only the reductions, which need
+areas, raise.
 
 **Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
 batch size. The grid's parts (geometry and masks) have a leading 1 when every window covers the same

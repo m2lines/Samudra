@@ -385,3 +385,32 @@ def test_the_trainer_asks_the_data_for_the_emulator_s_start_inputs():
     trainer.fit(1)
 
     assert [window.start_inputs for window in data.windows] == [("sst",)]
+
+
+class Doubler(Emulator):
+    """An emulator with a method of its own, which an objective may need."""
+
+    def twice(self, x: torch.Tensor) -> torch.Tensor:
+        return 2 * self.network(x)
+
+
+class NeedsDoubler:
+    def window(self, stage: TrainStage) -> Window:
+        return Window(steps=stage.length)
+
+    def loss(self, emulator: Doubler, batch: TwoGrids) -> TrainBatchOutput:
+        error = emulator.twice(batch.fine) - 4 * batch.fine
+        return TrainBatchOutput(torch.mean(error**2))
+
+
+def _an_objective_s_emulator_type_is_checked() -> None:
+    # Never run: an objective that needs a Doubler type-checks with one, and
+    # not with a plain Emulator; one that reads any Emulator takes a Doubler.
+    doubler = Doubler(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1)
+    plain = Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1)
+    curriculum = Curriculum.constant(1, batch_size=2)
+    Trainer(doubler, NeedsDoubler(), TwoGridData(), curriculum=curriculum)
+    Trainer(doubler, DoubleOnBothGrids(), TwoGridData(), curriculum=curriculum)
+    Trainer(  # type: ignore[misc]
+        plain, NeedsDoubler(), TwoGridData(), curriculum=curriculum
+    )

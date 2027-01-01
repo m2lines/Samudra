@@ -105,7 +105,8 @@ Each name below is public, and its docstring states its contract.
 
 - `emulator.start(history, ctx, **start_inputs) -> RolloutState` makes the first state from a history. An emulator with
   memory builds its first memory here, and one that declares `start_inputs` reads them too (a learned initializer's
-  observations, say).
+  observations, say). `history` may be `None` when those inputs replace it, as in an objective over a task's own
+  batches that hold no states.
 - `emulator.step(state, forcing, ctx, **inputs) -> (prediction, next_state)` makes one model call. `prediction` is
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.

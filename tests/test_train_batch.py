@@ -93,22 +93,26 @@ class TwoGridLoaders:
 @dataclasses.dataclass
 class TwoGridData:
     """Random fields on both grids, one batch an epoch for each of
-    ``load_times``, which says how long each took to load, if known.
+    ``load_times``, which says how long each took to load, if known. It
+    records each stage it loads for.
     """
 
     load_times: tuple[float | None, ...] = (0.0, 0.0, 0.0)
+    stages: list[TrainStage] = dataclasses.field(default_factory=list)
 
     def loaders(
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: DistributedConfig | None,
     ) -> TwoGridLoaders:
+        self.stages.append(stage)
         generator = torch.Generator().manual_seed(seed)
+        batch_size = stage.batch_size
 
         def batch(seconds: float | None) -> TwoGrids:
             fine = torch.randn(batch_size, CHANNELS, *FINE, generator=generator)
@@ -243,6 +247,24 @@ def test_after_batch_knows_the_epoch_and_which_batches_end_an_update():
     changed = [after != was for was, after in zip(before, objective.weights)]
     assert changed == [stepped for _, stepped in objective.seen]
     assert trainer.train_progress.optimizer_steps == 4
+
+
+def test_the_data_loads_for_the_stage_the_trainer_enters():
+    data = TwoGridData()
+    trainer = Trainer(
+        Emulator(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
+        DoubleOnBothGrids(),
+        data,
+        curriculum=Curriculum.constant(1, batch_size=2, gradient_accumulation_steps=3),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+
+    trainer.fit(1)
+
+    # The data sees where each update ends: after 3 batches of 2 on this rank.
+    assert data.stages == [
+        TrainStage(index=0, length=1, batch_size=2, gradient_accumulation_steps=3)
+    ]
 
 
 def test_a_batch_without_load_stats_logs_no_load_time():

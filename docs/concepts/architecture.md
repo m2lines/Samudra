@@ -151,7 +151,8 @@ against that protocol rather than against `ModelBatch`. It reads the data the sa
 - A *batch loader* (`samudra.datasets.TrainBatchLoader[B]`) iterates over batches of type `B`, has a length, and can
   be reshuffled each epoch (`set_epoch`) and closed.
 - *Trainer data* (`samudra.data.TrainerData[B]`) builds a stage's training and validation loaders of `B` from an
-  objective's window. `OceanData` is `TrainerData[ModelBatch]`, and also has the `layout` of the variables the model
+  objective's window and the curriculum stage (its batch size and gradient accumulation, so data that plans by
+  optimizer update knows where each update ends). `OceanData` is `TrainerData[ModelBatch]`, and also has the `layout` of the variables the model
   predicts.
 
 These are structural types: a class fits by having the right attributes and methods, without subclassing or

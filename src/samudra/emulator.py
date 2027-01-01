@@ -254,8 +254,9 @@ class Emulator(torch.nn.Module):
 
         ``history`` is ``None`` when the start inputs replace it: a learned
         initializer that infers the first states from observations has no
-        history of states to take, and data of its own, whose batches hold
-        none, passes ``None``. The default start needs a history.
+        history of states to take. An objective over a task's own batch type,
+        whose batches hold no states, passes ``None``; ``Rollout`` and a
+        ``ModelBatch`` always have a history. The default start needs one.
         """
         if history is None:
             raise ValueError(

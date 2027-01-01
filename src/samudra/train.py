@@ -660,7 +660,7 @@ class Trainer[B: TrainBatch]:
             self.loaders.close()
         self.loaders = self.data.loaders(
             window,
-            batch_size=stage.batch_size,
+            stage=stage,
             val_batch_size=self.val_batch_size,
             device=self.device,
             seed=self.seed,

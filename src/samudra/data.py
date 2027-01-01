@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 
 from samudra.constants import DataLayout
+from samudra.curriculum import TrainStage
 from samudra.datasets import (
     InferenceDataset,
     ModelBatch,
@@ -108,10 +109,13 @@ class TrainerData[B: TrainBatch](Protocol):
     The trainer doesn't need the data's variables. A per-channel loss is
     named by a ``PerChannelLoss`` callback, given the layout it follows.
 
-    ``loaders`` builds a stage's loaders (see ``StageLoaders``) for samples of
-    ``window`` (with its steps' ``inputs`` and, once per window, its
-    ``start_inputs``), in batches of ``batch_size`` (``val_batch_size`` for
-    validation), on ``device``. ``seed`` is the trainer's seed, the same on
+    ``loaders`` builds the loaders (see ``StageLoaders``) for curriculum stage
+    ``stage``: samples of ``window`` (with its steps' ``inputs`` and, once per
+    window, its ``start_inputs``), in batches of ``stage.batch_size``
+    (``val_batch_size`` for validation), on ``device``. An optimizer update
+    takes ``stage.gradient_accumulation_steps`` batches on each rank, so data
+    that plans by update (a mix that switches source each update, say) reads
+    its boundaries from the stage. ``seed`` is the trainer's seed, the same on
     every rank: shuffle with it, so that a run with the same seed sees the same
     batches, and every rank shuffles alike. ``distributed`` is the trainer's
     DDP configuration, or ``None`` on a single process; with it, give each rank
@@ -123,7 +127,7 @@ class TrainerData[B: TrainBatch](Protocol):
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
@@ -305,13 +309,14 @@ class OceanData:
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: "DistributedConfig | None" = None,
     ) -> Loaders:
-        """Shuffled training batches of ``window``, and one-step validation ones.
+        """Shuffled training batches of ``window`` for ``stage``, in batches of
+        ``stage.batch_size``, and one-step validation ones.
 
         Each batch holds samples of one preparation policy, which both Torch
         collation and the native loader require. With ``distributed``, each
@@ -320,7 +325,10 @@ class OceanData:
         train_windows = self.training_windows(window)
         val_windows = self.validation_windows(window.inputs)
         train_sampler = self._train_sampler(
-            train_windows, batch_size=batch_size, seed=seed, distributed=distributed
+            train_windows,
+            batch_size=stage.batch_size,
+            seed=seed,
+            distributed=distributed,
         )
         val_sampler: Sampler
         if distributed is not None:

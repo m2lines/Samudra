@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's U-Net as an EDM denoiser of the same scaled increment: it also
+# reads the noisy increment, and each norm is modulated by the noise level.
+# Each call samples with 18 Heun levels (35 denoiser calls); evaluate fewer with
+# --model.sampling_steps=8. Per-block checkpointing can't replay the noise
+# level, so checkpoint_unet recomputes each whole U-Net call instead.
+type: samudra_diffusion
+target:
+  type: increments
+  scale: increment_rms
+sigma_data: 1.0
+sigma_min: 0.002
+sigma_max: 80.0
+rho: 7.0
+sampling_steps: 18
+embedding_width: 64
+checkpointing: null
+checkpoint_unet: true
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: true
+unet: !include ../unet.yaml

@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Control: the stock, deterministic Samudra predicting the next increment in
+# units of its RMS (Δ-norm).
+type: samudra
+target:
+  type: increments
+  scale: increment_rms
+checkpointing: all
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: true
+unet: !include ../unet.yaml

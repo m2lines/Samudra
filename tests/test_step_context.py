@@ -172,6 +172,10 @@ def test_an_extended_context_keeps_its_parts_and_moves_its_own_tensors():
         phase: torch.Tensor
         scales: dict[str, torch.Tensor]
         generator: torch.Generator
+        phase_squared: torch.Tensor = dataclasses.field(init=False)
+
+        def __post_init__(self):
+            object.__setattr__(self, "phase_squared", self.phase**2)
 
     base = _faces_context()
     generator = torch.Generator()
@@ -185,9 +189,12 @@ def test_an_extended_context_keeps_its_parts_and_moves_its_own_tensors():
     assert torch.equal(ctx.label_mask, base.label_mask)
     assert type(moved) is NoisyContext and moved.generator is generator
     assert moved.phase.is_meta and moved.scales["u"].is_meta
+    assert moved.phase_squared.is_meta
+    assert NoisyContext.from_context(ctx).phase is ctx.phase
     assert moved.label_mask.is_meta
     assert any(tensor is ctx.phase for tensor in ctx.tensors())
     assert any(tensor is ctx.scales["u"] for tensor in ctx.tensors())
+    assert any(tensor is ctx.phase_squared for tensor in ctx.tensors())
 
 
 def test_a_view_indexes_channels_by_variable_level_and_step():

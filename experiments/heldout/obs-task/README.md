@@ -187,6 +187,9 @@ operators, the initializer terms, replay, and reading the archive.
 
 ## (b) Every marked item, by design section
 
+This table grades the design as proposed in December 2026, by that note's section numbers, not the API that landed.
+Section (c) says which gaps are still open.
+
 "Covers" means the design, as written, would remove the code; "awkward" means it would with a workaround or an
 extension the doc doesn't state; "misses" means the doc doesn't address it.
 
@@ -237,39 +240,54 @@ extension the doc doesn't state; "misses" means the doc doesn't address it.
 
 ## (c) What the design doesn't cover at all
 
-These are the findings: each needs more than a small change to the design.
+These are the findings: each needs more than a small change to the design. Each ends with its status in January 2027,
+against the landed API and `train_obs.py` (which runs the six-hour task only).
 
 1. **Windows of different lengths in a batch.** A calendar month has six or seven steps, and a k-month window more. The
    port uses `batch_size: 1`, as today. Batching would need padded steps with a per-window step mask, through the
    loader, the recipe and every operator.
+   *Open. The six-hour task's windows all have one length, so it doesn't arise there; the monthly task still needs it.*
 2. **Targets with shapes unlike the state.** IAP is 28 channels at 14 of 19 depths; SST and SSH are one channel each;
    each has its own mask, scale and, for monthly means, its own time interval spanning several steps. 2.4 gives targets
    names and masks; it needs a channel layout, a scale and an interval too, and a name that doesn't collide with
    `samudra.targets`.
+   *Open in the library. A task's own batch type and objective carry its targets; the six-hour task's are subsets of the
+   state, so it doesn't need more. IAP will.*
 3. **Inputs that are not per-step.** The initializer needs 19 history steps of surface, validity, forcing and season
    phase, and as a smoother the window's observations. 1.2's "`start` takes step inputs" doesn't say where these come
    from; the port invents `batch.start_inputs`. The observations inside a window are both targets and inputs.
+   *Resolved by a task's own batch type, which carries the history. `Emulator.start` still takes a history of states,
+   so `ObservationEmulator` adds `initialize` and makes `start` raise.*
 4. **Per-source forcing widths.** Observations are forced by 8 ERA5 fields, OM4 by its own 3 (or by ERA5 at OM4's
    bins, read from another store). `OceanData` has one forcing layout; 3.2 mentions the widths but proposes nothing.
+   *Possible with a task's own data; untested, because the six-hour task forces both sources with ERA5.*
 5. **One normalization across sources.** The state must mean the same thing whichever source a window came from, so
    OM4 is normalized with the observation fit. 2.3's per-source `Normalizer` does the opposite.
+   *Resolved: a task's own data normalizes as it needs.*
 6. **Origin-anchored time bins.** A replayed month continues the original rollout's five-day bins, which don't start on
    the month's first day; the next month's first bin straddles the boundary and is recomputed. 3.2's rule anchors bins
    at each window's start. The port asks windows for `next_month()` and `bins()`; neither is in 3.2.
+   *Open for the monthly task; six-hour windows continue by whole windows, so it doesn't arise.*
 7. **Reading another source, or another window, mid-step.** OM4 windows borrow a random observed month's coverage as
    their initializer's mask; with `forcing_mode: shared_era5`, OM4 windows read ERA5 from the observation archive at
    OM4's bins; a replayed observation window reads both its continuation and its month's own window. The port puts the
    first two in a source that wraps the other (a source inside a source) and the third in the objective (synchronous
    reads, the loader's batch discarded). The design has mixtures, not composition.
+   *Replay hits it in the six-hour task: the objective reads its windows itself (finding 9 above). Borrowed coverage
+   and forcing are untested.*
 8. **Distributed replay.** Today one global pool lives on rank 0, and a plan of the next update's examples (fresh or
    replayed, by source) is prefetched and sharded across ranks, so results don't depend on the GPU count. Per-rank
    pools (1.4) change which states are replayed as the GPU count changes. Nothing in the design plans examples across
    ranks.
+   *Open. `train_obs.py` keeps a pool per rank, so on several GPUs it replays different states than the reference.*
 9. **Phases within a run.** Today's post-training switches the source mix to observations, resets the EMA and the
    learning-rate schedule, keeps Adam's moments, and lengthens windows to 2, 3, 4 then 6 months. A curriculum stage
    sets only lengths and batch settings. The closest the library gets is a second `samudra train` with
    `finetune: true`, which resets Adam's moments (not ported; see below).
+   *Ported in `train_obs.py`: the data switches the mix, a step schedule cools the rate, and a callback restarts the
+   EMA through the trainer's private `_ema` (finding 8). Windows that lengthen by stage are separate runs.*
 10. **Objective parameters with their own optimizer settings**, and **checks across configs** (objective × model).
+    *Untested: M1 and M2 aren't built.*
 
 ## (d) How faithful is it to today's loss
 
@@ -300,9 +318,9 @@ parameters would confirm the graph. Preconditions and known differences:
 
 ## Dropped
 
-Campaign generation, qualification and scaling scripts, runtime estimates, run manifests (data and code hashes,
+From `obs_task.py`: campaign generation, qualification and scaling scripts, runtime estimates, run manifests (data and code hashes,
 normalization proofs), the CM4 source, the Rust native readers, the ERA5 interval cache, and the post-training phase
-(see (c) 9). The run manifests are the largest loss: they are how today's runs prove which data they read, and the
+(see (c) 9; `train_obs.py` ports it). The run manifests are the largest loss: they are how today's runs prove which data they read, and the
 library's `plugin_sources` records less.
 
 ## Type checking

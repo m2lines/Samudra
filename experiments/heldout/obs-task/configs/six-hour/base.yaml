@@ -5,14 +5,20 @@
 # The base recipe (#1179's "mixed-residual-state-replay", Beta job 249899):
 # 3,000 mixed updates with replay, then 1,000 observation-only updates cooling
 # from 1e-4 to 1e-6 with a restarted EMA. Four GPUs: 8 windows per update in all.
-snapshots: /projects/ny/lz1955/multiscale/jrusak/data/llc_obs_six_hour_v1
-llc: /projects/ny/lz1955/multiscale/jrusak/data/coarse_LLC4320/LLC4320_samudra_1deg.zarr
-increment_rms: /projects/ny/lz1955/multiscale/amerose/data/llc-obs-six-hour/increment_rms_tidal_v1.npz
+task:
+  kind: six_hour
+  snapshots: /projects/ny/lz1955/multiscale/jrusak/data/llc_obs_six_hour_v1
+  llc: /projects/ny/lz1955/multiscale/jrusak/data/coarse_LLC4320/LLC4320_samudra_1deg.zarr
+  increment_rms: /projects/ny/lz1955/multiscale/amerose/data/llc-obs-six-hour/increment_rms_tidal_v1.npz
+  mix: [llc, obs]
+  post_training_mix: [obs]
+  forecast_loss_units: state
+  forecast_steps: 12
+  replay: {per_month: 2, max_age: 250}
+  validation_windows: 8
 output_dir: base
 model: !include model.yaml
 seed: 1729
-mix: [llc, obs]
-post_training_mix: [obs]
 main_updates: 3000
 post_training_updates: 1000
 updates_per_epoch: 100
@@ -20,8 +26,4 @@ accumulation: 8
 fresh_examples: 4
 learning_rate: 1.0e-4
 final_learning_rate: 1.0e-6
-forecast_loss_units: state
-forecast_steps: 12
-replay: {per_month: 2, max_age: 250}
-validation_windows: 8
 validate_every: 100

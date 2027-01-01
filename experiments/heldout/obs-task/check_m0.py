@@ -200,16 +200,22 @@ def reference(args: argparse.Namespace) -> None:
 def port(args: argparse.Namespace) -> None:
     """Under this branch's code."""
     sys.path.insert(0, str(Path(__file__).parent))
-    import train_obs
+    import obs_common
+    import six_hour
 
     device = deterministic()
     record = torch.load(args.reference, map_location="cpu", weights_only=False)
-    fields = train_obs.NetworkConfig.model_fields
-    network = train_obs.NetworkConfig.model_validate(
-        {k: v for k, v in record["model"].items() if k in fields}
-    )
     task = record["task"]
-    archive = train_obs.SnapshotArchive(
+    fields = obs_common.NetworkConfig.model_fields
+    network = obs_common.NetworkConfig.model_validate(
+        {
+            "history_steps": task["history_steps"],
+            "tasks": ("llc", "observation"),
+            "forcing_mode": "shared_era5",
+            **{k: v for k, v in record["model"].items() if k in fields},
+        }
+    )
+    archive = six_hour.SnapshotArchive(
         Path(record["snapshots"]),
         Path(record["llc"]),
         history_steps=task["history_steps"],
@@ -218,7 +224,7 @@ def port(args: argparse.Namespace) -> None:
         if record["increment_rms"] is None
         else Path(record["increment_rms"]),
     )
-    objective = train_obs.SnapshotEvidence(
+    objective = six_hour.SnapshotEvidence(
         archive,
         history_steps=task["history_steps"],
         forecast_steps=task["forecast_steps"],
@@ -239,8 +245,9 @@ def port(args: argparse.Namespace) -> None:
         return {"port": got, "reference": want, "error": error}
 
     # The averaged weights a fine-tune starts from.
-    averaged = network.build(archive.increment_scale)
-    train_obs.load_reference_checkpoint(
+    names = six_hour.LLC_STATE_NAMES
+    averaged = network.build(names, archive.increment_scale)
+    obs_common.load_reference_checkpoint(
         averaged, Path(record["checkpoint"]), weights="ema"
     )
     report["ema_norms"] = {
@@ -254,9 +261,9 @@ def port(args: argparse.Namespace) -> None:
     emulators = {}
     for precision in PRECISIONS:
         emulator = network.model_copy(update={"precision": precision}).build(
-            archive.increment_scale
+            names, archive.increment_scale
         )
-        train_obs.load_reference_checkpoint(emulator, Path(record["checkpoint"]))
+        obs_common.load_reference_checkpoint(emulator, Path(record["checkpoint"]))
         emulators[precision] = emulator.to(device).train()
     for source in SOURCES:
         window = record["windows"][source]

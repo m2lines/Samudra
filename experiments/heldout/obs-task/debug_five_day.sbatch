@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: 2027 Samudra Authors
 # SPDX-License-Identifier: Apache-2.0
 # Usage: OUT=... PORT_CODE=... sbatch debug_five_day.sbatch
-# A preflight of train_obs.py's five-day task on one GPU, through its real entry
-# point: configs/five-day/debug.yaml (a fork of the reference om4obs run, with
+# A preflight of train_obs.py's five-day task on one GPU. First, the port's
+# year-long validation scores the reference om4obs main.pt: its EMA weights must
+# reproduce the reference's logged score at update 4,000. Then, through the real
+# entry point, configs/five-day/debug.yaml (a fork of the reference om4obs run, with
 # its Adam moments; OM4 and observed months; replay; two-month chains) for its
 # first epoch, then a resume through the second, which crosses into
 # post-training. Each epoch ends with a year's validation rollout.
@@ -28,6 +30,9 @@ port() {
     --container-mounts="$mounts" env PYTHONUNBUFFERED=1 PYTHONPATH=/port-code/src \
     /workspace/.venv/bin/python "$@"
 }
+port "$task/check_validation_five_day.py" "$task/configs/five-day/om4obs.yaml" \
+  --checkpoint /projects/ny/lz1955/multiscale/amerose/runs/om4-obs-best-20261216/om4obs/saved_nets/main.pt \
+  --expected 0.08572320380614237 --out "$OUT/validation.json"
 port "$task/train_obs.py" "$task/configs/five-day/debug.yaml" --output-dir "$OUT/run" --epochs 1
 port "$task/train_obs.py" "$task/configs/five-day/debug.yaml" --output-dir "$OUT/run" \
   --resume "$OUT/run/checkpoints/ckpt.pt"

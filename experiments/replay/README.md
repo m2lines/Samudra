@@ -174,7 +174,6 @@ Revised in January 2027 against `main` after 0.6.0rc0 (the port was written in D
   workers and prefetch.
 - **A batch doesn't say which windows it holds.** So the buffer can't be seeded from loader rows, and replay supports
   a single source at a single stride.
-- **`Window` isn't in `samudra`'s namespace**, though every objective's `window` returns one.
 
 **Closed since the port**
 

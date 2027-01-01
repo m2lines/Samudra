@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798761156069,
+  "lastUpdate": 1798768741367,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16143,6 +16143,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.048090736594558835",
             "extra": "mean: 17.497526392399983 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "9263a744da9ddaa1fbf81a8153870c95b0025870",
+          "message": "AGENTS.md: Extending Samudra — what is public, and where each change goes (#1171)\n\nAdds an \"Extending Samudra\" section to `AGENTS.md` (which `CLAUDE.md`\nlinks to). It says three things: what in `samudra` is public, where each\nkind of change goes, and to find the existing extension point before\nchanging a public contract. The ensemble rework in #1169 is the worked\nexample. Merge this after #1169, since the example and `seeded_rng`\nrefer to it. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>What the section says</summary>\n\n**What is public**\n- *Public:* the names in `sam.__all__` and the submodules `samudra`\nexports.\n- *Frozen on 2027-01-08:* the contracts the library RFC lists, plus\n`StepContext`. After the freeze they change only compatibly.\n- *Experimental:* names whose docstrings say so, such as `ctx.grid`.\n- *Internal:* everything else, including `samudra.utils.*`,\n`samudra.models.modules.*` and `samudra.aggregator.*`.\n- Code outside `src/samudra` imports only public names. Needing an\ninternal name is a reason to open an issue asking for it to be made\npublic.\n- A change to a frozen contract needs the human's approval first, and\nits PR says what breaks and how to migrate.\n\n**Where a change goes:** a table mapping each kind of change to the part\nto extend, its `sam.register_*` decorator, and the doc to start from.\nThe parts are networks, `predict`/`start` overrides, targets, losses,\nobjectives, callbacks, data sources and batch types, optimizers and\nschedules, paddings, the step context, and YAML registries and plugins.\n\n**Find the seam before changing a contract**\n- Think in categories of change, not in the experiment that needs one.\n- Reuse PyTorch's conventions.\n- Four signs that a feature is in the wrong place.\n- When no existing part fits, propose the smallest new one that serves\nthe whole category, and ask first.\n- #1169's two versions, as the worked example.\n\n**Why:** an agent refactoring a downstream project onto a Samudra\nnightly made good choices but imported a dozen internal modules, because\nnothing said which names were public. The \"where a change goes\" table\nexisted only inside the design note's argument.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T01:33:39Z",
+          "tree_id": "223253d003ad2e5fb443deafa4101716b90508e5",
+          "url": "https://github.com/m2lines/Samudra/commit/9263a744da9ddaa1fbf81a8153870c95b0025870"
+        },
+        "date": 1798768738705,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0106062871117174,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0028437463338651394",
+            "extra": "mean: 989.505025599999 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33784865600290687,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008064646574376558",
+            "extra": "mean: 2.9599052185999994 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05724703084460157,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1259161002072892",
+            "extra": "mean: 17.468154858799995 sec\nrounds: 5"
           }
         ]
       }

@@ -196,7 +196,7 @@ def test_a_forecast_shows_each_step_its_prediction_and_state(train_config):
         newest state: step k predicts the previous prediction plus k.
         """
 
-        def start(self, history, ctx):
+        def start(self, history, ctx, **inputs):
             return RolloutState(history, memory=torch.zeros(()))
 
         def predict(self, state, forcing, ctx, **inputs):

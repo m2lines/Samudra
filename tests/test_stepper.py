@@ -428,7 +428,7 @@ def test_a_rollout_run_in_chunks_keeps_the_emulator_memory(
     class Counter(Emulator):
         """Predicts how many steps it has taken, a count it keeps in memory."""
 
-        def start(self, history, ctx):
+        def start(self, history, ctx, **inputs):
             return RolloutState(history, memory=torch.zeros(()))
 
         def predict(self, state, forcing, ctx, **inputs):

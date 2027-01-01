@@ -140,7 +140,7 @@ class Counter(Emulator):
             torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
         )
 
-    def start(self, history, ctx):
+    def start(self, history, ctx, **inputs):
         return RolloutState(history, memory={"count": torch.zeros(())})
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -176,6 +176,43 @@ def test_rollout_passes_each_step_its_own_inputs():
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]
+
+
+class StartsFromSST(Emulator):
+    """Starts from an observed field, not the history, and persists it."""
+
+    start_inputs = ("sst",)
+
+    def start(self, history, ctx, **inputs):
+        return RolloutState(inputs["sst"])
+
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history, state.memory
+
+
+def test_rollout_starts_from_the_batch_s_start_inputs():
+    emulator = StartsFromSST(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
+    batch = _batch(2)
+    batch.start_inputs = {"sst": torch.full((1, 1, 1, 1), 7.0)}
+
+    assert _predictions_seen(emulator, batch) == [7.0, 7.0]
+
+
+def test_the_default_start_refuses_a_missing_history():
+    emulator = Emulator(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
+    with pytest.raises(ValueError, match="got None"):
+        emulator.start(None, one_cell_grid())
+
+
+def test_declaring_start_inputs_needs_a_start_that_reads_them():
+    with pytest.raises(TypeError, match="doesn't override start"):
+
+        class Forgets(Emulator):
+            start_inputs = ("sst",)
 
 
 @pytest.mark.parametrize(

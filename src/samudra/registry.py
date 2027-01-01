@@ -99,6 +99,17 @@ from samudra.config_base import (
     configs_in_annotation,
 )
 
+__all__ = [
+    "ENTRY_POINT_GROUP",
+    "import_plugins",
+    "isolated",
+    "load_entry_points",
+    "new_registry",
+    "Registry",
+    "Slot",
+    "Source",
+]
+
 logger = logging.getLogger(__name__)
 
 ENTRY_POINT_GROUP = "samudra.plugins"

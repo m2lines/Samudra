@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798768748582,
+  "lastUpdate": 1798780061814,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16188,6 +16188,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1259161002072892",
             "extra": "mean: 17.468154858799995 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "486cd10c0ea984ae309f894d77ab76c82c08bac6",
+          "message": "StepContext becomes a class: the geometry a step predicts on, and what each channel is (#1170)\n\n`StepContext`, which was an alias of `BatchGrid`, becomes a class: the\ngeometry of the grid a step predicts on, and what each channel is\n(design note step 4, sections 2.1–2.3). A loss, a corrector or a\ndiagnostic can then weight by real cell areas and find a channel by its\nvariable and depth, instead of rebuilding cos(latitude) or parsing\n`thetao_3`. This is the part of step 4 that changes a public type, so it\nhas to land before the API freeze; the rest only adds things. Stacked on\n#1169. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>The new types, what moves, and what waits</summary>\n\n**`StepContext`** is a frozen, keyword-only class. The data builds it,\nthrough `OceanData.context()` and `samudra.datasets.step_context`.\n- `geometry`: a `sam.Geometry` for the grid the emulator predicts on,\nits prediction's and label's grid. An input geometry for\nmulti-resolution models can be added later.\n- `variables`: a `sam.Variables`.\n- `grid`: experimental. It is `BatchGrid`, now only the input and output\ngrids' 1-D axes, kept for the networks that read them.\n- `label_mask`: derived from the geometry's wet masks and the\nprediction's depth levels, and cached on first read. Its shape is `(1|B,\noutput_steps * channels, y, x)`. The data checks that channels on one\ndepth level share a mask.\n\nEvery tensor in the context has a leading axis of 1 (the whole grid,\nshared by the batch, as for OM4 today) or of the batch's windows (tiles,\nlater).\n\n**`Geometry`**\n- Fields: `lat` and `lon` (2-D, `(1|B, y, x)`), `area` in m², and `wet`,\none mask per depth level, `(1|B, levels, y, x)`.\n- Reductions by depth level: `mean(x, levels=)` weights by area over\neach channel's wet cells and returns `(B, C)`. `integral(x, over=\"area\"\n| \"volume\", levels=)`, `volume(levels)` and `wet_at(levels)` complete\nthe set.\n- Reductions mask land before multiplying, so NaN on land never reaches\na sum. They accumulate in float32. A mean's denominator comes from the\nmasks, not from the batch.\n- On a rectilinear grid (`is_rectilinear`), the 2-D coordinates are the\nouter product of the axes. The areas are exact spherical cell areas\nbetween midpoints of the centers: a global grid's tile the sphere, and a\nregional grid's (one crossing 0°/360° included) cover only its region. A\npolar row's area differs from the store's `areacello`, which sources\ndon't carry yet.\n- Land's NaN never reaches a sum, whether in the values or in a store's\n`area`.\n- A grid whose areas can't be computed still builds and trains: a curved\ngrid (until sources carry `areacello` and 2-D coordinates), or an axis\nof one cell. Its wet masks, and so `label_mask`, are always known. Its\nunknown `lat`, `lon` and `area` are None, and only the reductions, which\nneed areas, raise.\n- Volumes use each level's nominal thickness, which overstates partial\nbottom cells (#973). No per-cell thickness is public yet.\n\n**`Variables`** has a view per tensor layout: `prediction`, `history`\nand `forcing`.\n- Each view gives `names`, `levels`, `steps`, `index(variable, *,\ndepth_level=None, step=None)`, `indices(variable, *, step=None)` and\n`levels_of(variable)`.\n- `index` refuses to guess. A variable with depth needs `depth_level`, a\nvariable without one refuses it, and a layout with several steps needs\n`step` (`-1` is the newest).\n- Indices are plain ints. The note asked for indices typed by layout,\nbut `Tensor.__getitem__` accepts any int, so asking the right view is\nthe safeguard. The design note is updated to say so.\n\n**What moves**\n- `ctx.input_resolution_cpu` and `ctx.output_resolution_cpu` become\n`ctx.grid.…`. That touches three models and `ModelBatch.counts`.\n- `ctx.label_mask` stays where it is but gains the leading axis. Losses\nbroadcast as before. The validation aggregator takes the shared grid's\nmask and raises for per-window masks, which nothing makes yet.\n- `ModelBatch.record_stream` records every context tensor.\n- `ModelBatch.repeat_interleave` (from #1169) raises\n`NotImplementedError` for a context with a row per window, which it\ncan't repeat yet. Nothing makes such a context today.\n- Tests build contexts with `tests.conftest.make_step_context(mask,\naxes…)` in place of `BatchGrid(...)`.\n- `samudra` exports `Geometry` and `Variables`.\n\n**Breaks:** code that constructs `sam.StepContext(mask, axes, axes)` or\n`BatchGrid(label_mask, …)`, or that reads `ctx.input_resolution_cpu`. A\nplugin loss that broadcasts `ctx.label_mask` against the prediction\nkeeps working; one that indexes it (`label_mask[c]`) or reads `shape[0]`\nas the channel count must skip the new leading axis.\n\n**Waits (additive, after the freeze, all compatible):**\n- area-weighted losses on `ctx.geometry.mean`;\n- `samudra.experimental.Normalizer`;\n- `ctx.source`, `where=` on reductions, `ctx.at(shape)`;\n- store-published `areacello`, `dz` and `ocean_fraction`;\n- ownership weights for overlapping tiles, and sums across GPUs.\n\nA fresh reviewer checked this shape before the code was written. The\nchanges from that review: keyword-only construction, the geometry\ndocumented as the prediction grid, steps on every view including\nforcing, an `index` that doesn't guess, `label_mask` computed once, and\n`source`, `normalizer`, `dz` and `where=` left out.\n\n**Tests**\n- Review fixes: regional and seam-crossing grids, mixed-dtype axes, NaN\nareas on land, and moving a context after its mask was read.\n- From the `/code-review` pass: a curved grid (with 2-D coordinates or\nx/y index axes) and a one-cell strip each build, mask, and raise only\nwhen a reduction asks for areas. After review, unknown values are plain\nNone fields rather than properties that raise. The stepper's 1×1 mock\ngrid is back, so that path is tested.\n- The geometry's rectilinear cells tile the sphere (4πR²).\n- Reductions weight by area over each level's wet cells, and land's NaN\ndoesn't leak.\n- An all-dry channel's mean is 0.\n- A curved grid without areas raises.\n- Views index by variable, depth and step, and refuse to guess.\n- On the mock OM4 data, `data.context().label_mask` equals the source's\nper-channel mask.\n- Locally, about 400 tests across the affected files pass, and so does\n`pre-commit run --all-files`.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T04:43:20Z",
+          "tree_id": "58f137ddbf075706b6488dd1acc98b94982d22b9",
+          "url": "https://github.com/m2lines/Samudra/commit/486cd10c0ea984ae309f894d77ab76c82c08bac6"
+        },
+        "date": 1798780059041,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0728400837541763,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012506423441092197",
+            "extra": "mean: 932.1053670000026 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33960666254948263,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003982864498775538",
+            "extra": "mean: 2.944582984599998 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0547247379807556,
+            "unit": "iter/sec",
+            "range": "stddev: 1.2426431475861275",
+            "extra": "mean: 18.27327159340001 sec\nrounds: 5"
           }
         ]
       }

@@ -61,6 +61,7 @@ import io
 import json
 import logging
 import math
+import os
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -1722,7 +1723,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     (cfg.output_dir / "checkpoints").mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO)
-    device, distributed = init_train_backend("auto")
+    # Distributed only under torchrun, which sets WORLD_SIZE. "auto" also tries
+    # when the environment sets RANK alone, as Beta's container does, and fails.
+    backend: Literal["nccl", "cuda", "cpu"] = (
+        "nccl"
+        if "WORLD_SIZE" in os.environ
+        else "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+    device, distributed = init_train_backend(backend)
     try:
         build_trainer(cfg, device, distributed).fit(args.epochs)
     finally:

@@ -16,7 +16,7 @@
 #SBATCH --mem=240G
 #SBATCH --time=00:59:00
 set -euo pipefail
-: "${OUT:?output directory}" "${REFERENCE_CODE:?}" "${PORT_CODE:?}" "${CONFIG:?the run's train.yaml}" "${CHECKPOINT:?}"
+: "${OUT:?output directory}" "${REFERENCE_CODE:?}" "${PORT_CODE:?}" "${CONFIG:?the reference run train.yaml}" "${CHECKPOINT:?}"
 mkdir -p "$OUT"
 image=ghcr.io/m2lines/ocean-emulator-physicsnemo@sha256:7d78e8fb9592abdf046d88e55004f15cfe34f0c8ee38b17d83e98cc05b6f82c4
 mounts="$REFERENCE_CODE:/reference-code:ro,$PORT_CODE:/port-code:ro,/projects/ny/lz1955/multiscale:/projects/ny/lz1955/multiscale"

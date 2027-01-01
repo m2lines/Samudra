@@ -290,27 +290,21 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
 
 **Open, and closing them changes a public contract**
 
-1. **`Objective` is generic in its batch, not its emulator.** `loss(emulator: Emulator, batch: B)` can't say that
-   the objective needs `ObservationEmulator.initialize`, so the port takes an `Emulator` and asserts. Closing it: a
-   second type parameter for the emulator.
-2. **Validation assumes `OceanData`.** `Validates.validate` takes a `ModelBatch`, and the `Validation` callback
-   refuses other data, so the port writes its own callbacks (`SnapshotValidation`, every so many updates; the five-day
-   `AnnualValidation`, a year-long rollout from one origin, which hands the trainer an empty validation loader).
-   Closing it: `Validates` generic in its batch, as `Objective` is.
 3. **Declared metrics must be reported by every batch.** Reconstruction exists only for LLC batches, so the port
-   doesn't log it at all. Closing it: metrics a batch may leave out, averaged over the batches that report them.
-4. **Loaders aren't told the update boundaries or the global batch.** `loaders(window, batch_size, ...)` receives
-   neither the gradient accumulation nor the number of ranks. So a mix that switches source per optimizer update,
-   and a plan that deals an update's windows across ranks, take them as settings of their own: the port counts
-   windows per update across all ranks, as the reference does, and divides by the world size itself. Closing it:
-   pass the stage and the world size to `loaders`.
+   doesn't log it at all. Proposed in #1184 (optional metrics, averaged over the batches that report them), which
+   is additive and may land after the freeze.
 5. **An objective whose state holds its own types can't resume through the library.** `Trainer.state_dict` saves
    the objective's state, but `Checkpoint.read` loads with torch's default `weights_only=True` (torch 2.9), which
    refuses the replay pools' entries; the port loads its checkpoint itself. Closing it: load a run's own checkpoints
-   in full, or require objective state to be tensors and plain values. (Found by reading; not yet run.)
+   in full, or require objective state to be tensors and plain values. #1183 takes the second; once it lands, the
+   port's replay state becomes plain dicts.
 
 **Open, additive**
 
+2. **The `Validation` callback assumes `OceanData`.** `Validates` is now generic in its batch (#1182), but the
+   library's `Validation` callback scores with `OceanData`'s grid and statistics and refuses other data. So the
+   port keeps its own callbacks (`SnapshotValidation`, every so many updates; the five-day `AnnualValidation`, a
+   year-long rollout from one origin, which hands the trainer an empty validation loader).
 6. **No public way to restart the EMA mid-run.** Post-training restarts it; the port's `PostTraining` callback
    replaces the trainer's private `_ema`.
 7. **Callbacks keep no state in checkpoints.** On resume, the port sets its callbacks' update counts by hand, and
@@ -349,15 +343,20 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
     restarts the EMA and keeps Adam's moments. In the port, the data switches the mix at an update count, a
     per-update schedule cools the rate, and a callback restarts the EMA (item 6). Fine-tune stages that lengthen
     the window are separate runs.
-17. **The initializer's inputs aren't a history of states.** A task's own batch carries 29 steps of surface
-    history, but `Emulator.start` takes a history of states, so `ObservationEmulator` adds `initialize` and `start`
-    raises. The library's `forecast` can't run it, which the port doesn't need yet.
 23. **Checkpoints don't record which tasks trained.** An obs-only run never trains its simulation task's adapters,
     and scores through them are meaningless. The port's emulator keeps a per-task update count as a submodule's
     extra state, so it travels with the weights; the library could record it in the checkpoint itself.
 
 **Resolved by the landed API**
 
+1. **`Objective` is generic in its emulator** (#1182). The objectives are `Objective[Batch, ObservationEmulator]`
+   and take the emulator they need without asserting.
+4. **Loaders get the curriculum stage** (#1181). The datas read the batch size and accumulation from
+   `stage` and deal each update's examples across ranks from it (`UpdatePlan`); only the objective's replay
+   still takes the update's size as a setting.
+17. **The initializer's inputs aren't a history of states** (#1180). `ObservationEmulator` declares
+    `start_inputs = ("surface", "forcing", "context", "visible")` and infers its first state in
+    `start(None, ctx, **inputs)`; `initialize` is gone.
 18. **One normalization across sources.** A task's own data normalizes as it needs.
 19. **A batch comes from one source.** `ObsContext` carries the batch's task, which picks the input adapters.
 20. **Forcing of different widths per source.** Observations are forced by 8 ERA5 fields, OM4 by its own 3. The

@@ -51,7 +51,7 @@ from obs_common import (
     PlanLoaders,
     ReplayConfig,
     SharedReplay,
-    deal,
+    UpdatePlan,
 )
 from torch import Tensor
 
@@ -435,9 +435,8 @@ class MonthlyEvidence:
         return Window(steps=7)  # A calendar month: six or seven steps.
 
     def loss(
-        self, emulator: sam.Emulator, batch: MonthBatch | MonthSlot
+        self, emulator: ObservationEmulator, batch: MonthBatch | MonthSlot
     ) -> TrainBatchOutput:
-        assert isinstance(emulator, ObservationEmulator)
         if isinstance(batch, MonthSlot):
             batch = self.fill(batch, emulator.device)
         loss, parts, states = self.example(emulator, batch)
@@ -499,7 +498,7 @@ class MonthlyEvidence:
                 .expand_as(visible[:, INITIAL_STATE_START:HISTORY_STEPS])
                 & ~visible[:, INITIAL_STATE_START:HISTORY_STEPS]
             )
-        initial = emulator.states(self.initialize(emulator, auxiliary, ctx))
+        initial = emulator.states(self.infer(emulator, auxiliary, ctx))
         if cached is None:
             start, forcing, contexts = (
                 initial,
@@ -562,7 +561,7 @@ class MonthlyEvidence:
         return loss, parts, following if keep_graph else following.detach()
 
     @staticmethod
-    def initialize(
+    def infer(
         emulator: ObservationEmulator,
         window: Sample,
         ctx: ObsContext,
@@ -570,12 +569,13 @@ class MonthlyEvidence:
     ) -> sam.RolloutState:
         """The initializer's state from the history ending before step ``end``."""
         begin = end - HISTORY_STEPS
-        return emulator.initialize(
-            window["surface"][:, begin:end],
-            window["forcing"][:, begin:end],
-            window["contexts"][:, end - 1],
-            window["validity"][:, begin:end].bool(),
+        return emulator.start(
+            None,
             ctx,
+            surface=window["surface"][:, begin:end],
+            forcing=window["forcing"][:, begin:end],
+            context=window["contexts"][:, end - 1],
+            visible=window["validity"][:, begin:end].bool(),
         )
 
     def reconstruct_month(
@@ -586,7 +586,7 @@ class MonthlyEvidence:
         """
         mean: Tensor | None = None
         for step, weight in enumerate(window["month_weights"]):
-            state = self.initialize(emulator, window, ctx, end=HISTORY_STEPS + 1 + step)
+            state = self.infer(emulator, window, ctx, end=HISTORY_STEPS + 1 + step)
             value = emulator.states(state)[:, -1] * weight
             mean = value if mean is None else mean + value
         assert mean is not None
@@ -626,7 +626,7 @@ class MonthlyEvidence:
 
     def after_batch(
         self,
-        emulator: sam.Emulator,
+        emulator: ObservationEmulator,
         batch: MonthBatch | MonthSlot,
         output: TrainBatchOutput,
         progress: sam.TrainBatchProgress,
@@ -634,7 +634,6 @@ class MonthlyEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
-        assert isinstance(emulator, ObservationEmulator)
         emulator.record_update(TASK[batch.source])
         self.shared.step(self.updates)
         self.updates += 1
@@ -739,7 +738,6 @@ class MonthData:
         sources: MonthSources,
         *,
         mix: Sequence[Source],
-        accumulation: int,
         fresh: int,
         updates_per_epoch: int,
         post_mix: Sequence[Source] | None,
@@ -748,13 +746,11 @@ class MonthData:
         rollout_months: Sequence[int],
         workers: int,
     ) -> None:
-        if not 1 <= fresh <= accumulation:
-            raise ValueError("fresh examples must number 1 to the accumulation")
         self.sources = sources
         self.mix, self.post_mix = tuple(mix), tuple(post_mix or mix)
         self.post_from, self.post_updates = post_from, post_updates
         self.rollout_months = tuple(rollout_months)
-        self.accumulation, self.fresh = accumulation, fresh
+        self.fresh = fresh
         self.updates_per_epoch = updates_per_epoch
         self.workers = workers
 
@@ -770,10 +766,10 @@ class MonthData:
         return stages[(update - self.post_from) * len(stages) // self.post_updates]
 
     def train_plan(
-        self, epoch: int, seed: int, rank: int, world_size: int
+        self, epoch: int, seed: int, updates: UpdatePlan
     ) -> list[PlannedMonth]:
-        examples = deal(self.accumulation, rank, world_size)
-        rng = np.random.default_rng([seed, epoch, rank])
+        examples = updates.examples()
+        rng = np.random.default_rng([seed, epoch, updates.rank])
         plan = []
         for index in range(self.updates_per_epoch):
             update = (epoch - 1) * self.updates_per_epoch + index
@@ -808,23 +804,17 @@ class MonthData:
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: sam.TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: Any,
     ) -> PlanLoaders:
-        if batch_size != 1:
-            raise ValueError("the five-day task trains on one month per batch")
-        rank, world_size = (
-            (0, 1)
-            if distributed is None
-            else (distributed.rank, distributed.world_size)
-        )
+        updates = UpdatePlan.of(window, stage, distributed, self.fresh)
         return PlanLoaders(
             train=PlanLoader(
                 self.read,
-                lambda epoch: self.train_plan(epoch, seed, rank, world_size),
+                lambda epoch: self.train_plan(epoch, seed, updates),
                 device,
                 self.workers,
             ),
@@ -915,12 +905,13 @@ class AnnualValidation(sam.Callback):
         ctx = context(self.sources, "obs").to(device)
         with trainer.eval_weights():
             emulator.eval()
-            state = emulator.initialize(
-                trajectory["surface"][:, :HISTORY_STEPS],
-                trajectory["forcing"][:, :HISTORY_STEPS],
-                trajectory["contexts"][:, LAST_HISTORY_STEP],
-                trajectory["validity"][:, :HISTORY_STEPS],
+            state = emulator.start(
+                None,
                 ctx,
+                surface=trajectory["surface"][:, :HISTORY_STEPS],
+                forcing=trajectory["forcing"][:, :HISTORY_STEPS],
+                context=trajectory["contexts"][:, LAST_HISTORY_STEP],
+                visible=trajectory["validity"][:, :HISTORY_STEPS],
             )
             for step in range(FORECAST_STEPS):
                 prediction, state = emulator.step(
@@ -1028,7 +1019,6 @@ class FiveDayTask(BaseConfig):
         data = MonthData(
             sources,
             mix=self.mix,
-            accumulation=accumulation,
             fresh=fresh_examples,
             updates_per_epoch=updates_per_epoch,
             post_mix=self.post_training_mix if post else None,

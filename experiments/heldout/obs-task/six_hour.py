@@ -56,7 +56,7 @@ from obs_common import (
     PlanLoaders,
     ReplayConfig,
     SharedReplay,
-    deal,
+    UpdatePlan,
 )
 from torch import Tensor
 
@@ -328,11 +328,8 @@ class SnapshotEvidence:
         return Window(steps=self.forecast_steps)
 
     def loss(
-        self, emulator: sam.Emulator, batch: SnapshotBatch | ReplaySlot
+        self, emulator: ObservationEmulator, batch: SnapshotBatch | ReplaySlot
     ) -> TrainBatchOutput:
-        # Objective.loss takes any Emulator: the protocol can't name the
-        # emulator subclass an objective needs.
-        assert isinstance(emulator, ObservationEmulator)
         if isinstance(batch, ReplaySlot):
             batch = self.fill(batch, emulator.device)
         rollout = self.rollout(emulator, batch)
@@ -412,7 +409,7 @@ class SnapshotEvidence:
 
     def after_batch(
         self,
-        emulator: sam.Emulator,
+        emulator: ObservationEmulator,
         batch: SnapshotBatch | ReplaySlot,
         output: TrainBatchOutput,
         progress: sam.TrainBatchProgress,
@@ -420,7 +417,6 @@ class SnapshotEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
-        assert isinstance(emulator, ObservationEmulator)
         emulator.record_update(TASK[batch.source])
         self.shared.step(self.updates)
         self.updates += 1
@@ -450,12 +446,13 @@ class SnapshotEvidence:
         visible = structured_visibility(available[:, :history], batch.seed).to(
             available.device
         )
-        state = emulator.initialize(
-            torch.where(visible, batch.surface[:, :history], 0),
-            batch.forcing[:, :history],
-            batch.contexts[:, history - 1],
-            visible,
+        state = emulator.start(
+            None,
             ctx,
+            surface=torch.where(visible, batch.surface[:, :history], 0),
+            forcing=batch.forcing[:, :history],
+            context=batch.contexts[:, history - 1],
+            visible=visible,
         )
         initial = emulator.states(state)
         if batch.cached is not None:
@@ -871,7 +868,6 @@ class SnapshotData:
         archive: SnapshotArchive,
         *,
         mix: Sequence[Source],
-        accumulation: int,
         fresh: int,
         updates_per_epoch: int,
         validation_windows: int,
@@ -879,13 +875,10 @@ class SnapshotData:
         post_from: int | None = None,
         workers: int = 4,
     ) -> None:
-        if not 1 <= fresh <= accumulation:
-            raise ValueError("fresh windows must number 1 to the accumulation")
         self.archive = archive
         self.mix = tuple(mix)
         self.post_mix = tuple(post_mix or mix)
         self.post_from = post_from
-        self.accumulation = accumulation
         self.fresh = fresh
         self.updates_per_epoch = updates_per_epoch
         self.validation_windows = validation_windows
@@ -897,10 +890,10 @@ class SnapshotData:
         return self.mix[update % len(self.mix)]
 
     def train_plan(
-        self, epoch: int, seed: int, rank: int, world_size: int
+        self, epoch: int, seed: int, updates: UpdatePlan
     ) -> list[PlannedWindow]:
-        examples = deal(self.accumulation, rank, world_size)
-        rng = np.random.default_rng([seed, epoch, rank])
+        examples = updates.examples()
+        rng = np.random.default_rng([seed, epoch, updates.rank])
         steps = self.archive.forecast_steps
         plan = []
         for index in range(self.updates_per_epoch):
@@ -934,29 +927,25 @@ class SnapshotData:
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: sam.TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: Any,
     ) -> PlanLoaders:
-        if batch_size != 1 or val_batch_size != 1:
-            raise ValueError("the six-hour task trains on one window per batch")
+        if val_batch_size != 1:
+            raise ValueError("the six-hour task validates one window per batch")
+        updates = UpdatePlan.of(window, stage, distributed, self.fresh)
         if window.steps != self.archive.forecast_steps:
             raise ValueError(
                 f"the archive's training windows have {self.archive.forecast_steps} "
                 f"steps, but the objective asked for {window.steps}"
             )
-        rank, world_size = (
-            (0, 1)
-            if distributed is None
-            else (distributed.rank, distributed.world_size)
-        )
         validation = self.validation_plan()
         return PlanLoaders(
             train=PlanLoader(
                 self.read,
-                lambda epoch: self.train_plan(epoch, seed, rank, world_size),
+                lambda epoch: self.train_plan(epoch, seed, updates),
                 device,
                 self.workers,
             ),
@@ -1135,7 +1124,6 @@ class SixHourTask(BaseConfig):
             mix=self.mix,
             post_mix=self.post_training_mix if post else None,
             post_from=main_updates if post else None,
-            accumulation=accumulation,
             fresh=fresh_examples,
             updates_per_epoch=updates_per_epoch,
             validation_windows=self.validation_windows,

@@ -39,6 +39,7 @@ from samudra.models.surface_initialized import (
     HistoryInitializer,
     make_unet,
 )
+from samudra.objective import Window
 from samudra.observations.constants import (
     CONTEXT_CHANNELS,
     MODEL_FORCING_CHANNELS,
@@ -349,13 +350,12 @@ class ObservationEmulator(sam.Emulator):
         encoded = self.forcing_encoders[task](frames)
         return encoded.unflatten(0, forcing.shape[:-3])
 
-    def initialize(
-        self,
-        surface: Tensor,
-        forcing: Tensor,
-        context: Tensor,
-        visible: Tensor,
-        ctx: ObsContext,
+    #: The initializer infers the first states from observed surface history,
+    #: so it takes no history of states (``start(None, ctx, **inputs)``).
+    start_inputs = ("surface", "forcing", "context", "visible")
+
+    def start(
+        self, history: Tensor | None, ctx: sam.StepContext, **inputs: Any
     ) -> sam.RolloutState:
         """The first state, inferred from ``surface`` history where ``visible``.
 
@@ -365,23 +365,24 @@ class ObservationEmulator(sam.Emulator):
         5, y, x)``. Returns a rollout state whose history is the two inferred
         frames, time-major.
         """
+        if history is not None:
+            raise ValueError(
+                "ObservationEmulator infers its first state from surface history: "
+                "pass history=None and the start inputs"
+            )
+        assert isinstance(ctx, ObsContext)
         self._check_task(ctx)
         with self.autocast():
             states = self._call(
                 self.initializer,
-                surface,
-                self.encode(forcing, ctx.task),
-                context,
+                inputs["surface"],
+                self.encode(inputs["forcing"], ctx.task),
+                inputs["context"],
                 ctx.label_mask[0],
-                visible,
+                inputs["visible"],
                 ctx.task,
             )
         return sam.RolloutState(states.flatten(1, 2))
-
-    def start(self, history: Tensor, ctx: sam.StepContext) -> sam.RolloutState:
-        raise TypeError(
-            "ObservationEmulator starts from surface history: call initialize"
-        )
 
     def predict(
         self,
@@ -548,6 +549,47 @@ class PlanLoaders:
 
     def close(self) -> None:
         pass
+
+
+@dataclasses.dataclass(frozen=True)
+class UpdatePlan:
+    """Where a rank's examples sit in each optimizer update: ``accumulation``
+    examples per update across all ranks, of which this rank, ``rank`` of
+    ``world_size``, takes its share (``deal``).
+    """
+
+    rank: int
+    world_size: int
+    accumulation: int
+
+    @classmethod
+    def of(
+        cls, window: Window, stage: sam.TrainStage, distributed: Any, fresh: int
+    ) -> UpdatePlan:
+        """The plan for ``stage``, one example per batch, checking that the
+        window asks only for the start inputs the tasks' batches carry and
+        that ``fresh`` examples fit in an update.
+        """
+        if stage.batch_size != 1:
+            raise ValueError("the observation tasks train on one example per batch")
+        if unknown := set(window.start_inputs) - set(ObservationEmulator.start_inputs):
+            raise ValueError(
+                f"the tasks' batches carry no start inputs {sorted(unknown)}"
+            )
+        rank, world_size = (
+            (0, 1)
+            if distributed is None
+            else (distributed.rank, distributed.world_size)
+        )
+        accumulation = stage.gradient_accumulation_steps * world_size
+        if not 1 <= fresh <= accumulation:
+            raise ValueError(
+                f"{fresh} fresh examples don't fit in {accumulation} per update"
+            )
+        return cls(rank, world_size, accumulation)
+
+    def examples(self) -> range:
+        return deal(self.accumulation, self.rank, self.world_size)
 
 
 def deal(accumulation: int, rank: int, world_size: int) -> range:

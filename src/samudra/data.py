@@ -24,7 +24,7 @@ from samudra.datasets import (
 )
 from samudra.objective import Window
 from samudra.utils.ctx import StepContext
-from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
+from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle, LoadStats
 from samudra.utils.samplers import (
     BatchSchedule,
     DistributedEquivalenceGroupBatchSampler,
@@ -34,6 +34,19 @@ from samudra.utils.samplers import (
 if TYPE_CHECKING:
     from samudra.config import DataLoadingConfig, DistributedConfig
     from samudra.utils.location import Location
+
+__all__ = [
+    "InferenceDataset",
+    "LoaderBackend",
+    "Loaders",
+    "LoadStats",
+    "OceanData",
+    "om4",
+    "StageLoaders",
+    "TrainBatch",
+    "TrainerData",
+    "TrainingWindows",
+]
 
 # The published OM4 datasets, one directory per resolution (see docs/data.md).
 PUBLIC_DATA_ENDPOINT = "https://nyu1.osn.mghpcc.org"

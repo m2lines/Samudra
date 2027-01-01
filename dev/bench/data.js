@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798837517234,
+  "lastUpdate": 1798837523767,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32925,6 +32925,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.025940023602979513",
             "extra": "mean: 12.203255012599971 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2de2e9edb435d69f57c07a4ee5dc8044c7968efa",
+          "message": "TrainerData.loaders takes the curriculum stage (#1181)\n\n`TrainerData.loaders` now takes the curriculum stage in place of\n`batch_size`: `loaders(window, *, stage, val_batch_size, device, seed,\ndistributed)`. Without the stage, data that plans by optimizer update\ncan't tell where an update ends, because it doesn't know the gradient\naccumulation. That covers a source mix that switches each update, and an\nupdate's examples dealt across ranks as the observation task deals them.\nSuch data had to take the accumulation as a setting of its own and keep\nit consistent with the curriculum by hand. The rank and world size were\nalready there in `distributed`. This changes a protocol signature, so it\nlands before the extension API freeze. Written by Claude Code (Opus\n5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- `TrainerData.loaders` and `OceanData.loaders` take `stage:\nTrainStage`. Batches hold `stage.batch_size` samples, and an update\ntakes `stage.gradient_accumulation_steps` batches on each rank.\n- `Trainer.init_data_loaders` passes the stage it enters.\n- The docs for `TrainerData` and the architecture overview say what the\nstage is for.\n\n### Why replace `batch_size`, not add `stage` next to it\n\n`TrainStage` already is a stage's resolved batch settings (its length,\nbatch size and accumulation). Passing both would give two sources for\nthe batch size, and they could disagree. A direct caller builds a stage:\n`sam.TrainStage(index=0, length=1, batch_size=2,\ngradient_accumulation_steps=1)`.\n\n### Compatibility\n\nA `TrainerData` of one's own must rename its `batch_size` keyword to\n`stage` and read `stage.batch_size`. The library's only implementations\nare `OceanData` and the test's `TwoGridData`. The observation task\n(#1147) takes accumulation as a setting of its own today, and will read\nit from the stage.\n\n### Tests\n\n`test_the_data_loads_for_the_stage_the_trainer_enters`: the data\nreceives the stage, with its gradient accumulation. Direct\n`OceanData.loaders` callers in the tests now pass a stage.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T20:41:11Z",
+          "tree_id": "8b90c5dcffedc29b3309d34d01d7a7d9faf71161",
+          "url": "https://github.com/m2lines/Samudra/commit/2de2e9edb435d69f57c07a4ee5dc8044c7968efa"
+        },
+        "date": 1798837523377,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.012469777437971,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0019721622742983652",
+            "extra": "mean: 987.6838027999952 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.34402377108316884,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005178461683701777",
+            "extra": "mean: 2.9067758801999957 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08295946186227927,
+            "unit": "iter/sec",
+            "range": "stddev: 0.041126416453459935",
+            "extra": "mean: 12.054080120000014 sec\nrounds: 5"
           }
         ]
       }

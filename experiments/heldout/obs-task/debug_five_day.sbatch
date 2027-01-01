@@ -11,7 +11,8 @@
 # post-training. Each epoch ends with a year's validation rollout (and the
 # diagnostic years). Last, the run is exported in the reference's layout and
 # the reference's score_obs.py (SCORE_CODE: the om4-obs-best branch) scores it
-# and the reference from the first two test origins (2015-01 and 2015-02).
+# and the reference from the first two test origins (2015-01 and 2015-02), on the
+# CPU: the scorer moves its data to a visible GPU, then reads it with numpy.
 #SBATCH --job-name=obs-port-debug5
 #SBATCH --account=ny_lz1955_multiscale
 #SBATCH --partition=beta_test
@@ -46,5 +47,6 @@ printf 'reference=%s\nport=%s\n' "$reference" "$OUT/export/saved_nets/endpoint.p
   > "$OUT/checkpoints.txt"
 srun --kill-on-bad-exit=1 --container-image="$image" --container-mount-home \
   --container-mounts="$mounts" bash -c 'cd /score-code && PYTHONPATH=/score-code/src \
-    PYTHONUNBUFFERED=1 /workspace/.venv/bin/python experiments/om4-obs-best/score_obs.py "$@"' _ \
+    CUDA_VISIBLE_DEVICES= PYTHONUNBUFFERED=1 \
+    /workspace/.venv/bin/python experiments/om4-obs-best/score_obs.py "$@"' _ \
   "$OUT/checkpoints.txt" /projects/ny/lz1955/multiscale/amerose/data/obs-v2026-09 "$OUT/scores" 2015-01 2015-02

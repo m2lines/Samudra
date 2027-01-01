@@ -110,7 +110,8 @@ class TrainerData[B: TrainBatch](Protocol):
     named by a ``PerChannelLoss`` callback, given the layout it follows.
 
     ``loaders`` builds the loaders (see ``StageLoaders``) for curriculum stage
-    ``stage``: samples of ``window``, in batches of ``stage.batch_size``
+    ``stage``: samples of ``window`` (with its steps' ``inputs`` and, once per
+    window, its ``start_inputs``), in batches of ``stage.batch_size``
     (``val_batch_size`` for validation), on ``device``. An optimizer update
     takes ``stage.gradient_accumulation_steps`` batches on each rank, so data
     that plans by update (a mix that switches source each update, say) reads
@@ -265,7 +266,17 @@ class OceanData:
         )
 
     def training_windows(self, window: Window) -> list[TrainingWindows]:
-        """Samples of ``window`` from every source at every stride."""
+        """Samples of ``window`` from every source at every stride.
+
+        Ocean data holds only states and forcing, so it refuses a window
+        whose start needs inputs (``Window.start_inputs``); a task's own
+        ``TrainerData`` supplies them.
+        """
+        if window.start_inputs:
+            raise ValueError(
+                f"OceanData can't supply start inputs {list(window.start_inputs)}; "
+                "train an emulator that declares them on data of its own"
+            )
         pairs = [(s, src) for s in self.strides for src in self.train_sources]
         return [
             self._windows(source, window.steps, stride, f"train-{index}", window.inputs)

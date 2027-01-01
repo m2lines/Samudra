@@ -38,6 +38,17 @@ def squared_error(prediction, label, ctx):
     return error.square().mean(dim=(0, 2, 3))
 
 
+class OffsetStart(sam.Emulator):
+    """Starts from the history moved by a start input, so a rollout that
+    doesn't pass the batch's start inputs fails.
+    """
+
+    start_inputs = ("offset",)
+
+    def start(self, history, ctx, **inputs):
+        return sam.RolloutState(history + inputs["offset"])
+
+
 def emulator() -> sam.Emulator:
     torch.manual_seed(0)
     network = torch.nn.Conv2d((VARIABLES + FORCING) * INPUT_STEPS, VARIABLES, 1)
@@ -51,7 +62,7 @@ def emulator() -> sam.Emulator:
             return self.conv(torch.cat((prognostic, forcing), dim=1))
 
     target = sam.targets.Increments(scale=torch.ones(VARIABLES), output_steps=1)
-    return sam.Emulator(
+    return OffsetStart(
         Network(),
         out_channels=VARIABLES,
         input_steps=INPUT_STEPS,
@@ -73,6 +84,7 @@ def trajectory_batch(steps: int = STEPS) -> sam.ModelBatch:
     for k in range(steps):
         history = states[k : k + INPUT_STEPS].transpose(0, 1).flatten(1, 2)
         batch.append(history, forcing[k], states[k + INPUT_STEPS])
+    batch.start_inputs = {"offset": torch.randn(2, 1, 1, 1, generator=generator)}
     return batch
 
 
@@ -105,6 +117,9 @@ def test_scheduled_sampling_always_fed_the_truth_sums_one_step_losses():
     # so the rollout's loss is the sum of each step's one-step loss.
     sampling = page_class("A variant: scheduled sampling", "ScheduledSampling")
     model, batch = emulator(), trajectory_batch()
+    # A zero offset keeps each step's history the data's; the variant must
+    # still pass the start inputs on.
+    batch.start_inputs = {"offset": torch.zeros(2, 1, 1, 1)}
     one_step = sam.Rollout(squared_error)
 
     def per_channel(objective, batch):
@@ -116,6 +131,7 @@ def test_scheduled_sampling_always_fed_the_truth_sums_one_step_losses():
     for step in batch.steps:
         alone = sam.ModelBatch(batch.ctx)
         alone.append(step.prognostic, step.forcing, step.label)
+        alone.start_inputs = batch.start_inputs
         expected = expected + per_channel(one_step, alone)
 
     forced = per_channel(sampling(squared_error, p_truth=1.0), batch)

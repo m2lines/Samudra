@@ -132,11 +132,13 @@ def _training_window(
     objective: Objective, emulator: Emulator, stage: TrainStage
 ) -> Window:
     """The window training reads in ``stage``: the objective's, with the
-    inputs the emulator's steps need.
+    inputs the emulator's steps and start need.
     """
     window = objective.window(stage)
     return dataclasses.replace(
-        window, inputs=tuple(dict.fromkeys(window.inputs + emulator.inputs))
+        window,
+        inputs=tuple(dict.fromkeys(window.inputs + emulator.inputs)),
+        start_inputs=tuple(dict.fromkeys(window.start_inputs + emulator.start_inputs)),
     )
 
 

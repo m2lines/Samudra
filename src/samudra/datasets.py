@@ -390,12 +390,17 @@ class ModelBatch:
     in time order: its input history, forcing, label and any other inputs the
     emulator declared, by name. ``batch[k]`` is step ``k`` and ``len(batch)``
     the window's length. ``ctx`` is what stays the same at every step: the
-    grid and masks, passed to the emulator and the loss.
+    grid and masks, passed to the emulator and the loss. ``start_inputs``
+    holds what the emulator's ``start`` declared it needs once per window
+    (``Emulator.start_inputs``), by name, each with a leading batch axis;
+    rollouts pass them to ``start`` as keyword arguments. It is empty unless
+    the emulator declared some.
     """
 
     def __init__(self, ctx: StepContext):
         self.ctx = ctx
         self.steps: list[RolloutStep] = []
+        self.start_inputs: dict[str, torch.Tensor] = {}
         self.load_stats: LoadStats | None = None
 
     def append(
@@ -458,6 +463,9 @@ class ModelBatch:
                 repeat(step.label),
                 {name: repeat(value) for name, value in step.inputs.items()},
             )
+        repeated.start_inputs = {
+            name: repeat(value) for name, value in self.start_inputs.items()
+        }
         return repeated
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
@@ -467,6 +475,8 @@ class ModelBatch:
         for step in self.steps:
             for tensor in step.tensors():
                 tensor.record_stream(stream)
+        for tensor in self.start_inputs.values():
+            tensor.record_stream(stream)
 
     def counts(self, world_size: int) -> BatchCounts:
         """How much data this batch holds, summed over ``world_size`` ranks.

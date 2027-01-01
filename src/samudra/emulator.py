@@ -120,7 +120,7 @@ class Emulator(torch.nn.Module):
     on the newest input; see ``samudra.targets``) and advances the rollout
     state. To change how an emulator predicts (a sampler, an ensemble, a
     baseline, a recurrent network), override ``predict``, and ``start`` if it
-    carries memory; ``step`` is the same for every emulator. ``forecast`` runs
+    carries memory or learns its first state; ``step`` is the same for every emulator. ``forecast`` runs
     a free-running rollout from data and returns it in physical units.
     Training rollouts are an objective's job (``samudra.objective.Rollout``).
     """
@@ -130,6 +130,13 @@ class Emulator(torch.nn.Module):
     #: keyword arguments, from each step's ``RolloutStep.inputs``.
     inputs: ClassVar[tuple[str, ...]] = ()
 
+    #: The data ``start`` needs once per window, beyond the input history (a
+    #: learned initializer's observations and their masks, say), by name.
+    #: Training supplies them to ``start`` as keyword arguments, from the
+    #: batch's ``start_inputs``. An emulator that declares any overrides
+    #: ``start`` to read them.
+    start_inputs: ClassVar[tuple[str, ...]] = ()
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "step" in cls.__dict__:
@@ -137,6 +144,11 @@ class Emulator(torch.nn.Module):
                 f"{cls.__name__} overrides Emulator.step, which masks land and "
                 "applies the target the same way for every emulator: override "
                 "predict instead"
+            )
+        if cls.start_inputs and cls.start is Emulator.start:
+            raise TypeError(
+                f"{cls.__name__} declares start_inputs {cls.start_inputs} but "
+                "doesn't override start, which would ignore them"
             )
 
     def __init__(
@@ -227,12 +239,31 @@ class Emulator(torch.nn.Module):
             return contextlib.nullcontext()
         return torch.autocast(self.device.type, dtype=torch.bfloat16)
 
-    def start(self, history: Prognostic, ctx: StepContext) -> RolloutState:
+    def start(
+        self, history: Prognostic | None, ctx: StepContext, **inputs: Any
+    ) -> RolloutState:
         """The state a rollout begins from, given its input history.
 
         An emulator with memory overrides this to build its first memory, from
-        the history and the grid.
+        the history and the grid. ``inputs`` are the window's ``start_inputs``:
+        what the emulator declared in ``start_inputs``, and empty unless it
+        declared some. A rollout passes them on, as ``emulator.start(
+        batch[0].prognostic, batch.ctx, **batch.start_inputs)``, so a learned
+        initializer can read data that isn't a history of states. An override
+        reads them from ``inputs``, as ``predict`` does.
+
+        ``history`` is ``None`` when the start inputs replace it: a learned
+        initializer that infers the first states from observations has no
+        history of states to take. An objective over a task's own batch type,
+        whose batches hold no states, passes ``None``; ``Rollout`` and a
+        ``ModelBatch`` always have a history. The default start needs one.
         """
+        if history is None:
+            raise ValueError(
+                f"{type(self).__name__} starts from a history of states, but "
+                "got None; an emulator whose start inputs replace the history "
+                "overrides start"
+            )
         return RolloutState(history)
 
     def predict(
@@ -431,6 +462,12 @@ class Emulator(torch.nn.Module):
         if isinstance(initial, RolloutState):
             state = initial
         else:
+            if self.start_inputs:
+                raise ValueError(
+                    f"{type(self).__name__}'s start needs inputs "
+                    f"{list(self.start_inputs)}, which inference from OceanData "
+                    "can't supply"
+                )
             state = self.start(initial.to(self.device), dataset.ctx)
         for step in range(num_steps):
             logger.info(

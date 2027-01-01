@@ -11,8 +11,47 @@ An experiment record, not intended to merge. It is held-out experiment 1 of the 
 plugin script, `obs_task.py`, against the API that note proposes. The ten earlier ports were the design's training set;
 this one is part of its test set, because the design wasn't derived from it.
 
-**It does not run.** Much of the API it uses doesn't exist yet. Its value is in two numbers and one list: how much code
+**`obs_task.py` does not run.** Much of the API it uses didn't exist when it was written; `train_obs.py` (next section) does. Its value is in two numbers and one list: how much code
 the design removes, how much it doesn't, and where the design falls short.
+
+## Update, January 2027: a runnable port, starting with the six-hour LLC task
+
+The API this paper port anticipated has now landed: `Trainer` takes data and batches of a task's own type
+(`TrainerData`, `TrainBatch`), `StepContext` extends by subclassing, and the rollout recipe is public. The port now
+runs on it, starting with the most mature observation experiment: #1037's six-hour task, coarsened LLC4320 plus
+daily SST and SSH. Main's `samudra.observations` has no LLC source, so the reference for this task is #1037's
+`snapshot_objective`, the code that trained those runs. The five-day OM4 + observation task (monthly IAP profiles,
+replay) follows, with `obs_task.py` below as its starting point.
+
+- `train_obs.py` is the whole task in one module: the networks (the library's, with #1037's configurable history
+  and domains), `ObsContext` (a `StepContext` with the batch's domain and each channel's wet area),
+  `ObservationEmulator` (the evolution network as a `sam.Emulator`, plus the initializer that makes the first
+  state), `SnapshotEvidence` (the objective, written from the rollout recipe), the data (#1037's prepared archive,
+  read as a `TrainerData` of `SnapshotBatch`es), a validation callback, and a `sam.Trainer` built around them.
+  It loads #1037's checkpoints (`evolution.*` becomes `network.*`).
+- `check_m0.py` and `check_m0.sbatch` check M0: on one checkpoint and one validation window per source, the port's
+  windows must have the same checksums as #1037's, and its loss, parts (forecast, completion, reconstruction) and
+  gradients must match, in fp32 to 1e-5 relative and under bf16 autocast to 1e-2.
+
+What the runnable port found, beyond section (c):
+
+1. **`Objective` is generic in its batch but not its emulator.** `loss(emulator: Emulator, batch: B)` can't say
+   that the objective needs `ObservationEmulator.initialize`, so the port takes an `Emulator` and asserts.
+2. **Validation assumes `OceanData`.** `Validates.validate` takes a `ModelBatch`, and the `Validation` callback
+   refuses other data, so a task with its own batches writes its own callback (`SnapshotValidation`).
+3. **Metrics must be reported on every batch.** Reconstruction exists only for LLC batches, so it can't be a
+   declared metric; the port reports forecast and completion only.
+4. **Masks by depth level.** `label_mask` comes from the geometry's masks per level, which can't say that LLC's
+   velocity and tracer cells differ at the same level; `ObsContext` overrides it with each channel's mask.
+5. **Loaders don't know the update boundaries.** `loaders(window, batch_size, ...)` isn't given the gradient
+   accumulation, so a mix that switches source per optimizer update takes it as a setting of its own.
+6. **No grid type for a regular latitude-longitude grid.** `GridType` has `gaussian`, `tripolar` and `llc`; the
+   port's regular grid passes as `gaussian`, the only rectilinear one.
+7. **`samudra train` builds `OceanData`.** Running this task from `samudra train`, the end state, needs a way for
+   a config to name a task's own data.
+
+Not ported yet: the post-training phase (observations only, a cooled learning rate, a fresh EMA; section (c) 9),
+W&B logging, and #1037's per-window persistence metrics.
 
 ## The task, briefly
 

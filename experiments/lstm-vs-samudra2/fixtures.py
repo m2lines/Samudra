@@ -36,10 +36,15 @@ DATA = cast(
     Any,
     SimpleNamespace(
         layout=SimpleNamespace(
-            prognostic_var_names=["x"] * CHANNELS, boundary_var_names=["f"] * FORCING
+            prognostic_var_names=["x"] * CHANNELS,
+            boundary_var_names=["f"] * FORCING,
+            grid_type="gaussian",
         ),
         input_steps=2,
+        output_steps=1,
         out_channels=CHANNELS,
+        masked_fill_value=0.0,
+        normalize_before_mask=True,
         train_sources=[SimpleNamespace(grid_size=GRID)],
     ),
 )

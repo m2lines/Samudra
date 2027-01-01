@@ -98,26 +98,37 @@ start a memory arm. `test_memory.py` also trains a tiny memory arm with `samudra
 
 ## Library gaps this experiment shows
 
-Each is a pattern the scripts repeat, or work around:
+Each is a pattern the scripts repeat, or work around. Updated for the 0.6 API.
 
-1. **No recurrent emulator.** All three scripts define the same ~20-line `Emulator` subclass that threads memory
+Still open:
+
+1. **No recurrent emulator.** All three scripts define the same ~15-line `Emulator` subclass that threads memory
    through `predict`, with a `carry` switch. Main has one only as a test demo.
-2. **`BaseModelConfig.build` always makes a plain `Emulator`.** Each script calls it and re-wraps the network and
-   target in its own emulator. An emulator-class hook would make that one line.
+2. **`Emulator.for_data` can't pass a subclass's own settings** (here `carry`), so each script's `build_emulator`
+   repeats what `for_data` reads from the data and calls `target.check_land` itself. #1185 fixes this.
 3. **No per-step checkpointing on main** (#1122). The latent arms checkpoint their own blocks.
 4. **`UNetBackbone._run` is private.** `memory.py` copies the five lines that apply `checkpointing: all` to its
    own loop over the stages.
-5. **`Rollout` has no per-step hook.** `consistent_rollout` copies `Rollout.loss` to add one term, and advances the
-   true history with the private `Emulator._advance_history`.
-6. **The U-Net keeps `create_block` but not its upsampler builder,** so `rolled_unet.py` names
+5. **The U-Net keeps `create_block` but not its upsampler builder,** so `rolled_unet.py` names
    `ZonallyPeriodicBilinearUpsample` itself; and `SkipMerge` needs a `DropPath`, imported from
    `samudra.models.modules.blocks`.
-7. **The stock fine-tune loads strictly,** so a memory arm warm-starts from the control through its own
+6. **The stock fine-tune loads strictly,** so a memory arm warm-starts from the control through its own
    `init_from`, with a key mapping.
-8. **Plugins can't be named on the command line,** so every stage config lists all three scripts; and `--model=@`
+7. **Plugins can't be named on the command line,** so every stage config lists all three scripts; and `--model=@`
    merges into a YAML's model rather than replacing it, so no stage config names a default model.
-9. **No per-step forecast callback on main** (`on_step`, #1121), so the state statistics #1129 logged during a
+8. **No per-step forecast callback** (#1121 closed unmerged), so the state statistics #1129 logged during a
    forecast are gone here.
+
+Resolved by the 0.6 API:
+
+* *`BaseModelConfig.build` always made a plain `Emulator`.* Each model now overrides `build_network(spec)` for its
+  network and `build_emulator` for its emulator, instead of building the stock one and re-wrapping its pieces.
+* *`Rollout` had no per-step hook, and the true history advanced through the private `_advance_history`.*
+  `consistent_rollout` now copies the documented rollout recipe (`docs/concepts/rollout-recipe.md`), which is the
+  intended way to add a term, and uses the public `advance_history`. It reports its consistency term as a declared
+  metric (`train/batch/consistency`).
+* *Each arm wrapped its U-Net calls in `Samudra.autocast`.* Precision is the emulator's (`model.precision`), and
+  `step` applies it to the whole network, as it does for the control.
 
 ## What this copy drops, compared with #1129
 

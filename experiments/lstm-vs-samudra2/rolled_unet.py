@@ -57,9 +57,9 @@ from samudra.config import SamudraConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.data import OceanData
 from samudra.emulator import Emulator, RolloutState
-from samudra.models import DownLevel, MiddleStage, SkipMerge, UNetFeatures
+from samudra.models import DownLevel, MiddleStage, NetworkSpec, SkipMerge, UNetFeatures
 from samudra.models.modules.blocks import DropPath, ZonallyPeriodicBilinearUpsample
-from samudra.utils.ctx import BatchGrid
+from samudra.targets import Target
 
 # Channels of the shared forcing convolution, before each level's projection.
 FORCING_WIDTH = 64
@@ -154,27 +154,25 @@ class RolledUNet(nn.Module):
         self.processor = processor
 
     def encode(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+        self, prognostic: Prognostic, boundary: Boundary, ctx: sam.StepContext
     ) -> UNetFeatures:
         """E: the downward path, then the middle block, so D reads the result."""
         net, unet = self.samudra, self.samudra.unet
         fts = net.embed(prognostic, boundary, ctx)
-        with net.autocast():
-            features = unet.encode(fts)
-            middle = unet.middle.block(features.bottleneck)
+        features = unet.encode(fts)
+        middle = unet.middle.block(features.bottleneck)
         return dataclasses.replace(features, bottleneck=middle)
 
     def decode(self, latent: UNetFeatures) -> torch.Tensor:
         """D: the upward path and the output convolution."""
-        with self.samudra.autocast():
-            fts = self.samudra.unet.decode(latent)
+        fts = self.samudra.unet.decode(latent)
         return self.samudra.head(fts)
 
     def forward(
         self,
         prognostic: Prognostic,
         boundary: Boundary,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         memory: UNetFeatures | None = None,
     ) -> tuple[torch.Tensor, UNetFeatures]:
         if memory is None:
@@ -191,17 +189,16 @@ class RolledUNet(nn.Module):
 class RolledEmulator(Emulator):
     """An emulator whose network's latent carries from call to call, if ``carry``."""
 
-    def __init__(self, network: nn.Module, configured: Emulator, *, carry: bool):
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
+    def __init__(self, network: nn.Module, *, carry: bool, **kwargs: Any):
+        super().__init__(network, **kwargs)
         self.carry = carry
 
     def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: sam.StepContext,
+        **inputs: Any,
     ) -> tuple[torch.Tensor, Any]:
         if inputs:
             raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
@@ -220,12 +217,23 @@ class RolledUNetConfig(SamudraConfig):
         default=True, description="Whether the latent carries from call to call."
     )
 
-    def build(self, data: OceanData) -> Emulator:
-        # Each script repeats this: BaseModelConfig.build always makes a plain
-        # Emulator, so a model with an emulator of its own builds the stock one
-        # and takes its pieces (here, the control's network and target).
-        configured = super().build(data)
-        samudra = cast(sam.models.Samudra, configured.network)
-        boundary_channels = data.input_steps * len(data.layout.boundary_var_names)
-        network = RolledUNet(samudra, Processor(boundary_channels, samudra.unet))
-        return RolledEmulator(network, configured, carry=self.carry)
+    def build_network(self, spec: NetworkSpec) -> RolledUNet:
+        samudra = super().build_network(spec)
+        assert isinstance(samudra, sam.models.Samudra)
+        return RolledUNet(samudra, Processor(spec.forcing_channels, samudra.unet))
+
+    def build_emulator(
+        self, network: nn.Module, *, data: OceanData, target: Target
+    ) -> RolledEmulator:
+        # Library gap: Emulator.for_data can't pass a subclass's own settings
+        # (carry) until #1185, so this repeats what it reads from the data.
+        target.check_land(data)
+        return RolledEmulator(
+            network,
+            carry=self.carry,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
+        )

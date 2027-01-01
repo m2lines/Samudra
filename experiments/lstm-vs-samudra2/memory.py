@@ -37,7 +37,7 @@ that lists it under ``plugins:`` trains with the stock ``samudra train``::
 import logging
 import os
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.utils.checkpoint
@@ -49,7 +49,8 @@ from samudra.config import SamudraConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.data import OceanData
 from samudra.emulator import Emulator, RolloutState, migrate_checkpoint
-from samudra.utils.ctx import BatchGrid
+from samudra.models import NetworkSpec
+from samudra.targets import Target
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,7 @@ class UNetWithMemory(nn.Module):
         self,
         prognostic: Prognostic,
         boundary: Boundary,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         memory: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         net, unet = self.samudra, self.samudra.unet
@@ -140,17 +141,16 @@ class UNetWithMemory(nn.Module):
         # decode passes only features from level to level, not state.
         fts = net.embed(prognostic, boundary, ctx)
         updated = []
-        with net.autocast():
-            features = unet.encode(fts)
-            fts = run(unet.middle.block, features.bottleneck)
-            for j, (level, skip) in enumerate(
-                zip(unet.up_levels, reversed(features.skips))
-            ):
-                fts = level.merge(run(level.upsample, fts), skip)
-                if j < len(self.cells):
-                    fts, h = run(self.cells[j], fts, states[j])
-                    updated.append(h)
-                fts = run(level.block, fts)
+        features = unet.encode(fts)
+        fts = run(unet.middle.block, features.bottleneck)
+        for j, (level, skip) in enumerate(
+            zip(unet.up_levels, reversed(features.skips))
+        ):
+            fts = level.merge(run(level.upsample, fts), skip)
+            if j < len(self.cells):
+                fts, h = run(self.cells[j], fts, states[j])
+                updated.append(h)
+            fts = run(level.block, fts)
         return net.head(fts), tuple(updated)
 
 
@@ -175,17 +175,16 @@ def memory_cells(
 class MemoryEmulator(Emulator):
     """An emulator whose network's memory carries from call to call, if ``carry``."""
 
-    def __init__(self, network: nn.Module, configured: Emulator, *, carry: bool):
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
+    def __init__(self, network: nn.Module, *, carry: bool, **kwargs: Any):
+        super().__init__(network, **kwargs)
         self.carry = carry
 
     def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: sam.StepContext,
+        **inputs: Any,
     ) -> tuple[torch.Tensor, Any]:
         if inputs:
             raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
@@ -221,16 +220,31 @@ class UNetMemoryConfig(SamudraConfig):
         ),
     )
 
-    def build(self, data: OceanData) -> Emulator:
-        # Each script repeats this: BaseModelConfig.build always makes a plain
-        # Emulator, so a model with an emulator of its own builds the stock one
-        # and takes its pieces (here, the control's network and target).
-        configured = super().build(data)
-        samudra = cast(sam.models.Samudra, configured.network)
-        cells = memory_cells(samudra.unet, self.levels, self.hidden)
-        emulator = MemoryEmulator(
-            UNetWithMemory(samudra, cells), configured, carry=self.carry
+    def build_network(self, spec: NetworkSpec) -> UNetWithMemory:
+        samudra = super().build_network(spec)
+        assert isinstance(samudra, sam.models.Samudra)
+        return UNetWithMemory(
+            samudra, memory_cells(samudra.unet, self.levels, self.hidden)
         )
+
+    def build_emulator(
+        self, network: nn.Module, *, data: OceanData, target: Target
+    ) -> MemoryEmulator:
+        # Library gap: Emulator.for_data can't pass a subclass's own settings
+        # (carry) until #1185, so this repeats what it reads from the data.
+        target.check_land(data)
+        return MemoryEmulator(
+            network,
+            carry=self.carry,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
+        )
+
+    def build(self, data: OceanData) -> Emulator:
+        emulator = super().build(data)
         if self.init_from is not None:
             self.warm_start(emulator, read_weights(self.init_from))
         return emulator

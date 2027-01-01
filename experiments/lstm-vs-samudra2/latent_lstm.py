@@ -40,7 +40,7 @@ what the library lacks. Importing it registers the ``latent_lstm`` model and
 the ``consistent_rollout`` objective.
 """
 
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn.functional as F
@@ -49,14 +49,15 @@ from pydantic import Field
 from torch import nn
 
 import samudra as sam
+from samudra import ModelBatch
 from samudra.config import BaseModelConfig, RolloutObjectiveConfig
 from samudra.constants import Boundary, Prognostic
 from samudra.data import OceanData
-from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
+from samudra.models import NetworkSpec
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.objective import Objective, Rollout, TrainBatchOutput
-from samudra.utils.ctx import BatchGrid
+from samudra.targets import Target
 
 # The forget gate's starting bias: sigmoid(1) ≈ 0.73, the usual LSTM start.
 FORGET_BIAS = 1.0
@@ -214,7 +215,7 @@ class LatentLSTM(nn.Module):
         self,
         prognostic: Prognostic,
         boundary: Boundary,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         memory: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         c, h = self.encode(prognostic) if memory is None else memory
@@ -230,17 +231,16 @@ class LatentLSTM(nn.Module):
 class LatentEmulator(Emulator):
     """An emulator whose network's latent carries from call to call, if ``carry``."""
 
-    def __init__(self, network: nn.Module, configured: Emulator, *, carry: bool):
-        super().__init__(
-            network,
-            out_channels=configured.out_channels,
-            input_steps=configured.input_steps,
-            target=configured.target,
-        )
+    def __init__(self, network: nn.Module, *, carry: bool, **kwargs: Any):
+        super().__init__(network, **kwargs)
         self.carry = carry
 
     def predict(
-        self, state: RolloutState, forcing: Boundary, ctx: BatchGrid, **inputs: Any
+        self,
+        state: RolloutState,
+        forcing: Boundary,
+        ctx: sam.StepContext,
+        **inputs: Any,
     ) -> tuple[torch.Tensor, Any]:
         if inputs:
             raise TypeError(f"This emulator takes no step inputs, got {sorted(inputs)}")
@@ -260,6 +260,9 @@ class ConsistentRollout(Rollout):
     each call's term is added, as the rollout adds each call's loss.
     """
 
+    #: The consistency term, summed over the rollout's calls like the loss.
+    metric_names: ClassVar[tuple[str, ...]] = ("consistency",)
+
     def __init__(self, configured: Rollout, weight: float) -> None:
         super().__init__(
             configured.loss_fn,
@@ -272,11 +275,11 @@ class ConsistentRollout(Rollout):
         if not (isinstance(emulator, LatentEmulator) and emulator.carry):
             raise ValueError("consistent_rollout needs a latent_lstm that carries")
         network = cast(LatentLSTM, emulator.network)
-        # Each script that adds a loss term repeats this: Rollout.loss has no
-        # per-step hook, so it copies the loop to read each step's state.
-        loss_per_channel = torch.tensor(torch.nan)
+        # The recipe (docs/concepts/rollout-recipe.md), copied to add a term
+        # over the whole rollout, as the recipe intends.
+        loss_per_channel = torch.zeros(())
         consistency = torch.zeros(())
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         truth = batch[0].prognostic
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
@@ -284,13 +287,11 @@ class ConsistentRollout(Rollout):
             pred, next_state = emulator.step(
                 state, step.forcing, batch.ctx, **step.inputs
             )
-            step_loss = self.loss_fn(
-                *emulator.loss_coordinates(state.history, pred, step.label), batch.ctx
+            loss_per_channel = loss_per_channel + self.loss_fn(
+                *emulator.loss_coordinates(state, pred, step.label, batch.ctx)
             )
-            loss_per_channel = step_loss if index == 0 else loss_per_channel + step_loss
-            # The true history advances as the emulator's does, through a
-            # private method: the library has no public one.
-            truth = emulator._advance_history(truth, step.label)
+            # The true history advances as the emulator's does.
+            truth = emulator.advance_history(truth, step.label)
             with torch.no_grad():
                 target, _ = network.encode(truth)
             c = next_state.memory[0]
@@ -298,7 +299,11 @@ class ConsistentRollout(Rollout):
             consistency = consistency.to(error.device) + error
             state = next_state
         total = torch.mean(loss_per_channel) + self.weight * consistency
-        return TrainBatchOutput(total, loss_per_channel)
+        return TrainBatchOutput(
+            total,
+            loss_per_channel=loss_per_channel,
+            metrics={"consistency": consistency.detach()},
+        )
 
 
 @sam.register_model("latent_lstm")
@@ -339,17 +344,10 @@ class LatentLSTMConfig(BaseModelConfig):
         ),
     )
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: Any,
-    ) -> LatentLSTM:
+    def build_network(self, spec: NetworkSpec) -> LatentLSTM:
         return LatentLSTM(
-            encoder=Encoder(prog_channels, self.widths, self.level_blocks),
-            forcing=Encoder(boundary_channels, self.forcing_widths, (1, 1, 1)),
+            encoder=Encoder(spec.history_channels, self.widths, self.level_blocks),
+            forcing=Encoder(spec.forcing_channels, self.forcing_widths, (1, 1, 1)),
             processor=Processor(
                 self.widths[-1],
                 self.forcing_widths[-1],
@@ -357,16 +355,25 @@ class LatentLSTMConfig(BaseModelConfig):
                 self.forget_max,
             ),
             decoder=Decoder(
-                self.widths, self.forcing_widths, self.level_blocks, out_channels
+                self.widths, self.forcing_widths, self.level_blocks, spec.out_channels
             ),
         )
 
-    def build(self, data: OceanData) -> Emulator:
-        # Each script repeats this: BaseModelConfig.build always makes a plain
-        # Emulator, so a model with an emulator of its own builds the stock one
-        # and takes its pieces (here, build_network's network and the target).
-        configured = super().build(data)
-        return LatentEmulator(configured.network, configured, carry=self.carry)
+    def build_emulator(
+        self, network: nn.Module, *, data: OceanData, target: Target
+    ) -> LatentEmulator:
+        # Library gap: Emulator.for_data can't pass a subclass's own settings
+        # (carry) until #1185, so this repeats what it reads from the data.
+        target.check_land(data)
+        return LatentEmulator(
+            network,
+            carry=self.carry,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
+        )
 
 
 @sam.register_objective("consistent_rollout")

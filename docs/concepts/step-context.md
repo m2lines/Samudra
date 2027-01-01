@@ -76,7 +76,7 @@ variables = sam.Variables.of(
     input_steps=1,
     output_steps=1,
 )
-ctx = sam.StepContext(geometry=geometry, variables=variables, grid=sam.BatchGrid(y_axis, x_axis))
+ctx = sam.StepContext(geometry=geometry, variables=variables, grid=sam.BatchGrid((y_axis, x_axis), (y_axis, x_axis)))
 ```
 
 A reduction on this context gives one value per face. A global mean sums the faces' integrals and divides by their

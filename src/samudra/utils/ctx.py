@@ -63,7 +63,8 @@ class StepContext:
         ctx = TidalContext.from_context(batch.ctx, tidal_phase=phase)
 
     ``to`` and ``tensors`` cover a subclass's tensors too, alone or in
-    tuples, lists and dicts. A context the library builds (``OceanData``,
+    tuples, lists and dicts. A field with ``init=False`` is derived in
+    ``__post_init__``, so a moved or derived copy derives it again. A context the library builds (``OceanData``,
     validation, ``samudra eval``) is the base class: an extension an
     objective adds reaches its own rollouts only.
     """
@@ -83,7 +84,7 @@ class StepContext:
         """``ctx`` as this class: its parts, and ``fields`` for the parts this
         class adds. The tensors are shared, not copied.
         """
-        own = {field.name for field in dataclasses.fields(cls)}
+        own = {field.name for field in dataclasses.fields(cls) if field.init}
         kept = {
             field.name: getattr(ctx, field.name)
             for field in dataclasses.fields(ctx)
@@ -91,12 +92,14 @@ class StepContext:
         }
         return cls(**kept, **fields)
 
-    def _extensions(self) -> dict[str, Any]:
-        """The fields a subclass adds, by name."""
+    def _extensions(self, *, init_only: bool = False) -> dict[str, Any]:
+        """The fields a subclass adds, by name; with ``init_only``, only those
+        its constructor takes.
+        """
         return {
             field.name: getattr(self, field.name)
             for field in dataclasses.fields(self)
-            if field.name not in _PARTS
+            if field.name not in _PARTS and (field.init or not init_only)
         }
 
     def to(self, device: torch.device) -> Self:
@@ -106,8 +109,10 @@ class StepContext:
         moved = pytree.tree_map_only(
             torch.Tensor,
             lambda tensor: tensor.to(device, non_blocking=True),
-            self._extensions(),
+            self._extensions(init_only=True),
         )
+        # replace runs __post_init__ again, which derives init=False fields
+        # from the moved ones.
         return dataclasses.replace(self, geometry=self.geometry.to(device), **moved)
 
     def tensors(self) -> tuple[torch.Tensor, ...]:

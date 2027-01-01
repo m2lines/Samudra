@@ -103,8 +103,9 @@ it in a copy of the recipe; a copy without it would never hand such an initializ
 
 Each name below is public, and its docstring states its contract.
 
-- `emulator.start(history, ctx) -> RolloutState` makes the first state from a history. An emulator with memory builds
-  its first memory here.
+- `emulator.start(history, ctx, **start_inputs) -> RolloutState` makes the first state from a history. An emulator with
+  memory builds its first memory here, and one that declares `start_inputs` reads them too (a learned initializer's
+  observations, say).
 - `emulator.step(state, forcing, ctx, **inputs) -> (prediction, next_state)` makes one model call. `prediction` is
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.
@@ -160,7 +161,7 @@ class ScheduledSampling(sam.Rollout):
         self.p_truth = p_truth
 
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:

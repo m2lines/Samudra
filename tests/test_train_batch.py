@@ -24,6 +24,7 @@ from samudra import (
     Callback,
     Emulator,
     OceanData,
+    RolloutState,
     TrainBatchOutput,
     TrainBatchProgress,
     Trainer,
@@ -329,3 +330,36 @@ def _a_mismatched_objective_does_not_type_check() -> None:
         TwoGridData(),
         curriculum=Curriculum.constant(1, batch_size=2),
     )
+
+
+class RecordsWindows(TwoGridData):
+    """Records each window the trainer asks for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.windows: list[Window] = []
+
+    def loaders(self, window: Window, **settings: Any) -> TwoGridLoaders:
+        self.windows.append(window)
+        return super().loaders(window, **settings)
+
+
+def test_the_trainer_asks_the_data_for_the_emulator_s_start_inputs():
+    class StartsFromSST(Emulator):
+        start_inputs = ("sst",)
+
+        def start(self, history, ctx, **inputs):
+            return RolloutState(inputs["sst"])
+
+    data = RecordsWindows()
+    trainer = Trainer(
+        StartsFromSST(Scale(), out_channels=CHANNELS, input_steps=1, output_steps=1),
+        DoubleOnBothGrids(),
+        data,
+        curriculum=Curriculum.constant(1, batch_size=2),
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+
+    trainer.fit(1)
+
+    assert [window.start_inputs for window in data.windows] == [("sst",)]

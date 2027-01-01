@@ -266,9 +266,9 @@ the library changes. The parts are:
   `start` override. Like `step`, `start` takes inputs the emulator declares (`start_inputs`), so an
   initializer can read observations, their masks and a forcing history, as the observation task's
   does. They arrive once per window as `batch.start_inputs`, which is empty unless something
-  declares them (2.4). This lands before the freeze, though adding it later would be compatible for
-  emulators: the recipe is meant to be copied, and a copy made without `**batch.start_inputs`
-  would never pass an initializer its inputs.
+  declares them (2.4). Adding it after the freeze would not break an existing emulator, but it would
+  break copies of the recipe: the recipe is meant to be copied, and a copy made without
+  `**batch.start_inputs` would never pass an initializer its inputs. So it lands before the freeze.
 - `step`; `loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)`, which
   puts the prediction and the label in the coordinates the loss compares (increments, for an
   increments target); `advance_history` (made public);
@@ -433,7 +433,7 @@ the loss (decision 2).
 
 ```python
 members = batch.repeat_interleave(4)                          # B windows become 4B rows
-state = emulator.start(members[0].prognostic, members.ctx)
+state = emulator.start(members[0].prognostic, members.ctx, **members.start_inputs)
 prediction, next_state = emulator.step(state, members[0].forcing, members.ctx)  # noise from torch's RNG
 # CRPS compares states: loss_coordinates would anchor each member's increments on its own history.
 loss = crps(prediction.unflatten(0, (-1, 4)), members[0].label.unflatten(0, (-1, 4))[:, 0], members.ctx)

@@ -452,8 +452,8 @@ class Emulator(torch.nn.Module):
             if self.start_inputs:
                 raise ValueError(
                     f"{type(self).__name__}'s start needs inputs "
-                    f"{list(self.start_inputs)}, which the inference data "
-                    "can't supply; start the rollout from a RolloutState"
+                    f"{list(self.start_inputs)}, which inference from OceanData "
+                    "can't supply"
                 )
             state = self.start(initial.to(self.device), dataset.ctx)
         for step in range(num_steps):

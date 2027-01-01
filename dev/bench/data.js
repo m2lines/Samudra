@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798794401377,
+  "lastUpdate": 1798794408179,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -32745,6 +32745,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0711930297026755",
             "extra": "mean: 12.0701191074 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "e7271e27a9d572fe4ce76bca43afa9334ef0557c",
+          "message": "Design note: step 5's optional label and declared inputs wait until after the freeze (#1177)\n\nWritten by Claude Code (Opus 5.5). Neither part of step 5 that the\ndesign note planned before the API freeze is needed now, so the note\nmoves both after it (#1176). `step.label` stays a tensor. Step inputs\ndeclared by the components that use them wait for their first user,\nsince adding them later is compatible. Docs only. Stacked on #1175.\n\n<details>\n<summary>What changes in the note</summary>\n\n- **`step.label` stays `Tensor`.** The observation task is the only\nplanned use with steps that have no dense truth. Supervision at some\nsteps or cells is a mask on the comparison. Training on observations\nalone is a loader's own batch type (3.3), with observations and no\nlabel.\n- **Declared step inputs are compatible later.** A network that declares\nnothing keeps receiving every input, and `start` gains an optional\n`**inputs`, empty unless something declares them.\n- **`Emulator.start` is described as it is:** `start(history, ctx)`. The\nrecipe sketches no longer pass `batch.start_inputs`. The note had\ndescribed `start(history, ctx, **inputs)`, which #1169's rework didn't\nkeep.\n- **Order of work:** the freeze paragraph and step 5 no longer list the\noptional label.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T08:41:46Z",
+          "tree_id": "2c8efb659948ca21177d9a4d6faeff2157877dcc",
+          "url": "https://github.com/m2lines/Samudra/commit/e7271e27a9d572fe4ce76bca43afa9334ef0557c"
+        },
+        "date": 1798794407764,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9979235745140228,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003452092963745012",
+            "extra": "mean: 1.0020807460000014 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3367561954142501,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009680413366461478",
+            "extra": "mean: 2.9695073576000026 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08223596135541186,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02897986575885464",
+            "extra": "mean: 12.160130234000007 sec\nrounds: 5"
           }
         ]
       }

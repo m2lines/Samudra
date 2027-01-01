@@ -8,6 +8,7 @@ import dataclasses
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import torch
+from typing_extensions import TypeVar
 
 from samudra.curriculum import TrainStage
 from samudra.datasets import ModelBatch, TrainBatch
@@ -94,8 +95,21 @@ class Window:
             raise ValueError(f"a window needs at least one step, got {self.steps}")
 
 
-class Objective[B: TrainBatch](Protocol):
-    """Turns an emulator and a batch of type ``B`` into a loss to minimize.
+# The batch an objective reads, and the emulator it needs. An objective that
+# needs more of an emulator than ``Emulator`` gives (a learned initializer's
+# own method, say) names its emulator type; most need only ``Emulator``.
+# (Python 3.12's class syntax can't give a type parameter a default, so these
+# are spelled as TypeVars.)
+B = TypeVar("B", bound=TrainBatch, contravariant=True)
+E = TypeVar("E", bound=Emulator, default=Emulator, contravariant=True)
+ValidationBatch = TypeVar(
+    "ValidationBatch", bound=TrainBatch, default=ModelBatch, contravariant=True
+)
+
+
+class Objective(Protocol[B, E]):
+    """Turns an emulator of type ``E`` and a batch of type ``B`` into a loss
+    to minimize.
 
     ``B`` is the batch type the objective reads: a ``ModelBatch``, as the
     library's data yields, or a data loader's own ``TrainBatch``. A type
@@ -103,6 +117,12 @@ class Objective[B: TrainBatch](Protocol):
     a trainer only if the objective and the data agree on it. An unannotated
     ``loss``, or a bare ``Objective``, reads as ``Any`` and pairs with any
     data unchecked.
+
+    ``E`` is the emulator type the objective needs, ``Emulator`` unless given:
+    ``Objective[ModelBatch]`` reads any emulator. An objective that calls a
+    method of its own emulator class annotates ``loss``'s ``emulator`` with
+    that class, and a type checker then accepts a trainer only if its emulator
+    is one.
 
     ``window`` tells the data side what each sample must hold during a stage
     of the curriculum (a rollout ``length``, and whatever else a stage
@@ -132,7 +152,7 @@ class Objective[B: TrainBatch](Protocol):
 
     def window(self, stage: TrainStage) -> Window: ...
 
-    def loss(self, emulator: Emulator, batch: B) -> TrainBatchOutput: ...
+    def loss(self, emulator: E, batch: B) -> TrainBatchOutput: ...
 
 
 @runtime_checkable
@@ -162,10 +182,14 @@ class ReportsMetrics(Protocol):
 
 
 @runtime_checkable
-class Validates(ReportsMetrics, Protocol):
+class Validates(ReportsMetrics, Protocol[ValidationBatch, E]):
     """An objective that also reports its metrics in validation.
 
-    The one-step validation calls ``validate`` for each validation batch,
+    ``validate`` reads a validation batch of type ``ValidationBatch``
+    (``ModelBatch`` unless given) and an emulator of type ``E`` (``Emulator``
+    unless given), as ``Objective`` does, so a validation callback for data of
+    one's own can call it too. The one-step validation calls ``validate`` for
+    each validation batch,
     under the evaluation weights and without gradients, alongside the one-step
     loss and RMSE. It returns the objective's ``metric_names``, each as a 0-d
     tensor, which are averaged over batches and ranks and logged as
@@ -175,7 +199,7 @@ class Validates(ReportsMetrics, Protocol):
     """
 
     def validate(
-        self, emulator: Emulator, batch: ModelBatch
+        self, emulator: E, batch: ValidationBatch
     ) -> dict[str, torch.Tensor]: ...
 
 
@@ -299,17 +323,21 @@ class Rollout:
         load_state_dict(state)
 
 
-class ObjectiveLoss[B: TrainBatch](torch.nn.Module):
+class ObjectiveLoss[LossBatch: TrainBatch, LossEmulator: Emulator](torch.nn.Module):
     """An objective's loss as a module's forward, for DDP to wrap.
 
     DDP synchronizes gradients only for work done inside its own forward, so
     the trainer gives it this module rather than the emulator.
     """
 
-    def __init__(self, emulator: Emulator, objective: Objective[B]) -> None:
+    def __init__(
+        self,
+        emulator: LossEmulator,
+        objective: Objective[LossBatch, LossEmulator],
+    ) -> None:
         super().__init__()
         self.emulator = emulator
         self.objective = objective
 
-    def forward(self, batch: B) -> TrainBatchOutput:
+    def forward(self, batch: LossBatch) -> TrainBatchOutput:
         return self.objective.loss(self.emulator, batch)

@@ -14,9 +14,18 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 
 from samudra.constants import DataLayout
-from samudra.datasets import InferenceDataset, TrainBatchLoader, TrainingWindows
+from samudra.curriculum import TrainStage
+from samudra.datasets import (
+    InferenceDataset,
+    ModelBatch,
+    TrainBatch,
+    TrainBatchLoader,
+    TrainingWindows,
+    step_context,
+)
 from samudra.objective import Window
-from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
+from samudra.utils.ctx import StepContext
+from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle, LoadStats
 from samudra.utils.samplers import (
     BatchSchedule,
     DistributedEquivalenceGroupBatchSampler,
@@ -26,6 +35,19 @@ from samudra.utils.samplers import (
 if TYPE_CHECKING:
     from samudra.config import DataLoadingConfig, DistributedConfig
     from samudra.utils.location import Location
+
+__all__ = [
+    "InferenceDataset",
+    "LoaderBackend",
+    "Loaders",
+    "LoadStats",
+    "OceanData",
+    "om4",
+    "StageLoaders",
+    "TrainBatch",
+    "TrainerData",
+    "TrainingWindows",
+]
 
 # The published OM4 datasets, one directory per resolution (see docs/data.md).
 PUBLIC_DATA_ENDPOINT = "https://nyu1.osn.mghpcc.org"
@@ -43,18 +65,82 @@ class LoaderBackend(Protocol):
         device: torch.device,
         *,
         seed: int,
-    ) -> TrainBatchLoader: ...
+    ) -> TrainBatchLoader[ModelBatch]: ...
 
 
 Sampler = EquivalenceGroupBatchSampler | DistributedEquivalenceGroupBatchSampler
+
+
+class StageLoaders[B: TrainBatch](Protocol):
+    """The loaders the trainer uses for one curriculum stage: ``train`` and
+    ``val`` yield batches of type ``B``.
+
+    The trainer trains on ``train``. It doesn't read ``val`` itself; it hands
+    it to the callbacks, as ``Trainer.val_loader``, for validation.
+
+    Under distributed data parallel (DDP), every rank must yield the same
+    number of batches in an epoch, since each optimizer step waits for every
+    rank's gradients, and ``set_epoch`` must reshuffle the same way on every
+    rank, so that the ranks' shares of the data stay disjoint.
+    """
+
+    @property
+    def train(self) -> TrainBatchLoader[B]: ...
+
+    @property
+    def val(self) -> TrainBatchLoader[B]: ...
+
+    def set_epoch(self, epoch: int) -> None:
+        """Reshuffle for ``epoch``, the same way on every rank."""
+        ...
+
+    def close(self) -> None: ...
+
+
+class TrainerData[B: TrainBatch](Protocol):
+    """What the trainer needs of its data: loaders of batches of type ``B``
+    for each curriculum stage.
+
+    ``OceanData`` is one, of ``ModelBatch``es. A data source of one's own can
+    be another, of its own ``TrainBatch`` type, paired with an objective that
+    reads that type. It is a protocol: a class with these members is one,
+    without subclassing.
+
+    The trainer doesn't need the data's variables. A per-channel loss is
+    named by a ``PerChannelLoss`` callback, given the layout it follows.
+
+    ``loaders`` builds the loaders (see ``StageLoaders``) for curriculum stage
+    ``stage``: samples of ``window`` (with its steps' ``inputs`` and, once per
+    window, its ``start_inputs``), in batches of ``stage.batch_size``
+    (``val_batch_size`` for validation), on ``device``. An optimizer update
+    takes ``stage.gradient_accumulation_steps`` batches on each rank, so data
+    that plans by update (a mix that switches source each update, say) reads
+    its boundaries from the stage. ``seed`` is the trainer's seed, the same on
+    every rank: shuffle with it, so that a run with the same seed sees the same
+    batches, and every rank shuffles alike. ``distributed`` is the trainer's
+    DDP configuration, or ``None`` on a single process; with it, give each rank
+    its own share of the data (``distributed.rank`` of
+    ``distributed.world_size``).
+    """
+
+    def loaders(
+        self,
+        window: Window,
+        *,
+        stage: TrainStage,
+        val_batch_size: int,
+        device: torch.device,
+        seed: int,
+        distributed: "DistributedConfig | None",
+    ) -> StageLoaders[B]: ...
 
 
 @dataclasses.dataclass
 class Loaders:
     """The training and validation loaders for one curriculum stage."""
 
-    train: TrainBatchLoader
-    val: TrainBatchLoader
+    train: TrainBatchLoader[ModelBatch]
+    val: TrainBatchLoader[ModelBatch]
     train_sampler: Sampler
     val_sampler: Sampler
 
@@ -138,6 +224,24 @@ class OceanData:
             boundary_var_names=self.layout.boundary_var_names,
         )
 
+    def context(self, source: CanonicalSource | None = None) -> StepContext:
+        """The ``StepContext`` every step of ``source``'s batches shares: its
+        geometry, what each channel is, and its grid's axes.
+
+        ``source`` defaults to the first training source. A batch carries its
+        own as ``batch.ctx``; this is for code that builds a context without
+        one, such as a test or a notebook calling a loss.
+        """
+        source = self.primary_source if source is None else source
+        return step_context(
+            source,
+            source,
+            self.layout.prognostic_var_names,
+            self.layout.boundary_var_names,
+            input_steps=self.input_steps,
+            output_steps=self.output_steps,
+        )
+
     def _windows(
         self,
         source: CanonicalSource,
@@ -162,7 +266,17 @@ class OceanData:
         )
 
     def training_windows(self, window: Window) -> list[TrainingWindows]:
-        """Samples of ``window`` from every source at every stride."""
+        """Samples of ``window`` from every source at every stride.
+
+        Ocean data holds only states and forcing, so it refuses a window
+        whose start needs inputs (``Window.start_inputs``); a task's own
+        ``TrainerData`` supplies them.
+        """
+        if window.start_inputs:
+            raise ValueError(
+                f"OceanData can't supply start inputs {list(window.start_inputs)}; "
+                "train an emulator that declares them on data of its own"
+            )
         pairs = [(s, src) for s in self.strides for src in self.train_sources]
         return [
             self._windows(source, window.steps, stride, f"train-{index}", window.inputs)
@@ -195,13 +309,14 @@ class OceanData:
         self,
         window: Window,
         *,
-        batch_size: int,
+        stage: TrainStage,
         val_batch_size: int,
         device: torch.device,
         seed: int,
         distributed: "DistributedConfig | None" = None,
     ) -> Loaders:
-        """Shuffled training batches of ``window``, and one-step validation ones.
+        """Shuffled training batches of ``window`` for ``stage``, in batches of
+        ``stage.batch_size``, and one-step validation ones.
 
         Each batch holds samples of one preparation policy, which both Torch
         collation and the native loader require. With ``distributed``, each
@@ -209,20 +324,16 @@ class OceanData:
         """
         train_windows = self.training_windows(window)
         val_windows = self.validation_windows(window.inputs)
-        train_sampler: Sampler
+        train_sampler = self._train_sampler(
+            train_windows,
+            batch_size=stage.batch_size,
+            seed=seed,
+            distributed=distributed,
+        )
         val_sampler: Sampler
         if distributed is not None:
             assert distributed.world_size is not None
             assert distributed.rank is not None
-            train_sampler = DistributedEquivalenceGroupBatchSampler(
-                datasets=train_windows,
-                batch_size=batch_size,
-                num_replicas=distributed.world_size,
-                rank=distributed.rank,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = DistributedEquivalenceGroupBatchSampler(
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -234,13 +345,6 @@ class OceanData:
             )
             worker_seed = seed + 2 * distributed.rank
         else:
-            train_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
-                datasets=train_windows,
-                batch_size=batch_size,
-                shuffle=True,
-                drop_last=True,
-                seed=seed,
-            )
             val_sampler = EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
                 datasets=val_windows,
                 batch_size=val_batch_size,
@@ -258,6 +362,54 @@ class OceanData:
             ),
             train_sampler=train_sampler,
             val_sampler=val_sampler,
+        )
+
+    def train_batches(
+        self,
+        window: Window,
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None" = None,
+    ) -> int:
+        """How many training batches of ``window`` each rank's loader gives an
+        epoch, without building the loader.
+        """
+        return len(
+            self._train_sampler(
+                self.training_windows(window),
+                batch_size=batch_size,
+                seed=seed,
+                distributed=distributed,
+            )
+        )
+
+    @staticmethod
+    def _train_sampler(
+        train_windows: list[TrainingWindows],
+        *,
+        batch_size: int,
+        seed: int,
+        distributed: "DistributedConfig | None",
+    ) -> Sampler:
+        if distributed is not None:
+            assert distributed.world_size is not None
+            assert distributed.rank is not None
+            return DistributedEquivalenceGroupBatchSampler(
+                datasets=train_windows,
+                batch_size=batch_size,
+                num_replicas=distributed.world_size,
+                rank=distributed.rank,
+                shuffle=True,
+                drop_last=True,
+                seed=seed,
+            )
+        return EquivalenceGroupBatchSampler.from_datasets(  # type: ignore
+            datasets=train_windows,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=True,
+            seed=seed,
         )
 
 

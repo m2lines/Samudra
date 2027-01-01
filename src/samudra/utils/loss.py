@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Float
 
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 
 LossFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -19,7 +19,7 @@ class LossFnWithContext(Protocol):
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: StepContext,
     ) -> torch.Tensor: ...
 
 
@@ -50,7 +50,7 @@ def loss_fn_from_metric(metric: LossMetric) -> LossFnWithContext:
     def loss_fn_with_ctx(
         pred: torch.Tensor,
         target: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: StepContext,
     ) -> torch.Tensor:
         wet = ctx.label_mask.to(device=pred.device)
         pred = pred * wet
@@ -61,7 +61,7 @@ def loss_fn_from_metric(metric: LossMetric) -> LossFnWithContext:
 
 
 def wet_cell_mse(
-    pred: torch.Tensor, target: torch.Tensor, ctx: BatchGrid
+    pred: torch.Tensor, target: torch.Tensor, ctx: StepContext
 ) -> torch.Tensor:
     """Per-channel MSE over wet batch/grid entries, with no cell-area weighting.
 
@@ -200,7 +200,7 @@ class DynamicLoss:
         self,
         pred: Float[torch.Tensor, "batch hist*var lat lon"],
         target: Float[torch.Tensor, "batch hist*var lat lon"],
-        ctx: BatchGrid,
+        ctx: StepContext,
     ) -> Float[torch.Tensor, " hist*var"]:
         loss_with_history_channels: Float[torch.Tensor, " hist*var"] = self.loss_fn(
             pred, target, ctx
@@ -279,7 +279,7 @@ class GradientLoss:
         self,
         pred: Float[torch.Tensor, "batch hist*var lat lon"],
         target: Float[torch.Tensor, "batch hist*var lat lon"],
-        ctx: BatchGrid,
+        ctx: StepContext,
     ) -> Float[torch.Tensor, " hist*var"]:
         base_loss = self.loss_fn(pred, target, ctx)
         # Ensure mask is on the same device as pred for gradient computation

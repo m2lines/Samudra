@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The official v2026-09 1° OM4 store with the splits of the bundled preset
+# src/samudra/configs/data/om4.yaml. Two differences: the forcing is #1047's
+# (tauuo, tauvo, hfds, without hfds_anomalies), and each call predicts one
+# five-day step from two states. Locations resolve against
+# --experiment.data_root, a local copy of Samudra/v2026-09/om4_onedeg/.
+sources:
+  - type: om4
+    prognostic_vars_key: thermo_dynamic_all
+    boundary_vars_key: tau_hfds
+    train_time:
+      start: "1975-01-03"
+      end: "2013-09-30"
+    val_time:
+      start: "2013-10-05"
+      end: "2014-10-05"
+    inference_time:
+      start: "2014-10-10"
+      end: "2022-12-24"
+    data_location: OM4.zarr
+    data_means_location: OM4_means.zarr
+    data_stds_location: OM4_stds.zarr
+loading:
+  type: cpu
+  concurrent_compute: true
+input_steps: 2
+output_steps: 1

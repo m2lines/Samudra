@@ -103,7 +103,11 @@ def _surface(obj: object) -> Iterator[tuple[str, object]]:
 
 def _samudra_types(annotation: object) -> Iterator[type]:
     """The classes defined in ``samudra`` that ``annotation`` mentions."""
-    for arg in typing.get_args(annotation):
+    if isinstance(annotation, typing.TypeAliasType):  # type X = ...
+        annotation = annotation.__value__
+    # A callable's parameters are a list inside its args.
+    args = annotation if isinstance(annotation, list) else typing.get_args(annotation)
+    for arg in args:
         yield from _samudra_types(arg)
     origin = typing.get_origin(annotation)
     if origin is not None:

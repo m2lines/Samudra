@@ -148,9 +148,12 @@ def reference(args: argparse.Namespace) -> None:
     replay = cfg.fresh_examples < cfg.gradient_accumulation_steps
     for source in SOURCES:
         train = sources.origins[source, "train"]
-        # A training window whose next window is one too, so replay can continue it.
+        # With replay, a training window whose next window is one too, so replay
+        # can continue it. (Windows past the replay horizon have none.)
         candidates = [
-            int(o) for o in train if sources.continuation(source, int(o), 1) is not None
+            int(o)
+            for o in train
+            if not replay or sources.continuation(source, int(o), 1) is not None
         ]
         origin = candidates[args.origin_index]
         cases = {"fresh": sources.load(source, origin)}

@@ -25,8 +25,9 @@ from conftest import (  # type: ignore[import-not-found,attr-defined]
 )
 
 import samudra as sam
+from samudra import ModelBatch
 from samudra.config import TrainConfig
-from samudra.datasets import ModelBatch
+from samudra.curriculum import TrainStage
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
 
@@ -73,6 +74,7 @@ def data(mock_root):
 def build(data, **objective):
     torch.manual_seed(0)
     emulator = jepa.PureJEPAConfig.model_validate(TINY).build(data)
+    assert isinstance(emulator, jepa.PureJEPA)
     # The head starts at zero (a persistent latent), which would hide the
     # predictor from every gradient; start it elsewhere.
     torch.nn.init.normal_(emulator.network.head.weight, std=0.1)
@@ -83,7 +85,12 @@ def build(data, **objective):
 def first_batch(data, steps=2):
     window = sam.objective.Window(steps=steps, inputs=("time",))
     loaders = data.loaders(
-        window, batch_size=2, val_batch_size=2, device=torch.device("cpu"), seed=0
+        window,
+        stage=TrainStage(0, steps, batch_size=2, gradient_accumulation_steps=1),
+        val_batch_size=2,
+        device=torch.device("cpu"),
+        seed=0,
+        distributed=None,
     )
     with closing(loaders):
         batch = next(iter(loaders.train))
@@ -127,40 +134,34 @@ def test_each_loss_trains_only_its_own_parts_and_never_the_teacher(data, term, l
     assert {name.split(".")[0] for name in trained(emulator.network)} == learns
 
 
-def test_after_a_trainer_step_the_teacher_is_the_ema_of_the_encoder(data):
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_the_teacher_moves_toward_the_encoder_once_per_optimizer_step(
+    data, accumulation
+):
     decay = 0.75
     emulator, objective = build(data, teacher_decay=decay)
     network = emulator.network
+    # A teacher apart from the encoder, so a move per micro-batch would show.
+    with torch.no_grad():
+        for teacher in network.teacher.parameters():
+            teacher.zero_()
     before = [p.detach().clone() for p in network.encoder.parameters()]
     trainer = sam.Trainer(
         emulator,
         objective,
         data,
-        curriculum=sam.Curriculum.constant(length=2, batch_size=2),
+        curriculum=sam.Curriculum.constant(
+            length=2, batch_size=2, gradient_accumulation_steps=accumulation
+        ),
         eval_with_ema=False,
-        max_train_batches=1,
+        max_train_batches=accumulation,  # One optimizer step.
     )
     trainer.fit(epochs=1)
 
     after = list(network.encoder.parameters())
     assert any(not torch.equal(a, b) for a, b in zip(after, before))
-    for teacher, old, new in zip(network.teacher.parameters(), before, after):
-        torch.testing.assert_close(teacher, decay * old + (1 - decay) * new)
-
-
-def test_gradient_accumulation_is_refused(data):
-    emulator, objective = build(data)
-    trainer = sam.Trainer(
-        emulator,
-        objective,
-        data,
-        curriculum=sam.Curriculum.constant(
-            length=2, batch_size=2, gradient_accumulation_steps=2
-        ),
-        max_train_batches=2,
-    )
-    with pytest.raises(RuntimeError, match="gradient_accumulation_steps: 1"):
-        trainer.fit(epochs=1)
+    for teacher, new in zip(network.teacher.parameters(), after):
+        torch.testing.assert_close(teacher, (1 - decay) * new)
 
 
 def test_the_free_run_reads_only_the_latent(data):
@@ -221,8 +222,10 @@ def test_an_arm_config_trains_and_forecasts_on_mock_data(mock_root, tmp_path):
     with MultitonScope():
         trainer = build_trainer(cfg)
         trainer.fit()
+        assert isinstance(trainer.data, sam.OceanData)
         forecast = trainer.model.forecast(trainer.data, steps=2)
     assert isinstance(trainer.model, jepa.PureJEPA)
+    assert isinstance(trainer.objective, jepa.PureJEPAObjective)
     assert forecast.sizes["time"] == 2
     assert bool(forecast.thetao.notnull().any())
     assert np.isfinite(forecast.to_array().fillna(0).values).all()

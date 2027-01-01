@@ -24,4 +24,4 @@ middle_dilations: [1, 2, 4, 8, 4, 2]
 latent_step_scale: 0.25
 decoder_width: 192
 decoder_blocks: 4
-use_bfloat16: true
+precision: bf16

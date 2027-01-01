@@ -64,11 +64,13 @@ The route is the stock command line with `plugins: [jepa]`. Nothing needed a sta
 | --- | --- | --- |
 | Encoder, teacher, predictor, readout | `JEPANetwork` | Samudra's U-Net (`UNetBackboneConfig`) with its middle block replaced through `unet.middle.block`; ConvNeXt blocks from the same `create_block` for the encoder and decoder |
 | The latent free run | `PureJEPA`, an `Emulator` | `start` encodes the history into latents carried in `RolloutState.memory`; `predict` advances them and decodes; `inputs = ("time",)` supplies the calendar |
-| Latent loss, readout, VICReg, teacher update | `PureJEPAObjective` | `register_objective`; `loss` and `after_batch` |
+| Network and emulator | `PureJEPAConfig` | `register_model`; `build_network(spec)` and `build_emulator` |
+| Latent loss, readout, VICReg, teacher update | `PureJEPAObjective` | `register_objective`; `loss` reports each term as a declared metric; `after_batch` moves the teacher when `progress.optimizer_stepped` |
 | Optimizer, schedule, clipping, curriculum | config | `adamw`, `cosine_with_tail`, `grad_clip`, `steps` |
 | Checkpoint selection, eval, forecasts | unchanged | rollout validation, `samudra eval` and `Emulator.forecast` run the latent free run through `start` and `step` without knowing it is one |
 
-Inference fits without any friction. Training fits as a custom objective, with three workarounds listed below.
+Inference fits without any friction. Training fits as a custom objective. Of the three workarounds it needed before
+the 0.6 API, one remains (below).
 
 ## The arms
 
@@ -135,43 +137,50 @@ memory-mapped cache, so expect the loader, not the GPU, to set the pace.
 
 ## Library gaps this experiment shows
 
+Updated for the 0.6 API.
+
+Still open:
+
 - **An objective can only roll out through `Emulator.step`, which decodes to fields at every step.** The latent rollout
-  calls the network's latent step directly (the same function `predict` uses), so training skips the per-step decode.
+  calls the network's latent step directly (the same function `predict` uses), so training skips the per-step decode,
+  and the objective applies the emulator's precision itself (`with emulator.autocast()`).
 - **The trainer's EMA is not a module anyone can run, and the objective can't see it.** A JEPA's teacher is exactly an
   EMA of the encoder, so the network keeps a second EMA copy and updates it by hand.
-- **`after_batch` runs after every micro-batch and doesn't say whether the optimizer stepped.** The teacher update infers
-  a step from the encoder's gradients having been zeroed, and refuses gradient accumulation.
-- **`TrainBatchOutput` has room only for one loss per physical channel, and plugin callbacks run after the logger and
-  the checkpoint.** The latent and VICReg terms can't be logged as metrics or used for selection; they go to the text
-  log.
 - **A step's forcing is at the input times only.** #1047's predictor also saw the forcing over the step it predicts.
 - **An objective can't ask for a particular window of truth.** Replay (#1047's PJ4 and best model, PJ8L) restarts
-  rollouts from the model's own stored states and needs the true states that follow each one. An objective gets the
-  data when it is built, but at train time only the loader's batches; reading a chosen window would mean rebuilding
-  loading from internals (`TrainingWindows`, `BatchPreparer`) inside the objective, outside the loader's workers and
-  distributed sampler.
+  rollouts from the model's own stored states and needs the true states that follow each one. The replay experiment
+  (#1142) shows the same gap.
 - **A split is one interval, and normalization comes from the released statistics.** There is no way to hold a decade
   out of training, or to train on anomalies from a climatology fitted on the training split, as #1047's `prepare` step
   did.
 - **An epoch is every window of the split.** There is no batches-per-epoch setting outside `debug`, so #1047's epochs
   were rescaled by hand.
-- **Grids reach a model as 1-D latitude and longitude axes.** The predictor's position features assume a rectilinear
-  grid.
 - **`plugins:` takes an importable module name, not a path.** An experiment directory needs `PYTHONPATH`.
-- **Every model inherits `BaseModelConfig`'s U-Net settings** (`last_kernel_size`, `checkpointing`,
-  `add_3d_coordinates`), so a model they don't fit has to refuse them itself.
+- **Typing: `Emulator.for_data` returns an `Emulator`, and `ObjectiveConfig.build` an objective over any emulator.**
+  `build_emulator` narrows with an `isinstance`, and the objective config's `build` needs a `type: ignore[override]`.
+  #1185 fixes both.
+
+Resolved by the 0.6 API:
+
+- *`after_batch` ran after every micro-batch and didn't say whether the optimizer stepped.* It now gets
+  `progress.optimizer_stepped`, so the teacher moves once per optimizer step and gradient accumulation works (the test
+  covers accumulation 1 and 2).
+- *Loss terms had nowhere to go.* The objective declares `metric_names`, and the latent, readout and VICReg terms reach
+  the logger as `train/batch/<term>`, where `validation_score` could select on them.
+- *Grids reached a model as 1-D axes.* The predictor's position features now come from each cell's center in the step's
+  geometry (`ctx.geometry.lat`, `.lon`), so they are right on a curved grid; and the loss's area weights come from
+  `ctx.geometry.mean` rather than the data source.
+- *Every model inherited `BaseModelConfig`'s U-Net settings.* They now live on `SamudraConfig`, so `pure_jepa` no longer
+  refuses them; it declares the one it uses (`pad`).
+- *The network chose its own precision.* Precision is the emulator's (`model.precision: bf16`).
 
 ## Verdict
 
 A pure JEPA fits the Emulator/Objective/Trainer design better than expected. The emulator's memory carries the latent,
 so inference, checkpoint selection on free runs, `samudra eval` and forecasts work unchanged. That is the part a
-separate package used to own. Training fits as a custom objective, but it strains three seams: it reaches past
-`Emulator.step` to the network, it keeps its own EMA teacher and updates it from a hook that doesn't know about
-optimizer steps, and its loss terms have nowhere to be logged. Two pieces of #1047 don't fit at all: replay, because an
-objective can't ask the loader for the truth that follows a stored state, and target-time forcing, because steps don't
-carry it.
+separate package used to own. With the 0.6 API, training fits as a custom objective with one strain left: it reaches
+past `Emulator.step` to the network for a rollout that stays in the latent. The teacher update and the loss terms, the
+other two strains, now use the library's own seams (`optimizer_stepped` and declared metrics). Two pieces of #1047
+still don't fit: replay, because an objective can't ask the loader for the truth that follows a stored state, and
+target-time forcing, because steps don't carry it.
 
-The smallest library change that would make the fitting configuration clean is an objective hook that runs once per
-optimizer step, together with named scalar metrics on `TrainBatchOutput`, such as `metrics: dict[str, Tensor]`. With
-those, the teacher update needs no inference from gradients and no refusal of accumulation, and the loss terms reach W&B
-and could drive selection. Replay needs a larger change: random access to training windows by time, from an objective.

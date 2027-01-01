@@ -26,10 +26,8 @@ this module do by hand.
 """
 
 import copy
-import logging
 import math
-from contextlib import AbstractContextManager, nullcontext
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -38,21 +36,21 @@ from pydantic import Field
 from torch import Tensor, nn
 
 import samudra as sam
+from samudra import ModelBatch
 from samudra.config import (
     BaseModelConfig,
     BlockConfig,
+    GlobePaddingConfig,
     ObjectiveConfig,
-    StatesConfig,
+    PaddingSlot,
     UNetBackboneConfig,
 )
 from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
+from samudra.models import NetworkSpec
 from samudra.models.modules.blocks import CoreBlockBuilder
-from samudra.objective import TrainBatchOutput, Window
-from samudra.utils.ctx import BatchGrid
+from samudra.objective import TrainBatchOutput, TrainBatchProgress, Window
+from samudra.targets import States, Target
 from samudra.utils.loss import LossFnWithContext
-
-logger = logging.getLogger(__name__)
 
 SECONDS_PER_DAY = 86_400
 DAYS_PER_YEAR = 365.25
@@ -70,7 +68,10 @@ def channel_norm(z: Tensor) -> Tensor:
 
 
 def blocks(
-    create_block: CoreBlockBuilder, width: int, dilations: list[int], pad: str
+    create_block: CoreBlockBuilder,
+    width: int,
+    dilations: list[int],
+    pad: sam.models.Padding,
 ) -> list[nn.Module]:
     return [
         create_block(
@@ -93,8 +94,6 @@ class JEPANetwork(nn.Module):
     a stack of dilated blocks, which see far at the coarsest grid.
     """
 
-    geography: Tensor
-
     def __init__(
         self,
         *,
@@ -109,15 +108,11 @@ class JEPANetwork(nn.Module):
         latent_step_scale: float,
         decoder_width: int,
         decoder_blocks: int,
-        pad: str,
-        lat: Tensor,
-        lon: Tensor,
-        use_bfloat16: bool,
+        pad: sam.models.Padding,
     ) -> None:
         super().__init__()
         create_block = predictor.core_block.build()
         self.latent_step_scale = latent_step_scale
-        self.use_bfloat16 = use_bfloat16
         self.encoder = nn.Sequential(
             nn.Conv2d(fields, encoder_width, 1),
             *blocks(
@@ -152,37 +147,30 @@ class JEPANetwork(nn.Module):
             ),
             nn.Conv2d(decoder_width, fields, 1),
         )
-        # Library gap: grids reach a model as 1-D lat and lon axes (the step
-        # context and the source's `resolution`), so position features assume
-        # a rectilinear grid. A tripolar or LLC grid needs 2-D lat/lon here.
-        lat2d, lon2d = torch.meshgrid(
-            torch.deg2rad(lat.float()), torch.deg2rad(lon.float()), indexing="ij"
-        )
-        geography = torch.stack((lat2d.sin(), lat2d.cos(), lon2d.sin(), lon2d.cos()))
-        self.register_buffer("geography", geography, persistent=False)
-
-    def autocast(self, x: Tensor) -> AbstractContextManager[Any]:
-        if self.use_bfloat16 and x.is_cuda:
-            return torch.autocast("cuda", dtype=torch.bfloat16)
-        return nullcontext()
 
     def encode(self, states: Tensor) -> Tensor:
         """Latents of normalized states, (batch, fields, lat, lon), online encoder."""
-        with self.autocast(states):
-            return channel_norm(self.encoder(states).float())
+        return channel_norm(self.encoder(states).float())
 
     @torch.no_grad()
     def encode_target(self, states: Tensor) -> Tensor:
         """The teacher's latents of ``states``: dynamics targets, never trained."""
-        with self.autocast(states):
-            return channel_norm(self.teacher(states).float())
+        return channel_norm(self.teacher(states).float())
 
-    def latent_step(self, latents: Latents, forcing: Tensor, time: Tensor) -> Tensor:
+    def latent_step(
+        self, latents: Latents, forcing: Tensor, time: Tensor, ctx: sam.StepContext
+    ) -> Tensor:
         """The latent at the next time, from the input latents, the forcing at
         the input times and the next time, ``(batch, 1)`` seconds since 1970.
         """
         z = latents[-1]
         b, _, h, w = z.shape
+        lat, lon = ctx.geometry.lat, ctx.geometry.lon
+        if lat is None or lon is None:
+            raise ValueError("pure_jepa's predictor needs the grid's cell centers")
+        # Each cell's own center, so a curved grid's positions are right too.
+        lat, lon = torch.deg2rad(lat.float()), torch.deg2rad(lon.float())
+        geography = torch.stack((lat.sin(), lat.cos(), lon.sin(), lon.cos()), 1)
         day = (time[:, 0].double() / SECONDS_PER_DAY) % DAYS_PER_YEAR
         angle = (2 * math.pi * day / DAYS_PER_YEAR).float()
         calendar = torch.stack((angle.sin(), angle.cos()), 1)[:, :, None, None]
@@ -190,19 +178,17 @@ class JEPANetwork(nn.Module):
             (
                 *latents,
                 forcing,
-                self.geography.expand(b, -1, -1, -1),
+                geography.expand(b, -1, -1, -1),
                 calendar.expand(-1, -1, h, w),
             ),
             1,
         )
-        with self.autocast(z):
-            update = self.head(self.predictor(context)).float()
+        update = self.head(self.predictor(context)).float()
         return channel_norm(z + self.latent_step_scale * update)
 
     def decode(self, z: Tensor) -> Tensor:
         """Normalized fields from latents: the readout."""
-        with self.autocast(z):
-            return self.decoder(z).float()
+        return self.decoder(z).float()
 
     @torch.no_grad()
     def update_teacher(self, decay: float) -> None:
@@ -221,24 +207,28 @@ class PureJEPA(sam.Emulator):
     reads only the memory.
     """
 
-    inputs = ("time",)
+    inputs: ClassVar[tuple[str, ...]] = ("time",)
     network: JEPANetwork
 
     def encode_history(self, history: Tensor) -> Latents:
         """One online latent per input state of a stacked history."""
         return tuple(self.network.encode(x) for x in history.chunk(self.input_steps, 1))
 
-    def start(self, history: Tensor, ctx: BatchGrid) -> sam.RolloutState:
+    def start(
+        self, history: Tensor | None, ctx: sam.StepContext, **inputs: Any
+    ) -> sam.RolloutState:
+        if history is None or inputs:
+            raise TypeError("pure_jepa starts from a history alone")
         return sam.RolloutState(history, self.encode_history(history))
 
     def predict(
         self,
         state: sam.RolloutState,
         forcing: Tensor,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         **inputs: Any,
     ) -> tuple[Tensor, Latents]:
-        z = self.network.latent_step(state.memory, forcing, inputs["time"])
+        z = self.network.latent_step(state.memory, forcing, inputs["time"], ctx)
         return self.network.decode(z), (*state.memory[1:], z)
 
 
@@ -272,30 +262,19 @@ class PureJEPAConfig(BaseModelConfig):
     )
     decoder_width: int = 192
     decoder_blocks: int = 4
-    use_bfloat16: bool = Field(default=True, description="bfloat16 autocast on CUDA.")
+    pad: PaddingSlot = Field(
+        default=GlobePaddingConfig(), description="Every convolution's padding."
+    )
 
-    def build(self, data: sam.OceanData) -> PureJEPA:
-        # Library gap: BaseModelConfig carries U-Net settings every model
-        # inherits (last_kernel_size, checkpointing, add_3d_coordinates); a
-        # model they don't fit has to refuse them itself.
-        if self.add_3d_coordinates or self.checkpointing is not None:
-            raise ValueError(
-                "pure_jepa takes neither add_3d_coordinates nor checkpointing"
-            )
-        if not isinstance(self.target, StatesConfig):
-            raise ValueError("pure_jepa's readout decodes states: use target: states")
-        if data.output_steps != 1:
+    def build_network(self, spec: NetworkSpec) -> JEPANetwork:
+        if spec.output_steps != 1:
             raise ValueError(
                 "pure_jepa predicts one step per call: data.output_steps: 1"
             )
-        if len(data.train_sources) != 1:
-            raise ValueError("pure_jepa's geography is one grid's: use one data source")
-        layout = data.layout
-        lat, lon = data.primary_source.resolution
-        network = JEPANetwork(
-            fields=len(layout.prognostic_var_names),
-            forcing=len(layout.boundary_var_names),
-            input_steps=data.input_steps,
+        return JEPANetwork(
+            fields=spec.out_channels,
+            forcing=spec.forcing_channels // spec.input_steps,
+            input_steps=spec.input_steps,
             latent_channels=self.latent_channels,
             encoder_width=self.encoder_width,
             encoder_blocks=self.encoder_blocks,
@@ -304,19 +283,27 @@ class PureJEPAConfig(BaseModelConfig):
             latent_step_scale=self.latent_step_scale,
             decoder_width=self.decoder_width,
             decoder_blocks=self.decoder_blocks,
-            pad=self.pad,
-            lat=torch.as_tensor(lat),
-            lon=torch.as_tensor(lon),
-            use_bfloat16=self.use_bfloat16,
-        )
-        return PureJEPA(
-            network, out_channels=data.out_channels, input_steps=data.input_steps
+            pad=self.pad.build(spec),
         )
 
+    def build_emulator(
+        self, network: nn.Module, *, data: sam.OceanData, target: Target
+    ) -> PureJEPA:
+        if not isinstance(target, States):
+            raise ValueError("pure_jepa's readout decodes states: use target: states")
+        emulator = PureJEPA.for_data(
+            network, data, target=target, precision=self.precision
+        )
+        # Library gap: for_data is typed to return an Emulator until #1185.
+        assert isinstance(emulator, PureJEPA)
+        return emulator
 
-def wet_mean(x: Tensor, weight: Tensor) -> Tensor:
-    """Area-weighted mean over wet cells and channels, per leading index."""
-    return (x * weight).sum((-2, -1)).mean(-1) / weight.sum()
+
+def wet_mean(x: Tensor, ctx: sam.StepContext) -> Tensor:
+    """Area-weighted mean over the surface's wet cells and over channels, per
+    leading index: latent channels have no depth, so each is on level 0.
+    """
+    return ctx.geometry.mean(x, levels=[0] * x.shape[1]).mean(-1)
 
 
 def vicreg(z: Tensor, wet: Tensor, gamma: float) -> tuple[Tensor, Tensor, Tensor]:
@@ -352,10 +339,19 @@ class PureJEPAObjective:
     each optimizer step the teacher moves toward the encoder.
     """
 
+    #: Each term of the loss, unweighted, and the latent's mean std.
+    metric_names: ClassVar[tuple[str, ...]] = (
+        "latent",
+        "readout",
+        "vicreg_variance",
+        "vicreg_covariance",
+        "latent_std",
+    )
+    reports_loss_per_channel: ClassVar[bool] = True
+
     def __init__(
         self,
         readout_loss: LossFnWithContext,
-        area: Tensor,
         *,
         latent: float,
         readout: float,
@@ -367,7 +363,6 @@ class PureJEPAObjective:
         checkpoint_steps: bool,
     ) -> None:
         self.readout_loss = readout_loss
-        self.area = area
         self.weights = dict(
             latent=latent,
             readout=readout,
@@ -378,25 +373,21 @@ class PureJEPAObjective:
         self.sample_every = sample_every
         self.teacher_decay = teacher_decay
         self.checkpoint_steps = checkpoint_steps
-        # Library gap: TrainBatchOutput reports one loss per physical channel,
-        # so the latent and VICReg terms have nowhere to go; and plugin
-        # callbacks run after the logger, so they can't add them to its
-        # metrics either. They are kept here and logged as text.
-        self.last_parts: dict[str, float] = {}
 
     def window(self, stage: TrainStage) -> Window:
         return Window(steps=stage.length)
 
-    def loss(self, emulator: sam.Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        if not isinstance(emulator, PureJEPA):
-            raise TypeError(
-                f"pure_jepa trains a PureJEPA, not {type(emulator).__name__}"
-            )
+    def loss(self, emulator: PureJEPA, batch: ModelBatch) -> TrainBatchOutput:
+        with emulator.autocast():
+            return self._loss(emulator, batch)
+
+    def _loss(self, emulator: PureJEPA, batch: ModelBatch) -> TrainBatchOutput:
         net = emulator.network
         ctx = batch.ctx
         first = batch[0]
-        wet = ctx.label_mask.any(0)
-        weight = self.area.to(wet.device) * wet
+        if ctx.geometry.wet.shape[0] != 1:
+            raise ValueError("pure_jepa's VICReg compares pixels of one whole grid")
+        wet = ctx.geometry.wet[0, 0]  # The surface's: latents have no depth.
 
         # Library gap: an objective can only run the emulator's step, which
         # decodes to fields every step; a latent rollout reaches past it to the
@@ -407,20 +398,20 @@ class PureJEPAObjective:
         with torch.no_grad():
             previous = [net.encode_target(newest), *targets[:-1]]
             unit = torch.stack(
-                [wet_mean((t - p).square(), weight) for t, p in zip(targets, previous)]
+                [wet_mean((t - p).square(), ctx) for t, p in zip(targets, previous)]
             ).mean()
 
         latents = emulator.encode_history(first.prognostic)
         latent_loss = torch.zeros((), device=wet.device)
         for step, target in zip(batch.steps, targets):
-            args = (latents, step.forcing, step.inputs["time"])
+            args = (latents, step.forcing, step.inputs["time"], ctx)
             if self.checkpoint_steps and torch.is_grad_enabled():
                 z = torch.utils.checkpoint.checkpoint(
                     net.latent_step, *args, use_reentrant=False
                 )
             else:
                 z = net.latent_step(*args)
-            latent_loss = latent_loss + wet_mean((z - target).square(), weight).mean()
+            latent_loss = latent_loss + wet_mean((z - target).square(), ctx).mean()
             latents = (*latents[1:], z)
         latent_loss = latent_loss / (len(targets) * unit.clamp_min(1e-8))
 
@@ -445,28 +436,22 @@ class PureJEPAObjective:
             (w * parts[k] for k, w in self.weights.items() if w),
             torch.zeros((), device=wet.device),
         )
-        self.last_parts = {k: float(v.detach()) for k, v in parts.items()}
-        self.last_parts["latent_std"] = float(std.detach())
-        return TrainBatchOutput(total, readout.detach())
+        metrics = {k: v.detach() for k, v in parts.items()}
+        metrics["latent_std"] = std.detach()
+        return TrainBatchOutput(
+            total, loss_per_channel=readout.detach(), metrics=metrics
+        )
 
     def after_batch(
-        self, emulator: sam.Emulator, batch: ModelBatch, output: TrainBatchOutput
+        self,
+        emulator: PureJEPA,
+        batch: ModelBatch,
+        output: TrainBatchOutput,
+        progress: TrainBatchProgress,
     ) -> None:
-        assert isinstance(emulator, PureJEPA)
-        # Library gap: the trainer calls after_batch after every micro-batch
-        # and doesn't say whether the optimizer stepped. It zeroes gradients
-        # after a step, so a gradient still on the encoder means it didn't.
-        if any(p.grad is not None for p in emulator.network.encoder.parameters()):
-            raise RuntimeError(
-                "pure_jepa updates its teacher after each optimizer step and "
-                "can't tell a micro-batch from a step: set "
-                "gradient_accumulation_steps: 1"
-            )
-        emulator.network.update_teacher(self.teacher_decay)
-        logger.info(
-            "pure_jepa: %s",
-            "  ".join(f"{k} {v:.4g}" for k, v in self.last_parts.items()),
-        )
+        # The teacher moves once per optimizer step, not per micro-batch.
+        if progress.optimizer_stepped:
+            emulator.network.update_teacher(self.teacher_decay)
 
 
 @sam.register_objective("pure_jepa")
@@ -492,10 +477,13 @@ class PureJEPAObjectiveConfig(ObjectiveConfig):
         default=True, description="Recompute each rollout step in the backward pass."
     )
 
-    def build(self, loss: LossFnWithContext, data: sam.OceanData) -> PureJEPAObjective:
+    # Library gap: ObjectiveConfig.build is typed to return an objective over
+    # any Emulator, so one over its own emulator needs the ignore until #1185.
+    def build(  # type: ignore[override]
+        self, loss: LossFnWithContext, data: sam.OceanData
+    ) -> PureJEPAObjective:
         return PureJEPAObjective(
             loss,
-            data.primary_source.spherical_area_weights,
             latent=self.latent,
             readout=self.readout,
             vicreg_variance=self.vicreg_variance,

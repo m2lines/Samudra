@@ -10,7 +10,7 @@ A typical run builds data, a network wrapped in an emulator, and a trainer::
 
     data = sam.data.om4("om4_twodeg", train=(...), val=(...))
     emulator = sam.Emulator.for_data(sam.models.samudra2(data), data)
-    trainer = sam.Trainer(emulator, sam.objective.Rollout(sam.losses.mse), data,
+    trainer = sam.Trainer(emulator, sam.Rollout(sam.losses.mse), data,
                           curriculum=sam.Curriculum.constant(length=1, batch_size=8))
     trainer.fit(epochs=1)
     forecast = emulator.forecast(data, steps=6)
@@ -29,21 +29,36 @@ except PackageNotFoundError:  # not installed (e.g. running from a bare source t
 
 # Each public name, and the module that defines it.
 _OBJECTS = {
+    "BatchCounts": "samudra.utils.train_progress",
+    "BatchGrid": "samudra.utils.ctx",
     "Callback": "samudra.callbacks",
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
+    "EMATracker": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "Geometry": "samudra.geometry",
+    "ForecastStep": "samudra.emulator",
+    "ModelBatch": "samudra.datasets",
+    "NetworkSpec": "samudra.models.network_spec",
     "OceanData": "samudra.data",
+    "Rollout": "samudra.objective",
     "RolloutState": "samudra.emulator",
     "RolloutStep": "samudra.constants",
     "StepContext": "samudra.utils.ctx",
+    "TrainBatchOutput": "samudra.objective",
+    "TrainBatchProgress": "samudra.utils.train_progress",
+    "TrainStage": "samudra.curriculum",
     "Trainer": "samudra.train",
+    "VariableView": "samudra.variables",
+    "Variables": "samudra.variables",
+    "new_registry": "samudra.registry",
     "register_callback": "samudra.config",
     "register_data_source": "samudra.config",
     "register_loss": "samudra.config",
     "register_model": "samudra.config",
     "register_objective": "samudra.config",
     "register_optimizer": "samudra.config",
+    "register_padding": "samudra.config",
     "register_target": "samudra.config",
     "register_schedule": "samudra.utils.schedule",
 }
@@ -92,13 +107,21 @@ if TYPE_CHECKING:
         register_model,
         register_objective,
         register_optimizer,
+        register_padding,
         register_target,
     )
     from samudra.constants import RolloutStep
-    from samudra.curriculum import Curriculum
+    from samudra.curriculum import Curriculum, TrainStage
     from samudra.data import OceanData
-    from samudra.emulator import Emulator, RolloutState
+    from samudra.datasets import ModelBatch
+    from samudra.emulator import Emulator, ForecastStep, RolloutState
+    from samudra.geometry import Geometry
+    from samudra.models.network_spec import NetworkSpec
+    from samudra.objective import Rollout, TrainBatchOutput
+    from samudra.registry import new_registry
     from samudra.train import Trainer
-    from samudra.utils.ctx import StepContext
-    from samudra.utils.ema import EMA
+    from samudra.utils.ctx import BatchGrid, StepContext
+    from samudra.utils.ema import EMA, EMATracker
     from samudra.utils.schedule import register_schedule
+    from samudra.utils.train_progress import BatchCounts, TrainBatchProgress
+    from samudra.variables import Variables, VariableView

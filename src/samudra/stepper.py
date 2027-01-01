@@ -38,10 +38,10 @@ def validate_batch(
 ) -> ValBatchOutput:
     assert len(batch) == 1  # Assert we are using one step of input and output
     first = batch[0]
-    state = model.start(first.prognostic, batch.ctx)
+    state = model.start(first.prognostic, batch.ctx, **batch.start_inputs)
     outs, _ = model.step(state, first.forcing, batch.ctx, **first.inputs)
     loss_per_channel = loss_fn(
-        *model.loss_coordinates(first.prognostic, outs, first.label), batch.ctx
+        *model.loss_coordinates(state, outs, first.label, batch.ctx)
     )
     loss = torch.mean(loss_per_channel)
     # `input_data` in ValBatchOutput is used for val visualization; pass the

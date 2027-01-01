@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# yaml-language-server: $schema=../../../src/samudra/configs/schemas/EvalConfig.json
+
+# The eight-year rollout from 2014-10 and the observation scores, as the
+# samudra_om4 preset's eval. Pass the arm's model and checkpoint:
+#   --model=@configs/models/ARM.yaml --ckpt_path=RUN_DIR/...
+plugins: [otter]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+experiment:
+  name: otter-control-eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+# As src/samudra/configs/data/obs.yaml, which !include can't name (see data.yaml).
+observations:
+  duacs_location: &obs_s3
+    type: s3
+    bucket: m2lines-pubs
+    path: Samudra/v2026-07/obs/duacs.zarr
+    endpoint_url: https://nyu1.osn.mghpcc.org
+    anon: true
+  oisst_location:
+    <<: *obs_s3
+    path: Samudra/v2026-07/obs/oisst.zarr
+  argo_iap_location:
+    <<: *obs_s3
+    path: Samudra/v2026-07/obs/argo-iap.zarr
+  rmse_start: "2015-01-01"
+  rmse_end: "2022-12-31"

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The control's U-Net with one Otter Swin block (window, then shifted window,
+# each with 2-D RoPE and SwiGLU) after the blocks of the 90x180 and 45x90
+# levels, downward and upward. Those are the levels a 15-cell window divides;
+# the 22x45 level and the 11x22 middle block don't divide. Heads of 20
+# channels, which divide every width. The Swin blocks start as the identity.
+type: samudra_swin
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+last_kernel_size: 3
+pad: "circular"
+use_bfloat16: false
+unet: !include ../unet.yaml
+swin_levels: [1, 2]
+swin_blocks: 1
+swin_window: 15
+swin_head_dim: 20
+pole_mask: true

@@ -20,8 +20,10 @@ from samudra.datasets import (
     TrainBatch,
     TrainBatchLoader,
     TrainingWindows,
+    step_context,
 )
 from samudra.objective import Window
+from samudra.utils.ctx import StepContext
 from samudra.utils.data import BatchPreprocessor, CanonicalSource, DataBundle
 from samudra.utils.samplers import (
     BatchSchedule,
@@ -202,6 +204,24 @@ class OceanData:
             self.primary_source,
             prognostic_var_names=self.layout.prognostic_var_names,
             boundary_var_names=self.layout.boundary_var_names,
+        )
+
+    def context(self, source: CanonicalSource | None = None) -> StepContext:
+        """The ``StepContext`` every step of ``source``'s batches shares: its
+        geometry, what each channel is, and its grid's axes.
+
+        ``source`` defaults to the first training source. A batch carries its
+        own as ``batch.ctx``; this is for code that builds a context without
+        one, such as a test or a notebook calling a loss.
+        """
+        source = self.primary_source if source is None else source
+        return step_context(
+            source,
+            source,
+            self.layout.prognostic_var_names,
+            self.layout.boundary_var_names,
+            input_steps=self.input_steps,
+            output_steps=self.output_steps,
         )
 
     def _windows(

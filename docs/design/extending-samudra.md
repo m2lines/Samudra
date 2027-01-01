@@ -433,8 +433,8 @@ the loss (decision 2).
 members = batch.repeat_interleave(4)                          # B windows become 4B rows
 state = emulator.start(members[0].prognostic, members.ctx)
 prediction, next_state = emulator.step(state, members[0].forcing, members.ctx)  # noise from torch's RNG
-pred, label, ctx = emulator.loss_coordinates(state, prediction, members[0].label, members.ctx)
-loss = crps(pred.unflatten(0, (-1, 4)), label.unflatten(0, (-1, 4))[:, 0], ctx)
+# CRPS compares states: loss_coordinates would anchor each member's increments on its own history.
+loss = crps(prediction.unflatten(0, (-1, 4)), members[0].label.unflatten(0, (-1, 4))[:, 0], members.ctx)
 
 # A forecast, after the freeze:
 #   emulator.forecast(data, steps=73, members=16)
@@ -591,6 +591,19 @@ becomes `ctx.grid.…`. Because `StepContext` is public, that change lands befor
 (see the order of work). The data builds the context, through a new `data.context()`, which
 tests call on the mock data as they build a batch today.
 
+*As built (step 4):* `StepContext` is keyword-only, so it can gain parts without breaking callers.
+`label_mask` stays on `ctx` (derived from `geometry` and `variables` when the context is built)
+rather than moving to the experimental `ctx.grid`, so its readers don't change. `geometry` is the
+grid the emulator predicts on; an input geometry for multi-resolution models can be added. `source`
+and `normalizer` come later, as parts with defaults, and so do `at`, `where=` on reductions and a
+public per-cell thickness (volumes use each level's nominal thickness until the stores publish
+theirs, #973). Areas, too, are computed rather than read: a rectilinear grid's are exact spherical
+areas between midpoints of its centers (they tile the sphere, but a polar row differs from the
+store's). A grid whose areas can't be computed (a curved grid, until sources carry their store's
+`areacello` and 2-D coordinates; an axis of one cell) still builds and trains: its wet masks are
+always known, its unknown coordinates and areas are None, and only the reductions, which need
+areas, raise.
+
 **Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
 batch size. The grid's parts (geometry and masks) have a leading 1 when every window covers the same
 whole grid, as for OM4 today: they are built once, travel by reference, cost nothing per batch, and
@@ -650,8 +663,8 @@ tiles or shards chooses its norm accordingly.
 <summary>Sketch: reductions instead of hand-written sums</summary>
 
 ```python
-sst = ctx.variables.prediction.index("thetao", depth_level=0)
-global_sst = ctx.geometry.mean(prediction[:, sst], levels=[0])    # ocean-area weighted, surface mask
+sst = ctx.variables.prediction.index("thetao", depth_level=0, step=-1)   # newest output step
+global_sst = ctx.geometry.mean(prediction[:, [sst]], levels=[0])    # ocean-area weighted, surface mask
 levels = ctx.variables.prediction.levels_of("thetao")
 heat = RHO0 * CP * ctx.geometry.integral(temperature, over="volume", levels=levels)  # J, per window
 
@@ -676,8 +689,10 @@ tensors these indices apply to have different layouts: a prediction holds output
 channels, a history input steps × prognostic channels, and forcing its own channels. So `Variables`
 gives a view per layout (`prediction`, `history`, `forcing`, `static`), each with its channels'
 depth levels (`levels`, and `levels_of(variable)`), and an index is always taken from the view of
-the tensor it indexes. An index carries its layout, so the normalizer knows whether it indexes a
-prediction or forcing. `Normalizer` converts between normalized and physical units with the batch's
+the tensor it indexes. *As built:* an index is a plain `int`. A layout-typed index would be
+checked only where Samudra's own functions take one, not where users index tensors, which accept
+any int; asking the view of the tensor you index is the safeguard. So the normalizer will take the
+view, not infer it from the index. `Normalizer` converts between normalized and physical units with the batch's
 statistics (`to_physical(x, index)`, and `replace(tensor, index, physical)`, which writes physical
 values back in normalized units), so a loss or correction in physical units works with any number of
 sources; a task that normalizes every source the same way, as the observation task does, gives them
@@ -689,7 +704,7 @@ than replace it.
 
 ```python
 v = ctx.variables.prediction                     # channels of a prediction tensor
-t3 = v.index("thetao", depth_level=3)            # no parsing "thetao_3"
+t3 = v.index("thetao", depth_level=3)            # no parsing "thetao_3"; one-output-step models
 t3_second = v.index("thetao", depth_level=3, step=1)   # the second output step, for 2-out models
 u, w = v.vector_pair("uo")                       # rotated together on a curved grid
 deep = v.indices("thetao", depth=(1000, None))   # every level below 1 km
@@ -1105,9 +1120,8 @@ that use them. The rest only adds to public types.
    `batch.repeat_interleave`, and the library's own rollouts seeded with `seeded_rng`. No
    `Emulator` signature changes.
 4. `StepContext` with `Geometry`, `Variables` and `Normalizer`, and area-weighted losses (2.1–2.3).
-   This touches `data/` too. Each `Variables` view returns indices typed by its layout (a
-   prediction's index is not a forcing index), so indexing a tensor with another layout's index is a
-   type error rather than a silent wrong channel.
+   This touches `data/` too. Each `Variables` view gives the indices of its own layout (a
+   prediction's index is not a forcing index); the indices are plain ints (see 2.3).
 5. Time intervals, declared step inputs, forcing over the predicted interval, the optional label,
    and origins, including the Rust loader's step inputs (2.4); then correctors (2.6), which use
    them.
@@ -1129,8 +1143,7 @@ objective's `metric_names` into `DeclaredMetrics`, which holds only valid names,
 is what keeps the default loop free of a collective. An objective that reports metrics implements
 a `ReportsMetrics` protocol, and one that also reports them in validation implements `Validates`,
 which extends it; both are checked once, when the trainer is built. A loader's own batch type
-(3.3) follows the same form. Step 4
-uses the same pattern for channel indices. The other optional members of an
+(3.3) follows the same form. The other optional members of an
 objective (`after_batch`, `state_dict`) stay duck-typed: a base class with typed defaults (#1163)
 cost more than it caught. Two places where it
 isn't worth it yet: normalized and physical tensor types, because every torch operation returns a

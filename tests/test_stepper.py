@@ -11,10 +11,10 @@ from samudra.datasets import InferenceDataset, ModelBatch
 from samudra.emulator import Emulator, RolloutState
 from samudra.stepper import _get_rollout_step_chunks, validate_batch
 from samudra.targets import Increments
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.data import BatchPreprocessor, CanonicalSource
 from samudra.utils.multiton import MultitonScope
-from tests.conftest import TEST_DATA_LAYOUT, canonicalize_mock_om4
+from tests.conftest import TEST_DATA_LAYOUT, canonicalize_mock_om4, make_step_context
 
 
 @pytest.fixture
@@ -97,14 +97,16 @@ def inf_data_init(hist: int):
 
 
 class MockNetwork(torch.nn.Module):
-    def forward(self, prognostic: torch.Tensor, boundary: torch.Tensor, ctx: BatchGrid):
+    def forward(
+        self, prognostic: torch.Tensor, boundary: torch.Tensor, ctx: StepContext
+    ):
         # Exercises the two streams independently: scale prog, add the last
         # boundary channel.
         return prognostic * 10.0 + boundary[:, -1]
 
 
 class ConstantResidualNetwork(torch.nn.Module):
-    def forward(self, prognostic, boundary, ctx: BatchGrid):
+    def forward(self, prognostic, boundary, ctx: StepContext):
         return torch.ones_like(prognostic)
 
 
@@ -113,7 +115,7 @@ class ConstantOneStepResidualNetwork(torch.nn.Module):
         super().__init__()
         self.out_channels = out_channels
 
-    def forward(self, prognostic, boundary, ctx: BatchGrid):
+    def forward(self, prognostic, boundary, ctx: StepContext):
         return torch.ones(
             prognostic.shape[0],
             self.out_channels,
@@ -138,9 +140,9 @@ def two_input_one_output_dataset(inf_data_init):
 
 
 def test_validate_batch_uses_absolute_predictions_for_residual_models():
-    wet = torch.ones((1, 1, 1, 1), dtype=torch.bool)
+    wet = torch.ones((1, 1, 1), dtype=torch.bool)
     grid = torch.zeros(1)
-    ctx = BatchGrid(wet, (grid, grid), (grid, grid))
+    ctx = make_step_context(wet, (grid, grid), (grid, grid))
     batch = ModelBatch(ctx)
     prog_input = torch.tensor([[[[10.0]]]])
     boundary_input = torch.tensor([[[[5.0]]]])
@@ -357,7 +359,7 @@ def test_inference_rollout_methods(inf_data_init, hist, merge_step):
     pred = model.network(
         prog_tensor,
         boundary_tensor,
-        BatchGrid(
+        make_step_context(
             wet,
             inference_dataset.input_resolution,
             inference_dataset.input_resolution,

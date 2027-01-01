@@ -38,7 +38,9 @@ them, while a copy of the loop can change any of them.
     - `inputs`, any other data the emulator declared it needs at each call (the date, say).
 
     `batch.steps` lists them in time order, and `batch.ctx` (a `sam.StepContext`) holds what is the same at every call:
-    the grid and its land masks.
+    `ctx.geometry`, the cells of the grid the emulator predicts on (their coordinates, areas and wet masks, and
+    area-weighted reductions over them); `ctx.variables`, what each channel of a prediction, history or forcing tensor
+    is; and `ctx.label_mask`, each prediction channel's wet mask.
 - The **target** says what the network's output means: the next states (`States`), or increments on the newest input
   state (`Increments`). The loss compares predictions and labels in the target's *loss coordinates*, so under an
   `Increments` target it compares increments.
@@ -121,6 +123,11 @@ Each name below is public, and its docstring states its contract.
   roll the repeated batch out as usual, and fold a prediction back into `(windows, M, ...)` with
   `prediction.unflatten(0, (-1, M))` for a loss that compares members, such as CRPS. The emulator sees an ordinary
   batch, so an ensemble needs nothing from it.
+- `ctx.geometry.mean(x, levels=ctx.variables.prediction.levels)` is each channel's mean weighted by cell area, over
+  the cells wet at its depth, `(batch, channels)`; `integral(x, over="area" | "volume", levels=...)` and
+  `volume(levels)` are its sums. `ctx.variables.prediction.index("thetao", depth_level=0, step=-1)` is a channel's index in the newest output
+  step (`step` may be left out when a view holds one step); ask the view of the tensor you index (`prediction`,
+  `history` or `forcing`).
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
 - `sam.TrainBatchOutput(loss, *, loss_per_channel=None, metrics={})` is what `loss` returns. `loss` is the scalar the

@@ -14,13 +14,13 @@ from samudra.config import (
     DynamicLossConfig,
     GradientLossConfig,
 )
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.loss import loss_fn_from_metric
+from tests.conftest import make_step_context
 
 
 def grid(mask):
     coords = (torch.arange(mask.shape[-2]), torch.arange(mask.shape[-1]))
-    return BatchGrid(mask, coords, coords)
+    return make_step_context(mask, coords, coords)
 
 
 def test_mse_equal_errors_have_equal_weight_despite_wet_fraction():

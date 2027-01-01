@@ -14,7 +14,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 from samudra.constants import Boundary, Prognostic
 from samudra.models.modules import Attention, FeedForward, PerceiverIO
 from samudra.models.modules.augment_input import make_3d_coordinate_grid
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -100,13 +100,13 @@ class SamudraMini(nn.Module):
         return torch.cat(out_chunks, dim=1)
 
     def forward(
-        self, history: Prognostic, forcing: Boundary, ctx: BatchGrid
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> Prognostic:
         # SamudraMini is a single-scale pixel-token model; fuse the history and
         # forcing into the single channel-stacked input it expects.
         fts = torch.cat((history, forcing), dim=1)
         B, _, H, W = fts.shape
-        lat, lon = ctx.input_resolution_cpu
+        lat, lon = ctx.grid.input_resolution_cpu
         if H != len(lat) or W != len(lon):
             raise ValueError(
                 "Input tensor and resolution size mismatch: "

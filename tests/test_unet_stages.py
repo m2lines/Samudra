@@ -24,7 +24,7 @@ from samudra.models import (
     Upsample,
 )
 from samudra.models.samudra import samudra2
-from samudra.utils.ctx import BatchGrid
+from tests.conftest import make_step_context
 
 CONFIG = UNetBackboneConfig(ch_width=[4, 6, 8], dilation=[1, 2, 2], n_layers=[1, 1, 1])
 SPEC = NetworkSpec(
@@ -205,7 +205,7 @@ def test_a_bf16_samudra_runs_its_unet_in_bfloat16_and_its_head_in_float32():
             lambda module, args, out, name=name: dtypes.__setitem__(name, out.dtype)
         )
     grid = (torch.zeros(16), torch.zeros(32))
-    ctx = BatchGrid(torch.ones(2, 16, 32, dtype=torch.bool), grid, grid)
+    ctx = make_step_context(torch.ones(2, 16, 32, dtype=torch.bool), grid, grid)
 
     with torch.no_grad():
         emulator.step(

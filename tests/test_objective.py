@@ -9,17 +9,18 @@ from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
 from samudra.objective import Rollout
 from samudra.targets import Increments
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.metrics import DeclaredMetrics, declare
+from tests.conftest import make_step_context
 
 
 def squared_error(prediction, label, ctx):
     return ((prediction - label) ** 2).mean(dim=(0, 2, 3))
 
 
-def one_cell_grid() -> BatchGrid:
+def one_cell_grid() -> StepContext:
     coordinate = torch.zeros(1)
-    return BatchGrid(
+    return make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (coordinate, coordinate),
         (coordinate, coordinate),
@@ -98,7 +99,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
         seen.append(grid)
         return (pred - target).square().mean(dim=(0, 2, 3))
 
-    ctx = BatchGrid(
+    ctx = make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (torch.zeros(1), torch.zeros(1)),
         (torch.zeros(1), torch.zeros(1)),
@@ -115,7 +116,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
 
 
 def _batch(steps: int, inputs=None) -> ModelBatch:
-    ctx = BatchGrid(
+    ctx = make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (torch.zeros(1), torch.zeros(1)),
         (torch.zeros(1), torch.zeros(1)),

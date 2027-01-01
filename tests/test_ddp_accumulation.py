@@ -23,10 +23,10 @@ from samudra.emulator import Emulator
 from samudra.losses import mse
 from samudra.objective import Rollout
 from samudra.train import Trainer
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import DataBundle, LoadStats
 from samudra.utils.ema import EMATracker
 from samudra.utils.multiton import MultitonScope
+from tests.conftest import make_step_context
 
 
 class _Scale(torch.nn.Module):
@@ -49,7 +49,7 @@ class _Scale(torch.nn.Module):
 
 def _batch(rank, width):
     grid = torch.arange(1), torch.arange(width)
-    ctx = BatchGrid(torch.ones(1, 1, width, dtype=torch.bool), grid, grid)
+    ctx = make_step_context(torch.ones(1, 1, width, dtype=torch.bool), grid, grid)
     batch = ModelBatch(ctx)
     x = torch.full((1, 1, 1, width), 0.5 + rank)
     batch.append(x, torch.full_like(x, 0.1 * rank), torch.zeros_like(x))

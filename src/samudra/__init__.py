@@ -34,6 +34,7 @@ _OBJECTS = {
     "Curriculum": "samudra.curriculum",
     "EMA": "samudra.utils.ema",
     "Emulator": "samudra.emulator",
+    "Geometry": "samudra.geometry",
     "ForecastStep": "samudra.emulator",
     "ModelBatch": "samudra.datasets",
     "NetworkSpec": "samudra.models.network_spec",
@@ -45,6 +46,7 @@ _OBJECTS = {
     "TrainBatchOutput": "samudra.objective",
     "TrainBatchProgress": "samudra.utils.train_progress",
     "Trainer": "samudra.train",
+    "Variables": "samudra.variables",
     "new_registry": "samudra.registry",
     "register_callback": "samudra.config",
     "register_data_source": "samudra.config",
@@ -109,6 +111,7 @@ if TYPE_CHECKING:
     from samudra.data import OceanData
     from samudra.datasets import ModelBatch
     from samudra.emulator import Emulator, ForecastStep, RolloutState
+    from samudra.geometry import Geometry
     from samudra.models.network_spec import NetworkSpec
     from samudra.objective import Rollout, TrainBatchOutput
     from samudra.registry import new_registry
@@ -117,3 +120,4 @@ if TYPE_CHECKING:
     from samudra.utils.ema import EMA
     from samudra.utils.schedule import register_schedule
     from samudra.utils.train_progress import BatchCounts, TrainBatchProgress
+    from samudra.variables import Variables

@@ -65,9 +65,10 @@ tensors, so a rollout can detach and move it without knowing what it holds.
 
 A stochastic network draws its noise from torch's random state, as dropout
 does. The library runs its own rollouts (validation, `samudra eval`) with
-that state seeded from the run's seed and restored afterwards, so their
-noise repeats from one validation to the next and doesn't change what
-training draws. Seed it yourself (`torch.manual_seed`) before a `forecast`
+that state seeded from the run's seed and restored afterwards, so each
+validation draws the same sequence of noise and doesn't change what
+training draws. Which draw a window gets also depends on the order
+validation visits windows in, which a single-process run shuffles. Seed it yourself (`torch.manual_seed`) before a `forecast`
 you want to repeat. An ensemble is the objective's business, not the
 emulator's: it rolls out `batch.repeat_interleave(M)`, each window's M
 copies together on the batch axis (see the

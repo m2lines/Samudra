@@ -433,8 +433,8 @@ the loss (decision 2).
 members = batch.repeat_interleave(4)                          # B windows become 4B rows
 state = emulator.start(members[0].prognostic, members.ctx)
 prediction, next_state = emulator.step(state, members[0].forcing, members.ctx)  # noise from torch's RNG
-pred, label, ctx = emulator.loss_coordinates(state, prediction, members[0].label, members.ctx)
-loss = crps(pred.unflatten(0, (-1, 4)), label.unflatten(0, (-1, 4))[:, 0], ctx)
+# CRPS compares states: loss_coordinates would anchor each member's increments on its own history.
+loss = crps(prediction.unflatten(0, (-1, 4)), members[0].label.unflatten(0, (-1, 4))[:, 0], members.ctx)
 
 # A forecast, after the freeze:
 #   emulator.forecast(data, steps=73, members=16)
@@ -601,8 +601,8 @@ theirs, #973). Areas, too, are computed rather than read: a rectilinear grid's a
 areas between midpoints of its centers (they tile the sphere, but a polar row differs from the
 store's). A grid whose areas can't be computed (a curved grid, until sources carry their store's
 `areacello` and 2-D coordinates; an axis of one cell) still builds and trains: its wet masks are
-always known, and reading its areas or coordinates, or a reduction that needs them, raises and says
-why.
+always known, its unknown coordinates and areas are None, and only the reductions, which need
+areas, raise.
 
 **Every tensor in the context broadcasts against the batch.** Its leading axis has size 1 or the
 batch size. The grid's parts (geometry and masks) have a leading 1 when every window covers the same
@@ -663,7 +663,7 @@ tiles or shards chooses its norm accordingly.
 <summary>Sketch: reductions instead of hand-written sums</summary>
 
 ```python
-sst = ctx.variables.prediction.index("thetao", depth_level=0)
+sst = ctx.variables.prediction.index("thetao", depth_level=0, step=-1)   # newest output step
 global_sst = ctx.geometry.mean(prediction[:, [sst]], levels=[0])    # ocean-area weighted, surface mask
 levels = ctx.variables.prediction.levels_of("thetao")
 heat = RHO0 * CP * ctx.geometry.integral(temperature, over="volume", levels=levels)  # J, per window
@@ -704,7 +704,7 @@ than replace it.
 
 ```python
 v = ctx.variables.prediction                     # channels of a prediction tensor
-t3 = v.index("thetao", depth_level=3)            # no parsing "thetao_3"
+t3 = v.index("thetao", depth_level=3)            # no parsing "thetao_3"; one-output-step models
 t3_second = v.index("thetao", depth_level=3, step=1)   # the second output step, for 2-out models
 u, w = v.vector_pair("uo")                       # rotated together on a curved grid
 deep = v.indices("thetao", depth=(1000, None))   # every level below 1 km

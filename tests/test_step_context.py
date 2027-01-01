@@ -29,11 +29,11 @@ def _global_grid(ny: int = 6, nx: int = 8, levels: int = 2) -> Geometry:
 
 def test_a_rectilinear_grid_s_cells_tile_the_sphere():
     geometry = _global_grid()
+    lat, lon, area = geometry.lat, geometry.lon, geometry.area
+    assert lat is not None and lon is not None and area is not None
 
-    total = geometry.area.sum().item()
-
-    assert total == pytest.approx(4 * math.pi * EARTH_RADIUS_M**2, rel=1e-5)
-    assert geometry.lat.shape == geometry.lon.shape == geometry.area.shape == (1, 6, 8)
+    assert area.sum().item() == pytest.approx(4 * math.pi * EARTH_RADIUS_M**2, rel=1e-5)
+    assert lat.shape == lon.shape == area.shape == (1, 6, 8)
 
 
 @pytest.mark.parametrize(
@@ -54,6 +54,7 @@ def test_a_regional_grid_s_cells_cover_only_its_region(lon):
     )
 
     band = math.radians(10.0) * (math.sin(math.radians(10.0)) - 0.0)
+    assert geometry.area is not None
     assert geometry.area.sum().item() == pytest.approx(
         EARTH_RADIUS_M**2 * band, rel=1e-5
     )
@@ -84,9 +85,10 @@ def test_a_store_s_nan_area_on_land_never_reaches_a_sum():
     geometry = _global_grid()
     wet = geometry.wet.clone()
     wet[:, :, 0, 0] = False
+    assert geometry.area is not None
     area = geometry.area.clone()
     area[:, 0, 0] = float("nan")  # as areacello often is on land
-    land = dataclasses.replace(geometry, wet=wet, _area=area)
+    land = dataclasses.replace(geometry, wet=wet, area=area)
 
     assert torch.isfinite(land.mean(torch.ones(1, 2, 6, 8), levels=[0, 1])).all()
     assert torch.isfinite(land.volume([0, 1])).all()
@@ -103,24 +105,23 @@ _CURVED = torch.meshgrid(torch.arange(3.0), torch.arange(4.0), indexing="ij")
 
 
 @pytest.mark.parametrize(
-    "lat, lon, grid_type, unknown",
+    "lat, lon, grid_type",
     [
-        (*_CURVED, "tripolar", "areacello"),  # 2-D coordinates, no store areas
-        (torch.arange(3.0), torch.arange(4.0), "tripolar", "indices"),  # x/y axes
-        (torch.zeros(1), torch.arange(4.0), "gaussian", "one cell"),  # a strip
+        (*_CURVED, "tripolar"),  # 2-D coordinates, no store areas
+        (torch.arange(3.0), torch.arange(4.0), "tripolar"),  # x/y index axes
+        (torch.zeros(1), torch.arange(4.0), "gaussian"),  # a strip of one row
     ],
 )
-def test_a_grid_it_can_t_measure_still_masks_and_says_why_when_asked(
-    lat, lon, grid_type, unknown
-):
+def test_a_grid_it_can_t_measure_still_masks(lat, lon, grid_type):
     wet = torch.ones(1, len(lat), 4, dtype=torch.bool)
 
     geometry = Geometry.from_grid(
         lat=lat, lon=lon, wet=wet, thickness=[1.0], grid_type=grid_type
     )
 
+    assert geometry.area is None
     assert geometry.wet_at([0]).shape == (1, 1, len(lat), 4)
-    with pytest.raises(ValueError, match=unknown):
+    with pytest.raises(ValueError, match="areas are unknown"):
         geometry.mean(torch.ones(1, 1, len(lat), 4), levels=[0])
 
 

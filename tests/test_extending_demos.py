@@ -158,13 +158,18 @@ def test_a_climatology_learns_from_the_date_of_each_step(data):
 def almost_fair_crps(prediction, label, ctx, members, alpha=0.95):
     """Per-channel almost-fair CRPS (Lang et al. 2024) over wet cells.
 
-    ``prediction`` and ``label`` have a row per member, each window's members
-    together, as a rollout of ``batch.repeat_interleave(members)`` makes them;
-    the label's rows within a window are equal. Spread uses the sorted-members
-    identity: sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
+    ``prediction`` and ``label`` are states with a row per member, each
+    window's members together, as a rollout of ``batch.repeat_interleave
+    (members)`` makes them, so the label's rows within a window are equal.
+    Score states, not ``loss_coordinates``: a target like ``Increments``
+    anchors each member on its own history, which would give every member a
+    different label. Spread uses the sorted-members identity:
+    sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
     """
     ensemble = prediction.unflatten(0, (-1, members))
-    label = label.unflatten(0, (-1, members))[:, 0]
+    labels = label.unflatten(0, (-1, members))
+    assert labels.eq(labels[:, :1]).all(), "members must share one label"
+    label = labels[:, 0]
     skill = (ensemble - label[:, None]).abs().mean(dim=1)
     rank = torch.arange(members, device=ensemble.device, dtype=ensemble.dtype)
     weights = (2 * rank - members + 1).view(1, members, 1, 1, 1)
@@ -215,25 +220,25 @@ class EnsembleCRPS:
         per_step = []
         for step in batch.steps:
             y, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
-            prediction, label, ctx = emulator.loss_coordinates(
-                state, y, step.label, batch.ctx
-            )
-            per_step.append(almost_fair_crps(prediction, label, ctx, self.members))
+            per_step.append(almost_fair_crps(y, step.label, batch.ctx, self.members))
             state = next_state
         total = torch.stack(per_step).sum(dim=0)
         return sam.objective.TrainBatchOutput(total.mean(), loss_per_channel=total)
 
 
-def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data):
+@pytest.mark.parametrize("increments", [False, True], ids=["states", "increments"])
+def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data, increments):
+    target = sam.targets.Increments.for_data(data) if increments else None
     emulator = sam.Emulator.for_data(
-        NoisyConv(data.in_channels, data.out_channels), data
+        NoisyConv(data.in_channels, data.out_channels), data, target=target
     )
     # The library's own validation rolls the noisy network out too.
     validation = [
         sam.callbacks.Validation(data, sam.losses.mse, max_batches=1),
         sam.callbacks.RolloutValidation(data, model_steps=1),
     ]
-    fit(emulator, EnsembleCRPS(members=4), data, callbacks=validation)
+    # Two steps, so members' histories diverge before the second is scored.
+    fit(emulator, EnsembleCRPS(members=4), data, length=2, callbacks=validation)
 
     def forecast(seed):
         torch.manual_seed(seed)

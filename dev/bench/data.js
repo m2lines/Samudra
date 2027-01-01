@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798838412179,
+  "lastUpdate": 1798839908154,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16503,6 +16503,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12229588539822167",
             "extra": "mean: 17.50487680860001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "9370e88206e8035919bd85e8b764d9ac8a677fee",
+          "message": "Emulator.start takes the inputs an emulator declares (#1180)\n\n`Emulator.start` now takes the inputs an emulator declares, as `step`\ndoes. An emulator lists the data its first state needs beyond the input\nhistory in `start_inputs`. Training reads them once per window into\n`batch.start_inputs`, and every rollout calls\n`emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)`.\nThe design note (#1177) deferred this past the freeze. It lands now\nbecause the rollout recipe is meant to be copied, and a copy made\nwithout `**batch.start_inputs` would never pass a learned initializer\nits inputs. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- `Emulator.start_inputs: ClassVar[tuple[str, ...]] = ()`, beside\n`Emulator.inputs`. A subclass that declares some but doesn't override\n`start` fails at class creation, since the default `start` would ignore\nthem.\n- `Emulator.start(history, ctx, **inputs)`, with `history: Prognostic |\nNone`. It is `None` when the start inputs replace it: the observation\ninitializer infers both starting states from surface observations,\nvisibility masks, forcing and a context, and its batches hold no state\nhistory. The default still returns `RolloutState(history)` and refuses\n`None`. An override reads its inputs from `inputs`, as `predict` does\n(mypy rejects keyword-only parameters in an override of `**inputs`).\n- `Window.start_inputs`, which the trainer extends with the emulator's\n(`_training_window`), as it already does for step inputs.\n- `ModelBatch.start_inputs`: a dict of tensors with a leading batch\naxis, empty by default. `repeat_interleave` repeats it for ensembles and\n`record_stream` covers it.\n- `Rollout.loss`, the dynamic-loss refresh, `validate_batch` and the\nmodel-summary wrapper all pass `**batch.start_inputs`.\n- `OceanData.training_windows` refuses a window with start inputs,\nbecause it holds only states and forcing; a task's own `TrainerData`\nsupplies them. Inference (`forecast`, rollout evaluation) refuses an\nemulator that declares them unless the rollout starts from a\n`RolloutState`.\n\n### Compatibility\n\nNothing changes at runtime for existing emulators or loops: the inputs\nare empty unless something declares them. mypy does flag a `start`\noverride without `**inputs` as incompatible (Liskov), which is why the\ntest overrides change. An override reads what it declared from `inputs`,\nas `predict` does. This is the cost of landing it now rather than after\nthe freeze.\n\n### First user\n\nThe observation task's initializer (#1147) reads 19–29 steps of observed\nsurface fields, their validity masks, forcing and a context. Today it\nneeds its own `initialize` method, and its `start` raises. With this\nchange it declares those as `start_inputs`, and its own objective calls\n`emulator.start(None, ctx, **batch.start_inputs)`. The observation agent\nasked for the optional history: it is the one part of this that would be\nhard to change after the freeze.\n\n### Docs\n\n- `docs/concepts/rollout-recipe.md` and\n`docs/design/extending-samudra.md` show the recipe with\n`**batch.start_inputs`, and the design note's deferral now says it\nlanded, and why.\n- `docs/models/emulator.md` documents `start_inputs`.\n- `docs/design/library-rfc.md` is a historical record, so it isn't\nchanged.\n\n### Tests\n\n- A rollout starts from the batch's start inputs.\n- Declaring start inputs without overriding `start` fails.\n- `OceanData` refuses start inputs.\n- `repeat_interleave` repeats them with each window's members together.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T21:21:06Z",
+          "tree_id": "4cdc54898c658bfbf246b0083b0811436c6ea678",
+          "url": "https://github.com/m2lines/Samudra/commit/9370e88206e8035919bd85e8b764d9ac8a677fee"
+        },
+        "date": 1798839905159,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0057373364508253,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004027553537220092",
+            "extra": "mean: 994.2953928000009 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3407767763561409,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011224830435623138",
+            "extra": "mean: 2.9344722686000013 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05730788122151815,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05785176389431845",
+            "extra": "mean: 17.449606907199996 sec\nrounds: 5"
           }
         ]
       }

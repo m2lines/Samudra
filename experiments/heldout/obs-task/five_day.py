@@ -50,6 +50,7 @@ from obs_common import (
     PlanLoader,
     PlanLoaders,
     ReplayConfig,
+    SharedReplay,
     deal,
 )
 from torch import Tensor
@@ -74,7 +75,7 @@ from samudra.observations.evaluate import AnnualObservationEvaluator
 from samudra.observations.intervals import replay_month
 from samudra.observations.losses import balanced_loss, completion_loss, corrupt_sample
 from samudra.observations.model_data import ModelMonths
-from samudra.observations.replay import ReplayEntry, ReplayPool, states_at
+from samudra.observations.replay import ReplayEntry, states_at
 from samudra.observations.samples import Samples
 from samudra.utils.data import LoadStats
 
@@ -326,6 +327,7 @@ class MonthBatch:
     seed: int
     origin: Origin
     month: int = 0
+    example: int = 0  # its number among its update's examples, across ranks
     cached: Tensor | None = None
     origin_update: int | None = None
     load_stats: LoadStats | None = None
@@ -355,6 +357,7 @@ class MonthSlot:
     coverage: Origin | None
     months: int
     grid: tuple[int, int]
+    example: int = 0
     load_stats: LoadStats | None = None
 
     def counts(self, world_size: int) -> sam.BatchCounts:
@@ -390,8 +393,9 @@ class MonthlyEvidence:
     months with gradients between them (the loss is their mean). Each month
     starts from the initializer's inferred state, or from the states the
     previous month ended in (the trajectory's cached states, or the chain's).
-    With ``replay``, the objective keeps a pool per source; update N's final
-    states can first be drawn in update N + 2, as the reference plans.
+    With ``replay``, the objective keeps a pool per source, the same on every
+    rank (``SharedReplay``); update N's final states can first be drawn in
+    update N + 2, as the reference plans.
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ("completion", "reconstruction")
@@ -405,22 +409,26 @@ class MonthlyEvidence:
         replay: bool,
         replay_per_month: int = 2,
         replay_max_age: int = 250,
+        accumulation: int = 1,
+        fresh_examples: int = 1,
         seed: int = 0,
         rank: int = 0,
     ) -> None:
+        if replay != (fresh_examples < accumulation):
+            raise ValueError("replay is on exactly when some examples aren't fresh")
         self.sources = sources
         self.weights = weights
         self.replay = replay
-        self.pools = {
-            source: ReplayPool(
-                source, seed + i + 1, per_month=replay_per_month, max_age=replay_max_age
-            )
-            for i, source in enumerate(SOURCES)
-        }
+        self.shared = SharedReplay(
+            SOURCES,
+            seed=seed,
+            per_month=replay_per_month,
+            max_age=replay_max_age,
+            accumulation=accumulation,
+            fresh=fresh_examples,
+        )
         self.rng = np.random.default_rng([seed, 11, rank])
         self.updates = 0
-        self._pending: list[ReplayEntry] = []
-        self._waiting: list[ReplayEntry] = []
         self._data: UnitSamples | None = None
 
     def window(self, stage: sam.TrainStage) -> Window:
@@ -433,6 +441,7 @@ class MonthlyEvidence:
         if isinstance(batch, MonthSlot):
             batch = self.fill(batch, emulator.device)
         loss, parts, states = self.example(emulator, batch)
+        self.shared.seen(batch.source)
         if self.replay:
             self._remember(batch, states)
         return TrainBatchOutput(
@@ -586,7 +595,7 @@ class MonthlyEvidence:
     # -- replay ---------------------------------------------------------------
 
     def fill(self, slot: MonthSlot, device: torch.device) -> MonthBatch:
-        entry = self.pools[slot.source].draw(self.updates)
+        entry = self.shared.draw(slot.source, self.updates, slot.example)
         if entry is None:
             origin = self.sources.fresh_origin(slot.source, self.rng)
             return read_month(self.sources, slot.source, origin, 0, slot).to(device)
@@ -603,15 +612,16 @@ class MonthlyEvidence:
         layout = self.sources.layout(batch.source, batch.origin, month)
         if layout is None:
             return
-        self._pending.append(
+        self.shared.remember(
+            batch.example,
             ReplayEntry(
                 batch.source,
                 batch.origin,
                 month,
                 layout["start_lead"],
                 self.updates if batch.origin_update is None else batch.origin_update,
-                final.cpu(),
-            )
+                final,
+            ),
         )
 
     def after_batch(
@@ -624,25 +634,20 @@ class MonthlyEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
-        for entry in self._waiting:
-            self.pools[entry.source].add(entry)  # type: ignore[index]
-        self._waiting, self._pending = self._pending, []
+        self.shared.step(self.updates)
         self.updates += 1
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "updates": self.updates,
             "rng": self.rng.bit_generator.state,
-            "pools": {name: pool.state_dict() for name, pool in self.pools.items()},
-            "waiting": list(self._waiting),
+            "replay": self.shared.state_dict(),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.updates = state["updates"]
         self.rng.bit_generator.state = state["rng"]
-        for name, pool in self.pools.items():
-            pool.load_state_dict(state["pools"][name])
-        self._waiting, self._pending = list(state["waiting"]), []
+        self.shared.load_state_dict(state["replay"])
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +706,7 @@ def read_month(
         seed=plan.seed,
         origin=origin,
         month=month,
+        example=plan.example,
         load_stats=LoadStats(time.perf_counter() - begin),
     )
 
@@ -712,6 +718,7 @@ class PlannedMonth:
     seed: int
     coverage: Origin | None
     months: int
+    example: int = 0
 
 
 class MonthData:
@@ -777,7 +784,12 @@ class MonthData:
                 )
                 plan.append(
                     PlannedMonth(
-                        source, origin, int(rng.integers(2**31)), coverage, months
+                        source,
+                        origin,
+                        int(rng.integers(2**31)),
+                        coverage,
+                        months,
+                        example,
                     )
                 )
         return plan
@@ -785,7 +797,9 @@ class MonthData:
     def read(self, item: PlannedMonth) -> MonthBatch | MonthSlot:
         if item.origin is None:
             grid = tuple(self.sources.obs.grid["mask"].shape[-2:])
-            return MonthSlot(item.source, item.seed, item.coverage, item.months, grid)
+            return MonthSlot(
+                item.source, item.seed, item.coverage, item.months, grid, item.example
+            )
         return read_month(self.sources, item.source, item.origin, 0, item)
 
     def loaders(
@@ -966,6 +980,8 @@ class FiveDayTask(BaseConfig):
             replay=fresh_examples < accumulation,
             replay_per_month=self.replay.per_month,
             replay_max_age=self.replay.max_age,
+            accumulation=accumulation,
+            fresh_examples=fresh_examples,
             seed=seed,
             rank=rank,
         )

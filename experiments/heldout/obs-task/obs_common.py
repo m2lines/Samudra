@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
@@ -45,6 +46,7 @@ from samudra.observations.constants import (
     STATE_HISTORY_STEPS,
     SURFACE_NAMES,
 )
+from samudra.observations.replay import ReplayEntry, ReplayPool
 
 Padding = Literal["circular", "constant", "reflect", "replicate"]
 
@@ -535,6 +537,111 @@ class JsonLines(sam.Callback):
 
     def on_epoch_end(self, trainer: sam.Trainer, end: Any) -> None:
         self._write(end.logs)
+
+
+class SharedReplay:
+    """Replay pools kept identical on every rank: the references' one global
+    pool, under data dealt out to ranks.
+
+    An update's examples are numbered across ranks, and the last
+    ``accumulation - fresh`` of them replay. ``draw`` makes the whole update's
+    draws from its source's pool in that order, the same on every rank, and
+    returns the one for an example. After each optimizer update, ``step``
+    gathers the update's final states from every rank, orders them by
+    example, and adds the previous update's to the pools: update N's states
+    can first be drawn in update N + 2, as the references plan. Everything a
+    checkpoint holds is therefore the same on every rank.
+    """
+
+    def __init__(
+        self,
+        sources: Sequence[str],
+        *,
+        seed: int,
+        per_month: int,
+        max_age: int,
+        accumulation: int,
+        fresh: int,
+    ) -> None:
+        self.pools = {
+            source: ReplayPool(
+                source, seed + i + 1, per_month=per_month, max_age=max_age
+            )
+            for i, source in enumerate(sources)
+        }
+        self.fresh, self.replayed = fresh, accumulation - fresh
+        # This update's trajectories and the previous update's, not yet drawable,
+        # each with its example's number.
+        self._pending: list[tuple[int, ReplayEntry]] = []
+        self._waiting: list[tuple[int, ReplayEntry]] = []
+        self._plan: tuple[int, list[ReplayEntry | None]] | None = None
+        self._source: str | None = None
+        self._group: Any = None
+
+    def seen(self, source: str) -> None:
+        """Record the source of this update's examples."""
+        self._source = source
+
+    def draw(self, source: str, update: int, example: int) -> ReplayEntry | None:
+        """The state example ``example`` of update ``update`` continues, or
+        None if the pool is empty.
+        """
+        if not self.fresh <= example < self.fresh + self.replayed:
+            raise ValueError(f"example {example} of an update doesn't replay")
+        self.seen(source)
+        self._make_plan(source, update)
+        assert self._plan is not None
+        return self._plan[1][example - self.fresh]
+
+    def _make_plan(self, source: str, update: int) -> None:
+        if self._plan is None or self._plan[0] != update:
+            pool = self.pools[source]
+            self._plan = (update, [pool.draw(update) for _ in range(self.replayed)])
+
+    def remember(self, example: int, entry: ReplayEntry) -> None:
+        self._pending.append(
+            (example, dataclasses.replace(entry, states=entry.states.detach().cpu()))
+        )
+
+    def step(self, update: int) -> None:
+        """After optimizer update ``update``: share its states, and make the
+        previous update's drawable.
+        """
+        if self.replayed == 0:
+            return
+        # A rank that drew nothing this update still advances the pool's
+        # generator as the others did.
+        if self._source is not None:
+            self._make_plan(self._source, update)
+        for _, entry in self._waiting:
+            self.pools[entry.source].add(entry)
+        gathered = self._gather(self._pending)
+        self._waiting = sorted(gathered, key=lambda pair: pair[0])
+        self._pending, self._source = [], None
+
+    def _gather(
+        self, items: list[tuple[int, ReplayEntry]]
+    ) -> list[tuple[int, ReplayEntry]]:
+        if not dist.is_available() or not dist.is_initialized():
+            return list(items)
+        if dist.get_world_size() == 1:
+            return list(items)
+        if self._group is None:  # every rank reaches its first step together
+            self._group = dist.new_group(backend="gloo")
+        parts: list[Any] = [None] * dist.get_world_size()
+        dist.all_gather_object(parts, list(items), group=self._group)
+        return [item for part in parts for item in part]
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "pools": {name: pool.state_dict() for name, pool in self.pools.items()},
+            "waiting": list(self._waiting),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        for name, pool in self.pools.items():
+            pool.load_state_dict(state["pools"][name])
+        self._waiting, self._pending, self._plan = list(state["waiting"]), [], None
 
 
 class ReplayConfig(BaseConfig):

@@ -55,6 +55,7 @@ from obs_common import (
     PlanLoader,
     PlanLoaders,
     ReplayConfig,
+    SharedReplay,
     deal,
 )
 from torch import Tensor
@@ -71,7 +72,7 @@ from samudra.observations.constants import (
 )
 from samudra.observations.losses import structured_visibility
 from samudra.observations.model_data import normalize_physical_fields
-from samudra.observations.replay import ReplayEntry, ReplayPool
+from samudra.observations.replay import ReplayEntry
 from samudra.utils.data import CanonicalReadRequest, LoadStats, XarrayCanonicalReader
 
 Source = Literal["llc", "obs"]
@@ -87,9 +88,12 @@ LLC_STATE_NAMES = tuple(
 ERA5_NAMES = tuple(f"era5_{i}" for i in range(8))
 ARCHIVE_VERSION = "llc-obs-six-hour-v1"
 VALIDATION_STEPS = 12  # In-training validation scores 24, 48 and 72 h.
-# Replay continues a trajectory by whole training windows, while the window's
-# start stays below this many steps (the reference's monthly horizon, reused).
-REPLAY_HORIZON = FORECAST_STEPS
+STEPS_PER_DAY = 4
+# The latest a replayed window may start, in days after its trajectory's
+# origin. The reference allows (73 - 1) // forecast_steps windows, 73 being the
+# five-day task's steps in a year, so a start at most 72 six-hour steps out;
+# the replay pool refuses later ones.
+MAX_REPLAY_START_DAYS = (FORECAST_STEPS - 1) // STEPS_PER_DAY
 
 
 @dataclasses.dataclass
@@ -124,6 +128,7 @@ class SnapshotBatch:
     steps: int
     origin: int
     window: int = 0
+    example: int = 0  # its number among its update's examples, across ranks
     initial_fields: Tensor | None = None
     target_fields: Tensor | None = None
     cached: Tensor | None = None
@@ -169,6 +174,7 @@ class ReplaySlot:
     seed: int
     steps: int
     grid: tuple[int, int]
+    example: int = 0
     load_stats: LoadStats | None = None
 
     def counts(self, world_size: int) -> sam.BatchCounts:
@@ -266,7 +272,7 @@ class SnapshotEvidence:
     window is a training window, and a ``ReplaySlot`` draws from the pool.
     ``archive`` reads those windows. As in the reference, which plans each
     update's examples one update ahead, update N's states can first be drawn
-    in update N + 2. Each rank keeps its own pools (the reference keeps one);
+    in update N + 2. The pools are the same on every rank (``SharedReplay``);
     ``rank`` seeds the draws of fresh windows for empty pools.
     """
 
@@ -286,9 +292,18 @@ class SnapshotEvidence:
         replay: bool = False,
         replay_per_month: int = 2,
         replay_max_age: int = 250,
+        accumulation: int = 1,
+        fresh_examples: int = 1,
+        replay_start_days: int = MAX_REPLAY_START_DAYS,
         seed: int = 0,
         rank: int = 0,
     ) -> None:
+        if not 0 <= replay_start_days <= MAX_REPLAY_START_DAYS:
+            raise ValueError(
+                f"replay_start_days must lie in [0, {MAX_REPLAY_START_DAYS}]"
+            )
+        if replay != (fresh_examples < accumulation):
+            raise ValueError("replay is on exactly when some examples aren't fresh")
         self.archive = archive
         self.history_steps = history_steps
         self.forecast_steps = forecast_steps
@@ -297,20 +312,17 @@ class SnapshotEvidence:
         self.reconstruction_weight = reconstruction_weight
         self.forecast_loss_units = forecast_loss_units
         self.replay = replay
-        self.pools = {
-            source: ReplayPool(
-                source,
-                seed + i + 1,
-                per_month=replay_per_month,
-                max_age=replay_max_age,
-            )
-            for i, source in enumerate(SOURCES)
-        }
+        self.max_window = replay_start_days * STEPS_PER_DAY // forecast_steps
+        self.shared = SharedReplay(
+            SOURCES,
+            seed=seed,
+            per_month=replay_per_month,
+            max_age=replay_max_age,
+            accumulation=accumulation,
+            fresh=fresh_examples,
+        )
         self.rng = np.random.default_rng([seed, 7, rank])
         self.updates = 0
-        # This update's trajectories, and the previous update's, not yet drawable.
-        self._pending: list[ReplayEntry] = []
-        self._waiting: list[ReplayEntry] = []
 
     def window(self, stage: sam.TrainStage) -> Window:
         return Window(steps=self.forecast_steps)
@@ -326,6 +338,7 @@ class SnapshotEvidence:
         rollout = self.rollout(emulator, batch)
         parts = self.parts(emulator, batch, rollout)
         loss = self.combine(batch.source, parts)
+        self.shared.seen(batch.source)
         if self.replay:
             self._remember(batch, rollout.final)
         return TrainBatchOutput(
@@ -347,7 +360,7 @@ class SnapshotEvidence:
         """Where window ``window`` of a trajectory from ``origin`` starts, if it
         is a training window within the replay horizon; else None.
         """
-        if not 0 <= window <= (REPLAY_HORIZON - 1) // self.forecast_steps:
+        if not 0 <= window <= self.max_window:
             return None
         shifted = origin + window * self.forecast_steps
         train = self.archive.origins[source, "train"]
@@ -358,13 +371,14 @@ class SnapshotEvidence:
 
     def fill(self, slot: ReplaySlot, device: torch.device) -> SnapshotBatch:
         """Read the window a replay slot stands for, on ``device``."""
-        entry = self.pools[slot.source].draw(self.updates)
+        entry = self.shared.draw(slot.source, self.updates, slot.example)
         if entry is None:
             train = self.archive.origins[slot.source, "train"]
             origin = int(train[self.rng.integers(len(train))])
-            return self.archive.batch(
+            batch = self.archive.batch(
                 slot.source, origin, slot.seed, steps=self.forecast_steps
-            ).to(device)
+            )
+            return dataclasses.replace(batch, example=slot.example).to(device)
         assert isinstance(entry.origin, int)
         start = self.continuation(slot.source, entry.origin, entry.month)
         assert start is not None, "the pool stores only continuations"
@@ -377,21 +391,23 @@ class SnapshotEvidence:
             window=entry.month,
             cached=entry.states,
             origin_update=entry.origin_update,
+            example=slot.example,
         ).to(device)
 
     def _remember(self, batch: SnapshotBatch, final: Tensor) -> None:
         window = batch.window + 1
         if self.continuation(batch.source, batch.origin, window) is None:
             return
-        self._pending.append(
+        self.shared.remember(
+            batch.example,
             ReplayEntry(
                 batch.source,
                 batch.origin,
                 window,
                 window * self.forecast_steps,
                 self.updates if batch.origin_update is None else batch.origin_update,
-                final.detach(),
-            )
+                final,
+            ),
         )
 
     def after_batch(
@@ -404,25 +420,20 @@ class SnapshotEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
-        for entry in self._waiting:
-            self.pools[entry.source].add(entry)  # type: ignore[index]
-        self._waiting, self._pending = self._pending, []
+        self.shared.step(self.updates)
         self.updates += 1
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "updates": self.updates,
             "rng": self.rng.bit_generator.state,
-            "pools": {name: pool.state_dict() for name, pool in self.pools.items()},
-            "waiting": list(self._waiting),
+            "replay": self.shared.state_dict(),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.updates = state["updates"]
         self.rng.bit_generator.state = state["rng"]
-        for name, pool in self.pools.items():
-            pool.load_state_dict(state["pools"][name])
-        self._waiting, self._pending = list(state["waiting"]), []
+        self.shared.load_state_dict(state["replay"])
 
     # -- the rollout and its terms --------------------------------------------
 
@@ -835,6 +846,7 @@ class PlannedWindow:
     seed: int
     steps: int
     replay: bool = False
+    example: int = 0
 
 
 class SnapshotData:
@@ -896,7 +908,9 @@ class SnapshotData:
                 origin = int(origins[rng.integers(len(origins))])
                 window_seed = int(rng.integers(2**31))
                 replay = example >= self.fresh
-                plan.append(PlannedWindow(source, origin, window_seed, steps, replay))
+                plan.append(
+                    PlannedWindow(source, origin, window_seed, steps, replay, example)
+                )
         return plan
 
     def validation_plan(self) -> list[PlannedWindow]:
@@ -950,8 +964,13 @@ class SnapshotData:
     def read(self, item: PlannedWindow) -> SnapshotBatch | ReplaySlot:
         if item.replay:
             grid = self.archive.grid["wet_area"].shape[-2:]
-            return ReplaySlot(item.source, item.seed, item.steps, tuple(grid))
-        return self.archive.batch(item.source, item.origin, item.seed, steps=item.steps)
+            return ReplaySlot(
+                item.source, item.seed, item.steps, tuple(grid), item.example
+            )
+        batch = self.archive.batch(
+            item.source, item.origin, item.seed, steps=item.steps
+        )
+        return dataclasses.replace(batch, example=item.example)
 
 
 class SnapshotValidation(sam.Callback):
@@ -1053,6 +1072,9 @@ class SixHourTask(BaseConfig):
     reconstruction_weight: float = 0.1
     forecast_loss_units: Literal["state", "head"] = "state"
     replay: ReplayConfig = ReplayConfig()
+    # The latest a replayed window may start, in days after its trajectory's
+    # origin (the reference's 18; at most 18).
+    replay_start_days: int = MAX_REPLAY_START_DAYS
     validation_windows: int = 8
     workers: int = 4
 
@@ -1095,6 +1117,9 @@ class SixHourTask(BaseConfig):
             replay=fresh_examples < accumulation,
             replay_per_month=self.replay.per_month,
             replay_max_age=self.replay.max_age,
+            accumulation=accumulation,
+            fresh_examples=fresh_examples,
+            replay_start_days=self.replay_start_days,
             seed=seed,
             rank=rank,
         )

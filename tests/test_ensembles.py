@@ -35,6 +35,7 @@ def test_a_repeated_batch_holds_each_window_s_members_together(measured):
             windows + 10 * step + 2,
             {"date": windows + 10 * step + 3},
         )
+    batch.start_inputs = {"sst": torch.arange(2.0).view(2, 1, 1, 1) + 100}
 
     repeated = batch.repeat_interleave(3)
 
@@ -46,6 +47,8 @@ def test_a_repeated_batch_holds_each_window_s_members_together(measured):
             # Folding the members back gives each window's tensor, M times.
             folded = members.unflatten(0, (-1, 3))
             assert torch.equal(folded, x.unsqueeze(1).expand_as(folded))
+    folded = repeated.start_inputs["sst"].unflatten(0, (-1, 3))
+    assert torch.equal(folded, batch.start_inputs["sst"].unsqueeze(1).expand_as(folded))
     with pytest.raises(ValueError, match="positive int"):
         batch.repeat_interleave(0)
 

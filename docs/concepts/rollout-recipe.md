@@ -60,7 +60,9 @@ import samudra as sam
 
 class MyRollout(sam.Rollout):
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+        state = emulator.start(  # where it starts
+            batch[0].prognostic, batch.ctx, **batch.start_inputs
+        )
         loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
@@ -82,14 +84,15 @@ length; `after_batch(emulator, batch, output, progress)`, which refreshes the we
 weights each channel by its recent error, as Samudra 2 trains with); and the checkpointing of the loss's state.
 `self.loss_fn` and `self.detach_every` are the objective's settings.
 
-One addition may come later, for data that supplies inputs to the first state: `start` would take
-`**batch.start_inputs`. A copy of the recipe without it keeps working while no emulator declares such inputs.
+`start` takes `**batch.start_inputs`: the data an emulator's first state needs beyond the history, such as a
+learned initializer's observations (`Emulator.start_inputs`). It is empty unless the emulator declares some, so keep
+it in a copy of the recipe; a copy without it would never hand such an initializer its inputs.
 
 ### Each line answers one question
 
 | Line | Question | `Rollout`'s answer | Other answers |
 | --- | --- | --- | --- |
-| `emulator.start(...)` | Where does it start? | the data's history before the first step | a stored state (replay); the data plus noise; a learned initializer |
+| `emulator.start(...)` | Where does it start? | the data's history before the first step | a stored state (replay); the data plus noise; a learned initializer reading `start_inputs` |
 | `emulator.step(state, step.forcing, ...)` | What drives each step? | the step's forcing and inputs, from the data | altered forcing; another model's output |
 | `state = next_state` | What does the next step take as input? | its own prediction | the truth (teacher forcing); a random mix of the two (scheduled sampling) |
 | `self.loss_fn(...)` | What is each step compared against? | the step's label, in the target's coordinates | a modified label; a label at some steps only; nothing |

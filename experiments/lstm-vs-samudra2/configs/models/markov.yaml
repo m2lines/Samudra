@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q2-markov: the LatentLSTM re-encoded from the newest two states every call.
+type: latent_lstm
+carry: false
+target: { type: increments, scale: increment_rms }

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A free run of any arm through the inference window (2014-10-10 to
+# 2022-12-24), with the stock `samudra eval`. The arm's model and checkpoint
+# come from the command line (see README.md):
+#
+#   --model=@configs/models/ARM.yaml --ckpt_path=RUN/saved_nets/ema_ckpt.pt
+#
+# A memory arm's memory starts empty at the two true starting states and
+# carries through the whole run: eval hands each chunk's rollout state to the
+# next.
+plugins: [memory, latent_lstm, rolled_unet]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+backend: auto
+
+experiment:
+  name: lstm-vs-samudra2-eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml

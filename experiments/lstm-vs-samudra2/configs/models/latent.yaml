@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Q2-latent: latent_lstm.py's LatentLSTM, its latent rolled forward, with the
+# control's residual head. Sizes default to the experiment's (about 84M
+# parameters).
+type: latent_lstm
+carry: true
+target: { type: increments, scale: increment_rms }

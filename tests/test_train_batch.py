@@ -354,6 +354,43 @@ def _a_mismatched_objective_does_not_type_check() -> None:
     )
 
 
+@dataclasses.dataclass
+class Entry:
+    origin: int
+    states: torch.Tensor
+
+
+class KeepsState(DoubleOnBothGrids):
+    """An objective whose state is ``self.state``, as given."""
+
+    def __init__(self, state: Any) -> None:
+        self.state = state
+
+    def state_dict(self) -> Any:
+        return self.state
+
+    def load_state_dict(self, state: Any) -> None:
+        self.state = state
+
+
+def test_an_objective_s_plain_state_checkpoints_without_unpickling_code(tmp_path):
+    state = {"updates": 3, "pools": {"obs": [{"origin": 7, "states": torch.ones(2)}]}}
+    trainer = two_grid_trainer(objective=KeepsState(state))
+    torch.save(trainer.state_dict(), tmp_path / "ckpt.pt")
+
+    saved = torch.load(tmp_path / "ckpt.pt", weights_only=True)
+
+    assert saved["loss_fn_state"]["pools"]["obs"][0]["origin"] == 7
+
+
+def test_an_objective_state_a_checkpoint_could_not_load_fails_when_saved():
+    state = {"pools": {"obs": [Entry(7, torch.ones(2))]}}
+    trainer = two_grid_trainer(objective=KeepsState(state))
+
+    with pytest.raises(TypeError, match=r"Entry at state\['pools'\]\['obs'\]\[0\]"):
+        trainer.state_dict()
+
+
 class RecordsWindows(TwoGridData):
     """Records each window the trainer asks for."""
 

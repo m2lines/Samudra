@@ -136,6 +136,10 @@ class Objective(Protocol[B, E]):
     after every micro-batch's backward pass, and after the callbacks'
     ``on_batch_end``, to update that state; and ``state_dict()`` and
     ``load_state_dict(state)``, through which checkpoints save and restore it.
+    The state must be tensors and plain values (dicts, lists, tuples, strings,
+    numbers, booleans, None), because checkpoints load without unpickling
+    code; the trainer checks it at each save, so a run that couldn't resume
+    fails at its first checkpoint.
     Objectives with no state leave all three out. ``progress`` is the
     :class:`~samudra.utils.train_progress.TrainBatchProgress` that callbacks
     get as ``BatchEnd.progress``: its ``epoch``, and whether the optimizer

@@ -142,6 +142,40 @@ def _training_window(
     )
 
 
+_PLAIN_SCALARS = (bool, int, float, str, bytes, type(None))
+
+
+def _require_plain_state(state: Any, owner: str, path: str = "state") -> None:
+    """Fail unless ``state`` is tensors and plain values, which a checkpoint
+    loads without unpickling code (``torch.load``'s ``weights_only``).
+
+    Checked when a checkpoint is saved, so a run that couldn't resume fails
+    at its first save, not when it resumes.
+    """
+    if isinstance(state, (torch.Tensor, *_PLAIN_SCALARS)):
+        return
+    if isinstance(state, dict):
+        for key, value in state.items():
+            if not isinstance(key, _PLAIN_SCALARS):
+                raise TypeError(
+                    f"{owner}.state_dict() has a key of type {type(key).__name__} "
+                    f"in {path}; keys must be strings, numbers or None"
+                )
+            _require_plain_state(value, owner, f"{path}[{key!r}]")
+        return
+    if isinstance(state, list | tuple):
+        for index, value in enumerate(state):
+            _require_plain_state(value, owner, f"{path}[{index}]")
+        return
+    raise TypeError(
+        f"{owner}.state_dict() holds a {type(state).__name__} at {path}. An "
+        "objective's state must be tensors and plain values (dicts, lists, "
+        "tuples, strings, numbers, booleans, None), so that checkpoints load "
+        "without unpickling code: convert it, e.g. a dataclass with "
+        "dataclasses.asdict, and rebuild it in load_state_dict"
+    )
+
+
 def optimizer_updates(
     data: OceanData,
     objective: Objective,
@@ -694,6 +728,7 @@ class Trainer[B: TrainBatch]:
         if objective_state_dict is not None and (
             (objective_state := objective_state_dict()) is not None
         ):
+            _require_plain_state(objective_state, type(self.objective).__name__)
             state["loss_fn_state"] = objective_state
         if self.scheduler:
             state["scheduler"] = self.scheduler.state_dict()

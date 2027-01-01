@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2027 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The obs-only control of stage1.yaml, #1179's arm B stage 1: the obs-only
+# base run's averaged weights, fine-tuned on observations alone.
+task:
+  kind: six_hour
+  snapshots: /projects/ny/lz1955/multiscale/jrusak/data/llc_obs_six_hour_v1
+  llc: /projects/ny/lz1955/multiscale/jrusak/data/coarse_LLC4320/LLC4320_samudra_1deg.zarr
+  increment_rms: /projects/ny/lz1955/multiscale/amerose/data/llc-obs-six-hour/increment_rms_tidal_v1.npz
+  mix: [obs]
+  forecast_loss_units: state
+  forecast_steps: 20
+  validation_windows: 8
+output_dir: stage1-obs
+model: !include model.yaml
+seed: 1729
+main_updates: 520
+post_training_updates: 0
+updates_per_epoch: 130
+accumulation: 8
+fresh_examples: 8
+learning_rate: 1.0e-5
+validate_every: 130
+init:
+  path: /projects/ny/lz1955/multiscale/amerose/runs/residual-screen-20261212/obs-residual-state-replay/saved_nets/main-3000.pt
+  weights: ema

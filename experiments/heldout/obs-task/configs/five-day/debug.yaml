@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2027 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A short run through every part of the recipe on one GPU: a fork of the
+# reference om4obs run, OM4 and observed months, replay, two-month chains,
+# validation, checkpoints.
+task:
+  kind: five_day
+  observations: /projects/ny/lz1955/multiscale/amerose/data/obs-v2026-09/obs
+  daily: /projects/ny/lz1955/multiscale/amerose/data/obs-v2026-09/obs/daily
+  om4: /projects/ny/lz1955/multiscale/amerose/data/obs-v2026-09/om4_onedeg
+  increment_rms: /projects/ny/lz1955/multiscale/amerose/data/obs-v2026-09/om4_onedeg/OM4_increment_rms.zarr
+  mix: [obs, om4]
+  post_training_mix: [obs]
+  post_training_rollout_months: [1, 2]
+  replay: {per_month: 2, max_age: 250}
+output_dir: debug
+model: !include model.yaml
+seed: 1729
+accumulation: 8
+fresh_examples: 4
+learning_rate: 1.0e-4
+final_learning_rate: 1.0e-6
+validate_every: 10
+main_updates: 10
+post_training_updates: 10
+updates_per_epoch: 10
+init:
+  path: /projects/ny/lz1955/multiscale/amerose/runs/om4-obs-best-20261216/om4obs/saved_nets/main.pt
+  weights: model
+  optimizer: true

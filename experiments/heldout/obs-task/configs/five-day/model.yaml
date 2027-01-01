@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2027 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The networks of the five-day reference runs (#1086's om4-obs-best arms). With both of the others set, `backbone` builds nothing; it is
+# kept as the reference's configs have it.
+backbone: &small
+  ch_width: [128, 192, 256, 384]
+  core_block: &block
+    activation: capped_gelu
+    block_type: conv_next_block
+    kernel_size: 3
+    norm: instance
+    instance_norm_affine: true
+    pointwise_linear: false
+    upscale_factor: 2
+  dilation: [1, 2, 4, 8]
+  down_sampling_block: avg_pool
+  drop_path_rate: 0.0
+  n_layers: [1, 1, 1, 1]
+  up_sampling_block: zonally_periodic_upsample
+initializer_backbone: &large
+  ch_width: [280, 380, 480, 520]
+  core_block: *block
+  dilation: [1, 2, 4, 8]
+  down_sampling_block: avg_pool
+  drop_path_rate: 0.0
+  n_layers: [1, 1, 1, 1]
+  up_sampling_block: zonally_periodic_upsample
+evolution_backbone: *large
+output_kernel_size: 3
+activation_checkpointing: true
+history_steps: 19
+# In the reference's order, so parameters line up with its checkpoints.
+tasks: [om4-family, observation]
+# OM4's wind stress and heat flux; ERA5 mapped to them by a learned encoder.
+forcing_mode: per_source
+residual: increment_rms
+# The reference trained under bf16 autocast.
+precision: bf16

@@ -201,6 +201,13 @@ def _run_training(cfg: ObservationTrainConfig, device: torch.device) -> None:
     )
     if cfg.resume_ckpt_path or checkpoint.exists():
         state.restore(checkpoint, manifest)
+    elif cfg.finetune is not None:
+        lineage = state.start_finetune(cfg.finetune.from_ckpt, manifest)
+        if rank == 0:
+            from samudra.observations.training import digest
+
+            lineage["sha256"] = digest(cfg.finetune.from_ckpt)
+            write_json(lineage, output / "lineage.json")
     elif cfg.fork_ckpt_path:
         state.restore(cfg.fork_ckpt_path, manifest, fork=True)
         from samudra.observations.training import digest

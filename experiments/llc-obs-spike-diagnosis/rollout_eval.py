@@ -167,9 +167,13 @@ def averaged_model(
     manifest = saved["manifest"]
     if manifest["preparation_sha256"] != preparation:
         raise ValueError(f"{path} was trained on a different snapshot preparation")
-    ours = cfg.scientific_config()
     for key in COMPARED:
-        if manifest["config"][key] != ours[key]:
+        # Read the stored section through today's schema, so a field added after
+        # the checkpoint compares at its default (each new field's default keeps
+        # the older behaviour). Removed or changed fields still fail.
+        ours = getattr(cfg, key)
+        theirs = type(ours).model_validate(manifest["config"][key])
+        if theirs.model_dump(mode="json") != ours.model_dump(mode="json"):
             raise ValueError(f"{path}: config {key} differs from --config")
     model = cfg.model.build(LLC_STATE_NAMES, scale)
     model.load_state_dict(saved["model"])

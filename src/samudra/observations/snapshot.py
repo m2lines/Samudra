@@ -9,12 +9,12 @@ repetition occurs here. ERA5 preparation owns the forcing interval convention.
 """
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, Self
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from samudra.config_base import BaseConfig
 from samudra.models.surface_initialized import SurfaceInitializedModel
@@ -27,6 +27,8 @@ from samudra.observations.constants import (
 from samudra.observations.losses import structured_visibility
 from samudra.observations.sample_types import ForecastSample
 
+VALIDATION_STEPS = 12  # In-training validation scores 24, 48 and 72 h.
+
 LLC_STATE_NAMES = tuple(
     f"{variable}_{level}" for variable in MODEL_VARIABLES for level in range(51)
 ) + ("zos",)
@@ -37,7 +39,9 @@ class SnapshotTaskConfig(BaseConfig):
 
     step_hours: Literal[6] = 6
     history_steps: Literal[29] = 29
-    forecast_steps: Literal[12] = 12
+    # Training window in six-hour steps: 12 (three days) in the base recipe;
+    # multi-step fine-tuning lengthens it. Validation always scores 12 steps.
+    forecast_steps: int = Field(default=VALIDATION_STEPS, ge=4, le=120)
     observation_stride: Literal[4] = 4
     reconstruction_weight: float = Field(default=0.1, ge=0)
     completion_weight: float = Field(default=0.1, ge=0)
@@ -46,6 +50,17 @@ class SnapshotTaskConfig(BaseConfig):
     # normalized state units, as the whole-state head does, so the head changes
     # what the network predicts but not how channels are weighted.
     forecast_loss_units: Literal["head", "state"] = "head"
+
+    @model_validator(mode="after")
+    def whole_days(self) -> Self:
+        if self.forecast_steps % self.observation_stride:
+            raise ValueError("forecast_steps must be whole days (a multiple of 4)")
+        return self
+
+    @property
+    def validation_task(self) -> "SnapshotTaskConfig":
+        """The 72-hour window in-training validation scores, whatever the training length."""
+        return self.model_copy(update={"forecast_steps": VALIDATION_STEPS})
 
     @property
     def max_replay_window(self) -> int:
@@ -183,7 +198,9 @@ def snapshot_objective(
     if model.forcing_mode != "shared_era5":
         raise ValueError("Snapshot task requires shared eight-field ERA5 conditioning")
     if sample["surface"].shape[1] != history + task.forecast_steps:
-        raise ValueError("Snapshot sample requires history plus 12 forecast frames")
+        raise ValueError(
+            f"Snapshot sample requires history plus {task.forecast_steps} forecast frames"
+        )
     if sample["surface"].shape != sample["validity"].shape:
         raise ValueError("Surface availability must match surface frames")
     if (

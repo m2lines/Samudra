@@ -126,3 +126,21 @@ def test_rollout_scores_every_day_channel_and_estimate(run, monkeypatch):
         sys.argv = previous
     merged = pd.read_parquet(root / "out/rollout_scores.parquet")
     assert len(merged) == len(scores)
+
+
+def test_checkpoints_from_before_a_defaulted_field_load_and_others_do_not(run):
+    root, config = run
+    saved = torch.load(root / "ckpt.pt", weights_only=False)
+    cfg = SCRIPT["ObservationTrainConfig"].model_validate(
+        yaml.safe_load(config.read_text())
+    )
+    preparation = saved["manifest"]["preparation_sha256"]
+    older = root / "older.pt"
+    del saved["manifest"]["config"]["model"]["residual"]  # Added after the run.
+    torch.save(saved, older)
+    SCRIPT["averaged_model"](cfg, older, preparation, None)
+    other = root / "other.pt"
+    saved["manifest"]["config"]["snapshot"]["forecast_loss_units"] = "state"
+    torch.save(saved, other)
+    with pytest.raises(ValueError, match="config snapshot differs"):
+        SCRIPT["averaged_model"](cfg, other, preparation, None)

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798838405535,
+  "lastUpdate": 1798838412179,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -33015,6 +33015,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.041126416453459935",
             "extra": "mean: 12.054080120000014 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "d891ebb3127b6d2646ba7359d387dfacbd984c18",
+          "message": "Objective and Validates are generic in their emulator (#1182)\n\n`Objective` and `Validates` now take the emulator type an objective\nneeds as a second type parameter, `Objective[B, E]`, defaulting to\n`Emulator`. So `Objective[ModelBatch]` means what it did. An objective\nwhose `loss` calls a method of its own emulator class (the observation\ntask's initializer, say) annotates that class, and a type checker\naccepts a `Trainer` only with such an emulator. Today it must take an\n`Emulator` and assert. `Validates`'s batch type is now a parameter too,\ndefaulting to `ModelBatch`, so a validation callback for data of one's\nown can use the protocol. These change public protocols' type\nparameters, so they land before the extension API freeze. Written by\nClaude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- `Objective(Protocol[B, E])`: `loss(self, emulator: E, batch: B)`. `E`\nis bound to `Emulator`, defaults to `Emulator`, and is contravariant, so\nan objective that reads any emulator also pairs with a subclass.\n- `Validates(ReportsMetrics, Protocol[ValidationBatch, E])`:\n`validate(self, emulator: E, batch: ValidationBatch)`, with\n`ValidationBatch` defaulting to `ModelBatch`. It stays\n`runtime_checkable`, and the trainer's `isinstance` check is unchanged.\n- `Trainer.__init__[E: Emulator](self, emulator: E, objective:\nObjective[B, E], ...)`. The emulator type is checked at construction, so\n`Trainer` stays generic in `B` only and `Trainer[TwoGrids]` annotations\nstill hold. The trainer itself keeps `model: Emulator`.\n- `ObjectiveLoss` carries both parameters.\n\n### Why `typing_extensions.TypeVar`\n\nPython is pinned to 3.12, whose class syntax (PEP 695) can't give a type\nparameter a default (PEP 696 is 3.13). Without a default, every\n`Objective[ModelBatch]` annotation, ours and users', would become an\nerror. `typing_extensions` is already a dependency (`>=4.15`). mypy 1.15\nhonours the defaults; a local prototype under `--strict` confirmed the\nbehaviour.\n\n### Compatibility\n\n- No runtime change.\n- `Objective[X]` and a bare `Validates` read as before.\n- An objective typed `loss(self, emulator: Emulator, ...)` pairs with\nany emulator, as now.\n\n### Tests\n\n`tests/test_train_batch.py` holds static checks, which mypy runs with\n`warn_unused_ignores`:\n- an objective that needs a `Doubler` type-checks with one;\n- an objective that reads any emulator accepts a `Doubler`;\n- the pairing of the `Doubler` objective with a plain `Emulator` is\nrejected (a `type: ignore[misc]` that mypy would report as unused if the\nerror went away).\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T20:56:26Z",
+          "tree_id": "e221f647d40a39f65882906f4f8b61f106414649",
+          "url": "https://github.com/m2lines/Samudra/commit/d891ebb3127b6d2646ba7359d387dfacbd984c18"
+        },
+        "date": 1798838411636,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9924215729289921,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005143207766678259",
+            "extra": "mean: 1.007636298200009 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3377037925238437,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004325215706357605",
+            "extra": "mean: 2.961174917599999 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08237252817401716,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05708862746115538",
+            "extra": "mean: 12.139969746800011 sec\nrounds: 5"
           }
         ]
       }

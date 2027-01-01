@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798839910992,
+  "lastUpdate": 1798841560381,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16548,6 +16548,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.05785176389431845",
             "extra": "mean: 17.449606907199996 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "95bc4f4dd4fec35a27096c8cfe7e4544d27817eb",
+          "message": "An objective's checkpoint state must be tensors and plain values (#1183)\n\nAn objective's checkpoint state (`state_dict()`) must now be tensors and\nplain values (dicts, lists, tuples, strings, numbers, booleans, None).\n`Trainer.state_dict` checks this at every save, and a violation fails at\nthe run's first checkpoint, naming where the offending value sits.\nBefore, a run could save checkpoints it couldn't resume from.\n`Checkpoint.read` loads with `torch.load`'s `weights_only` default,\nwhich refuses pickled objects of other types, such as replay entries\nkept as dataclasses. So the failure appeared only when resuming,\npossibly days into a run. This is part of the objective protocol's\ncontract, so it lands before the extension API freeze. Written by Claude\nCode (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### The choice\n\nThere were two ways to close the gap:\n- load a run's own checkpoints in full (`weights_only=False`);\n- restrict what an objective may save.\n\nLoading in full would unpickle arbitrary code from any checkpoint the\ntrainer reads, including ones downloaded from elsewhere. Restricting the\nstate keeps checkpoints safe to load, and costs an objective a\nconversion it can make itself: `dataclasses.asdict` on save, then\nrebuilding in `load_state_dict`.\n\n### What changes\n\n- `Trainer.state_dict` calls `_require_plain_state` on the objective's\nstate before putting it in the checkpoint. It walks the structure and\nraises a `TypeError` with a path like `state['pools']['obs'][0]`. A\nsecond serialization isn't used for the check, because objective state\n(replay pools) can run to gigabytes.\n- The `Objective` docstring states the rule.\n\n### Compatibility\n\nThe library's own objective state (a `DynamicLoss`'s channel weights) is\ntensors, and the trainer's existing checkpoint tests pass. An objective\nof one's own that saves other types now fails at its first checkpoint\ninstead of at resume. The observation task (#1147) is one: its replay\nentries are dataclasses, and it loads its own checkpoints with\n`weights_only=False` to get around this. It will convert them.\n\n### Tests\n\n- Plain nested state (dicts, lists, ints, tensors) survives a checkpoint\nwritten by `Trainer.state_dict` and read with\n`torch.load(weights_only=True)`.\n- A dataclass in the state fails at `state_dict()`, and the error names\nits path.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T21:48:37Z",
+          "tree_id": "c472995138b513b30447d15bfa3b94b35f912265",
+          "url": "https://github.com/m2lines/Samudra/commit/95bc4f4dd4fec35a27096c8cfe7e4544d27817eb"
+        },
+        "date": 1798841557615,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.009753244759805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0035865927177238803",
+            "extra": "mean: 990.3409622000027 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3312806386356274,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006536875350300162",
+            "extra": "mean: 3.018588723200003 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05656888470135769,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10222612560822344",
+            "extra": "mean: 17.677562590800015 sec\nrounds: 5"
           }
         ]
       }

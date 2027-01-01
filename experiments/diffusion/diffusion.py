@@ -34,14 +34,14 @@ See README.md for the method and the arms.
 
 import argparse
 import contextlib
-import csv
+import dataclasses
 import logging
 import math
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pandas as pd
 import torch
@@ -50,17 +50,16 @@ from pydantic import Field, model_validator
 from torch import nn
 
 import samudra as sam
+from samudra import ModelBatch, TrainBatchOutput, TrainStage
 from samudra.backend import init_eval_backend
 from samudra.callbacks import Callback, EpochEnd
 from samudra.config import CallbackConfig, EvalConfig, ObjectiveConfig, SamudraConfig
-from samudra.constants import GridSize
-from samudra.curriculum import TrainStage
-from samudra.datasets import ModelBatch
 from samudra.emulator import migrate_checkpoint
 from samudra.losses import LossFnWithContext
-from samudra.objective import TrainBatchOutput, Window
-from samudra.utils.ctx import BatchGrid
-from samudra.utils.distributed import is_main_process
+from samudra.models import NetworkSpec
+from samudra.objective import Window
+from samudra.targets import Target
+from samudra.utils.distributed import all_reduce_mean, is_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +276,7 @@ class Denoiser(nn.Module):
         self,
         history: torch.Tensor,
         forcing: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         *,
         noisy: torch.Tensor,
         sigma: torch.Tensor,
@@ -288,17 +287,18 @@ class Denoiser(nn.Module):
             torch.cat((history, c_in * noisy), dim=1), forcing, ctx
         )
         embedding = self.embedding(c_noise.flatten())
-        with self.samudra.autocast():
-            if self.checkpoint_unet and torch.is_grad_enabled():
-                # Library gap: the U-Net's own checkpointing replays each block
-                # with its features only, after the embedding is unset.
-                # Checkpoint the whole call instead, with the embedding as an
-                # input, so the recomputation sees the same noise level.
-                fts = torch.utils.checkpoint.checkpoint(
-                    self._unet, fts, embedding, use_reentrant=False
-                )
-            else:
-                fts = self._unet(fts, embedding)
+        # Mixed precision is the emulator's (model.precision): the emulator
+        # enters it around predict, and the objective around its own calls.
+        if self.checkpoint_unet and torch.is_grad_enabled():
+            # Library gap: the U-Net's own checkpointing replays each block
+            # with its features only, after the embedding is unset. Checkpoint
+            # the whole call instead, with the embedding as an input, so the
+            # recomputation sees the same noise level.
+            fts = torch.utils.checkpoint.checkpoint(
+                self._unet, fts, embedding, use_reentrant=False
+            )
+        else:
+            fts = self._unet(fts, embedding)
         return self.samudra.head(fts)
 
     def _unet(self, fts: torch.Tensor, embedding: torch.Tensor) -> torch.Tensor:
@@ -309,7 +309,7 @@ class Denoiser(nn.Module):
         self,
         history: torch.Tensor,
         forcing: torch.Tensor,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         *,
         noisy: torch.Tensor,
         sigma: torch.Tensor,
@@ -327,8 +327,9 @@ class DiffusionEmulator(sam.Emulator):
     probability-flow ODE in ``sampling_steps`` steps (``2 * steps - 1``
     denoiser calls); ``step`` then adds the sample to the newest state through
     the target, as for any emulator. ``noise=`` passes the initial noise
-    explicitly. ``set_seed(seed)`` makes the draws reproducible; with no seed
-    they come from PyTorch's global generator, which training seeds.
+    explicitly; otherwise it comes from torch's random state, which the
+    library seeds for its own rollouts. Seed it yourself before any other
+    rollout you want to repeat.
     """
 
     def __init__(
@@ -343,16 +344,12 @@ class DiffusionEmulator(sam.Emulator):
     ) -> None:
         super().__init__(network, **kwargs)
         self.sigmas = karras_sigmas(sampling_steps, sigma_min, sigma_max, rho)
-        # Library gap: step and forecast take no generator or seed, so
-        # reproducible samples need a generator the emulator owns.
-        self.generator: torch.Generator | None = None
 
-    def set_seed(self, seed: int | None) -> None:
-        """Draw noise from a generator seeded with ``seed`` (None: the global one)."""
-        if seed is None:
-            self.generator = None
-        else:
-            self.generator = torch.Generator(self.device).manual_seed(seed)
+    @property
+    def denoiser(self) -> Denoiser:
+        network = self.network
+        assert isinstance(network, Denoiser)
+        return network
 
     def predict(self, state, forcing, ctx, **inputs):
         history = state.history
@@ -360,10 +357,7 @@ class DiffusionEmulator(sam.Emulator):
         if noise is None:
             b, _, h, w = history.shape
             noise = torch.randn(
-                (b, self.out_channels, h, w),
-                generator=self.generator,
-                device=history.device,
-                dtype=torch.float32,
+                (b, self.out_channels, h, w), device=history.device, dtype=torch.float32
             )
         # Land starts at zero and stays there: the denoiser zeroes it, so each
         # update to it is zero. step's mask, after predict, would be too late
@@ -435,22 +429,14 @@ class DiffusionSamudraConfig(SamudraConfig):
             raise ValueError("sigma_min must be below sigma_max")
         return self
 
-    def build_network(  # type: ignore[override]
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> Denoiser:
+    def build_network(self, spec: NetworkSpec) -> Denoiser:
         # The U-Net also reads the noisy increment: out_channels more inputs.
         samudra = super().build_network(
-            prog_channels + out_channels,
-            boundary_channels,
-            out_channels,
-            input_steps,
-            grid_sizes,
+            dataclasses.replace(
+                spec, history_channels=spec.history_channels + spec.out_channels
+            )
         )
+        assert isinstance(samudra, sam.models.Samudra)
         return Denoiser(
             samudra,
             sigma_data=self.sigma_data,
@@ -458,22 +444,24 @@ class DiffusionSamudraConfig(SamudraConfig):
             checkpoint_unet=self.checkpoint_unet,
         )
 
-    def build(self, data: sam.OceanData) -> DiffusionEmulator:
-        # Library gap: a model config can't choose the emulator class; the
-        # stock build wraps build_network's network in a plain Emulator. So
-        # this builds that one and moves its parts into the diffusion emulator.
-        stock = super().build(data)
-        network = stock.network
+    def build_emulator(
+        self, network: nn.Module, *, data: sam.OceanData, target: Target
+    ) -> DiffusionEmulator:
         assert isinstance(network, Denoiser)
+        # Library gap: Emulator.for_data can't pass a subclass's own settings
+        # (the sampler's), so this repeats what it reads from the data.
+        target.check_land(data)
         return DiffusionEmulator(
             network,
             sampling_steps=self.sampling_steps,
             sigma_min=self.sigma_min,
             sigma_max=self.sigma_max,
             rho=self.rho,
-            out_channels=stock.out_channels,
-            input_steps=stock.input_steps,
-            target=stock.target,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
         )
 
 
@@ -492,6 +480,9 @@ class Denoising:
     ``loss: mse`` is EDM's loss over wet cells.
     """
 
+    metric_names: ClassVar[tuple[str, ...]] = ()
+    reports_loss_per_channel: ClassVar[bool] = True
+
     def __init__(self, loss_fn: LossFnWithContext, *, p_mean: float, p_std: float):
         self.loss_fn = loss_fn
         self.p_mean = p_mean
@@ -507,14 +498,14 @@ class Denoising:
             )
         return Window(steps=1)
 
-    def loss(self, emulator: sam.Emulator, batch: ModelBatch) -> TrainBatchOutput:
+    def loss(self, emulator: DiffusionEmulator, batch: ModelBatch) -> TrainBatchOutput:
         x0 = self.clean_target(emulator, batch)
         b = x0.shape[0]
         sigma = (torch.randn(b, device=x0.device) * self.p_std + self.p_mean).exp()
         per_channel = self.denoising_loss(
             emulator, batch, sigma, torch.randn_like(x0), x0
         )
-        return TrainBatchOutput(per_channel.mean(), per_channel)
+        return TrainBatchOutput(per_channel.mean(), loss_per_channel=per_channel)
 
     @staticmethod
     def clean_target(emulator: sam.Emulator, batch: ModelBatch) -> torch.Tensor:
@@ -524,27 +515,29 @@ class Denoising:
 
     def denoising_loss(
         self,
-        emulator: sam.Emulator,
+        emulator: DiffusionEmulator,
         batch: ModelBatch,
         sigma: torch.Tensor,
         noise: torch.Tensor,
         x0: torch.Tensor,
     ) -> torch.Tensor:
         """The per-channel loss at noise levels ``sigma`` (per sample) and ``noise``."""
-        # Library gap: an emulator has one forward path, predict, which here
-        # samples. Training calls the denoiser directly, so this objective
-        # knows the emulator's network type and keyword inputs.
-        denoiser = emulator.network
-        if not isinstance(denoiser, Denoiser):
+        # An emulator has one forward path, predict, which here samples.
+        # Training calls the denoiser directly; the objective is an
+        # Objective[ModelBatch, DiffusionEmulator], so it names the emulator
+        # (and through it the denoiser) that it needs.
+        if not isinstance(emulator, DiffusionEmulator):
             raise TypeError(
                 f"objective denoising needs model type samudra_diffusion, got a "
-                f"{type(denoiser).__name__} network"
+                f"{type(emulator).__name__}"
             )
+        denoiser = emulator.denoiser
         first, ctx = batch[0], batch.ctx
         noisy = torch.where(ctx.label_mask, x0 + sigma.view(-1, 1, 1, 1) * noise, 0.0)
-        output = denoiser.network_output(
-            first.prognostic, first.forcing, ctx, noisy=noisy, sigma=sigma
-        )
+        with emulator.autocast():
+            output = denoiser.network_output(
+                first.prognostic, first.forcing, ctx, noisy=noisy, sigma=sigma
+            )
         c_skip, c_out, _, _ = edm_coefficients(
             sigma.view(-1, 1, 1, 1), denoiser.sigma_data
         )
@@ -561,7 +554,12 @@ class DenoisingObjectiveConfig(ObjectiveConfig):
     p_mean: float = Field(default=-1.2, description="Mean of ln(sigma) in training.")
     p_std: float = Field(default=1.2, gt=0, description="Std of ln(sigma) in training.")
 
-    def build(self, loss: LossFnWithContext, data: sam.OceanData) -> Denoising:
+    # Library gap: ObjectiveConfig.build returns Objective[ModelBatch], whose
+    # emulator defaults to Emulator, so an objective typed to its emulator
+    # doesn't type-check as what a config builds.
+    def build(  # type: ignore[override]
+        self, loss: LossFnWithContext, data: sam.OceanData
+    ) -> Denoising:
         return Denoising(loss, p_mean=self.p_mean, p_std=self.p_std)
 
 
@@ -570,19 +568,21 @@ class DenoisingObjectiveConfig(ObjectiveConfig):
 
 class DenoisingValidation(Callback):
     """After each epoch, the denoising loss on the validation set at fixed noise
-    levels, with fixed noise, under the evaluation weights.
+    levels, with fixed noise, under the evaluation weights, as
+    ``val/denoising/sigma_<level>``.
 
     It costs one denoiser call per level and batch, where the stock one-step
-    validation runs the whole sampler. Library gap: a config's callbacks run
-    after the checkpoint and the W&B logger at the end of an epoch, so metrics
-    added here reach neither; and validation_score can't name them. So this
-    logs them and appends them to a CSV in the run's output directory.
+    validation runs the whole sampler. A config's callbacks run before the
+    checkpoint and the loggers, so W&B logs these, and ``validation_score:
+    {metric: val/denoising/sigma_1, mode: min}`` selects by them. (An
+    objective's ``validate`` could report them instead, once a metric can be
+    left out of training batches: computing them there would cost three
+    denoiser calls a step.)
     """
 
-    def __init__(self, sigmas: Sequence[float], seed: int, path: Path) -> None:
+    def __init__(self, sigmas: Sequence[float], seed: int) -> None:
         self.sigmas = list(sigmas)
         self.seed = seed
-        self.path = path
 
     def on_epoch_end(self, trainer: Any, end: EpochEnd) -> None:
         objective = trainer.objective
@@ -605,18 +605,14 @@ class DenoisingValidation(Callback):
                     )
                     totals[index] += loss.mean()
                 batches += 1
-        if not is_main_process() or batches == 0:
-            return
-        row = {"epoch": end.epoch}
-        for level, total in zip(self.sigmas, (totals / batches).tolist()):
-            row[f"sigma_{level:g}"] = total
-            logger.info(f"Denoising validation loss at sigma {level:g}: {total:.4f}")
-        new = not self.path.exists()
-        with open(self.path, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(row))
-            if new:
-                writer.writeheader()
-            writer.writerow(row)
+        if batches == 0:
+            raise RuntimeError("denoising_validation found no validation batches")
+        # Every rank logs the same means, so the checkpoint can monitor them.
+        means = all_reduce_mean(totals / batches)
+        for level, mean in zip(self.sigmas, means.tolist()):
+            end.logs[f"val/denoising/sigma_{level:g}"] = mean
+            if is_main_process():
+                logger.info(f"Denoising validation loss at sigma {level:g}: {mean:.4f}")
 
 
 @sam.register_callback("denoising_validation")
@@ -629,46 +625,41 @@ class DenoisingValidationConfig(CallbackConfig):
     seed: int = Field(default=0, description="Seed of the fixed noise.")
 
     def build(self, data: sam.OceanData, output_dir: Path) -> DenoisingValidation:
-        return DenoisingValidation(
-            self.sigmas, self.seed, output_dir / "denoising_validation.csv"
-        )
+        return DenoisingValidation(self.sigmas, self.seed)
 
 
 # --- Ensemble evaluation --------------------------------------------------------------
 
 
-def area_mean(
-    values: torch.Tensor, area: torch.Tensor, wet: torch.Tensor
-) -> torch.Tensor:
-    """Per-channel mean of ``values`` (batch, channel, lat, lon) over ocean
-    cells, each weighted by its area. Land is filled before weighting.
+def area_mean(values: torch.Tensor, ctx: sam.StepContext) -> torch.Tensor:
+    """Per-channel mean of ``values`` (batch, channel, lat, lon) over the wet
+    cells at each channel's depth, each weighted by its area, then over the
+    batch.
     """
-    wet = torch.broadcast_to(wet.to(values.device, torch.bool), values.shape)
-    weights = area.to(values.device, values.dtype) * wet
-    total = (values.masked_fill(~wet, 0) * weights).sum(dim=(0, 2, 3))
-    return total / weights.sum(dim=(0, 2, 3)).clamp_min(torch.finfo(values.dtype).tiny)
+    levels = ctx.variables.prediction.levels
+    return ctx.geometry.mean(values, levels=levels).mean(dim=0)
 
 
 def fair_crps(
-    members: torch.Tensor, label: torch.Tensor, area: torch.Tensor, wet: torch.Tensor
+    members: torch.Tensor, label: torch.Tensor, ctx: sam.StepContext
 ) -> torch.Tensor:
     """Per-channel fair CRPS (Ferro 2014) of ``members`` (batch, M, channel,
     lat, lon), area-weighted over ocean; one member scores its absolute error.
 
     ``(1/M) sum_i |x_i - y| - 1/(M(M-1)) sum_{i<j} |x_i - x_j|``.
     """
-    land = ~torch.broadcast_to(wet.to(label.device, torch.bool), label.shape)
+    land = ~torch.broadcast_to(ctx.label_mask.to(label.device, torch.bool), label.shape)
     label = label.float().masked_fill(land, 0)
     members = members.float().masked_fill(land[:, None], 0)
     m = members.shape[1]
     skill = (members - label[:, None]).abs().mean(dim=1)
     if m == 1:
-        return area_mean(skill, area, wet)
+        return area_mean(skill, ctx)
     # sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k), over the sorted members.
     rank = torch.arange(m, device=members.device, dtype=members.dtype)
     weights = (2 * rank - m + 1).view(1, m, 1, 1, 1)
     pairwise = (weights * members.sort(dim=1).values).sum(dim=1)
-    return area_mean(skill - pairwise / (m * (m - 1)), area, wet)
+    return area_mean(skill - pairwise / (m * (m - 1)), ctx)
 
 
 def ensemble_scores(
@@ -697,11 +688,9 @@ def ensemble_scores(
         raise ValueError(f"steps must be in [1, {len(dataset)}], got {steps}")
     device = emulator.device
     dataset.to(device)
-    if isinstance(emulator, DiffusionEmulator):
-        emulator.set_seed(seed)
-    area = data.validation_source.spherical_area_weights.to(device)
+    torch.manual_seed(seed)
+    ctx = dataset.ctx
     names = data.layout.prognostic_var_names
-    wet = dataset.ctx.label_mask
 
     rows = []
     modes = [(module, module.training) for module in emulator.modules()]
@@ -721,13 +710,13 @@ def ensemble_scores(
                 )
                 label = dataset.inference_target(step).to(device)
                 mean = prediction.mean(dim=0, keepdim=True)
-                mse = area_mean((mean - label).square(), area, wet)
+                mse = area_mean((mean - label).square(), ctx)
                 variance = (
-                    area_mean(prediction.var(dim=0, keepdim=True), area, wet)
+                    area_mean(prediction.var(dim=0, keepdim=True), ctx)
                     if members > 1
                     else torch.zeros_like(mse)
                 )
-                crps = fair_crps(prediction[None], label, area, wet)
+                crps = fair_crps(prediction[None], label, ctx)
                 for channel in range(mse.shape[0]):
                     rows.append(
                         {

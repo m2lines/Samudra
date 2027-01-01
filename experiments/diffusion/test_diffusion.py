@@ -10,10 +10,7 @@ OMP_NUM_THREADS=2 uv run pytest experiments/diffusion -m "not cuda and not manua
 import math
 import os
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
-import pandas as pd
 import pytest
 import torch
 import yaml
@@ -26,9 +23,13 @@ from diffusion import (
     karras_sigmas,
 )
 
+import samudra as sam
+from samudra.callbacks import Checkpoint
 from samudra.config import TrainConfig
+from samudra.models import NetworkSpec
 from samudra.targets import Increments
 from samudra.train import build_trainer
+from samudra.utils.ctx import BatchGrid
 from samudra.utils.multiton import MultitonScope
 
 ROOT = Path(__file__).parents[2]
@@ -48,11 +49,15 @@ def tiny_emulator(steps: int = 3) -> DiffusionEmulator:
         {"unet": TINY_UNET, "sampling_steps": steps}
     )
     network = config.build_network(
-        prog_channels=2 * VARS,
-        boundary_channels=4,
-        out_channels=VARS,
-        input_steps=2,
-        grid_sizes=[GRID],
+        NetworkSpec(
+            history_channels=2 * VARS,
+            forcing_channels=4,
+            out_channels=VARS,
+            input_steps=2,
+            output_steps=1,
+            grid_shapes=(GRID,),
+            grid_type="gaussian",
+        )
     )
     target = Increments(scale=Q, output_steps=1, scale_kind="increment_rms")
     return DiffusionEmulator(
@@ -63,14 +68,28 @@ def tiny_emulator(steps: int = 3) -> DiffusionEmulator:
         rho=config.rho,
         out_channels=VARS,
         input_steps=2,
+        output_steps=1,
         target=target,
     ).eval()
 
 
-def ctx_with_land() -> Any:
+def ctx_with_land() -> sam.StepContext:
+    """Channel k on depth level k, with a corner of land at every level."""
     wet = torch.ones(VARS, *GRID, dtype=torch.bool)
     wet[:, :3, :5] = False
-    return SimpleNamespace(label_mask=wet)
+    lat, lon = torch.linspace(-80.0, 80.0, GRID[0]), torch.arange(GRID[1]) * 22.5
+    return sam.StepContext(
+        geometry=sam.Geometry.from_grid(
+            lat=lat, lon=lon, wet=wet, thickness=[1.0] * VARS, grid_type="gaussian"
+        ),
+        variables=sam.Variables.of(
+            prognostic=[f"v_{k}" for k in range(VARS)],
+            forcing=["f"],
+            input_steps=2,
+            output_steps=1,
+        ),
+        grid=BatchGrid((lat, lon), (lat, lon)),
+    )
 
 
 def inputs(batch: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
@@ -130,7 +149,7 @@ def test_a_seed_repeats_a_sample_and_another_seed_differs():
     history, forcing = inputs()
 
     def sample(seed: int) -> torch.Tensor:
-        emulator.set_seed(seed)
+        torch.manual_seed(seed)
         with torch.no_grad():
             return emulator.step(emulator.start(history, ctx), forcing, ctx)[0]
 
@@ -185,6 +204,9 @@ def test_the_plugin_trains_from_a_config_and_samples_forecasts(mock_om4, tmp_pat
         },
         "objective": "denoising",
         "callbacks": [{"type": "denoising_validation"}],
+        # Selecting by the callback's metric needs it in the epoch's logs
+        # before the checkpoint runs.
+        "validation_score": {"metric": "val/denoising/sigma_1", "mode": "min"},
         "rollout_validation": {"model_steps": 2},
         "steps": 1,
     }
@@ -206,10 +228,12 @@ def test_the_plugin_trains_from_a_config_and_samples_forecasts(mock_om4, tmp_pat
 
     films = [m.film for m in trainer.model.modules() if isinstance(m, NoiseLevelNorm)]
     assert films and all(film.weight.any() for film in films)  # Left zero.
-    scores = pd.read_csv(cfg.experiment.output_dir / "denoising_validation.csv")
-    assert len(scores) == 1 and all(math.isfinite(v) for v in scores.iloc[0])
+    checkpoint = next(c for c in trainer.callbacks if isinstance(c, Checkpoint))
+    assert math.isfinite(checkpoint.best_score)
 
-    forecast = trainer.model.forecast(trainer.data, steps=2)
+    data = trainer.data
+    assert isinstance(data, sam.OceanData)
+    forecast = trainer.model.forecast(data, steps=2)
     assert forecast.sizes["time"] == 2
-    two = ensemble_scores(trainer.model, trainer.data, members=2, steps=2, seed=0)
+    two = ensemble_scores(trainer.model, data, members=2, steps=2, seed=0)
     assert (two["variance"] > 0).all()

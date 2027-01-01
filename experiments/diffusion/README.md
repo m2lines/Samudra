@@ -135,9 +135,9 @@ rollout validation and `samudra eval` all call `step`, so they all sample, with 
 then zero, so the denoiser never sees noise on land. Land in the prediction is the newest input's land value, as for
 the control. A test checks both this and that changing the noise on land changes nothing.
 
-**Randomness.** Noise comes from PyTorch's global generator in training and in `samudra eval`. `experiment.rand_seed`
-seeds that generator in training. `DiffusionEmulator.set_seed(seed)` switches to a generator of the emulator's own,
-which makes an evaluation's members reproducible.
+**Randomness.** Noise comes from torch's random state. Training seeds it from `experiment.rand_seed`, and the library
+seeds its own rollouts (validation, `samudra eval`) and restores the state afterwards. The ensemble script seeds it
+with `--seed` before its rollout, which makes an evaluation's members reproducible.
 
 **Activation checkpointing.** The U-Net's own checkpointing (`checkpointing: all`) recomputes single blocks in the
 backward pass, after the call's noise level has been unset. So the diffusion model refuses it, and
@@ -272,36 +272,50 @@ They check that:
 
 ## Library gaps this experiment shows
 
-- **One forward path for training and inference.** An emulator has only `predict`, which here samples. The
-  denoising objective calls `emulator.network` directly, so it knows the network's type and keyword inputs.
+Revised in January 2027 against `main` after 0.6.0rc0 (the port was written in December 2026).
+
+**Still open**
+
+- **`ObjectiveConfig.build` returns `Objective[ModelBatch]`**, whose emulator defaults to `Emulator`. The denoising
+  objective is an `Objective[ModelBatch, DiffusionEmulator]` (#1182), so the config's `build` needs a
+  `type: ignore[override]`. Returning `Objective[ModelBatch, Any]` would fix it.
 - **One-step validation can't be swapped or made cheaper.** The trainer always adds it, and it runs the whole
-  sampler, 35 network calls per batch. There is no hook to validate with the training loss instead.
-- **Checkpoint selection scores one sample.** `validation_score` picks one of three built-in metrics, all from one
-  trajectory. It can't name the denoising loss or an ensemble score.
-- **A config's callbacks run last.** At the end of an epoch they run after the checkpoint and the W&B logger, so the
-  metrics they add reach neither. The denoising validation writes a CSV instead.
+  sampler, 35 network calls per batch. An objective's `validate` adds metrics beside it but doesn't replace it.
+- **Metrics only validation has.** The denoising loss at fixed noise levels is a validation metric; reporting it from
+  the objective would mean computing it in every training batch too, three extra denoiser calls a step. So it stays
+  a callback. Optional metrics (#1184) would let training batches leave it out.
 - **Blocks get only features.** The U-Net calls each block with one tensor, so the noise level reaches the norms
   only through state shared around the U-Net call.
 - **Activation checkpointing can't replay conditioning.** Per-block checkpointing recomputes a block after that
   shared state is gone, so the model checkpoints the whole U-Net call instead.
 - **Norm factories don't reach configs.** `core_block.norm` is a name, so the script swaps the built norms
   afterwards.
-- **A model config can't choose its emulator class.** The script builds the stock emulator and moves its network
-  and target into its own.
+- **`Emulator.for_data` can't pass a subclass's own settings.** `build_emulator` builds `DiffusionEmulator` with the
+  sampler's settings, so it repeats what `for_data` reads from the data.
 - **Losses reduce over the batch.** A per-sample weight, such as EDM's $\lambda(\sigma)$, can't be applied to a
   loss's result. EDM's effective-target form has unit weight, so it avoids this; another weighting would need a new
   loss.
 - **The objective learns the rollout length only when training starts.** A config with `steps: 4` validates, then
-  fails at the first epoch.
-- **No randomness control.** `step` and `forecast` take no seed or generator, so reproducible samples need a
-  generator that the emulator owns.
+  fails at the first epoch: an objective config's `build` doesn't see the curriculum.
 - **Evaluation assumes one trajectory.** `forecast()` and `samudra eval` run one member, with no ensemble metrics.
   The script repeats `forecast`'s loop with the members as the batch, and only on the validation split.
-- **No area weights in the batch.** The batch context carries the wet mask but not cell areas. The ensemble scores
-  use cos(latitude) weights from 1-D axes, which assume a rectilinear grid.
 - **No public checkpoint loader.** Loading an emulator's weights repeats `Eval.load_checkpoint`.
 - **The mock OM4 data isn't public.** `tests/conftest.py` builds it, so a plugin's tests find its cache by
   convention and skip without it.
+
+**Closed since the port**
+
+- **One forward path, named.** The objective still calls the denoiser directly, but as an
+  `Objective[ModelBatch, DiffusionEmulator]` (#1182) it names the emulator it needs, and enters the emulator's
+  precision (`emulator.autocast()`) around its own calls (#1152).
+- **A config's callbacks run before the checkpoint and the loggers.** The denoising validation adds
+  `val/denoising/sigma_<level>` to the epoch's logs, W&B records them, and `validation_score` can select on them
+  (#1151); the test selects by `val/denoising/sigma_1`. No more CSV.
+- **A model config chooses its emulator** (#1150), through `build_emulator`.
+- **Network builds take a `NetworkSpec`** (#1165); the denoiser widens its history with `dataclasses.replace`.
+- **Randomness** (#1169): the library seeds its own rollouts, so the emulator no longer owns a generator.
+- **Area weights** (#1170): the ensemble scores weight by the context's geometry, on any grid whose areas the data
+  knows.
 
 ## What went well
 
@@ -313,7 +327,7 @@ They check that:
 - **The wet mask is in `predict`'s context**, so keeping land at zero through the sampler takes two lines.
 - **An objective is a small class.** A non-rollout objective is about 60 lines, and through the effective target it
   reuses the configured loss: `loss: mse` is EDM's loss over wet cells.
-- **`Samudra` exposes `embed`, `unet`, `head` and `autocast`**, so the denoiser reuses the stock network whole and
+- **`Samudra` exposes `embed`, `unet` and `head`**, so the denoiser reuses the stock network whole and
   replaces only the U-Net call.
 - **The EMA, gradient clipping and checkpoints work unchanged.** EDM relies on the EMA of the weights.
 - **The step count is an inference setting.** `--model.sampling_steps=8` changes it at evaluation, with no

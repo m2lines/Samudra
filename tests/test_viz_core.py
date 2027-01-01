@@ -552,3 +552,108 @@ def test_every_rectilinear_only_step_is_guarded(step, tripolar_viz):
 def test_rectilinear_only_step_runs_on_gaussian(gaussian_viz):
     """No exception is the whole assertion here."""
     Viz._reject_on_curvilinear(gaussian_viz, "thetao_mae_metrics", "reason.")
+
+
+# --- scalar metrics ------------------------------------------------------------
+
+
+def _metric_ds(thetao: np.ndarray, area: np.ndarray, dz) -> xr.Dataset:
+    """A rectilinear rollout on (time, lev, y, x); row 0 is the polar row."""
+    nt, nlev, ny, nx = thetao.shape
+    dz = np.asarray(dz, dtype=float)
+    return xr.Dataset(
+        {
+            "thetao": (("time", "lev", "y", "x"), thetao),
+            "areacello": (("y", "x"), area),
+            "areacello_weights": (("y", "x"), area / area.sum()),
+            "dz": ("lev", dz),
+        },
+        coords={
+            "time": np.arange(nt),
+            "lev": np.cumsum(dz),
+            "y": np.linspace(-80.0, 0.0, ny),
+            "x": np.arange(nx, dtype=float),
+        },
+    )
+
+
+def _run_metric_step(step: str, truth: xr.Dataset, pred: xr.Dataset, tmp_path):
+    """Run one metrics step on a stub and return the MAE it wrote."""
+    stub = _viz("gaussian")
+    stub.data = truth
+    stub.pred_dict = {"m": {"name": "model", "ds_prediction": pred}}
+    stub.metrics_path = str(tmp_path)
+    getattr(Viz, f"step_{step}")(stub)
+    name = "sst" if step == "sst_mae_metrics" else "thetao"
+    text = (tmp_path / f"{name}_mae_info.txt").read_text()
+    return float(text.split("MAE :")[1])
+
+
+def test_sst_mae_is_area_weighted_and_skips_land(tmp_path):
+    """Error 10 in one polar cell, one land cell: 10 * 1 / (1 + 1 + 9) = 10/11."""
+    area = np.array([[1.0, 1.0], [9.0, 9.0]])
+    truth = np.zeros((6, 1, 2, 2))
+    truth[:, :, 1, 1] = np.nan  # land
+    pred = truth.copy()
+    pred[:, 0, 0, 0] = 10.0
+
+    mae = _run_metric_step(
+        "sst_mae_metrics",
+        _metric_ds(truth, area, [10]),
+        _metric_ds(pred, area, [10]),
+        tmp_path,
+    )
+
+    assert mae == pytest.approx(10 / 11)
+
+
+def test_thetao_mae_weights_levels_by_thickness(tmp_path):
+    """Error 5 in the 10 m layer above a 990 m one: 5 * 10 / 1000 = 0.05."""
+    area = np.ones((2, 2))
+    truth = np.zeros((3, 2, 2, 2))
+    pred = truth.copy()
+    pred[:, 0] = 5.0
+
+    mae = _run_metric_step(
+        "thetao_mae_metrics",
+        _metric_ds(truth, area, [10, 990]),
+        _metric_ds(pred, area, [10, 990]),
+        tmp_path,
+    )
+
+    assert mae == pytest.approx(0.05)
+
+
+def test_thetao_mae_weights_rows_by_area(tmp_path):
+    """Error 10 in the polar row, with 1/9 the area: 10 * 2 / 20 = 1."""
+    area = np.array([[1.0, 1.0], [9.0, 9.0]])
+    truth = np.zeros((3, 2, 2, 2))
+    pred = truth.copy()
+    pred[:, :, 0, :] = 10.0
+
+    mae = _run_metric_step(
+        "thetao_mae_metrics",
+        _metric_ds(truth, area, [1, 1]),
+        _metric_ds(pred, area, [1, 1]),
+        tmp_path,
+    )
+
+    assert mae == pytest.approx(1.0)
+
+
+def test_thetao_mae_ignores_land_volume(tmp_path):
+    """Error 10 in a row with 3 of 4 cells on land: 10 * 1 / (1 + 4) = 2."""
+    area = np.ones((2, 4))
+    truth = np.zeros((3, 1, 2, 4))
+    truth[:, :, 0, 1:] = np.nan
+    pred = truth.copy()
+    pred[:, :, 0, 0] = 10.0
+
+    mae = _run_metric_step(
+        "thetao_mae_metrics",
+        _metric_ds(truth, area, [10]),
+        _metric_ds(pred, area, [10]),
+        tmp_path,
+    )
+
+    assert mae == pytest.approx(2.0)

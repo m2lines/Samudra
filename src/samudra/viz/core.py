@@ -22,6 +22,7 @@ from dask.diagnostics.progress import ProgressBar
 from matplotlib.ticker import FixedLocator, MaxNLocator, ScalarFormatter
 
 from samudra.constants import DataLayout, GridType, build_om4_layout, is_rectilinear
+from samudra.metrics import kernels
 from samudra.metrics.run import score_rollouts
 from samudra.utils.data import spherical_area, with_level_index_vars
 from samudra.utils.location import Location, ResolvedLocation
@@ -1784,15 +1785,21 @@ class Viz:
             temp_pred = da_temp_int_x.where(~section_mask)
             self.pred_dict[model_key]["temp_profile"] = temp_pred
 
+        # Each (row, level) cell of the section stands for a band of ocean, so
+        # weight its error by that band's volume: a 2.5 m surface layer or a
+        # small polar row should not count as much as a thick, wide one.
+        wet = ~isnan(self.data["thetao"].isel(time=0))
+        volume = kernels.zonal_section_volume(
+            wet, self.data["areacello"], self.data["dz"]
+        )
+
         f = open(os.path.join(self.metrics_path, "thetao_mae_info.txt"), "w")
 
         for i, key in enumerate(self.pred_dict):
-            mae_key = (
-                np.abs(self.pred_dict[key]["temp_profile"] - GT_temp_pred)
-                .mean()
-                .compute()
+            mae_key = kernels.area_weighted_mean(
+                np.abs(self.pred_dict[key]["temp_profile"] - GT_temp_pred), volume
             )
-            f.write(f"\n Thetao {self.pred_dict[key]['name']} MAE : {mae_key.item()}")
+            f.write(f"\n Thetao {self.pred_dict[key]['name']} MAE : {mae_key}")
 
         f.close()
 
@@ -1812,8 +1819,10 @@ class Viz:
         f = open(os.path.join(self.metrics_path, "sst_mae_info.txt"), "w")
 
         for i, key in enumerate(self.pred_dict):
-            mae_key = np.abs(self.pred_dict[key]["sst"] - SST_gt).mean().compute()
-            f.write(f"\n SST {self.pred_dict[key]['name']} MAE : {mae_key.item()}")
+            mae_key = kernels.area_weighted_mean(
+                np.abs(self.pred_dict[key]["sst"] - SST_gt), self.data["areacello"]
+            )
+            f.write(f"\n SST {self.pred_dict[key]['name']} MAE : {mae_key}")
 
         f.close()
 
@@ -1996,19 +2005,10 @@ class Viz:
         )
 
         for k in self.pred_dict.keys():
-            mae = np.abs(
-                (
-                    self.pred_dict[k]["nino_pred_compute_clim"] - nino_true_compute_clim
-                ).mean(["time"])
-            )
-            cor = (
-                (self.pred_dict[k]["nino_pred_compute_clim"] * nino_true_compute_clim)
-                / np.sqrt(
-                    (self.pred_dict[k]["nino_pred_compute_clim"] ** 2)
-                    * (nino_true_compute_clim**2)
-                )
-            ).mean()
-            print(self.pred_dict[k]["name"], "mae: ", mae.item(), "cor: ", cor.item())
+            nino_pred = self.pred_dict[k]["nino_pred_compute_clim"]
+            nino_mae = kernels.timeseries_mae(nino_pred, nino_true_compute_clim)
+            nino_cor = kernels.timeseries_corr(nino_pred, nino_true_compute_clim)
+            print(self.pred_dict[k]["name"], "mae: ", nino_mae, "cor: ", nino_cor)
 
         # ### Profiles and Maps
 
@@ -2137,8 +2137,8 @@ class Viz:
             [self.pred_dict[self.key1]["name"]],
             [tropics_profile_pred],
         ):
-            mae = np.abs(
-                (pred - tropics_profile).weighted(self.data["dz"]).mean(["x", "lev"])
+            mae = (
+                abs(pred - tropics_profile).weighted(self.data["dz"]).mean(["x", "lev"])
             )
             cor = (pred * tropics_profile).weighted(self.data["dz"]).mean(
                 ["x", "lev"]
@@ -2236,8 +2236,8 @@ class Viz:
             [self.pred_dict[self.key1]["name"]],
             [tropics_profile_pred],
         ):
-            mae = np.abs(
-                (pred - tropics_profile).weighted(self.data["dz"]).mean(["x", "lev"])
+            mae = (
+                abs(pred - tropics_profile).weighted(self.data["dz"]).mean(["x", "lev"])
             )
             cor = (pred * tropics_profile).weighted(self.data["dz"]).mean(
                 ["x", "lev"]

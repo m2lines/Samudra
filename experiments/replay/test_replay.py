@@ -25,6 +25,7 @@ from samudra.datasets import encode_times
 from samudra.objective import Rollout, Window
 from samudra.train import Trainer, build_trainer
 from samudra.utils.multiton import MultitonScope
+from samudra.utils.train_progress import TrainBatchProgress
 
 HERE = pathlib.Path(__file__).parent
 REPO = HERE.parents[1]
@@ -81,10 +82,18 @@ def test_replay_fraction_0_is_exactly_the_stock_rollout(mock_data_root, tmp_path
         batch = next(iter(trainer.train_loader))
         stock = Rollout(objective.loss_fn).loss(trainer.model, batch)
         output = objective.loss(trainer.model, batch)
-        objective.after_batch(trainer.model, batch, output)
+        objective.after_batch(trainer.model, batch, output, progress(batch))
 
     assert torch.equal(output.loss_per_channel, stock.loss_per_channel)
     assert objective.buffer.cursors == []  # Nothing drawn, nothing read.
+    assert output.metrics["mean_lead"].item() == 0
+
+
+def progress(batch) -> TrainBatchProgress:
+    """A batch's progress that ended in an update, as the trainer passes it."""
+    return TrainBatchProgress(
+        batch.counts(world_size=1), epoch=1, optimizer_stepped=True
+    )
 
 
 def place_entries(objective: replay.Replay, cursors: list[replay.Cursor], state):
@@ -132,11 +141,19 @@ def test_a_replayed_row_is_the_stored_state_and_the_truth_k_steps_after_it(
             model.network,
             out_channels=model.out_channels,
             input_steps=model.input_steps,
+            output_steps=model.output_steps,
             target=model.target,
         )
         window = Window(steps=2, inputs=timed.inputs)
         loaders = trainer.data.loaders(
-            window, batch_size=2, val_batch_size=1, device=torch.device("cpu"), seed=0
+            window,
+            stage=sam.TrainStage(
+                index=0, length=2, batch_size=2, gradient_accumulation_steps=1
+            ),
+            val_batch_size=1,
+            device=torch.device("cpu"),
+            seed=0,
+            distributed=None,
         )
         try:
             batch = next(iter(loaders.train))
@@ -186,11 +203,13 @@ def test_stored_states_are_detached_predictions_and_restart_at_the_cap(
 
         output = objective.loss(model, batch)
         output.loss.backward()
-        objective.after_batch(model, batch, output)
+        objective.after_batch(model, batch, output, progress(batch))
 
         advanced, capped = objective.buffer.cursors
         assert advanced == replay.Cursor(2, 1)
         assert capped.lead == 0 and objective.buffer.states[1] is None
+        # The lead the batch reported is the buffer's after the commit.
+        assert output.metrics["mean_lead"].item() == objective.buffer.mean_lead()
 
         state = objective.buffer.states[0]
         assert state is not None

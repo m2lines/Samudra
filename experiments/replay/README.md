@@ -152,25 +152,40 @@ With those three changes, #1046's `ReplayBuffer` and `ReplayBatchSampler` could 
 
 ## Library gaps this experiment shows
 
+Revised in January 2027 against `main` after 0.6.0rc0 (the port was written in December 2026).
+
+**Still open**
+
+- **An objective config's `build` gets neither the run's seed nor the rank.** `build(loss, data)` is all it sees, so
+  the config has its own `seed` and the script calls `get_rank()`. Its settings also can't be checked against the
+  curriculum when the config loads (the lead caps against the stages), only at the first `window(stage)`. Closing
+  either changes `ObjectiveConfig.build`'s signature, as `NetworkSpec` did for model builds, so it belongs before the
+  freeze.
+- **Objective state is checkpointed from rank 0 only.** Each rank's buffer is lost on resume, and the run starts again
+  from fresh seeds. Since #1183, state of tensors and plain values checkpoints, so the buffer could be saved now, but
+  only rank 0's. Replicating one buffer on every rank, as the observation port does, avoids this.
 - **No public way to read a chosen training window.** The objective rebuilds the loader's read path from
   `TorchTrainDataset`, `collate_host_batches` and `to_model_batch`.
-- **An objective can't choose which windows the loader reads.** `OceanData.loaders` hard-codes its samplers, so
-  replayed rows are read a second time, and at fraction 1 the loader's read is wasted.
+- **An objective can't choose which windows `OceanData`'s loader reads.** Its samplers are fixed, so replayed rows
+  are read a second time, and at fraction 1 the loader's read is wasted. Data of a plugin's own (#1157, #1181) could
+  plan which windows are fresh and which replayed, as the observation port does, but it would have to rebuild the
+  same internal read path.
 - **Objective-side reads are synchronous.** They run in the training step, inside DDP's forward, outside the loader's
   workers and prefetch.
-- **A batch doesn't say which windows it holds.** The `time` input would say, but validation hands every window input
-  to the emulator. So the buffer can't be seeded from loader rows, and replay supports a single source at a single
-  stride.
-- **An objective sees the epoch only through the curriculum stage.** The lead-cap schedule rides on stages of equal
-  length, and it can't be checked against the curriculum when the config loads.
-- **`Rollout.loss` has no seam to change the initial state or read the state partway through.** The loop is copied.
-- **Objective state is checkpointed from rank 0 only.** Each rank's buffer is lost on resume, and the run starts again
-  from fresh seeds.
-- **An objective gets neither the run's seed nor its rank.** The config has its own `seed`, and the script calls
-  `get_rank()`.
-- **An objective can't log per-batch metrics.** `TrainBatchOutput` holds only the loss, and plugin callbacks run after
-  the W&B logger, so the mean lead goes to the text log.
-- **`ModelBatch` and `TrainBatchOutput` aren't in the public namespace.**
+- **A batch doesn't say which windows it holds.** So the buffer can't be seeded from loader rows, and replay supports
+  a single source at a single stride.
+- **`Window` isn't in `samudra`'s namespace**, though every objective's `window` returns one.
+
+**Closed since the port**
+
+- **Per-batch metrics.** The objective declares `metric_names = ("mean_lead",)` and reports the buffer's lead with
+  each batch's loss, which reaches W&B (#1151).
+- **`Rollout.loss` has no seam to change the initial state.** The recipe is public and documented
+  (`docs/concepts/rollout-recipe.md`, #1161), and "starting from a stored state" is one of its variants. The loop is
+  still copied, as the recipe intends.
+- **`ModelBatch`, `TrainBatchOutput` and `TrainStage` are public** (#1149).
+- **The epoch.** `after_batch` now gets the batch's progress, with its epoch and whether the optimizer stepped
+  (#1168). The lead-cap schedule still rides on curriculum stages, which say what it needs.
 
 ## What went well
 

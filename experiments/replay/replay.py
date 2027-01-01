@@ -30,26 +30,23 @@ Comments marked ``Library gap`` name what Samudra should arguably provide.
 import dataclasses
 import logging
 from collections.abc import Sequence
+from typing import ClassVar
 
 import torch
 from pydantic import Field, model_validator
 
 import samudra as sam
+from samudra import ModelBatch, TrainBatchOutput, TrainStage
 from samudra.config import RolloutObjectiveConfig
-from samudra.curriculum import TrainStage
 
-# Library gap: ModelBatch, what every objective's loss receives, and
-# TrainBatchOutput, what it returns, aren't in samudra's public namespace.
-from samudra.datasets import ModelBatch, TorchTrainDataset
-from samudra.objective import Rollout, TrainBatchOutput, Window
+# Library gap: no public way to read a chosen training window (see read).
+from samudra.datasets import TorchTrainDataset
+from samudra.objective import Window
 from samudra.utils.distributed import get_rank
 from samudra.utils.loss import LossFnWithContext
 from samudra.utils.train import collate_host_batches
 
 logger = logging.getLogger(__name__)
-
-# Log the buffer's mean lead every this many trained batches.
-LOG_EVERY = 100
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,14 +145,28 @@ class ReplayBuffer:
     def mean_lead(self) -> float:
         return sum(c.lead for c in self.cursors) / max(len(self.cursors), 1)
 
+    def lead_after(self, slots: Sequence[int], *, advance: int, cap: int) -> float:
+        """The mean lead once ``commit`` advances ``slots`` (before any refresh,
+        which restarts others at lead 0).
+        """
+        leads = [c.lead for c in self.cursors]
+        for slot in slots:
+            lead = leads[slot] + advance
+            leads[slot] = lead if lead < cap else 0
+        return sum(leads) / len(leads)
 
-class Replay(Rollout):
+
+class Replay(sam.Rollout):
     """The rollout objective, with a fraction of every batch's rows restarted
     from the model's own earlier predictions.
 
     ``max_lead_steps`` holds one lead cap per curriculum stage, or one for
-    every stage. A ``replay_fraction`` of 0 is exactly ``Rollout``.
+    every stage. A ``replay_fraction`` of 0 is exactly ``Rollout``. Each
+    replaying batch reports ``mean_lead``, the buffer's mean lead in model
+    steps after the batch's states are stored.
     """
+
+    metric_names: ClassVar[tuple[str, ...]] = ("mean_lead",)
 
     def __init__(
         self,
@@ -202,10 +213,10 @@ class Replay(Rollout):
         self._pending: tuple[list[int], torch.Tensor] | None = None
 
     def window(self, stage: TrainStage) -> Window:
-        # Library gap: an objective learns the epoch only from the curriculum
-        # stage it is given here, so the lead-cap schedule rides on stages (of
-        # equal rollout length, in configs/replay.yaml). And it can't check its
-        # settings against the curriculum when the config loads, only now.
+        # The lead-cap schedule rides on curriculum stages (of equal rollout
+        # length, in configs/replay.yaml), which the objective learns here.
+        # Library gap: it can't check its settings against the curriculum when
+        # the config loads, only now.
         self._stage = stage
         return super().window(stage)
 
@@ -341,40 +352,53 @@ class Replay(Rollout):
 
     def loss(self, emulator: sam.Emulator, batch: ModelBatch) -> TrainBatchOutput:
         if self.replay_fraction == 0:
-            return super().loss(emulator, batch)
+            output = super().loss(emulator, batch)
+            # Nothing is drawn, so the lead stays where it is: 0.
+            return dataclasses.replace(
+                output, metrics={"mean_lead": torch.tensor(self.buffer.mean_lead())}
+            )
         batch, slots = self.replay_batch(emulator, batch)
-        # Library gap: Rollout.loss has no seam to change the initial state or
-        # to keep the state partway through, so this copies its loop.
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        # The recipe (docs/concepts/rollout-recipe.md), starting from the mixed
+        # batch (whose replayed rows hold stored histories) and keeping the
+        # state advance_steps in. A history is the whole state of an emulator
+        # without memory; replay refuses the others.
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         if state.memory is not None:
             raise NotImplementedError(
                 "replay stores input histories only, not an emulator's memory"
             )
-        loss_per_channel: torch.Tensor | None = None
+        loss_per_channel = torch.zeros(())
         kept: torch.Tensor | None = None
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
                 state = state.detach()
-            pred, next_state = emulator.step(
+            prediction, next_state = emulator.step(
                 state, step.forcing, batch.ctx, **step.inputs
             )
-            step_loss = self.loss_fn(
-                *emulator.loss_coordinates(state.history, pred, step.label),
-                batch.ctx,
-            )
-            loss_per_channel = (
-                step_loss if loss_per_channel is None else loss_per_channel + step_loss
+            loss_per_channel = loss_per_channel + self.loss_fn(
+                *emulator.loss_coordinates(state, prediction, step.label, batch.ctx)
             )
             state = next_state
             if index + 1 == self.advance_steps:
                 # The history the model itself would feed its next step.
                 kept = state.history[: len(slots)].detach()
-        assert loss_per_channel is not None and kept is not None
+        assert kept is not None
         self._pending = (slots, kept)
-        return TrainBatchOutput(torch.mean(loss_per_channel), loss_per_channel)
+        # The lead after after_batch stores this batch's states: reported here,
+        # since metrics come with the loss.
+        lead = self.buffer.lead_after(slots, advance=self.advance_steps, cap=self._cap)
+        return TrainBatchOutput(
+            loss_per_channel.mean(),
+            loss_per_channel=loss_per_channel,
+            metrics={"mean_lead": torch.tensor(lead)},
+        )
 
     def after_batch(
-        self, emulator: sam.Emulator, batch: ModelBatch, output: TrainBatchOutput
+        self,
+        emulator: sam.Emulator,
+        batch: ModelBatch,
+        output: TrainBatchOutput,
+        progress: sam.TrainBatchProgress,
     ) -> None:
         # Runs after every micro-batch, so with gradient accumulation each one's
         # states are stored before the next micro-batch draws.
@@ -389,12 +413,7 @@ class Replay(Rollout):
                 num_seeds=self._num_seeds,
                 refresh_every=self.refresh_every,
             )
-            if self.buffer.batches % LOG_EVERY == 0:
-                # Library gap: an objective can't add per-batch metrics
-                # (TrainBatchOutput holds only the loss), and plugin callbacks
-                # run after the W&B logger, so the lead goes to the text log.
-                logger.info(f"Replay: mean lead {self.buffer.mean_lead():.2f} steps")
-        super().after_batch(emulator, batch, output)
+        super().after_batch(emulator, batch, output, progress)
 
     # Library gap: an objective's state is checkpointed from rank 0 only, so
     # there is no place for each rank's buffer. state_dict stays Rollout's (the
@@ -457,7 +476,8 @@ class ReplayObjectiveConfig(RolloutObjectiveConfig):
             max_lead_steps=self.max_lead_steps,
             advance_steps=self.advance_steps,
             refresh_every=self.refresh_every,
-            # Library gap: an objective gets neither the run's seed nor its rank.
+            # Library gap: an objective config's build gets neither the run's
+            # seed nor the rank, so the buffer keeps a seed of its own.
             seed=self.seed + get_rank(),
             detach_every=self.detach_every,
             delayed_loss_estimate=self.delayed_loss_estimate,

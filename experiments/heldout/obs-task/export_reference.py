@@ -12,7 +12,10 @@ data or task config differs from the ``--config`` it scores with. The copy
 records where it came from (``manifest["exported_from"]``).
 
 Every parameter must map one to one, and the residual head's scale must equal
-the template's, or nothing is written.
+the template's, or nothing is written. Nor is a checkpoint with a task that
+never trained (an obs-only run's simulation path), whose scores would be
+meaningless, unless ``--allow-untrained`` names it; the export records each
+task's updates as the reference's ``exposure``.
 
     python export_reference.py --checkpoint run/checkpoints/ckpt.pt \
         --template <reference run>/saved_nets/endpoint.pt --out port.pt
@@ -44,7 +47,16 @@ def reference_ema_name(key: str) -> str:
     )
 
 
-def export(checkpoint: Path, template: Path, in_post_training: bool) -> dict[str, Any]:
+# The reference's source for each port task.
+TASK_SOURCES = {"llc": "llc", "observation": "obs", "om4-family": "om4"}
+
+
+def export(
+    checkpoint: Path,
+    template: Path,
+    in_post_training: bool,
+    allow_untrained: tuple[str, ...] = (),
+) -> dict[str, Any]:
     # Both are locally produced training checkpoints (they hold generator states).
     port = torch.load(checkpoint, map_location="cpu", weights_only=False)
     reference = torch.load(template, map_location="cpu", weights_only=False)
@@ -53,10 +65,25 @@ def export(checkpoint: Path, template: Path, in_post_training: bool) -> dict[str
             f"{checkpoint} has no EMA copy: export a ckpt.pt, not ema_ckpt.pt"
         )
 
+    record = port["model"].get(
+        "task_record._extra_state", port["model"].get("module.task_record._extra_state")
+    )
+    if record is None:
+        raise ValueError(f"{checkpoint} doesn't record which tasks trained")
+    untrained = sorted(
+        task
+        for task, count in record["updates"].items()
+        if count == 0 and task not in allow_untrained
+    )
+    if untrained:
+        raise ValueError(
+            f"tasks {untrained} never trained; pass --allow-untrained to export anyway"
+        )
+    skipped = {"target._extra_state", "task_record._extra_state"}
     model = {
         reference_name(name.removeprefix("module.")): value
         for name, value in port["model"].items()
-        if name.removeprefix("module.") != "target._extra_state"
+        if name.removeprefix("module.") not in skipped
     }
     target = port["model"].get(
         "target._extra_state", port["model"].get("module.target._extra_state")
@@ -104,6 +131,10 @@ def export(checkpoint: Path, template: Path, in_post_training: bool) -> dict[str
         "manifest": manifest,
         "updates": port["loss_fn_state"]["updates"],
         "in_post_training": in_post_training,
+        "exposure": {
+            TASK_SOURCES[task]: {"updates": count}
+            for task, count in record["updates"].items()
+        },
     }
 
 
@@ -113,8 +144,20 @@ def main() -> None:
     parser.add_argument("--template", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--in-post-training", action="store_true")
+    parser.add_argument(
+        "--allow-untrained",
+        action="append",
+        default=[],
+        help="a task that never trained, to export anyway (repeatable)",
+    )
     args = parser.parse_args()
-    torch.save(export(args.checkpoint, args.template, args.in_post_training), args.out)
+    exported = export(
+        args.checkpoint,
+        args.template,
+        args.in_post_training,
+        tuple(args.allow_untrained),
+    )
+    torch.save(exported, args.out)
     print(f"wrote {args.out}")
 
 

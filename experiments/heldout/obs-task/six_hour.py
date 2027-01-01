@@ -420,6 +420,8 @@ class SnapshotEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
+        assert isinstance(emulator, ObservationEmulator)
+        emulator.record_update(TASK[batch.source])
         self.shared.step(self.updates)
         self.updates += 1
 
@@ -1006,6 +1008,8 @@ class SnapshotValidation(sam.Callback):
             emulator.eval()
             for batch in trainer.val_loader:
                 assert isinstance(batch, SnapshotBatch)
+                if not emulator.trained(batch.ctx.task):
+                    continue  # an obs-only run's LLC path: nothing to score
                 rollout = self.objective.rollout(emulator, batch)
                 prediction, available = rollout.prediction, rollout.available
                 area = batch.ctx.weights[0]
@@ -1044,6 +1048,8 @@ class SnapshotValidation(sam.Callback):
                 for (s, _, _), values in squared.items()
                 if s == source
             ]
+            if not rmse:
+                continue
             metrics[f"snapshot_val/{source}/normalized_rmse/channel_mean"] = float(
                 np.mean(rmse)
             )

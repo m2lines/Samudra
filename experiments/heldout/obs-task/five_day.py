@@ -634,6 +634,8 @@ class MonthlyEvidence:
         """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
+        assert isinstance(emulator, ObservationEmulator)
+        emulator.record_update(TASK[batch.source])
         self.shared.step(self.updates)
         self.updates += 1
 

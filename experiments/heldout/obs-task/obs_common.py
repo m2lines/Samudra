@@ -236,6 +236,39 @@ class ObsContext(sam.StepContext):
         return self.weights > 0
 
 
+# The task each reference source trains (the references' ``exposure`` counts
+# updates by source).
+SOURCE_TASKS = {
+    "obs": "observation",
+    "llc": "llc",
+    "om4": "om4-family",
+    "cm4": "om4-family",
+}
+
+
+class TaskRecord(nn.Module):
+    """How many optimizer updates trained each task, saved with the weights.
+
+    An obs-only run never trains its simulation task's adapters, and scores
+    through them are meaningless; the emulator refuses to evaluate a task
+    that has none.
+    """
+
+    def __init__(self, tasks: Sequence[str]) -> None:
+        super().__init__()
+        self.updates = dict.fromkeys(tasks, 0)
+
+    def get_extra_state(self) -> dict[str, Any]:
+        return {"updates": dict(self.updates)}
+
+    def set_extra_state(self, state: dict[str, Any]) -> None:
+        if set(state["updates"]) != set(self.updates):
+            raise ValueError(
+                f"saved tasks {sorted(state['updates'])} differ from {sorted(self.updates)}"
+            )
+        self.updates = dict(state["updates"])
+
+
 class ObservationEmulator(sam.Emulator):
     """The evolution network as an emulator, with the initializer that makes
     a rollout's first state.
@@ -277,6 +310,7 @@ class ObservationEmulator(sam.Emulator):
         self.names = tuple(names)
         self.tasks = tuple(tasks)
         self.forcing_in = dict(forcing_in)
+        self.task_record = TaskRecord(self.tasks)
         self.surface = [self.names.index(name) for name in SURFACE_NAMES]
         self.activation_checkpointing = activation_checkpointing
 
@@ -289,6 +323,18 @@ class ObservationEmulator(sam.Emulator):
     def _check_task(self, ctx: ObsContext) -> None:
         if ctx.task not in self.tasks:
             raise ValueError(f"task {ctx.task!r} is not one of {self.tasks}")
+        if not self.training and not self.trained(ctx.task):
+            raise ValueError(
+                f"task {ctx.task!r} never trained: its scores would be meaningless"
+            )
+
+    def trained(self, task: str) -> bool:
+        """Whether any optimizer update trained ``task``."""
+        return self.task_record.updates[task] > 0
+
+    def record_update(self, task: str) -> None:
+        """Count an optimizer update that trained ``task``."""
+        self.task_record.updates[task] += 1
 
     def encode(self, forcing: Tensor, task: str) -> Tensor:
         """A task's forcing as the networks take it; ``(batch, [time,]
@@ -393,8 +439,9 @@ def load_reference_checkpoint(
     ``weights`` picks the trained weights or their exponential moving
     average, which fine-tunes start from. The evolution network becomes the
     emulator's ``network``; the initializer and forcing encoders keep their
-    names; the residual head's saved scale must equal the emulator's q.
-    Raises on any other missing or extra key.
+    names; the residual head's saved scale must equal the emulator's q. The
+    checkpoint's ``exposure`` says which tasks trained. Raises on any other
+    missing or extra key.
     """
     saved = torch.load(path, map_location="cpu", weights_only=False)
     state = dict(saved.get("model", saved))
@@ -425,6 +472,17 @@ def load_reference_checkpoint(
             raise ValueError(f"{path}'s increment scale differs from the data's")
     renamed = reference_names(state)
     renamed["target._extra_state"] = emulator.target.get_extra_state()
+    if "exposure" not in saved:
+        raise ValueError(f"{path} doesn't record which sources trained it")
+    updates = dict.fromkeys(emulator.tasks, 0)
+    for source, counts in saved["exposure"].items():
+        task = SOURCE_TASKS[source]
+        if task not in updates:
+            if counts["updates"]:
+                raise ValueError(f"{path} trained {source}, a task this emulator lacks")
+            continue
+        updates[task] += counts["updates"]
+    renamed["task_record._extra_state"] = {"updates": updates}
     emulator.load_state_dict(renamed, strict=True)
     return saved
 

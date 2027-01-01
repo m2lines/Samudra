@@ -98,8 +98,12 @@ class Geometry:
         grid_type: GridType,
         area: torch.Tensor | None = None,
     ) -> Self:
-        """The geometry of a whole grid, shared by every window (leading 1):
-        build one with this, not the constructor.
+        """The geometry of a grid: build one with this, not the constructor.
+
+        A whole grid that every window shares gets a leading axis of 1. A grid
+        per window (tiles, or a lat-lon-cap grid's 13 faces on the batch axis)
+        passes ``lat``, ``lon`` and ``area`` as ``(windows, y, x)`` and ``wet``
+        as ``(windows, levels, y, x)``, and is kept as given.
 
         On a rectilinear grid (``is_rectilinear(grid_type)``), ``lat`` and
         ``lon`` are its 1-D axes, and its cell areas are exact spherical areas
@@ -121,10 +125,18 @@ class Geometry:
                 coords = (lat_2d, lon_2d)
         elif lat.ndim == 2 and lon.ndim == 2:
             coords = (lat, lon)
+        elif lat.ndim == 3 and lon.ndim == 3:  # a grid per window: no leading 1
+            return cls(
+                wet=wet.bool(),
+                _thickness=torch.as_tensor(thickness, dtype=torch.float32),
+                lat=lat.float(),
+                lon=lon.float(),
+                area=None if area is None else area.float(),
+            )
         else:
             raise ValueError(
-                "lat and lon must both be 1-D axes or both 2-D, got "
-                f"{tuple(lat.shape)} and {tuple(lon.shape)}"
+                "lat and lon must both be 1-D axes, both 2-D, or both "
+                f"(windows, y, x), got {tuple(lat.shape)} and {tuple(lon.shape)}"
             )
 
         def leading(x: torch.Tensor | None) -> torch.Tensor | None:

@@ -10,9 +10,11 @@ import math
 import pytest
 import torch
 
+import samudra as sam
 from samudra.config import TrainConfig
 from samudra.geometry import Geometry
 from samudra.metrics.kernels import EARTH_RADIUS_M
+from samudra.utils.ctx import BatchGrid
 from samudra.variables import Variables, VariableView
 from tests.conftest import DEFAULT_CONFIG
 
@@ -123,6 +125,76 @@ def test_a_grid_it_can_t_measure_still_masks(lat, lon, grid_type):
     assert geometry.wet_at([0]).shape == (1, 1, len(lat), 4)
     with pytest.raises(ValueError, match="areas are unknown"):
         geometry.mean(torch.ones(1, 1, len(lat), 4), levels=[0])
+
+
+def _faces_context() -> sam.StepContext:
+    """A context built by hand for a lat-lon-cap grid: its 13 faces are the
+    batch's windows, each a curved 3 x 4 grid with its store's areas."""
+    faces, levels = 13, 2
+    lat, lon = torch.meshgrid(torch.arange(3.0), torch.arange(4.0), indexing="ij")
+    wet = torch.ones(faces, levels, 3, 4, dtype=torch.bool)
+    wet[:, 1, 0] = False  # the deeper level is dry along each face's first row
+    geometry = Geometry.from_grid(
+        lat=lat.expand(faces, 3, 4),
+        lon=lon.expand(faces, 3, 4),
+        area=torch.ones(faces, 3, 4),
+        wet=wet,
+        thickness=[10.0, 20.0],
+        grid_type="llc",
+    )
+    variables = Variables.of(
+        prognostic=["thetao_0", "thetao_1"],
+        forcing=["hfds"],
+        input_steps=1,
+        output_steps=1,
+    )
+    cells = (torch.arange(3.0), torch.arange(4.0))  # indices: the axes aren't lat/lon
+    return sam.StepContext(
+        geometry=geometry, variables=variables, grid=BatchGrid(cells, cells)
+    )
+
+
+def test_a_context_built_by_hand_can_hold_a_grid_per_window():
+    ctx = _faces_context()
+
+    mean = ctx.geometry.mean(
+        torch.ones(13, 2, 3, 4), levels=ctx.variables.prediction.levels
+    )
+
+    assert ctx.label_mask.shape == (13, 2, 3, 4)
+    assert not ctx.label_mask[:, 1, 0].any()
+    torch.testing.assert_close(mean, torch.ones(13, 2))
+
+
+def test_an_extended_context_keeps_its_parts_and_moves_its_own_tensors():
+    @dataclasses.dataclass(frozen=True, kw_only=True)
+    class NoisyContext(sam.StepContext):
+        phase: torch.Tensor
+        scales: dict[str, torch.Tensor]
+        generator: torch.Generator
+        phase_squared: torch.Tensor = dataclasses.field(init=False)
+
+        def __post_init__(self):
+            object.__setattr__(self, "phase_squared", self.phase**2)
+
+    base = _faces_context()
+    generator = torch.Generator()
+
+    ctx = NoisyContext.from_context(
+        base, phase=torch.zeros(13), scales={"u": torch.ones(2)}, generator=generator
+    )
+    moved = ctx.to(torch.device("meta"))
+
+    assert ctx.geometry is base.geometry and ctx.variables is base.variables
+    assert torch.equal(ctx.label_mask, base.label_mask)
+    assert type(moved) is NoisyContext and moved.generator is generator
+    assert moved.phase.is_meta and moved.scales["u"].is_meta
+    assert moved.phase_squared.is_meta
+    assert NoisyContext.from_context(ctx).phase is ctx.phase
+    assert moved.label_mask.is_meta
+    assert any(tensor is ctx.phase for tensor in ctx.tensors())
+    assert any(tensor is ctx.scales["u"] for tensor in ctx.tensors())
+    assert any(tensor is ctx.phase_squared for tensor in ctx.tensors())
 
 
 def test_a_view_indexes_channels_by_variable_level_and_step():

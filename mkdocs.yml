@@ -46,6 +46,7 @@ nav:
   - Concepts:
       - Architecture: concepts/architecture.md
       - Rollout Recipe: concepts/rollout-recipe.md
+      - Step Context: concepts/step-context.md
       - Ocean Physics: concepts/ocean-physics.md
       - Invariants: invariants.md
       - Data: data.md

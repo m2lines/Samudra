@@ -4,9 +4,10 @@
 
 import dataclasses
 import functools
-from typing import Self
+from typing import Any, Self
 
 import torch
+import torch.utils._pytree as pytree
 
 from samudra.constants import Lat, Lon
 from samudra.geometry import Geometry
@@ -50,6 +51,21 @@ class StepContext:
     Every tensor in it has a leading axis of 1 (the whole grid, shared by the
     batch's windows) or of the batch's windows (tiles), so it broadcasts
     against the batch either way.
+
+    It is the place for what a network or loss needs and the library doesn't
+    know about. Extend it by subclassing, with keyword fields, and derive an
+    extended copy with ``from_context``::
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class TidalContext(sam.StepContext):
+            tidal_phase: torch.Tensor
+
+        ctx = TidalContext.from_context(batch.ctx, tidal_phase=phase)
+
+    ``to`` and ``tensors`` cover a subclass's tensors too, alone or in
+    tuples, lists and dicts. A context the library builds (``OceanData``,
+    validation, ``samudra eval``) is the base class: an extension an
+    objective adds reaches its own rollouts only.
     """
 
     geometry: Geometry
@@ -62,12 +78,47 @@ class StepContext:
         # field the constructor doesn't take breaks dataclasses.replace.
         return self.geometry.wet_at(self.variables.prediction.levels)
 
+    @classmethod
+    def from_context(cls, ctx: "StepContext", **fields: Any) -> Self:
+        """``ctx`` as this class: its parts, and ``fields`` for the parts this
+        class adds. The tensors are shared, not copied.
+        """
+        own = {field.name for field in dataclasses.fields(cls)}
+        kept = {
+            field.name: getattr(ctx, field.name)
+            for field in dataclasses.fields(ctx)
+            if field.name in own and field.name not in fields
+        }
+        return cls(**kept, **fields)
+
+    def _extensions(self) -> dict[str, Any]:
+        """The fields a subclass adds, by name."""
+        return {
+            field.name: getattr(self, field.name)
+            for field in dataclasses.fields(self)
+            if field.name not in _PARTS
+        }
+
     def to(self, device: torch.device) -> Self:
         """The same context with its tensors on ``device``; the experimental
         ``grid`` axes stay on the CPU.
         """
-        return dataclasses.replace(self, geometry=self.geometry.to(device))
+        moved = pytree.tree_map_only(
+            torch.Tensor,
+            lambda tensor: tensor.to(device, non_blocking=True),
+            self._extensions(),
+        )
+        return dataclasses.replace(self, geometry=self.geometry.to(device), **moved)
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         """Every tensor on the context's device, for a CUDA stream to keep alive."""
-        return (*self.geometry.tensors(), self.label_mask)
+        extensions = [
+            leaf
+            for leaf in pytree.tree_leaves(self._extensions())
+            if isinstance(leaf, torch.Tensor)
+        ]
+        return (*self.geometry.tensors(), self.label_mask, *extensions)
+
+
+# The base class's fields; anything else is a subclass's extension.
+_PARTS = frozenset(field.name for field in dataclasses.fields(StepContext))

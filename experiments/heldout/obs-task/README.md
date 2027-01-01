@@ -18,20 +18,28 @@ the design removes, how much it doesn't, and where the design falls short.
 
 The API this paper port anticipated has now landed: `Trainer` takes data and batches of a task's own type
 (`TrainerData`, `TrainBatch`), `StepContext` extends by subclassing, and the rollout recipe is public. The port now
-runs on it, starting with the most mature observation experiment: #1037's six-hour task, coarsened LLC4320 plus
-daily SST and SSH. Main's `samudra.observations` has no LLC source, so the reference for this task is #1037's
-`snapshot_objective`, the code that trained those runs. The five-day OM4 + observation task (monthly IAP profiles,
-replay) follows, with `obs_task.py` below as its starting point.
+runs on it, starting with the most mature observation experiment: the six-hour task, coarsened LLC4320 plus daily
+SST and SSH. Main's `samudra.observations` has no LLC source, so the reference is the task's latest recipe, on
+`experiment/llc-obs-multistep-finetune` (#1179, at cb8156ea4), stacked on #1074, #1056 and #1037. #1179's README
+records the recipe, its results and its provenance, and the day-30 rollout scores the port should match. The five-day
+OM4 + observation task (monthly IAP profiles, monthly replay) follows, with `obs_task.py` below as its starting point.
 
-- `train_obs.py` is the whole task in one module: the networks (the library's, with #1037's configurable history
-  and domains), `ObsContext` (a `StepContext` with the batch's domain and each channel's wet area),
-  `ObservationEmulator` (the evolution network as a `sam.Emulator`, plus the initializer that makes the first
-  state), `SnapshotEvidence` (the objective, written from the rollout recipe), the data (#1037's prepared archive,
-  read as a `TrainerData` of `SnapshotBatch`es), a validation callback, and a `sam.Trainer` built around them.
-  It loads #1037's checkpoints (`evolution.*` becomes `network.*`).
-- `check_m0.py` and `check_m0.sbatch` check M0: on one checkpoint and one validation window per source, the port's
-  windows must have the same checksums as #1037's, and its loss, parts (forecast, completion, reconstruction) and
-  gradients must match, in fp32 to 1e-5 relative and under bf16 autocast to 1e-2.
+- `train_obs.py` is the whole task in one module: the networks (the library's, with a configurable history and
+  tasks), `ObsContext` (a `StepContext` with the batch's task and each channel's wet area), `ObservationEmulator`
+  (the evolution network as a `sam.Emulator`, plus the initializer that makes the first state), `SnapshotEvidence`
+  (the objective, written from the rollout recipe, which also keeps the replay pools), the data (the prepared
+  archive, read as a `TrainerData` of `SnapshotBatch`es and `ReplaySlot`s), callbacks for validation and the
+  post-training phase, and a `sam.Trainer` built around them. It covers the recipe's settings: whole states or
+  increments scaled by the six-hour increment RMS (the library's `Increments` target), forecast losses in state or
+  increment units, replay, training windows of any whole number of days, a start from another run's EMA weights
+  (multi-step fine-tuning stages), and post-training. It loads the reference's checkpoints (`evolution.*` becomes
+  `network.*`; the residual head's saved scale must equal the data's).
+- `check_m0.py` and `check_m0.sbatch` check M0 against the reference's code on one checkpoint: for each source, a
+  training window and, with replay on, the trajectory's next window continued from the reference's stored states.
+  The windows must have the same checksums; the loss, its parts (forecast, completion, reconstruction), a few
+  gradient norms and the final states must match, in fp32 to 1e-5 relative and under bf16 autocast to 1e-2; and the
+  EMA weights a fine-tune starts from must load identically. Two runs: the base recipe's `main-3000.pt` (Beta job
+  249899, replay on) and arm A's stage 6 (`msft-A-stage6/endpoint.pt`, 120-step windows).
 
 What the runnable port found, beyond section (c):
 
@@ -49,9 +57,16 @@ What the runnable port found, beyond section (c):
    port's regular grid passes as `gaussian`, the only rectilinear one.
 7. **`samudra train` builds `OceanData`.** Running this task from `samudra train`, the end state, needs a way for
    a config to name a task's own data.
+8. **No public way to restart the EMA mid-run.** Post-training restarts it; the `PostTraining` callback replaces
+   the trainer's private `_ema`.
+9. **Replay reads data inside the objective.** The replay pool is objective state (it is checkpointed with the
+   objective), so the loader can't know which window a replayed example needs; it yields a `ReplaySlot` and the
+   objective reads the window itself, synchronously.
 
-Not ported yet: the post-training phase (observations only, a cooled learning rate, a fresh EMA; section (c) 9),
-W&B logging, and #1037's per-window persistence metrics.
+Not ported yet: W&B logging, the reference's per-window persistence metrics, the stage chain of multi-step
+fine-tuning (each stage is a run with `init: {path: <parent>, weights: ema}`), and `rollout_eval.py`'s 30-day
+scoring. Replay pools are per rank (the reference plans examples globally, so which states are replayed depends on
+the GPU count here, not there).
 
 ## The task, briefly
 

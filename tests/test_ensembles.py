@@ -5,6 +5,8 @@
 """Ensembles and noise: members are copies on the batch axis, and the library's
 own rollouts seed the random state a stochastic network draws from."""
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -13,8 +15,19 @@ from samudra.utils.distributed import seeded_rng
 from tests.conftest import make_step_context
 
 
-def test_a_repeated_batch_holds_each_window_s_members_together():
-    batch = sam.ModelBatch(make_step_context(torch.ones(1, 3, 4, dtype=torch.bool)))
+def _unmeasured(ctx):
+    """``ctx`` on a grid whose coordinates and areas aren't known, as a curved
+    grid without its store's areas is."""
+    geometry = dataclasses.replace(
+        ctx.geometry, _lat=None, _lon=None, _area=None, _unknown="not read"
+    )
+    return dataclasses.replace(ctx, geometry=geometry)
+
+
+@pytest.mark.parametrize("measured", [True, False], ids=["measured", "unmeasured"])
+def test_a_repeated_batch_holds_each_window_s_members_together(measured):
+    ctx = make_step_context(torch.ones(1, 3, 4, dtype=torch.bool))
+    batch = sam.ModelBatch(ctx if measured else _unmeasured(ctx))
     for step in range(2):
         # Window w's tensors hold w, offset by field and step.
         windows = torch.arange(2.0).view(2, 1, 1, 1).expand(2, 1, 3, 4)

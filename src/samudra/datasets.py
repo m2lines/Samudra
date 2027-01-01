@@ -441,9 +441,7 @@ class ModelBatch:
         """
         if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
             raise ValueError(f"repeats must be a positive int, got {repeats!r}")
-        geometry = self.ctx.geometry
-        per_window = (geometry.lat, geometry.lon, geometry.area, geometry.wet)
-        if any(len(tensor) != 1 for tensor in per_window):
+        if self.ctx.geometry.windows != 1:
             raise NotImplementedError(
                 "repeating a batch whose context has a row per window (tiles) "
                 "isn't supported yet: the context would need repeating too"

@@ -125,8 +125,9 @@ Each name below is public, and its docstring states its contract.
   batch, so an ensemble needs nothing from it.
 - `ctx.geometry.mean(x, levels=ctx.variables.prediction.levels)` is each channel's mean weighted by cell area, over
   the cells wet at its depth, `(batch, channels)`; `integral(x, over="area" | "volume", levels=...)` and
-  `volume(levels)` are its sums. `ctx.variables.prediction.index("thetao", depth_level=0)` is a channel's index; ask the
-  view of the tensor you index (`prediction`, `history` or `forcing`).
+  `volume(levels)` are its sums. `ctx.variables.prediction.index("thetao", depth_level=0, step=-1)` is a channel's index in the newest output
+  step (`step` may be left out when a view holds one step); ask the view of the tensor you index (`prediction`,
+  `history` or `forcing`).
 - `self.loss_fn(prediction, label, ctx)` returns one loss per channel, `output_steps * channels` values, time-major.
   Losses mask land themselves, through `ctx`.
 - `sam.TrainBatchOutput(loss, *, loss_per_channel=None, metrics={})` is what `loss` returns. `loss` is the scalar the

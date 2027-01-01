@@ -97,6 +97,17 @@ class Geometry:
                 f"{tuple(self._thickness.shape)}"
             )
 
+    @property
+    def windows(self) -> int:
+        """1 if every window shares this geometry, otherwise the number of
+        windows it has a row for (its tensors' leading axis).
+        """
+        return max(
+            len(tensor)
+            for name, tensor in self._tensor_fields().items()
+            if name != "_thickness"
+        )
+
     @classmethod
     def from_grid(
         cls,

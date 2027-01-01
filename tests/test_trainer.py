@@ -35,7 +35,7 @@ from samudra.config import (
     TrainConfig,
     ValidationScoreConfig,
 )
-from samudra.curriculum import Curriculum
+from samudra.curriculum import Curriculum, TrainStage
 from samudra.data import OceanData
 from samudra.datasets import InferenceDataset, TorchBatchLoader, encode_times
 from samudra.emulator import Emulator
@@ -1388,7 +1388,9 @@ def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPa
     assert isinstance(data, OceanData)
     loaders = data.loaders(
         Window(steps=2, inputs=("time",)),
-        batch_size=2,
+        stage=TrainStage(
+            index=0, length=2, batch_size=2, gradient_accumulation_steps=1
+        ),
         val_batch_size=2,
         device=torch.device("cpu"),
         seed=0,
@@ -1409,6 +1411,8 @@ def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPa
     assert val[0].inputs["time"].shape == (2, data.output_steps)
     with pytest.raises(ValueError, match="can't supply inputs named \\['ice'\\]"):
         data.training_windows(Window(steps=1, inputs=("ice",)))
+    with pytest.raises(ValueError, match="can't supply start inputs \\['sst'\\]"):
+        data.training_windows(Window(steps=1, start_inputs=("sst",)))
 
 
 def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():

@@ -60,7 +60,9 @@ import samudra as sam
 
 class MyRollout(sam.Rollout):
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+        state = emulator.start(  # where it starts
+            batch[0].prognostic, batch.ctx, **batch.start_inputs
+        )
         loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
@@ -82,14 +84,15 @@ length; `after_batch(emulator, batch, output, progress)`, which refreshes the we
 weights each channel by its recent error, as Samudra 2 trains with); and the checkpointing of the loss's state.
 `self.loss_fn` and `self.detach_every` are the objective's settings.
 
-One addition may come later, for data that supplies inputs to the first state: `start` would take
-`**batch.start_inputs`. A copy of the recipe without it keeps working while no emulator declares such inputs.
+`start` takes `**batch.start_inputs`: the data an emulator's first state needs beyond the history, such as a
+learned initializer's observations (`Emulator.start_inputs`). It is empty unless the emulator declares some, so keep
+it in a copy of the recipe; a copy without it would never hand such an initializer its inputs.
 
 ### Each line answers one question
 
 | Line | Question | `Rollout`'s answer | Other answers |
 | --- | --- | --- | --- |
-| `emulator.start(...)` | Where does it start? | the data's history before the first step | a stored state (replay); the data plus noise; a learned initializer |
+| `emulator.start(...)` | Where does it start? | the data's history before the first step | a stored state (replay); the data plus noise; a learned initializer reading `start_inputs` |
 | `emulator.step(state, step.forcing, ...)` | What drives each step? | the step's forcing and inputs, from the data | altered forcing; another model's output |
 | `state = next_state` | What does the next step take as input? | its own prediction | the truth (teacher forcing); a random mix of the two (scheduled sampling) |
 | `self.loss_fn(...)` | What is each step compared against? | the step's label, in the target's coordinates | a modified label; a label at some steps only; nothing |
@@ -100,8 +103,10 @@ One addition may come later, for data that supplies inputs to the first state: `
 
 Each name below is public, and its docstring states its contract.
 
-- `emulator.start(history, ctx) -> RolloutState` makes the first state from a history. An emulator with memory builds
-  its first memory here.
+- `emulator.start(history, ctx, **start_inputs) -> RolloutState` makes the first state from a history. An emulator with
+  memory builds its first memory here, and one that declares `start_inputs` reads them too (a learned initializer's
+  observations, say). `history` may be `None` when those inputs replace it, as in an objective over a task's own
+  batches that hold no states.
 - `emulator.step(state, forcing, ctx, **inputs) -> (prediction, next_state)` makes one model call. `prediction` is
   normalized, `(batch, output_steps * channels, lat, lon)`, and land in it is whatever the target decodes from zero
   (zero for `States`). `next_state` holds the history advanced with the prediction, and the emulator's new memory.
@@ -157,7 +162,7 @@ class ScheduledSampling(sam.Rollout):
         self.p_truth = p_truth
 
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
@@ -222,8 +227,11 @@ Each is a small edit to a copy of the recipe.
     ```
 
 - **Noise on the initial state.** Start from `batch[0].prognostic + self.sigma * torch.randn_like(batch[0].prognostic)`.
-- **Starting from a stored state.** Start from a history the objective kept from an earlier rollout, in place of
-  `batch[0].prognostic` (replay).
+- **Starting from a stored state.** Start from a `RolloutState` the objective kept from an earlier rollout, in place of
+  `emulator.start(...)` (replay). The stored state stays the objective's: a `ModelBatch` never carries one, and the
+  library won't add one to it. So a copy of the recipe can't meet a stored state it doesn't check for, and silently
+  start from the history instead. Shared replay buffers, when they come, will hand states to the objective, not to
+  the batch.
 - **A term over the whole rollout.** Compute it in the loop, as a 0-d tensor `term`, and return
   `sam.TrainBatchOutput(loss_per_channel.mean() + self.term_weight * term, loss_per_channel=loss_per_channel, metrics={"term":
   term.detach()})`. Declare its name with `metric_names = ("term",)` on the class, so that it is logged.

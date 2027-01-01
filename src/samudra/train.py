@@ -132,11 +132,13 @@ def _training_window(
     objective: Objective, emulator: Emulator, stage: TrainStage
 ) -> Window:
     """The window training reads in ``stage``: the objective's, with the
-    inputs the emulator's steps need.
+    inputs the emulator's steps and start need.
     """
     window = objective.window(stage)
     return dataclasses.replace(
-        window, inputs=tuple(dict.fromkeys(window.inputs + emulator.inputs))
+        window,
+        inputs=tuple(dict.fromkeys(window.inputs + emulator.inputs)),
+        start_inputs=tuple(dict.fromkeys(window.start_inputs + emulator.start_inputs)),
     )
 
 
@@ -202,17 +204,19 @@ class Trainer[B: TrainBatch]:
     loader's own ``TrainBatch``. When the objective's ``loss`` and the loaders'
     ``__iter__`` are annotated, a type checker accepts the trainer only if they
     agree on it. An unannotated method or a bare ``Objective`` reads as
-    ``Any`` and isn't checked. ``Validation`` reads ``ModelBatch``es from its
+    ``Any`` and isn't checked. Likewise, when the objective's ``loss``
+    annotates its emulator with a class of its own (``Objective``'s ``E``), a
+    type checker accepts only an emulator of that class. ``Validation`` reads ``ModelBatch``es from its
     own ``OceanData``, and refuses to start a fit whose trainer trains on other
     data.
     """
 
     model: Emulator
 
-    def __init__(
+    def __init__[E: Emulator](
         self,
-        emulator: Emulator,
-        objective: Objective[B],
+        emulator: E,
+        objective: Objective[B, E],
         data: TrainerData[B],
         *,
         curriculum: Curriculum,
@@ -243,7 +247,9 @@ class Trainer[B: TrainBatch]:
 
         self.data = data
         self.model = emulator.to(self.device)
-        self.objective = objective
+        # The emulator's type was checked against the objective's above; the
+        # trainer itself only needs an Emulator.
+        self.objective: Objective[B, Any] = objective
         # Checked once, so a bad declaration fails here rather than mid-run.
         # None means the objective reports no metrics, and so no collective.
         self.metrics: DeclaredMetrics | None = declare(objective)
@@ -263,7 +269,7 @@ class Trainer[B: TrainBatch]:
             },
             self.device,
         )
-        self.validates: Validates | None = (
+        self.validates: Validates[Any, Any] | None = (
             objective if isinstance(objective, Validates) else None
         )
         if self.validates is not None and self.metrics is None:
@@ -280,7 +286,8 @@ class Trainer[B: TrainBatch]:
         # objective that is a module (with learned loss weights, say) is trained
         # along with the emulator: its parameters follow the emulator's, so the
         # optimizer state of an emulator-only run keeps its positions.
-        self._trained = ObjectiveLoss(self.model, self.objective).to(self.device)
+        # (emulator is self.model: moving a module to a device moves it in place.)
+        self._trained = ObjectiveLoss(emulator, objective).to(self.device)
         self.optimizer = optimizer(self._trained.parameters())
         self.scheduler = schedule(self.optimizer) if schedule is not None else None
         self._schedule_interval = schedule_interval
@@ -658,7 +665,7 @@ class Trainer[B: TrainBatch]:
             self.loaders.close()
         self.loaders = self.data.loaders(
             window,
-            batch_size=stage.batch_size,
+            stage=stage,
             val_batch_size=self.val_batch_size,
             device=self.device,
             seed=self.seed,

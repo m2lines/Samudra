@@ -216,7 +216,7 @@ class EnsembleCRPS:
         # The members are copies of each window on the batch axis; the
         # emulator sees an ordinary batch.
         batch = batch.repeat_interleave(self.members)
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         per_step = []
         for step in batch.steps:
             y, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
@@ -328,7 +328,7 @@ class RecurrentEmulator(sam.Emulator):
     training detaches it with the history and forecasts thread it through.
     """
 
-    def start(self, history, ctx):
+    def start(self, history, ctx, **inputs):
         # Emulator.network is typed as any nn.Module, so reach its method by cast.
         network = cast(Any, self.network)
         return sam.RolloutState(history, network.initial_memory(history, ctx))
@@ -438,7 +438,9 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     emulator = RecurrentEmulator.for_data(network, data)
     loaders = data.loaders(
         sam.objective.Window(steps=1),
-        batch_size=2,
+        stage=sam.TrainStage(
+            index=0, length=1, batch_size=2, gradient_accumulation_steps=1
+        ),
         val_batch_size=2,
         device=torch.device("cpu"),
         seed=0,
@@ -447,7 +449,7 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     def check_column_heat(batch):
         first = batch[0]
 
-        state = emulator.start(first.prognostic, batch.ctx)
+        state = emulator.start(first.prognostic, batch.ctx, **batch.start_inputs)
         prediction, _ = emulator.step(state, first.forcing, batch.ctx)
 
         def column_heat(x):

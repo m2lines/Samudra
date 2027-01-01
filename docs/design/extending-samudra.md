@@ -200,7 +200,8 @@ copy and edit. This is today's `Rollout.loss`, with the parts it uses made publi
 
 ```python
 def loss(self, emulator, batch):
-    state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+    state = emulator.start(                                            # where it starts
+        batch[0].prognostic, batch.ctx, **batch.start_inputs)
     loss_per_channel = 0
     for index, step in enumerate(batch.steps):
         if self.detach_every and index and index % self.detach_every == 0:
@@ -235,7 +236,7 @@ class ScheduledSampling(sam.Rollout):
     """Feed the truth instead of the prediction on a shrinking fraction of steps."""
 
     def loss(self, emulator, batch):
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         loss_per_channel = 0
         for index, step in enumerate(batch.steps):
             prediction, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
@@ -261,11 +262,14 @@ happen inside `step`, and an ensemble (1.5) is the same loop over a repeated bat
 gets them without changes. Keeping features in the parts is also what keeps copies from drifting as
 the library changes. The parts are:
 
-- `Emulator.start(history, ctx)`. A learned initializer that builds the first state is a `start`
-  override. After the freeze, `start` may also take inputs, as `step` does, so an initializer can
-  read observations, their masks and a forcing history (as the observation task's does). That is a
-  compatible change: they would arrive as `batch.start_inputs`, empty unless something declares them
-  (2.4).
+- `Emulator.start(history, ctx, **inputs)`. A learned initializer that builds the first state is a
+  `start` override. Like `step`, `start` takes inputs the emulator declares (`start_inputs`), so an
+  initializer can read observations, their masks and a forcing history, as the observation task's
+  does. They arrive once per window as `batch.start_inputs`, which is empty unless something
+  declares them (2.4). The history may be `None` when those inputs replace it: the observation
+  initializer infers the first states from surface observations and has no history of states. Adding it after the freeze would not break an existing emulator, but it would
+  break copies of the recipe: the recipe is meant to be copied, and a copy made without
+  `**batch.start_inputs` would never pass an initializer its inputs. So it lands before the freeze.
 - `step`; `loss_coordinates(state, prediction, label, ctx) -> (prediction, label, ctx)`, which
   puts the prediction and the label in the coordinates the loss compares (increments, for an
   increments target); `advance_history` (made public);
@@ -430,7 +434,7 @@ the loss (decision 2).
 
 ```python
 members = batch.repeat_interleave(4)                          # B windows become 4B rows
-state = emulator.start(members[0].prognostic, members.ctx)
+state = emulator.start(members[0].prognostic, members.ctx, **members.start_inputs)
 prediction, next_state = emulator.step(state, members[0].forcing, members.ctx)  # noise from torch's RNG
 # CRPS compares states: loss_coordinates would anchor each member's increments on its own history.
 loss = crps(prediction.unflatten(0, (-1, 4)), members[0].label.unflatten(0, (-1, 4))[:, 0], members.ctx)
@@ -726,11 +730,12 @@ their windows came from.**
 - Step inputs are declared by whatever uses them. Today only the emulator declares them (its
   `inputs` class attribute), and the default `predict` hands all of them to the network. Later, the
   network, `start` and each corrector (2.6) declare their own, the emulator asks the data for their
-  union, and each component receives only what it declared. Inputs that `start` declares arrive once
-  per batch, as `batch.start_inputs`; the observation task's initializer reads 19 steps of observed
-  surface fields through them. This waits for its first user, because it is compatible: a network
-  that declares nothing keeps receiving every input, as now, and `start` gains an optional
-  `**inputs` that stays empty unless something declares them (#1176).
+  union, and each component receives only what it declared. This waits for its first user, because
+  it is compatible: a network that declares nothing keeps receiving every input, as now (#1176).
+  The emulator already declares the inputs `start` needs (`Emulator.start_inputs`). They arrive once
+  per batch as `batch.start_inputs`, and the observation task's initializer reads 19 steps of observed
+  surface fields through them. `OceanData` holds none to supply, so it refuses them; a task's own data
+  supplies them.
 - The forcing over the interval a step predicts, as well as at its input times, is a step input
   like any other (`forcing_over_step`). A budget corrector needs the surface flux into the ocean
   during the step it corrects.
@@ -945,7 +950,7 @@ waits until replay has shown it helps.
 ```python
 stored = self.buffer.sample(n)                          # states the model produced, with their origins
 truth = data.read(sam.Window(steps=self.steps), origins=stored.origins, device=device)
-state = emulator.start(stored.states, truth.ctx)        # the model's own state, not truth[0]
+state = stored.state                                     # the model's own RolloutState, not start(truth[0])
 # ... then the recipe's loop over truth.steps
 ```
 

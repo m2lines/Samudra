@@ -10,6 +10,7 @@ import torch
 import xarray as xr
 
 from samudra.config import EvalConfig, TrainConfig
+from samudra.data import OceanData
 from samudra.eval import Eval
 from samudra.train import build_trainer
 from samudra.utils.data import CanonicalSource, XarrayCanonicalReader
@@ -138,7 +139,7 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
     )
     values["experiment"]["wandb"]["mode"] = "disabled"
     values["model"]["unet"].update(ch_width=[2, 2], dilation=[1, 1], n_layers=[1, 1])
-    values["model"].update(use_bfloat16=False, checkpointing=None)
+    values["model"].update(precision="fp32", checkpointing=None)
     values["data"].update(
         input_steps=2,
         output_steps=1,
@@ -160,6 +161,7 @@ def test_llc_train_and_eval_smoke(tmp_path, backend):
             name: parameter.detach().cpu().clone()
             for name, parameter in trainer.model.named_parameters()
         }
+        assert isinstance(trainer.data, OceanData)
         assert len(trainer.data.layout.prognostic_var_names) == 205
         assert len(trainer.data.layout.boundary_var_names) == 4
         trainer.fit(cfg.epochs)

@@ -36,18 +36,19 @@ you can use to reproduce the run by passing to train e.g. `uv run -m samudra.tra
 
 ## Extending Samudra
 
-Code outside Samudra can add a type of data source, model, target, loss, objective, optimizer, learning-rate schedule
-or callback, and a config picks it by name with `type:`:
+Code outside Samudra can add a type of data source, model, target, padding, loss, objective, optimizer, learning-rate
+schedule or callback, and a config picks it by name with `type:`:
 
 | Config field | Register with | Subclass | `build` takes | and returns |
 | --- | --- | --- | --- | --- |
 | `data.sources`, a list | `sam.register_data_source` | `BaseDataSourceConfig` | the data root and the loader's source backend | the source's splits |
 | `model` | `sam.register_model` | `BaseModelConfig` | the run's data | the emulator |
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
+| `model.pad` | `sam.register_padding` | `PaddingConfig` | the network's `sam.NetworkSpec` | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
 | `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
-| `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the number of epochs | the schedule |
+| `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the schedule's length in its `interval` (epochs, or optimizer updates) | the schedule |
 | `callbacks`, a list | `sam.register_callback` | `CallbackConfig` | the data and the run's output directory | the callback |
 
 A name alone is short for that type with its default fields: `loss: mae` means `loss: {type: mae}`, and
@@ -55,8 +56,10 @@ A name alone is short for that type with its default fields: `loss: mae` means `
 channels; the Python loaders (`loading.type: cpu` or `gpu`) read any source, and the Rust loader reads only sources
 whose class sets `native_readable`, as OM4 and CM4 do, which a config checks when it loads. Samudra's own types
 register the same way; `samudra plugins`
-lists them. Callbacks listed under `callbacks` run after Samudra's own; Samudra registers none, since its own are set
-by other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
+lists them. Callbacks listed under `callbacks` run after validation and before the checkpoint and the loggers, so the
+metrics they add to an epoch's logs are logged and can be the `validation_score`. So a callback that raises at the end
+of an epoch also stops that epoch's checkpoint from being written. Samudra registers none, since its own are set by
+other fields. A loss can also return callbacks it needs during training from `callbacks(loss)`, as the dynamic loss
 does to log its weights.
 
 For example, an optimizer:
@@ -88,7 +91,9 @@ The rest of this section uses models as the example; every kind of type works th
 
 `model.type` picks the model: `samudra`, `samudra_multi` or `samudra_mini`. A config without `type` still loads: the
 model's fields say which one it is, and Samudra if none do. Code outside Samudra adds a type by registering its config
-class. Its `build` method gets the run's data and returns the emulator:
+class. Its `build` method gets the run's data and returns the emulator. The stock `build` makes the network with
+`build_network`, and the target from `target`, and passes both to `build_emulator`, which returns a plain `Emulator`.
+A model whose emulator predicts differently overrides `build_emulator` to return its own `Emulator` subclass:
 
 ```python
 import torch
@@ -98,16 +103,10 @@ from samudra.config import SamudraConfig
 
 
 class Gained(sam.Emulator):
-    """Another emulator's network and target, with its output scaled by a
-    trained gain."""
+    """Samudra's network, with its output scaled by a trained gain."""
 
-    def __init__(self, inner: sam.Emulator, gain: float) -> None:
-        super().__init__(
-            inner.network,
-            out_channels=inner.out_channels,
-            input_steps=inner.input_steps,
-            target=inner.target,
-        )
+    def __init__(self, network, *, gain: float, **kwargs) -> None:
+        super().__init__(network, **kwargs)
         self.gain = torch.nn.Parameter(torch.tensor(gain))
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -119,11 +118,72 @@ class Gained(sam.Emulator):
 class GainedConfig(SamudraConfig):
     gain: float = 1.0
 
-    def build(self, data: sam.OceanData) -> sam.Emulator:
-        return Gained(super().build(data), self.gain)  # Samudra's emulator, wrapped
+    def build_emulator(self, network, *, data, target) -> sam.Emulator:
+        return Gained(
+            network,
+            gain=self.gain,
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
+        )
 ```
 
-Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, …). The decorator adds the `type` field, so the
+A model with a network of its own subclasses `BaseModelConfig` and implements `build_network(spec)`, which returns
+any `torch.nn.Module`. The stock `build` passes it a `sam.NetworkSpec`, a frozen dataclass that describes what the
+network is built for:
+
+| Field | What it is |
+| --- | --- |
+| `history_channels` | channels of the `history` tensor the network takes: `input_steps` states of the prognostic variables |
+| `forcing_channels` | channels of the `forcing` tensor, whatever it holds (today the boundary variables at each input step) |
+| `out_channels` | channels the network returns: `output_steps` prognostic states |
+| `input_steps` | how many states the history holds |
+| `output_steps` | how many states the network predicts |
+| `grid_shapes` | the horizontal shape `(y, x)` of each training source's tensors, in source order |
+| `grid_type` | the grid every source is on (`gaussian`, `tripolar` or `llc`) |
+
+An input layer that stacks `history` and `forcing` takes `history_channels + forcing_channels`. On a curvilinear
+grid `y` and `x` are index axes, not latitude and longitude; branch with
+`samudra.constants.is_rectilinear(spec.grid_type)` rather than assume they are. Read the fields by name: the spec
+(`samudra.NetworkSpec`) gains fields as the library learns more about the data, every new field has a default, and a
+network that reads the ones it needs keeps building. A padding (`PaddingConfig.build(spec)`) runs at every resolution
+the network reaches, so it sizes itself from the tensor it pads and reads only `spec.grid_type`.
+
+```python
+import torch
+from torch import nn
+
+import samudra as sam
+from samudra.config import BaseModelConfig
+
+
+class TinyConv(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, width: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, width, 3, padding=1), nn.GELU(),
+            nn.Conv2d(width, out_channels, 3, padding=1),
+        )
+
+    def forward(self, history, forcing, ctx):
+        return self.net(torch.cat([history, forcing], dim=1))
+
+
+@sam.register_model("tiny_conv")
+class TinyConvConfig(BaseModelConfig):
+    width: int = 64
+
+    def build_network(self, spec: sam.NetworkSpec) -> nn.Module:
+        return TinyConv(
+            spec.history_channels + spec.forcing_channels, spec.out_channels, self.width
+        )
+```
+
+A model that builds its emulator some other way overrides `build` itself.
+
+Subclassing `SamudraConfig` keeps its fields (`unet`, `target`, `pad`, …). The decorator adds the `type` field, so the
 YAML picks the class with `type: gained`, and each of its fields can be set there or on the command line:
 
 ```yaml
@@ -160,12 +220,128 @@ The decorator runs when its module is imported, in one of three ways:
 
 `samudra plugins` lists the registered types and where each came from. Name modules after it to load them as well.
 
-Registering a name that's taken raises an error naming the module that took it. Pass `replace=True` to replace it on
-purpose, including one of Samudra's own types. A config whose `type` isn't registered fails validation with the
-registered names.
+Registering a name that's taken raises an error naming the module that took it. Running the same definition again is
+fine: running a notebook cell again (in Jupyter or Colab) or reloading a module replaces the class it registered. A
+cell run again with a new name registers the new name as well; restart the kernel to drop the old one.
+
+Pass `replace=True` to replace a type defined elsewhere on purpose, including one of Samudra's own. A config whose
+`type` isn't registered fails validation with the registered names.
+
+A type a notebook registers is used from a YAML config in the same process like any other: register it in a cell, then
+load the config with `TrainConfig.from_yaml(path)` or `TrainConfig.from_yaml_and_cli([path, ...])`.
+
+`sam.registry.isolated()` undoes every registration and registry made inside its block, and forgets the modules that
+made them, so importing them again registers them again. Use it in a plugin's tests, so one test's types don't leak
+into the next:
+
+```python
+import samudra as sam
+
+
+def test_sgd_loads_from_yaml(tmp_path):
+    with sam.registry.isolated():
+        import my_project.optimizers  # registers "sgd"; imported again by the next test that needs it
+
+        ...
+```
+
+Registries belong to the process, so `isolated()` isn't thread-safe. Under pytest-xdist each worker is its own
+process, so it's safe there.
+
+Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
+`add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written
+when every model had them still load: a model that doesn't read one ignores it at its old default (`3`, `circular`,
+`false`) and rejects any other value.
+
+`pad` takes a registered padding type, so a grid's topology reaches every block of the network: `pad: {type: globe,
+mode: circular}`, or a padding a plugin registers with `sam.register_padding`. A longitude mode alone (`circular`,
+`constant`, `reflect` or `replicate`) is short for the globe padding with that mode. A padding config's
+`build(spec)` receives the same `NetworkSpec` as the network, so a padding for a curvilinear grid can check
+`spec.grid_type` and refuse a grid it doesn't fit.
 
 A run saves its config with `plugin_sources`: the package, version and module of each type the run used that isn't
 Samudra's. To rerun it, install those packages.
+
+### A plugin's own registry
+
+A plugin can make a registry for parts of its own that vary, so that its configs pick them by `type:` as Samudra's
+do. `sam.new_registry(category, base)` makes one from a config base class, which declares `type: str` and may be
+abstract. Classes register with the registry's `register` decorator, and a field annotated
+`Annotated[Base, REGISTRY.slot]` takes any of them. For example, a loss whose penalty on each error is chosen by
+type:
+
+```python
+import abc
+from collections.abc import Callable
+from typing import Annotated
+
+import torch
+import torch.nn.functional as F
+from pydantic import Field
+
+import samudra as sam
+from samudra.config import LossConfig
+from samudra.config_base import BaseConfig
+
+
+class PenaltyConfig(BaseConfig, abc.ABC):
+    """How a pointwise loss penalizes each error."""
+
+    type: str = ""
+
+    @abc.abstractmethod
+    def build(self) -> Callable[[torch.Tensor], torch.Tensor]: ...
+
+
+PENALTIES = sam.new_registry("penalty", PenaltyConfig)
+
+
+@PENALTIES.register("power")
+class PowerConfig(PenaltyConfig):
+    exponent: float = Field(2.0, ge=1.0)  # below 1, the gradient at an error of 0 is NaN
+
+    def build(self):
+        return lambda error: error.abs() ** self.exponent
+
+
+@PENALTIES.register("huber")
+class HuberConfig(PenaltyConfig):
+    delta: float = 1.0
+
+    def build(self):
+        return lambda error: F.huber_loss(
+            error, torch.zeros_like(error), reduction="none", delta=self.delta
+        )
+
+
+@sam.register_loss("pointwise")
+class PointwiseLossConfig(LossConfig):
+    penalty: Annotated[PenaltyConfig, PENALTIES.slot] = PowerConfig()
+
+    def build(self, data, model, device):
+        penalty = self.penalty.build()
+
+        def loss(pred, label, ctx):  # per channel, over wet cells
+            wet = ctx.label_mask.to(torch.bool).expand_as(pred)
+            error = (pred - label).masked_fill(~wet, 0)
+            count = wet.sum(dim=(0, 2, 3)).clamp_min(1)
+            return penalty(error).sum(dim=(0, 2, 3)) / count
+
+        return loss
+```
+
+```yaml
+loss:
+  type: pointwise
+  penalty: {type: huber, delta: 0.5}   # or `penalty: huber`, with its default fields
+```
+
+A penalty type that isn't registered fails validation with the registered names, and another plugin can add one with
+`@PENALTIES.register(...)` once it imports this module. Making a registry again from the same definition of its base
+class, as running the notebook cell that makes it again does, sets the same registry up again with no types. Configs
+that hold its slot, such as `PointwiseLossConfig` above, then reject every penalty until the penalties' cells run
+again, and take the new classes when they do. Another base under a category that's taken raises, as does making one
+of Samudra's own registries again.
 
 ## Data locations
 

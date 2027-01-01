@@ -23,6 +23,7 @@ from samudra import (
     BatchCounts,
     Callback,
     Emulator,
+    ModelBatch,
     OceanData,
     RolloutState,
     TrainBatchOutput,
@@ -30,7 +31,7 @@ from samudra import (
     Trainer,
 )
 from samudra.callbacks import BatchEnd, EpochEnd, LossScales, PerChannelLoss, Validation
-from samudra.config import CpuDataLoadingConfig, DistributedConfig
+from samudra.config import CpuDataLoadingConfig, DistributedConfig, ObjectiveConfig
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
@@ -438,6 +439,22 @@ class NeedsDoubler:
     def loss(self, emulator: Doubler, batch: TwoGrids) -> TrainBatchOutput:
         error = emulator.twice(batch.fine) - 4 * batch.fine
         return TrainBatchOutput(torch.mean(error**2))
+
+
+class RolloutOfDoubler:
+    def window(self, stage: TrainStage) -> Window:
+        return Window(steps=stage.length)
+
+    def loss(self, emulator: Doubler, batch: ModelBatch) -> TrainBatchOutput:
+        first = batch[0]
+        return TrainBatchOutput(torch.mean(emulator.twice(first.prognostic) ** 2))
+
+
+class _BuildsRolloutOfDoubler(ObjectiveConfig):
+    # Never built: a registered objective's config may build an objective
+    # that names the emulator it needs.
+    def build(self, loss: Any, data: Any) -> RolloutOfDoubler:
+        return RolloutOfDoubler()
 
 
 def _an_objective_s_emulator_type_is_checked() -> None:

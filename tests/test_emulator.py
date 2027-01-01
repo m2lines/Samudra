@@ -117,6 +117,25 @@ def test_forecast_runs_where_the_emulator_is_not_on_the_default_device(
 
 
 @pytest.mark.parametrize("config_name", [DEFAULT_CONFIG], indirect=True)
+def test_for_data_builds_the_subclass_with_its_own_settings(train_config):
+    data = _validation_data(train_config)
+
+    class Sampler(Emulator):
+        def __init__(self, network, *, sampling_steps: int, **kwargs):
+            super().__init__(network, **kwargs)
+            self.sampling_steps = sampling_steps
+
+    # Annotated so mypy checks that for_data returns the subclass.
+    emulator: Sampler = Sampler.for_data(
+        Persistence(len(data.layout.prognostic_var_names), data.output_steps),
+        data,
+        sampling_steps=3,
+    )
+
+    assert type(emulator) is Sampler and emulator.sampling_steps == 3
+    assert emulator.out_channels == data.out_channels
+
+
 def test_forecast_gives_each_step_the_times_it_predicts(train_config):
     data = _validation_data(train_config)
     seen = []

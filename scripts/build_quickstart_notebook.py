@@ -417,7 +417,7 @@ with torch.no_grad():
     state = trainer.model.start(first.prognostic, batch.ctx)
     prediction, _ = trainer.model.step(state, first.forcing, batch.ctx)
 
-prognostic_names = trainer.data_layout.prognostic_var_names
+prognostic_names = trainer.data.layout.prognostic_var_names
 zos_index = prognostic_names.index("zos")
 zos_mask = trainer.data.primary_source.masks.prognostic[zos_index].cpu().numpy()
 predicted_zos = np.where(

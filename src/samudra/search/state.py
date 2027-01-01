@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from samudra.utils.score import ScoreMode
+
 
 class ProvenanceState(BaseModel):
     """Identity of the code a search runs.
@@ -31,6 +33,18 @@ class ProvenanceState(BaseModel):
         if self.source == "package" and self.commit is not None:
             raise ValueError("package provenance must not claim a commit")
         return self
+
+
+class ScoreState(BaseModel):
+    """The metric ``best_validation_score`` holds, and which way is better.
+
+    The search ranks by ``mode`` and reports the raw score.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    metric: str
+    mode: ScoreMode = "min"
 
 
 class ProbeState(BaseModel):
@@ -87,6 +101,8 @@ class SearchState(BaseModel):
         "prepared", "validating", "running", "partial", "complete", "failed"
     ]
     provenance: ProvenanceState
+    # Absent from searches recorded before scores had a mode, which minimized.
+    score: ScoreState | None = None
     anchors: AnchorState
     rungs: list[RungState]
     failure: FailureState | None = None

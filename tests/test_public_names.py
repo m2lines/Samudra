@@ -87,10 +87,12 @@ def _surface(obj: object) -> Iterator[tuple[str, object]]:
         ):
             yield from _hints(obj).items()
         for name, member in vars(obj).items():
-            if name.startswith("_") and name != "__init__":
+            if name.startswith("_") and name not in ("__init__", "__call__"):
                 continue
-            if isinstance(member, property) and member.fget is not None:
-                yield from ((f"{name}", t) for t in _hints(member.fget).values())
+            if isinstance(member, property):
+                for accessor in (member.fget, member.fset):
+                    if accessor is not None:
+                        yield from ((name, t) for t in _hints(accessor).values())
             elif isinstance(member, (classmethod, staticmethod)):
                 yield from (
                     (f"{name}.{k}", t) for k, t in _hints(member.__func__).items()
@@ -103,7 +105,7 @@ def _surface(obj: object) -> Iterator[tuple[str, object]]:
 
 def _samudra_types(annotation: object) -> Iterator[type]:
     """The classes defined in ``samudra`` that ``annotation`` mentions."""
-    if isinstance(annotation, typing.TypeAliasType):  # type X = ...
+    while isinstance(annotation, typing.TypeAliasType):  # type X = ...
         annotation = annotation.__value__
     # A callable's parameters are a list inside its args.
     args = annotation if isinstance(annotation, list) else typing.get_args(annotation)

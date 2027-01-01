@@ -19,12 +19,19 @@ task's updates as the reference's ``exposure``.
 
     python export_reference.py --checkpoint run/checkpoints/ckpt.pt \
         --template <reference run>/saved_nets/endpoint.pt --out port.pt
+
+The five-day reference's scorers (``score_obs.py`` and ``score_om4.py`` on the
+om4-obs-best branch) find a run's config two directories above its
+checkpoint. ``--run-dir`` writes that layout instead of ``--out``:
+``<run-dir>/saved_nets/endpoint.pt``, and the template run's ``config.yaml``
+beside ``saved_nets``.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -142,7 +149,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--template", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    out = parser.add_mutually_exclusive_group(required=True)
+    out.add_argument("--out", type=Path)
+    out.add_argument(
+        "--run-dir",
+        type=Path,
+        help="write <run-dir>/saved_nets/endpoint.pt and the template's config.yaml",
+    )
     parser.add_argument("--in-post-training", action="store_true")
     parser.add_argument(
         "--allow-untrained",
@@ -157,8 +170,17 @@ def main() -> None:
         args.in_post_training,
         tuple(args.allow_untrained),
     )
-    torch.save(exported, args.out)
-    print(f"wrote {args.out}")
+    if args.run_dir is None:
+        torch.save(exported, args.out)
+        print(f"wrote {args.out}")
+        return
+    config = args.template.parents[1] / "config.yaml"
+    if not config.is_file():
+        raise FileNotFoundError(f"the template run has no config: {config}")
+    (args.run_dir / "saved_nets").mkdir(parents=True, exist_ok=False)
+    torch.save(exported, args.run_dir / "saved_nets" / "endpoint.pt")
+    shutil.copy(config, args.run_dir / "config.yaml")
+    print(f"wrote {args.run_dir}")
 
 
 if __name__ == "__main__":

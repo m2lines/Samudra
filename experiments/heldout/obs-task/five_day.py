@@ -843,12 +843,27 @@ class AnnualValidation(sam.Callback):
     year from the validation origin and logs the reference's
     ``rollout_val/365d/...`` metrics, where the checkpoint callback finds the
     selection score. Each rank rolls out, so every rank agrees.
+
+    One origin is a noisy selection score. The year from each of
+    ``diagnostics`` is logged too, as ``rollout_diag/<origin>/365d/...``, with
+    the channel mean over all the origins as ``rollout_diag/mean/...``; they
+    don't select.
     """
 
-    def __init__(self, sources: MonthSources, origin: str, *, every: int) -> None:
+    def __init__(
+        self,
+        sources: MonthSources,
+        origin: str,
+        *,
+        every: int,
+        diagnostics: Sequence[str] = (),
+    ) -> None:
+        if origin in diagnostics:
+            raise ValueError(f"{origin} is the selection origin, not a diagnostic")
         self.sources, self.origin, self.every = sources, origin, every
+        self.diagnostics = tuple(diagnostics)
         self.updates = 0
-        self._trajectory: Sample | None = None
+        self._trajectories: dict[str, Sample] = {}
 
     def on_batch_end(self, trainer: sam.Trainer, end: Any) -> None:
         if end.progress.optimizer_stepped:
@@ -856,18 +871,40 @@ class AnnualValidation(sam.Callback):
             if self.updates % self.every == 0:
                 end.logs.update(self.score(trainer))
 
-    @torch.no_grad()
     def score(self, trainer: sam.Trainer) -> dict[str, float]:
-        """The reference's ``annual_metrics``, with the trainer's averaged weights."""
+        metrics = self.year(trainer, self.origin)
+        if not math.isfinite(metrics[SELECTION]):
+            raise FloatingPointError("nonfinite selection score")
+        if not self.diagnostics:
+            return metrics
+        scores = [metrics[SELECTION]]
+        for origin in self.diagnostics:
+            year = self.year(trainer, origin)
+            scores.append(year[SELECTION])
+            metrics.update(
+                {
+                    name.replace("rollout_val/", f"rollout_diag/{origin}/", 1): value
+                    for name, value in year.items()
+                }
+            )
+        mean = SELECTION.replace("rollout_val/", "rollout_diag/mean/", 1)
+        metrics[mean] = float(np.mean(scores))
+        return metrics
+
+    @torch.no_grad()
+    def year(self, trainer: sam.Trainer, origin: str) -> dict[str, float]:
+        """The reference's ``annual_metrics`` for the year from ``origin``,
+        with the trainer's averaged weights.
+        """
         emulator = trainer.model
         assert isinstance(emulator, ObservationEmulator)
         device = emulator.device
         data = self.sources.obs.to(device)
-        if self._trajectory is None:
-            self._trajectory = dict(
-                data.trajectory(self.origin, steps=FORECAST_STEPS, split="validation")
+        if origin not in self._trajectories:
+            self._trajectories[origin] = dict(
+                data.trajectory(origin, steps=FORECAST_STEPS, split="validation")
             )
-        trajectory = move(self._trajectory, device)
+        trajectory = move(self._trajectories[origin], device)
         evaluator = AnnualObservationEvaluator(
             trajectory,  # type: ignore[arg-type]
             data.std,
@@ -894,10 +931,7 @@ class AnnualValidation(sam.Callback):
                 )
                 evaluator.record(data.physical(prediction[:, None])[:, 0])
             emulator.train()
-        metrics = evaluator.result()
-        if not math.isfinite(metrics[SELECTION]):
-            raise FloatingPointError("nonfinite selection score")
-        return metrics
+        return evaluator.result()
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +961,9 @@ class FiveDayTask(BaseConfig):
     loss: LossWeights = LossWeights()
     replay: ReplayConfig = ReplayConfig()
     validation_origin: str = "2013-11-01"
+    # Further years logged beside the selection score (a year's forecast must
+    # end by 2015-01-01, the validation split's end).
+    diagnostic_origins: tuple[str, ...] = ("2013-12-01", "2014-01-01")
     workers: int = 4
 
     selection: ClassVar[str] = SELECTION
@@ -1001,6 +1038,9 @@ class FiveDayTask(BaseConfig):
             workers=self.workers,
         )
         validation = AnnualValidation(
-            sources, self.validation_origin, every=validate_every
+            sources,
+            self.validation_origin,
+            every=validate_every,
+            diagnostics=self.diagnostic_origins,
         )
         return emulator, objective, data, validation

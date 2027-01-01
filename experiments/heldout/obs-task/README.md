@@ -46,8 +46,15 @@ The files:
   3. Also here: loading of the reference's checkpoints (`evolution.*` becomes `network.*`, and the residual head's
   saved scale must equal the data's), a loader that reads a plan of examples in worker processes, and the
   post-training and log callbacks.
+  - `SharedReplay` keeps both tasks' replay pools identical on every rank, as the references' one pool. Each
+    update's draws are made in the order of its examples across ranks, and each update's final states are gathered
+    from every rank and added in that order, two updates on.
+  - The emulator records how many updates trained each task, saved with its weights (from the references'
+    `exposure` when it loads theirs). It refuses to evaluate a task that never trained, such as an obs-only run's
+    simulation path.
 - `six_hour.py`:
-  - `SnapshotEvidence`, the objective, written from the rollout recipe; it also keeps the replay pools.
+  - `SnapshotEvidence`, the objective, written from the rollout recipe. A replayed window may start up to
+    `replay_start_days` after its trajectory's origin (18, the reference's limit, is the default).
   - The prepared archive, read as a `TrainerData` of `SnapshotBatch`es and `ReplaySlot`s.
   - Snapshot validation.
   - `SixHourTask`, the config's `task:` block.
@@ -59,7 +66,8 @@ The files:
     - replay into a trajectory's next month;
     - post-training chains of several months, with gradients through the chain.
   - The sources, read through `samudra.observations`' `Samples` and `ModelMonths` until that package goes.
-  - The year-long validation rollout that selects checkpoints.
+  - The year-long validation rollout from 2013-11-01 that selects checkpoints. The years from 2013-12-01 and
+    2014-01-01 are logged beside it as `rollout_diag/...`, with the three origins' mean, and don't select.
   - `FiveDayTask`.
 - `train_obs.py`: the config (`task:` is either block), the recipe and the entry point. The recipe is the same for
   both tasks: AdamW at a constant rate, then optional post-training that changes the mix, cools the rate linearly
@@ -77,6 +85,8 @@ Configs, one per reference arm:
   - `om4obs.yaml` and `obs.yaml`: 4,000 main updates, then 1,000 of post-training.
   - `om4obs-ft.yaml` and `obs-ft.yaml`: #1086's fine-tunes, which replace post-training with chains of 2, 3, 4,
     then 6 months. They fork the reference runs at update 4,000, with their weights and Adam moments.
+  - `om4obs-rehearsal.yaml`: #1086's rehearsal arm, whose post-training keeps OM4 in the mix (one month per
+    example), forked the same way.
   - `debug.yaml`.
 
 Checks:
@@ -88,15 +98,18 @@ Checks:
   - Six-hour cases: a training window, and the next window continued from the reference's stored states. It also
     checks that the EMA weights a fine-tune starts from load identically.
   - Five-day cases: a fresh month, the replayed next month, and the two months chained, for each source.
-- `export_reference.py` writes a six-hour port checkpoint in the reference's format, so #1179's `rollout_eval.py`
-  scores it and gives the same 30-day tables.
+- `export_reference.py` writes a port checkpoint in the reference's format, so the references' scorers score it:
+  #1179's `rollout_eval.py` for the 30-day six-hour tables, and with `--run-dir` #1086's `score_obs.py` and
+  `score_om4.py` (on the om4-obs-best branch) for the five-day tables on the 84 test origins, 2015-01 to 2021-12.
+  It refuses a checkpoint with a task that never trained unless `--allow-untrained` names it (the OM4 scorer tests
+  an obs-only run's transfer through its untrained OM4 path on purpose).
 - `debug.sbatch` and `debug_five_day.sbatch` each run their task's `debug.yaml`, then resume it into
-  post-training. The six-hour one also exports the checkpoint and scores two days.
+  post-training, export the checkpoint and score it with the reference's scorer: two days (six-hour), or two
+  test origins (five-day).
 
 Not ported yet: W&B logging, the references' run manifests and per-window persistence metrics, a driver for the
-chain of six-hour fine-tune stages (each stage is a run with `init: {path: <parent>, weights: ema}`), the five-day
-scoring scripts, CM4, and shared-ERA5 forcing for OM4 (the five-day arms use `per_source`). Replay pools are kept
-per rank; see (c).
+chain of six-hour fine-tune stages (each stage is a run with `init: {path: <parent>, weights: ema}`), scoring
+without the references' scorers, CM4, and shared-ERA5 forcing for OM4 (the five-day arms use `per_source`).
 
 ## The paper port (`obs_task.py`): the five-day task, briefly
 
@@ -182,7 +195,7 @@ code the port imports unchanged.
 | Module (lines) | Replaced by | Port | Kept |
 | --- | --- | ---: | ---: |
 | `training.py` (596): sources, objective, sequential loop | the objective, written from the 1.2 recipe; `Trainer` | 270 | |
-| `pipeline.py` (729): prefetch, DDP, global replay plan | `Trainer` and the loader (replay becomes per rank) | 0 | |
+| `pipeline.py` (729): prefetch, DDP, global replay plan | `Trainer` and the loader; `SharedReplay` replicates the pool on every rank | 0 | |
 | `state.py` (233): optimizer, EMA, RNG, checkpoints | `Trainer`; objective `state_dict` per rank (1.4) | 25 | |
 | `train.py` (279): CLI, W&B, signals | `samudra train` | 0 | |
 | `config.py` (267) | registered configs (the model's is counted with `surface_initialized.py`); YAML | 58 | |
@@ -235,7 +248,7 @@ extension the doc doesn't state; "misses" means the doc doesn't address it.
 | 1.4 | the prior's warm-up by epoch | awkward: `loss` doesn't receive progress, so it reads the epoch one batch late; and today's training counts updates, not epochs |
 | 1.4 | `check(curriculum)` | covers lengths; misses checks across configs (prior needs a Gaussian initializer) |
 | 1.4 | the run's seed through `build` | awkward: `ObjectiveConfig.build(loss, data)` has no seed; the port adds `seed=` |
-| 1.4 | objective state saved per rank | covers, but today's pool is global (see (c)) |
+| 1.4 | objective state saved per rank | covers: the pool is replicated, so every rank's state is the same |
 | 1.4 | an `nn.Module` objective's `state_dict` overloads the protocol's | misses: learned R and replay pools share one method |
 | 1.4 | public `ModelBatch`, `TrainBatchOutput` | covers |
 | 1.5 | `generator` in `start` and `step` | covers |
@@ -320,12 +333,12 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
     `replay_month` and `states_at` for it, which must move with the task when that package goes; six-hour windows
     continue by whole windows.
 
-**Open in the port, with no library change needed**
+**Resolved in the port**
 
 14. **Replay planned across ranks.** Both references plan each update's examples globally, with one pool. The port
-    deals the windows out the same way but keeps a pool per rank, so on several GPUs it replays different states
-    than the reference, and which ones depends on the GPU count. A pool replicated on every rank (gathering each
-    update's final states) would match.
+    deals the windows out the same way, and `SharedReplay` replicates the pool on every rank: each update's draws
+    follow its examples' order across ranks, and its final states are gathered (over gloo, on the CPU) and added
+    in that order. What replays no longer depends on the GPU count.
 
 **Worked around in the port, acceptably**
 
@@ -339,6 +352,9 @@ to settle before the 0.6.0 freeze; the rest can be added after it.
 17. **The initializer's inputs aren't a history of states.** A task's own batch carries 29 steps of surface
     history, but `Emulator.start` takes a history of states, so `ObservationEmulator` adds `initialize` and `start`
     raises. The library's `forecast` can't run it, which the port doesn't need yet.
+23. **Checkpoints don't record which tasks trained.** An obs-only run never trains its simulation task's adapters,
+    and scores through them are meaningless. The port's emulator keeps a per-task update count as a submodule's
+    extra state, so it travels with the weights; the library could record it in the checkpoint itself.
 
 **Resolved by the landed API**
 

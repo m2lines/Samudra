@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798780069114,
+  "lastUpdate": 1798791280594,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16233,6 +16233,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 1.2426431475861275",
             "extra": "mean: 18.27327159340001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d56aa49d5c387dbe2264fb6b67fc5596a314bb2c",
+          "message": "Every public module says what it exports, and no public signature needs an internal type (#1174)\n\nWritten by Claude Code (Opus 5.5). A downstream project porting to\n`sam.Trainer` asked which Samudra names are public (#1173). This PR\nsettles it with two rules that a test now enforces. First, a public\nmodule's `__all__` is its contract. Second, a public signature mentions\nonly public types. Six public submodules gain an `__all__`. The types\ntheir signatures need become public as provisional names. The internal\ntypes that still leak are listed with the reason each should be narrowed\nrather than exported. Stacked on #1170 (it exports that PR's\n`VariableView` and `BatchGrid`). #1171 states the rules in AGENTS.md.\n\n<details>\n<summary>What changes, and how the test works</summary>\n\n### The rules (AGENTS.md, #1171)\n\n1. **A public module's `__all__` is its contract.** Before this PR, only\n`sam.losses` and `sam.models` had one, so every name `sam.callbacks`\nhappened to import looked public. `samudra.callbacks.WandBLogger` is one\nexample.\n2. **A public signature mentions only public types.** If a public\nfunction, method, dataclass or config field takes, returns or requires a\ntype, that type must be public too. Otherwise users can't call,\nimplement or annotate the public API without an internal import.\n\n### `__all__` per module\n\n| Module | Exports |\n|---|---|\n| `sam.callbacks` | `Callback`, `BatchEnd`, `EpochEnd` and the built-in\ncallbacks. `SearchStatus` stays internal (architecture search only). |\n| `sam.objective` | `Objective`, `Rollout`, `Window`,\n`TrainBatchOutput`, `ReportsMetrics`, `Validates`,\n`reports_loss_per_channel`. `ObjectiveLoss` (the trainer's DDP wrapper)\nstays internal. |\n| `sam.targets` | `Target`, `States`, `Increments`, `LandValues` |\n| `sam.data` | `OceanData`, `om4`, `TrainerData`, `StageLoaders`,\n`Loaders`, `LoaderBackend`, plus (newly) `TrainBatch`, `LoadStats`,\n`TrainingWindows`, `InferenceDataset` |\n| `sam.registry` | `new_registry`, `isolated`, `Registry`, `Slot`,\n`Source`, `import_plugins`, `load_entry_points`, `ENTRY_POINT_GROUP` |\n| `sam.config` | every config class, alias and slot, because the YAML\nalready exposes them; the `register_*` decorators; `BaseConfig`,\n`TopLevelConfig`, `ScheduleConfig`; the location and score types |\n\n### Newly public types, all provisional\n\n`sam.TrainStage`, `sam.VariableView`, `sam.BatchGrid` (experimental),\n`sam.EMATracker`, and in `sam.models`: `CoreBlockBuilder`,\n`UpsamplingBlockBuilder`, `DropPath`, `AvgPool`, `MaxPool`, the three\nupsamplers, `PerceiverEncoder` and `PerceiverDecoder`.\n\n### The test (`tests/test_public_names.py`)\n\n- `test_every_public_module_says_what_it_exports` fails if a module\n`samudra` exports has no `__all__`.\n- `test_public_signatures_mention_only_public_types` walks every public\nname and collects the annotations of its signature, and, for a class, of\nits fields, config fields, public methods and properties. It fails if\nany of them names a `samudra` class that has no public path. Annotations\nwritten only under `TYPE_CHECKING` are resolved against every name in\n`samudra`'s modules. I checked that it fails when an export is removed\n(`EMATracker`).\n- `KNOWN_LEAKS` lists the internal types that still leak, each with why\nit should be narrowed rather than exported (AGENTS.md's \"narrow the API\nbefore exporting a type\"). The test also fails when an entry stops\nleaking, so the list can only shrink:\n  - `DataLayout` → channel names or `sam.Variables`\n  - `CheckpointPaths` → `Checkpoint` takes a directory\n  - `WandBLogger` → `WandBLogging` takes a `wandb` run\n  - `CanonicalSource`, `DataBundle` → `OceanData` exposes its internals\n- loader plumbing that data configs' `build_*` methods return (samplers,\n`BatchSchedule`, `TrainBatchLoader`, `SourceTree`, …) → those methods\nshould become private\n  - `CheckpointSweep`, `Profiler` → what eval and profiler configs build\n\n### Not in this PR\n\n- Narrowing the signatures in `KNOWN_LEAKS`, each with a `Public API:`\nline in its PR.\n- A public multi-GPU setup function (#1173).\n- A note on the API-reference pages that render internal modules\n(`samudra.utils.*`, `samudra.models.modules.*`, `samudra.datasets`,\n`samudra.stepper`).\n\n### Checks\n\n- `tests/test_public_names.py`, `test_registry`, `test_extending_demos`\nand `test_surface_initialized` pass.\n- `pre-commit run --all-files` is clean.\n\nPublic API: six submodules gain `__all__`; names they only imported are\nno longer public. Import those from where they're defined, or ask for\nthem in an issue.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T07:49:48Z",
+          "tree_id": "ef58d7bf8fde44e66f3570dcc12f7b34ce472f74",
+          "url": "https://github.com/m2lines/Samudra/commit/d56aa49d5c387dbe2264fb6b67fc5596a314bb2c"
+        },
+        "date": 1798791277927,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9997067208378976,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002955229304961239",
+            "extra": "mean: 1.0002933652000023 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33312816433850234,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007892998069476843",
+            "extra": "mean: 3.001847658200006 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.056283083027776626,
+            "unit": "iter/sec",
+            "range": "stddev: 0.2491310452898557",
+            "extra": "mean: 17.767328053199993 sec\nrounds: 5"
           }
         ]
       }

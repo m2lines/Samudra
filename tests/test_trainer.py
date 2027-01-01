@@ -1411,6 +1411,8 @@ def test_the_data_supplies_each_step_the_times_it_predicts(trainer_pair: TrainPa
     assert val[0].inputs["time"].shape == (2, data.output_steps)
     with pytest.raises(ValueError, match="can't supply inputs named \\['ice'\\]"):
         data.training_windows(Window(steps=1, inputs=("ice",)))
+    with pytest.raises(ValueError, match="can't supply start inputs \\['sst'\\]"):
+        data.training_windows(Window(steps=1, start_inputs=("sst",)))
 
 
 def test_the_rust_loader_refuses_step_inputs_it_cannot_supply():

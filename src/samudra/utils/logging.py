@@ -246,14 +246,16 @@ class _StepWrapper(torch.nn.Module):
         model: "Emulator",
         ctx: "StepContext",
         inputs: Mapping[str, torch.Tensor],
+        start_inputs: Mapping[str, torch.Tensor],
     ) -> None:
         super().__init__()
         self._underlying = model
         self._ctx = ctx
         self._inputs = inputs
+        self._start_inputs = start_inputs
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        state = self._underlying.start(prognostic, self._ctx)
+        state = self._underlying.start(prognostic, self._ctx, **self._start_inputs)
         prediction, _ = self._underlying.step(
             state, boundary, self._ctx, **self._inputs
         )
@@ -275,7 +277,7 @@ def get_model_summary(
         # Extract the initial prognostic + boundary and wrap the model to
         # use the emulator's step.
         prog_tensor, boundary_tensor = batch.get_initial_input()
-        wrapper = _StepWrapper(model, batch.ctx, batch[0].inputs)
+        wrapper = _StepWrapper(model, batch.ctx, batch[0].inputs, batch.start_inputs)
         logger.info(
             summary(
                 wrapper,

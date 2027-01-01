@@ -89,6 +89,9 @@ class Window:
     #: The inputs, beyond history and forcing, each step needs, by name; the
     #: trainer adds the emulator's (``Emulator.inputs``).
     inputs: tuple[str, ...] = ()
+    #: The inputs the rollout's start needs once per window, by name; the
+    #: trainer adds the emulator's (``Emulator.start_inputs``).
+    start_inputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -243,7 +246,9 @@ class Rollout:
         return Window(steps=stage.length)
 
     def loss(self, emulator: Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        state = emulator.start(batch[0].prognostic, batch.ctx)  # where it starts
+        state = emulator.start(  # where it starts
+            batch[0].prognostic, batch.ctx, **batch.start_inputs
+        )
         loss_per_channel = torch.zeros(())
         for index, step in enumerate(batch.steps):
             if index > 0 and self.detach_every > 0 and index % self.detach_every == 0:
@@ -293,7 +298,9 @@ class Rollout:
             # up-to-date, unscaled loss signal
             with torch.no_grad():
                 first = batch[0]
-                state = emulator.start(first.prognostic, batch.ctx)
+                state = emulator.start(
+                    first.prognostic, batch.ctx, **batch.start_inputs
+                )
                 pred, _ = emulator.step(state, first.forcing, batch.ctx, **first.inputs)
                 # Compute the raw (unscaled) per-channel loss via the inner
                 # loss function, bypassing DynamicLoss scaling.

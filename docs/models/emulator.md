@@ -34,6 +34,14 @@ lists them and registers a model that uses it.
 
 A rollout begins from `start(history, ctx)`, which returns a `RolloutState`:
 the input history, plus any *memory* the emulator carries from step to step.
+An emulator whose first state needs more than the history (a learned
+initializer reading observations, say) names that data in `start_inputs` and
+overrides `start(history, ctx, **inputs)`; training passes it from the batch's
+`start_inputs`, once per window. If those inputs replace the history (an
+initializer that infers the first states from observations), an objective over
+the task's own batches, which hold no states, passes `history=None`;
+`Rollout` always passes the batch's history. `OceanData` holds only states and forcing, so
+it refuses such an emulator; a task's own data supplies the inputs.
 Each `step(state, forcing, ctx)` returns the prediction and the next state:
 
 ```python

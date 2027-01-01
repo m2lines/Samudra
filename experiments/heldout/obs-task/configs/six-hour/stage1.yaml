@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2027 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Multi-step fine-tuning, arm A stage 1 (#1179): from the base run's averaged
+# weights at update 3,000, 520 updates of 20-step windows at lr 1e-5, no replay,
+# no post-training. Later stages change forecast_steps (28, 40, 56, 84, 120) and
+# start from the previous stage's checkpoint.
+snapshots: /projects/ny/lz1955/multiscale/jrusak/data/llc_obs_six_hour_v1
+llc: /projects/ny/lz1955/multiscale/jrusak/data/coarse_LLC4320/LLC4320_samudra_1deg.zarr
+increment_rms: /projects/ny/lz1955/multiscale/amerose/data/llc-obs-six-hour/increment_rms_tidal_v1.npz
+output_dir: stage1
+model: !include model.yaml
+seed: 1729
+mix: [llc, obs]
+main_updates: 520
+post_training_updates: 0
+updates_per_epoch: 130
+accumulation: 8
+fresh_examples: 8
+learning_rate: 1.0e-5
+forecast_loss_units: state
+forecast_steps: 20
+validation_windows: 8
+validate_every: 130
+init:
+  path: /projects/ny/lz1955/multiscale/amerose/runs/residual-screen-20261212/mixed-residual-state-replay/saved_nets/main-3000.pt
+  weights: ema

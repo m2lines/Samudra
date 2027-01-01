@@ -43,7 +43,10 @@ The pieces, in the order the file defines them:
 - callbacks for validation, the post-training phase and logs;
 - ``build_trainer`` and ``main``, which assemble a ``sam.Trainer``.
 
-Run it as ``python train_obs.py config.yaml``. ``check_m0.py`` compares its loss
+Run it as ``python train_obs.py config.yaml``, under ``torchrun`` for several
+GPUs; ``configs/six-hour/`` has the base recipe, a fine-tune stage and a short
+debug run. ``export_reference.py`` writes a checkpoint the reference's 30-day
+scoring reads. ``check_m0.py`` compares its loss
 with the reference code's on one checkpoint and a few windows.
 """
 
@@ -73,8 +76,9 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 import samudra as sam
+from samudra.backend import init_train_backend
 from samudra.callbacks import Checkpoint
-from samudra.config import UNetBackboneConfig
+from samudra.config import DistributedConfig, UNetBackboneConfig
 from samudra.config_base import BaseConfig
 from samudra.models.surface_initialized import Evolution, HistoryInitializer, make_unet
 from samudra.objective import TrainBatchOutput, Window
@@ -614,9 +618,12 @@ class SnapshotEvidence:
     ``loss_scale`` (increments only).
 
     With ``replay``, the objective keeps a pool of trajectories per source.
-    After each optimizer update it stores the states each window ended in,
-    if the trajectory's next window is a training window, and a
-    ``ReplaySlot`` draws from the pool. ``archive`` reads those windows.
+    It stores the states each window ended in, if the trajectory's next
+    window is a training window, and a ``ReplaySlot`` draws from the pool.
+    ``archive`` reads those windows. As in the reference, which plans each
+    update's examples one update ahead, update N's states can first be drawn
+    in update N + 2. Each rank keeps its own pools (the reference keeps one);
+    ``rank`` seeds the draws of fresh windows for empty pools.
     """
 
     metric_names: ClassVar[tuple[str, ...]] = ("forecast", "completion")
@@ -636,6 +643,7 @@ class SnapshotEvidence:
         replay_per_month: int = 2,
         replay_max_age: int = 250,
         seed: int = 0,
+        rank: int = 0,
     ) -> None:
         self.archive = archive
         self.history_steps = history_steps
@@ -654,9 +662,11 @@ class SnapshotEvidence:
             )
             for i, source in enumerate(SOURCES)
         }
-        self.rng = np.random.default_rng([seed, 7])
+        self.rng = np.random.default_rng([seed, 7, rank])
         self.updates = 0
+        # This update's trajectories, and the previous update's, not yet drawable.
         self._pending: list[ReplayEntry] = []
+        self._waiting: list[ReplayEntry] = []
 
     def window(self, stage: sam.TrainStage) -> Window:
         return Window(steps=self.forecast_steps)
@@ -747,14 +757,12 @@ class SnapshotEvidence:
         output: TrainBatchOutput,
         progress: sam.TrainBatchProgress,
     ) -> None:
-        """Store an update's trajectories once the update is made, so no
-        window draws a trajectory stored during its own update.
-        """
+        """After an update, make the previous update's trajectories drawable."""
         if not progress.optimizer_stepped:
             return
-        for entry in self._pending:
+        for entry in self._waiting:
             self.pools[entry.source].add(entry)  # type: ignore[index]
-        self._pending = []
+        self._waiting, self._pending = self._pending, []
         self.updates += 1
 
     def state_dict(self) -> dict[str, Any]:
@@ -762,6 +770,7 @@ class SnapshotEvidence:
             "updates": self.updates,
             "rng": self.rng.bit_generator.state,
             "pools": {name: pool.state_dict() for name, pool in self.pools.items()},
+            "waiting": list(self._waiting),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -769,6 +778,7 @@ class SnapshotEvidence:
         self.rng.bit_generator.state = state["rng"]
         for name, pool in self.pools.items():
             pool.load_state_dict(state["pools"][name])
+        self._waiting, self._pending = list(state["waiting"]), []
 
     # -- the rollout and its terms --------------------------------------------
 
@@ -1259,12 +1269,13 @@ class SnapshotData:
     """The trainer's data: a stage's loaders.
 
     An epoch is ``updates_per_epoch`` optimizer updates. Each update takes
-    ``accumulation`` windows from one source, cycling through ``mix`` update
-    by update (``post_mix`` from update ``post_from`` on), as the reference
-    does. The first ``fresh`` windows of an update are fresh; the rest are
-    ``ReplaySlot``s, which the objective fills from its replay pool. Origins
-    and seeds are drawn from a generator seeded by the run's seed, the epoch
-    and the rank, so each rank draws its own. Validation takes
+    ``accumulation`` windows in all, across ranks, from one source, cycling
+    through ``mix`` update by update (``post_mix`` from update ``post_from``
+    on), as the reference does. The first ``fresh`` windows of an update are
+    fresh; the rest are ``ReplaySlot``s, which the objective fills from its
+    replay pool. As in the reference, rank r takes windows r, r + W, r + 2W
+    and so on, of W ranks. Origins and seeds are drawn from a generator
+    seeded by the run's seed, the epoch and the rank. Validation takes
     ``validation_windows`` windows per source, evenly spaced through the
     validation split, the same every time.
     """
@@ -1299,14 +1310,21 @@ class SnapshotData:
             return self.post_mix[(update - self.post_from) % len(self.post_mix)]
         return self.mix[update % len(self.mix)]
 
-    def train_plan(self, epoch: int, seed: int, rank: int) -> list[PlannedWindow]:
+    def train_plan(
+        self, epoch: int, seed: int, rank: int, world_size: int
+    ) -> list[PlannedWindow]:
+        if self.accumulation % world_size:
+            raise ValueError(
+                f"{self.accumulation} windows per update don't divide among "
+                f"{world_size} ranks"
+            )
         rng = np.random.default_rng([seed, epoch, rank])
         steps = self.archive.forecast_steps
         plan = []
         for index in range(self.updates_per_epoch):
             source = self.source_at((epoch - 1) * self.updates_per_epoch + index)
             origins = self.archive.origins[source, "train"]
-            for example in range(self.accumulation):
+            for example in range(rank, self.accumulation, world_size):
                 origin = int(origins[rng.integers(len(origins))])
                 window_seed = int(rng.integers(2**31))
                 replay = example >= self.fresh
@@ -1345,12 +1363,16 @@ class SnapshotData:
                 f"the archive's training windows have {self.archive.forecast_steps} "
                 f"steps, but the objective asked for {window.steps}"
             )
-        rank = 0 if distributed is None else distributed.rank
+        rank, world_size = (
+            (0, 1)
+            if distributed is None
+            else (distributed.rank, distributed.world_size)
+        )
         validation = self.validation_plan()
         return SnapshotLoaders(
             train=PlanLoader(
                 self.archive,
-                lambda epoch: self.train_plan(epoch, seed, rank),
+                lambda epoch: self.train_plan(epoch, seed, rank, world_size),
                 device,
                 self.workers,
             ),
@@ -1508,6 +1530,9 @@ class TrainObsConfig(BaseConfig):
     Defaults are those of the base recipe (Beta job 249899). A fine-tune
     stage sets ``forecast_steps``, ``init``, ``learning_rate`` and
     ``fresh_examples: 8``, and drops ``post_training_updates``.
+    ``accumulation`` and ``fresh_examples`` count windows per update across
+    all ranks, as the reference's ``gradient_accumulation_steps`` does.
+    ``resume`` continues a run from its ``checkpoints/ckpt.pt``.
     """
 
     snapshots: Path
@@ -1539,6 +1564,7 @@ class TrainObsConfig(BaseConfig):
     validate_every: int = 100
     workers: int = 4
     init: InitConfig | None = None
+    resume: Path | None = None
 
     @pydantic.model_validator(mode="after")
     def _consistent(self) -> TrainObsConfig:
@@ -1554,7 +1580,18 @@ class TrainObsConfig(BaseConfig):
         return self
 
 
-def build_trainer(cfg: TrainObsConfig, device: torch.device) -> sam.Trainer:
+def build_trainer(
+    cfg: TrainObsConfig,
+    device: torch.device,
+    distributed: DistributedConfig | None = None,
+) -> sam.Trainer:
+    world_size = 1 if distributed is None else distributed.world_size
+    rank = 0 if distributed is None else distributed.rank
+    assert world_size is not None and rank is not None
+    if cfg.accumulation % world_size:
+        raise ValueError(
+            f"accumulation {cfg.accumulation} doesn't divide among {world_size} ranks"
+        )
     archive = SnapshotArchive(
         cfg.snapshots,
         cfg.llc,
@@ -1577,6 +1614,7 @@ def build_trainer(cfg: TrainObsConfig, device: torch.device) -> sam.Trainer:
         replay_per_month=cfg.replay.per_month,
         replay_max_age=cfg.replay.max_age,
         seed=cfg.seed,
+        rank=rank,
     )
     post = cfg.post_training_updates > 0
     data = SnapshotData(
@@ -1595,7 +1633,7 @@ def build_trainer(cfg: TrainObsConfig, device: torch.device) -> sam.Trainer:
         index=0,
         length=cfg.forecast_steps,
         batch_size=1,
-        gradient_accumulation_steps=cfg.accumulation,
+        gradient_accumulation_steps=cfg.accumulation // world_size,
     )
     selection = "snapshot_val/obs/normalized_rmse/channel_mean"
 
@@ -1646,21 +1684,50 @@ def build_trainer(cfg: TrainObsConfig, device: torch.device) -> sam.Trainer:
         callbacks=callbacks,
         val_batch_size=1,
         device=device,
+        distributed=distributed,
+        # Each batch uses one task's input adapters; the other's get no gradient.
+        find_unused_parameters=distributed is not None,
         seed=cfg.seed,
     )
     trainer.epochs = total // cfg.updates_per_epoch
+    if cfg.resume is not None:
+        # The objective's state holds replay entries and generator states,
+        # which a weights-only load refuses. The run's own file: trusted.
+        saved = torch.load(cfg.resume, map_location=device, weights_only=False)
+        trainer.load_state_dict(saved)
+        # Callbacks that count updates continue from the objective's count.
+        for callback in callbacks:
+            if isinstance(callback, SnapshotValidation | PostTraining):
+                callback.updates = objective.updates
+            if isinstance(callback, Checkpoint):
+                callback.restore(saved)
     return trainer
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("config", type=Path)
+    parser.add_argument("--output-dir", type=Path, help="overrides the config's")
+    parser.add_argument("--resume", type=Path, help="a checkpoint to continue from")
+    parser.add_argument(
+        "--epochs", type=int, help="stop after this epoch (to test resuming)"
+    )
     args = parser.parse_args(argv)
-    cfg = TrainObsConfig.model_validate(yaml.safe_load(args.config.read_text()))
+    with args.config.open() as f:  # a file, so that !include resolves
+        values = yaml.safe_load(f)
+    for key in ("output_dir", "resume"):
+        if getattr(args, key) is not None:
+            values[key] = getattr(args, key)
+    cfg = TrainObsConfig.model_validate(values)
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.output_dir / "checkpoints").mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    build_trainer(cfg, device).fit()
+    device, distributed = init_train_backend("auto")
+    try:
+        build_trainer(cfg, device, distributed).fit(args.epochs)
+    finally:
+        if distributed is not None:
+            torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

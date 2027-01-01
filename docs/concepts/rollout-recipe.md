@@ -82,10 +82,8 @@ length; `after_batch(emulator, batch, output, progress)`, which refreshes the we
 weights each channel by its recent error, as Samudra 2 trains with); and the checkpointing of the loss's state.
 `self.loss_fn` and `self.detach_every` are the objective's settings.
 
-Two additions to the recipe are planned, for data that supplies inputs to the first state and for steps that have no
-label: `start` will take `**batch.start_inputs`, and the comparison will sit under `if step.label is not None:`. A copy
-without the first keeps working while no emulator declares inputs to its first state, and a copy without the guard
-keeps working on data whose every step has a label.
+One addition may come later, for data that supplies inputs to the first state: `start` would take
+`**batch.start_inputs`. A copy of the recipe without it keeps working while no emulator declares such inputs.
 
 ### Each line answers one question
 

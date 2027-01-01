@@ -70,6 +70,95 @@ Root `pytest`, mypy, and `uv sync` do not cover `data/` or `rust/loader/`. Root 
 * PR descriptions: a few-sentence summary, then the bulk inside `<details>` with a `<summary>`. Say in the summary
   which agent or model you are.
 
+## Extending Samudra
+
+`samudra` is a library that other projects build on (an LLC4320 emulator, observation training, experiments).
+Change it the way a user would extend it: through its *extension points*, the parts it already has for each kind of
+change. This is the open–closed principle: Samudra is open for extension and closed for modification. The design
+behind its extension points, and why each is shaped as it is, is in `docs/design/extending-samudra.md`.
+
+### What is public, and how stable it is
+
+* **Public:** the names `import samudra as sam` exports (`sam.__all__`: `sam.Emulator`, `sam.Trainer`,
+  `sam.ModelBatch`, `sam.TrainBatchOutput`, the `sam.register_*` decorators, …), and the names in the `__all__` of
+  each submodule it exports (`sam.callbacks`, `sam.objective`, `sam.losses`, `sam.models`, `sam.targets`, `sam.data`,
+  `sam.config`, `sam.registry`). A module's `__all__` is its contract: a name it merely imports isn't public. Each
+  public name's docstring states its contract.
+
+Every public name has one of three promises:
+
+| Tier | Which names | Promise |
+| --- | --- | --- |
+| Stable | the network signature; `Emulator.start`, `predict`, `step` and `forecast`; `RolloutState` and `RolloutStep`; `StepContext`; the objective protocol and `Rollout`; `Curriculum`; `Trainer.fit` with its callbacks | From the 0.6 release on, changes only compatibly: new optional arguments and fields, never removed, renamed or reordered ones. |
+| Provisional | every other public name, until a release declares it stable | May change, but never silently (see below). |
+| Experimental | a public name whose docstring says so, such as `ctx.grid` | May change in any release; still announced. |
+
+* **Internal:** everything else, notably `samudra.utils.*`, `samudra.models.modules.*` and `samudra.aggregator.*`.
+  Code outside `src/samudra` (tests excepted) imports only public names. When it needs an internal one, that is a
+  request to make it public: open an issue saying what for, rather than importing it.
+
+Three rules keep the tiers honest:
+
+* **A public signature mentions only public types.** If a public function takes, returns or requires a type (an
+  argument, a base class a `register_*` decorator asks for, a field a protocol reads), that type is public too.
+  Otherwise users can't call, implement or annotate the public API without an internal import. A test checks this.
+* **Narrow the API before exporting a type.** When a public signature would leak an internal type, first ask whether
+  it could take something smaller and already public (a directory instead of a paths object, channel names or
+  `sam.Variables` instead of a layout, a plain `wandb` run instead of a logger singleton). Use PyTorch's own API
+  where it does the job (`torch.autocast`, `torch.distributed`) rather than publishing wrappers around it.
+* **Never change a public name silently.** A PR that changes a public name in any tier, or makes a name public, says
+  so in its summary, in a line that begins `Public API:` with what changed and how to migrate. Release notes collect
+  those lines, so a project that pins a version or a nightly knows what to check when it upgrades.
+
+#### Changing a stable contract
+
+A stable contract changes only when no extension point can serve a need, and a new extension point can't either.
+Stability is what lets other projects build on Samudra, so the bar is high, but it is not a wall:
+
+1. Show the need in an issue: the feature, the extension points you tried, and why each fails.
+2. Propose the smallest change that serves the whole category of need, compatible if it can be (a new optional
+   argument, a new extension point), with how users migrate if it can't.
+3. Ask a reviewer with fresh context to argue for an alternative that leaves the contract alone.
+4. Get the human's approval before implementing it.
+5. Record the change and its reason in `docs/design/extending-samudra.md`. A breaking change waits for the next
+   minor release, and its PR's `Public API:` line says what breaks and how to migrate.
+
+### Where a change goes
+
+| To change | Extend | Start from |
+| --- | --- | --- |
+| The network | a `torch.nn.Module` with the network signature, registered with `sam.register_model` | `docs/models/emulator.md` |
+| What one model call computes: noise, a sampling loop, recurrent memory | the network, or an `Emulator` subclass that overrides `predict` or `start` | `docs/models/emulator.md` |
+| What the network's output means, and what the loss compares (states or increments) | a target (`sam.register_target`) | `samudra.targets` |
+| How a prediction is scored | a loss, `(prediction, label, ctx) -> per-channel losses` (`sam.register_loss`) | `samudra.losses` |
+| The training loop: multi-step losses, scheduled sampling, ensembles, write-back to a replay | an objective (`sam.register_objective`), copied from the recipe | `docs/concepts/rollout-recipe.md` |
+| Work around training: validation, checkpoints, logging, EMA snapshots | a callback (`sam.register_callback`) | `samudra.callbacks` |
+| Where batches come from, and what they hold | a data source (`sam.register_data_source`), with its own batch type if a `ModelBatch` can't hold it | `docs/config.md` |
+| How parameters update | an optimizer or schedule (`sam.register_optimizer`, `sam.register_schedule`) | `docs/config.md` |
+| A grid's topology at the network's edges | a `Padding` (`sam.register_padding`) | `docs/models/modules.md` |
+| What every step of a batch shares: the grid, masks, variables | the step context | `samudra.utils.ctx` |
+| Choosing any of these from YAML | its registry; a plugin registers its own | `docs/config.md` |
+
+### Find the extension point before changing a contract
+
+A feature that changes a public contract to serve one experiment is usually in the wrong place. Before adding a
+parameter or a field to one:
+
+* Ask which *category* of change the feature belongs to, not which experiment wants it, and extend the part the table
+  above gives for that category.
+* Reuse the conventions PyTorch already has. A stochastic network draws from torch's random state, as dropout does,
+  and the library seeds its own rollouts (`seeded_rng`).
+* Watch for the signs of a feature in the wrong place: an optional parameter threaded through several layers; a field
+  on a shared type that only one model reads; library code that branches on the kind of model; a component reshaping
+  or repeating tensors whose batch it doesn't own.
+* If no extension point fits, say so, and follow the steps under "Changing a stable contract" above.
+
+A worked example: ensembles (#1169). The first version added a member count and a random generator to
+`Emulator.start`, and member bookkeeping to the rollout state, `step` and `loss_coordinates`. The version that merged
+changes no `Emulator` signature. The objective repeats the batch (`batch.repeat_interleave(M)`) and folds the members
+for its loss, the network draws noise from torch's random state, and validation and `samudra eval` seed that state.
+The first version answered one experiment; the second used extension points that already existed.
+
 ## Definition of done
 
 In this research codebase, there are two kinds of work here, and "done" means different things for each.
@@ -168,12 +257,19 @@ deliberately doesn't mirror it.
 
 | Topic | Doc |
 | --- | --- |
+| Using Samudra as a library, in Python | `docs/getting-started/python-quickstart.md` |
+| Extending Samudra: its extension points and why each is shaped as it is | `docs/design/extending-samudra.md`, `docs/design/library-rfc.md` |
 | Architecture overview, components | `docs/concepts/architecture.md` |
-| Models (Samudra, samudra-multi, SamudraMini) | `docs/models/` |
+| Emulators: `start`, `step`, `predict`, noise and ensembles | `docs/models/emulator.md` |
+| Training loops: objectives and the rollout recipe | `docs/concepts/rollout-recipe.md` |
+| Models (Samudra, samudra-multi, SamudraMini) and their blocks | `docs/models/` |
 | Configuration (YAML, `!include`, overrides, schemas) | `docs/config.md` |
 | Stepper (single step vs. autoregressive rollout) | `docs/stepper.md` |
 | Training, evaluation, visualization | `docs/train.md`, `docs/eval.md`, `docs/viz.md` |
 | Datasets: what's published and where | `docs/data.md`, `docs/datasets.md` |
+| LLC4320 data | `docs/llc.md` |
+| Ocean physics, and the invariants data and models must satisfy | `docs/concepts/ocean-physics.md`, `docs/invariants.md` |
+| Losses, schedules, EMA, samplers, distributed helpers | `docs/utils/` |
 | Rust data loader | `docs/rust-data-loader.md` |
 | Architecture search | `docs/search.md` |
 | Running on SkyPilot / NYU Torch HPC | `docs/run.md`, `docs/torch.md` |

@@ -81,7 +81,9 @@ class TrainObsConfig(BaseConfig):
 
     ``accumulation`` and ``fresh_examples`` count examples per update across
     all ranks, as the reference's ``gradient_accumulation_steps`` does.
-    ``resume`` continues a run from one of its checkpoints.
+    ``resume`` continues a run from one of its checkpoints; it takes
+    precedence over ``init``, so a run started from a reference checkpoint
+    resumes with its own config.
     """
 
     task: Task
@@ -110,8 +112,6 @@ class TrainObsConfig(BaseConfig):
         total = self.main_updates + self.post_training_updates
         if total == 0 or total % self.updates_per_epoch:
             raise ValueError("the updates must be a positive number of whole epochs")
-        if self.init is not None and self.resume is not None:
-            raise ValueError("start from a reference checkpoint or resume, not both")
         return self
 
 
@@ -173,7 +173,9 @@ def build_trainer(
         rank=rank,
     )
     saved = None
-    if cfg.init is not None:
+    starting = cfg.init is not None and cfg.resume is None
+    if starting:
+        assert cfg.init is not None
         saved = load_reference_checkpoint(
             emulator, cfg.init.path, weights=cfg.init.weights
         )
@@ -239,7 +241,7 @@ def build_trainer(
         seed=cfg.seed,
     )
     trainer.epochs = total // cfg.updates_per_epoch
-    if cfg.init is not None and cfg.init.optimizer:
+    if starting and cfg.init.optimizer:  # type: ignore[union-attr]
         assert saved is not None
         import_reference_optimizer(trainer, saved)
     if cfg.resume is not None:

@@ -87,6 +87,7 @@ def objective(
     cached=None,
     coverage=None,
     weights=None,
+    keep_graph=False,
 ):
     target = sample["origin"] / 100 + seed % 100 / 100
     loss = (model.weight - target).square().mean()
@@ -323,3 +324,63 @@ def test_stop_limit_before_the_restored_update_fails(tmp_path, engine):
             lambda _: None,
             stop_after=1,
         )
+
+
+def test_multi_month_post_training_chains_months_and_replays_after_the_last(
+    monkeypatch, tmp_path
+):
+    torch.set_num_threads(1)
+    calls = []
+
+    def chained(model, data, source, sample, auxiliary, seed, **kwargs):
+        cached = kwargs["cached"]
+        calls.append(
+            (sample["start_lead"], cached is not None and cached.requires_grad)
+        )
+        loss, parts, states = objective(model, data, source, sample, auxiliary, seed)
+        if kwargs["keep_graph"]:
+            states = states + 0 * model.weight.sum()  # Carries the model's graph.
+        return loss, parts, states
+
+    monkeypatch.setattr(baseline, "objective", chained)
+    parent_cfg = configuration()
+    run(parent_cfg, make_state(parent_cfg), tmp_path / "parent", 4)
+    # Post-training-only settings may differ from the parent on a fork.
+    cfg = parent_cfg.model_copy(update={"post_training_rollout_months": [3]})
+    child = make_state(cfg)
+    child.restore(
+        tmp_path / "parent/main.pt", {"config": cfg.scientific_config()}, fork=True
+    )
+    calls.clear()
+    run(cfg, child, tmp_path / "child", 6)
+    # Each example forecasts three consecutive months; the later two start from
+    # the previous month's states with their gradients.
+    assert len(calls) == 3 * 2 * cfg.gradient_accumulation_steps
+    for index in range(0, len(calls), 3):
+        (first, _), (second, linked), (third, linked_again) = calls[index : index + 3]
+        assert (second, third) == (first + 6, first + 12)
+        assert linked and linked_again
+    # Replay continues after a chain's last month: fresh post-training examples
+    # (initialized at updates 4 and 5) re-enter the pool at month 3.
+    added = [
+        entry
+        for entries in child.pools["obs"].entries.values()
+        for entry in entries
+        if entry.origin_update >= 4
+    ]
+    assert added and all(entry.month == 3 for entry in added)
+
+
+def test_rollout_months_apply_only_to_post_training_in_equal_stages():
+    cfg = recipe(
+        mix="om4-obs",
+        main_updates=4,
+        post_training_updates=4,
+        post_training_rollout_months=[2, 4],
+    )
+    assert [cfg.rollout_months_at(u) for u in range(cfg.total_updates)] == [
+        1, 1, 1, 1, 2, 2, 4, 4,
+    ]  # fmt: skip
+    for months in ([0], [13], []):
+        with pytest.raises(ValueError, match="rollout_months"):
+            recipe(mix="om4-obs", post_training_rollout_months=months)

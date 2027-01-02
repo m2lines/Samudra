@@ -145,8 +145,10 @@ class TrainingState[ModelT: torch.nn.Module]:
                 raise ValueError(
                     "Changing the main scheduler horizon on a checkpoint fork is unsupported"
                 )
-            # Forks may only change the duration and snapshot schedule. Data,
-            # architecture, optimizer, sources, loss and code remain identical.
+            # Forks may only change the duration, the snapshot schedule and
+            # settings that act only after the main phase, which a fork from a
+            # main-phase checkpoint has not yet used. Data, architecture,
+            # optimizer, sources, main-phase loss and code remain identical.
             import copy
 
             parent, current = copy.deepcopy(parent), copy.deepcopy(current)
@@ -155,6 +157,10 @@ class TrainingState[ModelT: torch.nn.Module]:
                     "main_updates",
                     "post_training_updates",
                     "milestone_updates",
+                    "post_training_mix",
+                    "post_training_learning_rate",
+                    "post_training_scheduler",
+                    "post_training_rollout_months",
                 ):
                     item["config"].pop(key, None)
             if (

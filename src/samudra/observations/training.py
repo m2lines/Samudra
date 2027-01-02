@@ -154,11 +154,15 @@ def objective(
     cached: torch.Tensor | None = None,
     coverage: torch.Tensor | None = None,
     weights: ObservationLossConfig | None = None,
+    keep_graph: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
     """One forecast window plus separate initializer reconstruction/completion.
 
     Replay never sees the auxiliary branch's contemporaneous ocean observations.
-    Only its own detached physical history, future forcing and calendar advance it.
+    Only its own physical history, future forcing and calendar advance it. That
+    history is detached unless ``keep_graph``, which chains months within one
+    example: ``cached`` then carries gradients from the previous month, and the
+    returned states keep theirs for the next.
     """
     domain: Domain = "observation" if source == "obs" else "om4-family"
     loss_weights = weights or ObservationLossConfig()
@@ -187,7 +191,7 @@ def objective(
         prediction, initial = model.forecast(*args, domain=domain)
         replay_initial = initial
     else:
-        replay_initial = cached.detach().to(data.device)
+        replay_initial = (cached if keep_graph else cached.detach()).to(data.device)
         prediction, _ = model.continue_forecast(
             replay_initial,
             sample["forcing"][:, HISTORY_STEPS:],
@@ -211,8 +215,9 @@ def objective(
             data.grid["lat"],
         )
     }
+    units = model.loss_scale()
     if source == "obs":
-        parts.update(data.forecast_losses(prediction, sample))
+        parts.update(data.forecast_losses(prediction, sample, units))
         reconstructed = reconstruct_month(model, *args, auxiliary["month_weights"])
         parts["reconstruction"] = data.interior_loss(reconstructed, auxiliary)
         forecast = sum(
@@ -222,7 +227,11 @@ def objective(
     else:
         spatial_weights = sample["mask"] * data.area
         parts["forecast"] = balanced_loss(
-            prediction, sample["target_fields"], spatial_weights, model.names
+            prediction,
+            sample["target_fields"],
+            spatial_weights,
+            model.names,
+            units=units,
         )
         parts["reconstruction"] = balanced_loss(
             initial,
@@ -240,8 +249,8 @@ def objective(
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Nonfinite {source} objective")
     boundary = sample["next_start_lead"] - sample["start_lead"]
-    next_states = states_at(replay_initial, prediction, boundary).detach()
-    return loss, parts, next_states
+    next_states = states_at(replay_initial, prediction, boundary)
+    return loss, parts, next_states if keep_graph else next_states.detach()
 
 
 @torch.no_grad()
@@ -309,6 +318,8 @@ def train(
             stopping=stopping,
         )
         return
+    if cfg.post_training_rollout_months != [1]:
+        raise ValueError("Multi-month post-training examples need engine: pipeline")
     total = cfg.total_updates
     checkpoints = CheckpointPaths(output)
     limit = total if stop_after is None else min(stop_after, total)
@@ -468,6 +479,25 @@ def digest(path: str | Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_om4_normalization(directory: Path, om4: Path) -> None:
+    """Require the normalization's unobserved channels to come from ``om4``.
+
+    The fit records a digest of every OM4 statistics file it read. Comparing
+    contents, not paths, catches a normalization fitted on another OM4 release
+    (e.g. om4_onedeg_v3 for a run on v2026-09 om4_onedeg) wherever either lives.
+    """
+    proof = json.loads((directory / "normalization.json").read_text())
+    fitted = set(proof["sha256"].values())
+    for name in ("OM4_means.zarr", "OM4_stds.zarr"):
+        files = [path for path in sorted((om4 / name).rglob("*")) if path.is_file()]
+        if not files or any(digest(path) not in fitted for path in files):
+            raise ValueError(
+                f"The normalization in {directory} was not fitted on {om4 / name}: "
+                "rerun prepare_observation_normalization.py --om4 with this run's "
+                "OM4 directory"
+            )
+
+
 def verify_normalization(directory: Path, training_samples: Sequence[Path]) -> None:
     """Read back fitted samples; a saved manifest alone is not proof.
 
@@ -518,6 +548,10 @@ def run_manifest(
     package = Path(__file__).resolve().parents[1]
     normalization = data.normalization
     verify_normalization(normalization, sources.paths)
+    if args.data.om4 is not None:
+        verify_om4_normalization(
+            normalization, args.data.local_path("om4", args.experiment)
+        )
     files = [data.root / "grid.npz"] + [
         normalization / n for n in ("normalization.json", "statistics.npz")
     ]
@@ -536,6 +570,11 @@ def run_manifest(
         files.extend(
             args.data.local_path("om4", args.experiment) / name / ".zmetadata"
             for name in ("OM4_means.zarr", "OM4_stds.zarr")
+        )
+    if args.data.increment_rms is not None:
+        increment_rms = args.data.local_path("increment_rms", args.experiment)
+        files.extend(
+            path for path in sorted(increment_rms.rglob("*")) if path.is_file()
         )
     return {
         "version": 1,

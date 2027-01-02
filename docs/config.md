@@ -218,7 +218,8 @@ The decorator runs when its module is imported, in one of three ways:
 
   An entry ending in `.py` is a file, relative to the config that lists it, so a script beside the config needs no
   `PYTHONPATH`. It imports as the module its file name gives, with its directory first on `sys.path`, so it can import
-  the modules beside it. A run saves its config with the file's absolute path.
+  the modules beside it. As for a script, the directory stays there, so a file beside the plugin named like a module
+  imported later (`profile.py`, say) shadows that module. A run saves its config with the file's absolute path.
 
   ```yaml
   plugins: [../experiments/gained/gained.py]

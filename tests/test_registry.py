@@ -614,6 +614,9 @@ def test_a_plugin_file_named_like_an_imported_module_fails(tmp_path, monkeypatch
     (tmp_path / "json.py").write_text("")
     with pytest.raises(ImportError, match="Rename the file"):
         registry.import_plugins([str(tmp_path / "json.py")])
+    (tmp_path / "model.v2.py").write_text("")
+    with pytest.raises(ValueError, match="Python identifier"):
+        registry.import_plugins([str(tmp_path / "model.v2.py")])
 
 
 def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):

@@ -170,9 +170,11 @@ retain at most one physical array's scratch per concurrent time index.
   stores. Otherwise they are rejected before datasets are opened or
   canonicalized. `scripts/stage_stored_anomalies.py SOURCE_DIR OUTPUT_DIR`
   writes them into a copy of a local dataset that links every source array, so
-  the copy costs only the new channel (about 1 GiB at 1°); point
-  `experiment.data_root` at `OUTPUT_DIR`. The Samudra 2 presets'
-  `tau_hfds_hfds_anom` boundary set needs this.
+  the copy costs only the new channel, uncompressed (about 1 GiB at 1°, and 16
+  times that at 1/4°, where the script also holds `hfds` and its anomaly in
+  memory); point `experiment.data_root` at `OUTPUT_DIR`. The channel's mean and
+  standard deviation cover the whole record, as the Python reader's do. The
+  Samudra 2 presets' `tau_hfds_hfds_anom` boundary set needs this.
 
 Each batch belongs to one set of `TrainingWindows`, preserving a single source
 pair and preparation policy throughout the batch.

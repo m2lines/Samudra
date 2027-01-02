@@ -67,6 +67,9 @@ def main(args: argparse.Namespace) -> None:
     source, output = args.source_dir, args.output_dir
     if output.exists():
         raise FileExistsError(output)
+    if output.resolve().is_relative_to(source.resolve()):
+        # The copy links every entry of the source, which would include itself.
+        raise ValueError(f"{output} is inside {source}: stage it elsewhere")
     names = list(args.variables)
     stores = [f"{args.stem}{suffix}.zarr" for suffix in ("", "_means", "_stds")]
     data, means, stds = (xr.open_zarr(source / store, chunks=None) for store in stores)

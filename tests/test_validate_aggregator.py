@@ -11,10 +11,10 @@ from samudra.aggregator.validate.map import MapAggregator
 from samudra.aggregator.validate.snapshot import SnapshotAggregator
 from samudra.aggregator.validate.sub_aggregator import ValidateSubAggregator
 from samudra.constants import DataLayout
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.data import BatchPreprocessor, CanonicalSource
 from samudra.utils.output import ValBatchOutput
 from samudra.utils.wandb import Metrics
+from tests.conftest import make_step_context
 
 
 def val_batch_of(
@@ -42,13 +42,13 @@ def val_batch_of(
         input_data=torch.randn(batch_size, n_prog_in + n_boundary, h, w),
         target_data=torch.randn(batch_size, n_prog_out, h, w),
         gen_data=torch.randn(batch_size, n_prog_out, h, w),
-        ctx=BatchGrid(
-            label_mask=torch.ones(n_prog_out, h, w),
-            input_resolution_cpu=(
+        ctx=make_step_context(
+            torch.ones(n_prog_out, h, w),
+            (
                 torch.linspace(-90, 90, steps=h),
                 torch.linspace(-180, 180, steps=w),
             ),
-            output_resolution_cpu=(
+            (
                 torch.linspace(-90, 90, steps=h),
                 torch.linspace(-180, 180, steps=w),
             ),

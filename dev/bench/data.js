@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798875811624,
+  "lastUpdate": 1798875819036,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -34005,6 +34005,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.07505530865668883",
             "extra": "mean: 12.187369733800006 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "1b2923e217fc8dca5ccf817b656a5e3d8e682cdd",
+          "message": "samudra.testing: the mock OM4 data and test config, for plugins' tests (#1192)\n\nA new public module, `samudra.testing`, gives a plugin's tests the data\nand config Samudra's own tests train with. Four experiment ports hit\nthis gap: their tests found the root suite's mock OM4 cache by\nconvention, skipped without it, and read\n`tests/configs/train_default.yaml`, which isn't shipped. Written by\nClaude (Opus 5.5) in Claude Code. Stacked on #1190, which also changes\n`docs/config.md`.\n\n<details>\n<summary>Details</summary>\n\n**API** (`__all__` is just these two):\n- `mock_om4(directory) -> Path` writes the mock OM4 store into\n`directory/mock-om4` once, under a file lock, and returns that directory\nto pass as `experiment.data_root`.\n- `mock_train_config(data_root, output_dir, overrides=()) ->\nTrainConfig` loads the default test config (a tiny U-Net for two epochs\non the CPU, W&B off) on that store, writing under `output_dir`, with\ncommand-line overrides such as `--plugins=my_model.py` or\n`--model=@arm.yaml`.\n\n**What moved**\n- `tests/conftest.py`'s mock-data builder moved into\n`src/samudra/testing.py`: the value-encoding\n`BitField`/`DataSourceDims`, `canonicalize_mock_om4`, the\n`mock`/`mock-om4`/`compact` builders, and the cache read/write.\n- `conftest` imports these under their old names, so no test module\nchanged, and the suite and plugins train on the same data.\n- They aren't in `__all__`, and the module docstring says they may\nchange.\n- `tests/configs/train_default.yaml` is now the bundled preset\n`testing/train.yaml`. The old path is a one-line `!include` of it, so\nthe test suite's references are unchanged.\n- `filelock` moves from the dev group to the runtime dependencies.\n`torch` already requires it. The `uv.lock` change is only that move: my\nuv also rewrote some unrelated markers, and I left those out.\n\n**CI and the cache**\n- The six workflows that cache `.data_cache/` now also hash\n`src/samudra/testing.py`, so a change to the builder rebuilds the store.\n- The cache is written to `<name>.partial` and renamed into place once\ncomplete, so an interrupted write can no longer leave a store that looks\nwhole.\n- `mock_train_config` loads the bundled preset by package path, so a\nlocal `testing/train.yaml` can't shadow it.\n\n**Size**: the store is about 1.9 GB uncompressed: a 180 × 360 grid, 48\nsteps and about 80 float64 channels. That's unchanged from what the\nsuite already writes. The docs say to share one directory between tests.\n\n**Tests**\n- `tests/test_testing.py` runs the documented workflow, `mock_om4` plus\n`mock_train_config`, and trains one epoch to a checkpoint.\n- The new preset is picked up by `test_shipped_train_presets_load`.\n- The test, dataset, canonical-dataset and config suites pass: 204\ntests, not counting the CUDA-marked ones.\n\n**Docs**: `docs/config.md` (\"Extending Samudra\") has an example of a\nplugin's test.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T07:05:59Z",
+          "tree_id": "c3ca833d8cd68cb8bee57e8a937fe6f89ea88a9d",
+          "url": "https://github.com/m2lines/Samudra/commit/1b2923e217fc8dca5ccf817b656a5e3d8e682cdd"
+        },
+        "date": 1798875818629,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0101902056105203,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0018145906540549723",
+            "extra": "mean: 989.91258719999 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33765242736889645,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004306872184962993",
+            "extra": "mean: 2.961625384399997 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08221053933403259,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02940721993689259",
+            "extra": "mean: 12.163890519400002 sec\nrounds: 5"
           }
         ]
       }

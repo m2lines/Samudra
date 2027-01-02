@@ -36,6 +36,16 @@ def register_include_constructor():
                 "To support includes, you must load a file object, not a string"
             )
         filename = os.path.normpath(os.path.join(os.path.dirname(name), node.value))
+        if not os.path.exists(filename):
+            # Like the config argument: a bundled preset by name, so a config
+            # outside the package can include one (`!include data/om4.yaml`).
+            bundled = importlib.resources.files("samudra") / "configs" / node.value
+            if not bundled.is_file():
+                raise FileNotFoundError(
+                    f"{name} includes {node.value}, which is neither at "
+                    f"{filename} nor a bundled preset"
+                )
+            filename = str(bundled)
         with open(filename) as f:
             return yaml.safe_load(f)
 

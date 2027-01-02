@@ -9,7 +9,9 @@ SPDX-License-Identifier: CC-BY-4.0
 ## Overview
 
 Configuration is defined by `config.py` and values are stored in YAML files within the `src/samudra/configs/`
-directory. Configuration files can include other configuration files using the `!include` directive. A config can
+directory. Configuration files can include other configuration files using the `!include` directive, with a path
+relative to the including file. A path that names no file there names a bundled preset, as the config argument does,
+so a config outside the package can write `data: !include data/om4.yaml`. A config can
 also use types that code outside Samudra registers, such as models and losses: see [Extending Samudra](#extending-samudra).
 
 Each configuration file is associated with a Pydantic model — you can generate JSON schemas

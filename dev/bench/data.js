@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798873037792,
+  "lastUpdate": 1798873576257,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16908,6 +16908,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.04487859590314179",
             "extra": "mean: 17.521687391199976 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "001eec7ed199b21fe4707f2cc5be143b757285a6",
+          "message": "Emulator.load_checkpoint: load a run's weights into an emulator (#1191)\n\n`Emulator.load_checkpoint(path)` loads the weights a training run saved\ninto an emulator and returns the emulator:\n\n```python\nemulator = cfg.model.build(data).load_checkpoint(\"RUN/saved_nets/ema_ckpt.pt\")\n```\n\nScripts that forecast a trained emulator, such as the CRPS and diffusion\nexperiments, repeated `Eval.load_checkpoint`'s body to do this. Eval now\ncalls the method. Written by Claude (Opus 5.5) in Claude Code. Stacked\non #1186, which also changes `tests/test_trainer.py`.\n\n<details>\n<summary>Details</summary>\n\n- `src/samudra/emulator.py`: `Emulator.load_checkpoint(path) -> Self`.\n- It migrates the checkpoint from earlier layouts\n(`migrate_checkpoint`), strips the `module.` prefix older DDP\ncheckpoints carry, and calls `load_state_dict`, which is strict.\n- A mismatched emulator raises with torch's list of keys. So does a\ntarget other than the one it was trained with (the existing check in\n`_load_from_state_dict`).\n- It loads on the CPU, and `load_state_dict` copies the weights to\nwherever the emulator already is.\n- `ckpt.pt` holds the trained weights, and `ema_ckpt.pt` the EMA's,\nsaved as the model's.\n- `src/samudra/eval.py`: `Eval.load_checkpoint` is removed in favour of\n`self.model.load_checkpoint(cfg.ckpt_path)`. It was internal: nothing\nelse called it.\n- `docs/concepts/architecture.md`: one example, next to `forecast`.\n- `tests/test_trainer.py`: a trainer's weights are shifted and saved\nthrough its checkpoint callback, then loaded into an emulator built\nfresh from the same config. The two emulators' parameters match exactly.\n- Trainer and eval tests: 6 passed, not counting the CUDA-marked ones.\n\nThis is the smaller of the two loaders the experiment ports asked for.\nLoading a checkpoint into a model of another architecture, with a\ndeclared key map, is the separate warm-start change.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T06:42:12Z",
+          "tree_id": "112908cbf67d6abd147192983d8445a45b35788b",
+          "url": "https://github.com/m2lines/Samudra/commit/001eec7ed199b21fe4707f2cc5be143b757285a6"
+        },
+        "date": 1798873573364,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.00291062133013,
+            "unit": "iter/sec",
+            "range": "stddev: 0.001561652992819299",
+            "extra": "mean: 997.0978258000002 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3323078559692101,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008799411517987509",
+            "extra": "mean: 3.0092577771999913 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.0568650834488751,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07299562011861",
+            "extra": "mean: 17.585483733600007 sec\nrounds: 5"
           }
         ]
       }

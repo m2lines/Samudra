@@ -28,9 +28,11 @@ import pathlib
 
 import dask
 import dask.diagnostics
+import fsspec
 import xarray as xr
 from dask.distributed import LocalCluster
 from tenacity import retry, stop_after_attempt, wait_exponential
+from zarr.storage import FSStore  # type: ignore[import-untyped]
 
 from samudra.utils.data import compact_dataset
 
@@ -44,10 +46,38 @@ def source_store(root: str, name: str) -> str:
     return f"{root.rstrip('/')}/{name}.zarr"
 
 
+def is_remote(path: str) -> bool:
+    """Return whether ``path`` is a URL rather than a local path."""
+    return "://" in path
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
 def robust_open_dataset(target: str, **kwargs) -> xr.Dataset:
     """Open ``target``, retrying transient failures; raise the last error after five tries."""
+    if is_remote(target):
+        # By default zarr takes any OSError, a timeout included, for a chunk that
+        # was never written, and fills it in. Only a missing object is one.
+        store = FSStore(target, mode="r", exceptions=(KeyError,))
+        return xr.open_dataset(store, **kwargs)
     return xr.open_dataset(target, **kwargs)
+
+
+def write_store(data: xr.Dataset, dest: str, name: str) -> None:
+    """Write ``data`` to ``<name>.zarr``, with a ``<name>.zarr.partial`` until it is complete.
+
+    Locally that is the copy itself, renamed at the end. Object stores cannot rename,
+    so there it is an empty marker beside the copy.
+    """
+    target = os.path.join(dest, f"{name}.zarr")
+    partial = f"{target}.partial"
+    if is_remote(dest):
+        fs, marker = fsspec.url_to_fs(partial)
+        fs.pipe_file(marker, b"")
+        data.to_zarr(target, zarr_format=2)
+        fs.rm_file(marker)
+    else:
+        data.to_zarr(partial, mode="w", zarr_format=2)
+        os.rename(partial, target)
 
 
 def main(args: argparse.Namespace) -> None:
@@ -57,8 +87,16 @@ def main(args: argparse.Namespace) -> None:
         client = cluster.get_client()  # noqa: F841
 
     # Ensure the path/to/dest exists
-    if not args.dest.startswith("gs://") and not args.dest.startswith("s3://"):
+    if not is_remote(args.dest):
         pathlib.Path(args.dest).mkdir(parents=True, exist_ok=True)
+
+    names = ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms")
+    for name in names:
+        fs, target = fsspec.url_to_fs(os.path.join(args.dest, f"{name}.zarr"))
+        if fs.exists(target):
+            raise FileExistsError(
+                f"{target} already exists: delete it to copy it again"
+            )
 
     time_slice = slice(args.time_start, args.time_end)
     output_chunks = dict(time=args.write_time_chunks, lev=19)
@@ -66,13 +104,11 @@ def main(args: argparse.Namespace) -> None:
     # Open every store before writing any, so a source that lacks one (e.g. a
     # release from before the increment RMS existed) fails before copying.
     sources = {}
-    for name in ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms"):
+    for name in names:
         source = source_store(args.source or DEFAULT_DATA_ROOT, name)
-        if name == "OM4":
-            data = robust_open_dataset(source, engine="zarr", chunks={"time": 700})
-            sources[name] = data.isel(time=time_slice)
-        else:
-            sources[name] = robust_open_dataset(source, engine="zarr", chunks={})
+        # The store's own chunks, so that only those inside the slice are read.
+        data = robust_open_dataset(source, engine="zarr", chunks={})
+        sources[name] = data.isel(time=time_slice) if name == "OM4" else data
 
     for name, data in sources.items():
         if args.compact_variables:
@@ -81,7 +117,7 @@ def main(args: argparse.Namespace) -> None:
             data = data.chunk(output_chunks)
 
         with dask.diagnostics.ProgressBar():
-            data.to_zarr(os.path.join(args.dest, f"{name}.zarr"), zarr_format=2)
+            write_store(data, args.dest, name)
 
 
 if __name__ == "__main__":

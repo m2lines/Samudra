@@ -439,6 +439,10 @@ We recommend two methods for acquiring the dataset locally.
    # Copies OM4.zarr, OM4_means.zarr, OM4_stds.zarr and OM4_increment_rms.zarr into ./data_cache/om4_onedeg_10/
    ```
 
+   A read that fails stops the copy. A dataset that is not complete yet is called `<name>.zarr.partial`, and the next run
+   starts it again. In a bucket the unfinished copy keeps its own name, and an empty `<name>.zarr.partial` stands beside it:
+   delete both before you copy again.
+
 2. If you would like to get whole datasets for training, we recommend copying them with [`rclone`](https://rclone.org/):
 
    ```shell

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798869754580,
+  "lastUpdate": 1798869756975,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -33555,6 +33555,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.130288734146355",
             "extra": "mean: 12.436003065999989 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3bd137a68b1ffb43d7c569901a83eb1ef5e3e506",
+          "message": "Let a preemptible fine-tune resume from its own checkpoint (#1186)\n\nA fine-tune can now run with `preemptible: true`, the default. Until now\nthat combination stopped at job start on a bare `assert`, so every\nfine-tune config had to remember `preemptible: false`, and a requeued\nfine-tune began again from the base weights. Written by Claude Code\n(Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n**Behaviour.** `build_trainer` decides per launch:\n\n- No checkpoint of its own in `nets_dir` yet: a fine-tune starts from\n`resume_ckpt_path` (the base run), with a fresh EMA, as before.\n- A latest checkpoint of its own exists (a Slurm requeue): it resumes\nthat checkpoint as any preempted run does, restoring the optimizer, EMA,\nepoch, schedule, checkpoint monitor and W&B run.\n\n`cfg.finetune` is no longer read after that decision; a local `finetune`\ncarries it.\n\n**Only its own checkpoint.** A fine-tune's checkpoints record the\ncheckpoint it started from (`finetuned_from`). A requeue resumes the\nlatest checkpoint only if it records the same one, and otherwise raises\nan error telling the user to pick another `experiment.name`. Without\nthis, a fine-tune that kept its base run's `experiment.name` would take\nthe base's checkpoint for its own and silently resume the base run. An\nadversarial review caught that.\n\n**Why not reject the combination at validation instead?** That was the\nfirst idea, but it keeps the default (`preemptible: true`) unusable for\nfine-tunes and still loses progress on requeue. Resuming is a few lines\nand makes the default right.\n\n**Test.** `test_a_requeued_finetune_resumes_from_its_own_checkpoint`: a\nbase run trains an epoch; a fine-tune in another run directory starts\nfrom it (EMA update count 0), trains an epoch; a second `build_trainer`\non the same config resumes at epoch 2 with the fine-tune's EMA. Without\nthe change, the second build fine-tunes from the base again.\n`test_a_finetune_in_its_base_run_s_directory_refuses_to_resume_the_base`\ncovers the base's checkpoint sitting in the fine-tune's run directory.\n\n`docs/torch.md` notes that fine-tunes resume the same way.\n\nSurfaced by the Δ-norm 2→2 experiment port (#1136).\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T05:38:15Z",
+          "tree_id": "18d402de18521b43ece6ebc906c7a25a572a73c0",
+          "url": "https://github.com/m2lines/Samudra/commit/3bd137a68b1ffb43d7c569901a83eb1ef5e3e506"
+        },
+        "date": 1798869756570,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9991531958849421,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0038768965431171696",
+            "extra": "mean: 1.0008475218000057 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33906396208300876,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005840041733796637",
+            "extra": "mean: 2.949296038 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08176135334990098,
+            "unit": "iter/sec",
+            "range": "stddev: 0.048920098516384646",
+            "extra": "mean: 12.230717313599985 sec\nrounds: 5"
           }
         ]
       }

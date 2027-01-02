@@ -39,35 +39,29 @@ import torch.nn.functional as F
 from pydantic import Field, model_validator
 
 import samudra as sam
-from samudra.config import BaseModelConfig, LossConfig, RolloutObjectiveConfig
-from samudra.config_base import BaseConfig
-from samudra.curriculum import TrainStage
 
 # Library gap: ModelBatch, what every objective's loss receives, isn't in
 # samudra's public namespace (nor is TrainBatchOutput, what it returns).
-from samudra.datasets import ModelBatch
+from samudra import ModelBatch
+from samudra.config import BaseModelConfig, LossConfig, RolloutObjectiveConfig
+from samudra.config_base import BaseConfig
+from samudra.curriculum import TrainStage
 from samudra.objective import Rollout, TrainBatchOutput, Window
 from samudra.utils.loss import LossFnWithContext
+from samudra.variables import VariableView
 
 logger = logging.getLogger(__name__)
 
 
-def cell_area(ctx: sam.StepContext, dtype: torch.dtype, device: torch.device):
-    """Each grid row's relative cell area, ``cos(lat)``, zero on pole rows."""
-    # Library gap: the step context carries 1-D latitudes but no cell areas, so
-    # every area-weighted loss rebuilds cos(lat) and can't run on OM4's native
-    # tripolar or LLC4320's lat-lon-cap grid.
-    lat = ctx.output_resolution_cpu[0]
-    if lat.ndim != 1:
-        raise ValueError(
-            f"cell areas need 1-D latitudes, got latitudes of shape {tuple(lat.shape)}"
-        )
-    lat = lat.to(device=device, dtype=dtype)
-    # cos(90°) isn't exactly zero in floating point.
-    return torch.cos(torch.deg2rad(lat)).clamp_min(0).masked_fill(lat.abs() >= 90, 0)
-
-
-# Error-persistence labels, and the rollout loop both objectives share.
+def wet_area(ctx: sam.StepContext, device: torch.device) -> torch.Tensor:
+    """Each prediction channel's wet cells' areas, zero on land, float64:
+    ``(1|B, channels, y, x)``, from the step's geometry, so any grid works.
+    """
+    area = ctx.geometry.area
+    if area is None:
+        raise ValueError("this grid's cell areas are unknown (see samudra.Geometry)")
+    wet = ctx.label_mask.to(device=device, dtype=torch.bool)
+    return torch.where(wet, area.to(device, torch.float64)[:, None], 0.0)
 
 
 def error_persistent_label(
@@ -105,6 +99,15 @@ class LabelledRollout(Rollout):
         self.error_persistence = error_persistence
         self.penalty = penalty
 
+    @property
+    def metric_names(self) -> tuple[str, ...]:  # type: ignore[override]
+        """The band bias penalty and each band's rollout-mean signed error;
+        none without the penalty.
+        """
+        if self.penalty is None:
+            return ()
+        return ("band_bias", *self.penalty.band_names)
+
     def window(self, stage: TrainStage) -> Window:
         if self.error_persistence and stage.length == 1:
             # Library gap: an objective's config can't see the run's curriculum,
@@ -118,9 +121,9 @@ class LabelledRollout(Rollout):
         return super().window(stage)
 
     def loss(self, emulator: sam.Emulator, batch: ModelBatch) -> TrainBatchOutput:
-        # Library gap: Rollout.loss is one loop with no seam for a step's label
-        # or for a term over the whole rollout, so this copies the loop.
-        state = emulator.start(batch[0].prognostic, batch.ctx)
+        # The rollout recipe (docs/concepts/rollout-recipe.md), copied to change
+        # a step's label and to add a term over the whole rollout.
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         n_var = state.history.shape[1] // emulator.input_steps
         loss_per_channel: torch.Tensor | None = None
         band_errors = []
@@ -136,7 +139,7 @@ class LabelledRollout(Rollout):
                     state.history, step.prognostic, label, n_var
                 )
             step_loss = self.loss_fn(
-                *emulator.loss_coordinates(state.history, pred, label), batch.ctx
+                *emulator.loss_coordinates(state, pred, label, batch.ctx)
             )
             loss_per_channel = (
                 step_loss if loss_per_channel is None else loss_per_channel + step_loss
@@ -150,12 +153,16 @@ class LabelledRollout(Rollout):
 
         assert loss_per_channel is not None  # A window has at least one step.
         loss = loss_per_channel.mean()
+        metrics: dict[str, torch.Tensor] = {}
         if self.penalty is not None:
-            # Library gap: TrainBatchOutput holds only the loss and its channels,
-            # and plugin callbacks run after the W&B logger, so the penalty and
-            # its band errors can't be logged per batch.
-            loss = loss + self.penalty(band_errors)
-        return TrainBatchOutput(loss, loss_per_channel)
+            penalty, mean_error = self.penalty(band_errors)
+            loss = loss + penalty
+            metrics["band_bias"] = penalty.detach()
+            for name, error in zip(self.penalty.band_names, mean_error.detach()):
+                metrics[name] = error.float()
+        return TrainBatchOutput(
+            loss, loss_per_channel=loss_per_channel, metrics=metrics
+        )
 
 
 @sam.register_objective("error_persistence")
@@ -198,7 +205,10 @@ def block_mean_error(
     wet = torch.broadcast_to(
         ctx.label_mask.to(device=pred.device, dtype=torch.bool), pred.shape
     )
-    weight = wet * cell_area(ctx, dtype, pred.device)[:, None]
+    # The scores don't depend on the areas' scale, so they run in ``dtype``
+    # relative to the largest cell.
+    area = wet_area(ctx, pred.device)
+    weight = torch.broadcast_to((area / area.max()).to(dtype), pred.shape)
     error = pred.to(dtype).masked_fill(~wet, 0) - target.to(dtype).masked_fill(~wet, 0)
 
     height, width = pred.shape[-2:]
@@ -250,7 +260,7 @@ class MultiscaleLoss:
         assert isinstance(blocks, torch.Tensor)
         if self.land_counts_as_zero:
             wet = ctx.label_mask.to(device=pred.device, dtype=blocks.dtype)
-            blocks = blocks * wet.mean(dim=(-2, -1))
+            blocks = blocks * wet.mean(dim=(-2, -1)).mean(dim=0)
         return loss + blocks.to(loss.dtype)
 
 
@@ -340,6 +350,13 @@ class BandBiasPenalty:
                 f"every band must overlap a level; levels reach "
                 f"{float((top + dz64)[-1])} m and the band edges are {list(band_edges_m)}"
             )
+        edges = [f"{edge:g}" for edge in band_edges_m] + ["bottom"]
+        self.band_names = tuple(
+            f"band_error_{top}_{bottom}m"
+            if bottom != "bottom"
+            else f"band_error_{top}m_bottom"
+            for top, bottom in zip(edges, edges[1:])
+        )
         self.channels = torch.tensor(list(channels), dtype=torch.long)
         self.std = torch.tensor(std, dtype=torch.float64)
         self.dz = dz64
@@ -360,27 +377,30 @@ class BandBiasPenalty:
         steps = channels // self.num_prognostic
         device = pred.device
         idx = self.channels.to(device)
-        wet = ctx.label_mask.to(device=device, dtype=torch.bool).reshape(
-            steps, self.num_prognostic, height, width
-        )[:, idx]
+        # Each cell's area where its level is wet: (1|B, step, level, y, x).
+        area = wet_area(ctx, device)
+        area = area.reshape(-1, steps, self.num_prognostic, height, width)[:, :, idx]
         shape = (batch, steps, self.num_prognostic, height, width)
-        p = pred.reshape(shape)[:, :, idx].masked_fill(~wet, 0)
-        t = target.reshape(shape)[:, :, idx].masked_fill(~wet, 0)
-        area = wet * cell_area(ctx, torch.float64, device)[:, None]
+        error = (pred.reshape(shape) - target.reshape(shape))[:, :, idx]
+        # where, not a product: land's values, NaN included, never reach a sum.
         # Sums accumulate in float64: the bias is a tiny fraction of the field.
-        level_error = ((p - t) * area).sum(dim=(-2, -1), dtype=torch.float64)
-        level_error = level_error * self.std.to(device)
+        weighted = torch.where(area > 0, error.double() * area, 0.0)
+        level_error = weighted.sum(dim=(-2, -1)) * self.std.to(device)
         volume = (area.sum(dim=(-2, -1)) * self.dz.to(device)).sum(dim=-1)
         band_error = level_error @ self.thickness.to(device).T  # (batch, step, band)
         safe = volume.clamp_min(torch.finfo(torch.float64).tiny)
-        return (band_error / safe[None, :, None]).mean(dim=1)
+        return (band_error / safe[:, :, None]).mean(dim=1)
 
-    def __call__(self, step_errors: Sequence[torch.Tensor]) -> torch.Tensor:
-        """The penalty for a rollout, from each step's ``signed_errors``."""
+    def __call__(
+        self, step_errors: Sequence[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The penalty for a rollout, from each step's ``signed_errors``, and
+        each band's rollout-mean signed error, ``(band,)``.
+        """
         mean_error = torch.stack(list(step_errors)).mean(dim=(0, 1))
         steps = len(step_errors)
         penalty = self.weight * steps * ((mean_error / self.scale) ** 2).sum()
-        return penalty.to(torch.float32)
+        return penalty.to(torch.float32), mean_error
 
 
 @sam.register_objective("band_bias")
@@ -421,19 +441,16 @@ class BandBiasConfig(RolloutObjectiveConfig):
                 "one source's std, so it needs exactly one training source"
             )
         names = list(data.layout.prognostic_var_names)
-        # Library gap: the data layout has no lookup from (variable, level) to
-        # channel, so this parses channel names.
-        levels = {}
-        for index, name in enumerate(names):
-            var, sep, level = name.rpartition("_")
-            if sep and level.isdigit() and var == self.variable:
-                levels[int(level)] = index
-        if sorted(levels) != list(range(len(levels))) or not levels:
+        view = VariableView.of(names, steps=1)
+        levels = view.levels_of(self.variable)
+        if sorted(levels) != list(range(len(levels))):
             raise ValueError(
                 f"the band bias penalty needs every level of {self.variable!r} from "
-                f"the surface down; the prognostic channels are {names}"
+                f"the surface down; it has levels {levels}"
             )
-        channels = [levels[k] for k in range(len(levels))]
+        channels = [
+            view.index(self.variable, depth_level=k) for k in range(len(levels))
+        ]
         std = data.primary_source.statistics(names).std
         penalty = BandBiasPenalty(
             channels=channels,

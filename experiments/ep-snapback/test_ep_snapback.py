@@ -17,8 +17,8 @@ import pytest
 import torch
 
 import samudra as sam
+from samudra import ModelBatch
 from samudra.config import TrainConfig
-from samudra.datasets import ModelBatch
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
 
@@ -29,10 +29,24 @@ from tests.conftest import TEST_CONFIGS_DIR, cache_dir, cached_data_source  # no
 
 
 def grid(mask: list[list[bool]]) -> sam.StepContext:
-    """One channel on a grid of equal-area cells (every latitude 0)."""
-    label_mask = torch.tensor([mask])
-    lat, lon = torch.zeros(label_mask.shape[1]), torch.arange(label_mask.shape[2])
-    return sam.StepContext(label_mask, (lat, lon), (lat, lon))
+    """One surface channel on a grid of unit-area cells."""
+    wet = torch.tensor([mask])
+    lat = torch.linspace(-10.0, 10.0, wet.shape[1])
+    lon = torch.arange(wet.shape[2]) * (360.0 / wet.shape[2])
+    return sam.StepContext(
+        geometry=sam.Geometry.from_grid(
+            lat=lat,
+            lon=lon,
+            wet=wet,
+            thickness=[10.0],
+            grid_type="gaussian",
+            area=torch.ones(wet.shape[1:]),
+        ),
+        variables=sam.Variables.of(
+            prognostic=["x"], forcing=["f"], input_steps=1, output_steps=1
+        ),
+        grid=sam.BatchGrid((lat, lon), (lat, lon)),
+    )
 
 
 ALL_WET = grid([[True, True], [True, True]])
@@ -52,7 +66,7 @@ class PlusOne(torch.nn.Module):
 def rollout_loss(objective, steps: int, b: float) -> tuple[torch.Tensor, torch.Tensor]:
     """The loss of a rollout over data u_k = k, and its gradient in ``b``."""
     network = PlusOne(b)
-    emulator = sam.Emulator(network, out_channels=1, input_steps=1)
+    emulator = sam.Emulator(network, out_channels=1, input_steps=1, output_steps=1)
     batch = ModelBatch(ALL_WET)
     for k in range(steps):
         state = torch.full((1, 1, 2, 2), float(k))
@@ -95,7 +109,8 @@ def test_a_perfect_prediction_costs_nothing_and_land_is_ignored():
     penalty = penalty_for_one_level(weight=1.0, scale=1.0)
 
     assert multiscale(state, state, ctx).item() == 0
-    assert penalty([penalty.signed_errors(state, state, ctx)]).item() == 0
+    cost, _ = penalty([penalty.signed_errors(state, state, ctx)])
+    assert cost.item() == 0
 
 
 def test_the_global_block_charges_a_shared_error_by_cell_count_and_not_a_cancelling_one():
@@ -130,12 +145,15 @@ def test_band_bias_squares_the_rollout_mean_signed_error():
     label = torch.zeros(1, 1, 2, 2)
 
     def cost(errors):
-        return penalty(
+        cost, mean_error = penalty(
             [penalty.signed_errors(label + err, label, ALL_WET) for err in errors]
-        ).item()
+        )
+        return cost.item(), mean_error.item()
 
-    assert cost([e] * steps) == pytest.approx(weight * steps * (2 * e / scale) ** 2)
-    assert cost([e, -e] * (steps // 2)) == pytest.approx(0, abs=1e-12)
+    assert cost([e] * steps) == pytest.approx(
+        (weight * steps * (2 * e / scale) ** 2, 2 * e)
+    )
+    assert cost([e, -e] * (steps // 2)) == pytest.approx((0, 0), abs=1e-12)
 
 
 @pytest.fixture(scope="module")

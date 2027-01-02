@@ -116,28 +116,36 @@ before averaging, a missing std conversion, or a missing effective cell count ea
 
 ## Library gaps this experiment shows
 
-Each is marked `# Library gap:` in `ep_snapback.py`.
+Updated for the 0.6 API. The open ones are marked `# Library gap:` in `ep_snapback.py`.
 
-- **No seam in the rollout loop.** `Rollout.loss` is one loop with no hook for a step's label or for a term over the
-  whole rollout, so both objectives copy it, about 30 lines.
+Still open:
+
 - **Objectives don't compose.** Error-persistence labels and the band bias penalty are separate objectives; using both
   would need a third. A rollout with pluggable label and penalty parts would make them independent choices.
-- **An objective can't report metrics.** `TrainBatchOutput` holds only the loss and its per-channel parts, and plugin
-  callbacks run after the W&B logger, so the band bias penalty and its band errors can't be logged per batch.
-- **No cell areas in the step context.** Area-weighted losses rebuild `cos(lat)` from 1-D latitudes, so they can't run on
-  OM4's native tripolar grid or LLC4320's lat-lon-cap grid.
 - **A batch doesn't name its source.** A loss in physical units can't pick the right source's statistics, so the band
   bias penalty refuses multi-source training.
-- **No channel lookup by variable and level.** The band bias penalty parses `thetao_0`, `thetao_1`, … from channel
-  names to find each level's channel.
 - **An objective config can't see the rest of the run's config.** It can't reject error-persistence labels when no
   curriculum stage rolls out past one step, where they do nothing; this port warns per stage instead.
 - **A loss can't declare that it is dynamically weighted.** `TrainConfig` checks for `DynamicLossConfig` by class, so a
   plugin loss wrapping `DynamicLoss` would slip past the check that `validation_loss` scoring can't use one.
 - **No config inheritance.** `!include` can fill a field but can't extend a config, so the three fine-tune configs
   repeat their 25 shared top-level lines.
-- **`ModelBatch` and `TrainBatchOutput` aren't public.** Every objective receives and returns them, but they come from
-  `samudra.datasets` and `samudra.objective`, not the `samudra` namespace.
+- **Metric names are fixed per objective class.** The band bias penalty's band errors depend on the configured band
+  edges, so `LabelledRollout` overrides the `metric_names` class attribute with a property, under a
+  `type: ignore[override]`.
+
+Resolved by the 0.6 API:
+
+- *No seam in the rollout loop.* Both objectives copy the documented rollout recipe (`docs/concepts/rollout-recipe.md`),
+  which is how the library means a step's label or a whole-rollout term to be changed. The recipe is about 20 lines.
+- *An objective couldn't report metrics.* The band bias objective reports the penalty and each band's rollout-mean
+  signed error as `train/batch/band_bias` and `train/batch/band_error_<top>_<bottom>m`.
+- *No cell areas in the step context.* Both area-weighted losses read each cell's area from `ctx.geometry`, so they run
+  on any grid the data describes, not only a rectilinear one.
+- *No channel lookup by variable and level.* The band bias penalty finds its channels with `VariableView.levels_of` and
+  `index`, instead of parsing channel names.
+- *`ModelBatch` and `TrainBatchOutput` weren't public.* `ModelBatch` is `samudra.ModelBatch`, and `TrainBatchOutput` is
+  in the public `samudra.objective` module.
 
 ## Plugin or library? A recommendation for each feature PR
 
@@ -145,8 +153,9 @@ All three feature PRs patch `BaseModel.forward`, `stepper.train_batch` and the o
 those with the emulator, objectives and the registries, and none of the three merges cleanly. Each would need a
 rewrite either way, and the rewrite is the plugin in this directory.
 
-- **Error-persistence labels** (`feature/rollout-error-persistence`): **keep it a plugin**, and merge a small library
-  seam instead: a per-step label hook on `Rollout`, which would shrink this objective to about ten lines. The label is
+- **Error-persistence labels** (`feature/rollout-error-persistence`): **keep it a plugin.** With the rollout recipe, the
+  objective is the recipe plus a two-line label change, so the per-step label hook this section once asked for isn't
+  needed. The label is
   one of a growing family: the fine-tune experiments already added blends of the two labels at fixed and ramped
   weights. The feature PR's `rollout_label` setting would have to grow with each, while the objective registry takes
   them as they come. The evidence for it is mixed so far: one-step skill improves slightly, but the snap-back fine-tunes
@@ -156,8 +165,8 @@ rewrite either way, and the rewrite is the plugin in this directory.
   rollouts unstable without fixing heat uptake, so nothing argues for the library maintaining it. Its rollout-validation
   metrics, the signed global-mean error by variable and depth band, are a different matter: they are a cheap drift
   diagnostic any run could use, and deserve their own library PR.
-- **Band bias penalty** (`feature/signed-band-bias-loss`): **keep it a plugin**, and merge the seams it needed: a way
-  for an objective to report per-batch metrics, cell areas in the step context, and a hook in `Rollout` for terms over
-  the whole rollout. The feature PR threads a `rollout_penalty` argument through the model, stepper and trainer, which
+- **Band bias penalty** (`feature/signed-band-bias-loss`): **keep it a plugin.** The seams it needed (per-batch metrics,
+  cell areas in the step context, and a way to add a term over the whole rollout) have landed as declared metrics,
+  `ctx.geometry` and the rollout recipe. The feature PR threads a `rollout_penalty` argument through the model, stepper and trainer, which
   is the shape the objective API was built to replace. Its results are still pending. If it fixes heat uptake, promote
   it to a built-in objective then, written on the seams above.

@@ -48,21 +48,27 @@ def source(bucket):
 
 @pytest.fixture
 def reads(monkeypatch):
-    """The paths read so far. A path that ends with an entry of ``reads.failing`` times out."""
+    """The paths read so far.
+
+    The first ``reads.timeouts`` reads of a path that ends with an entry of ``reads.failing`` time out.
+    """
 
     class Reads(list):
         failing: tuple[str, ...] = ()
+        timeouts: float = float("inf")
 
     seen = Reads()
     cat_file = MemoryFileSystem.cat_file
 
     def read(self, path, *args, **kwargs):
         seen.append(path)
-        if path.endswith(seen.failing):
+        if path.endswith(seen.failing) and seen.count(path) <= seen.timeouts:
             raise TimeoutError(path)
         return cat_file(self, path, *args, **kwargs)
 
     monkeypatch.setattr(MemoryFileSystem, "cat_file", read)
+    retrying = clone_data.robust_load.retry  # type: ignore[attr-defined]
+    monkeypatch.setattr(retrying, "sleep", lambda seconds: None)
     return seen
 
 
@@ -105,6 +111,14 @@ def test_a_read_that_times_out_stops_the_copy(source, reads, tmp_path, chunk):
     assert not list(tmp_path.glob("*.partial"))
 
 
+def test_a_read_that_times_out_three_times_is_tried_again(source, reads, tmp_path):
+    reads.failing = ("OM4.zarr/zos/3.0.0", "OM4.zarr/mask_0/0.0", "OM4_stds.zarr/zos/0")
+    reads.timeouts = 3
+    clone(source, tmp_path)
+    assert [sum(p.endswith(chunk) for p in reads) for chunk in reads.failing] == [4] * 3
+    assert_complete(source, tmp_path)
+
+
 def test_only_the_chunks_of_the_slice_are_read(source, reads, tmp_path):
     clone(source, tmp_path, time_start=4, time_end=6)
     chunks = {path.rsplit("/", 1)[1] for path in reads if "/OM4.zarr/zos/" in path}
@@ -122,12 +136,12 @@ def test_a_chunk_that_was_never_written_is_filled(source, tmp_path):
     ]
 
 
-def test_a_remote_copy_has_a_marker_until_it_is_complete(source, bucket, reads):
+def test_a_remote_copy_is_written_under_its_own_name(source, bucket, reads):
     fs, dest = fsspec.url_to_fs(f"{bucket}/dest")
     reads.failing = ("source/OM4.zarr/zos/3.0.0",)
     with pytest.raises(TimeoutError):
         clone(source, f"{bucket}/dest")
-    assert fs.glob(f"{dest}/*.partial") == [f"{dest}/OM4.zarr.partial"]
+    assert fs.glob(f"{dest}/*") == [f"{dest}/OM4.zarr"]
 
     reads.failing = ()
     fs.rm(dest, recursive=True)

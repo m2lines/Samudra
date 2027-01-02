@@ -26,11 +26,9 @@ import argparse
 import os
 import pathlib
 
-import dask
-import dask.diagnostics
 import fsspec
 import xarray as xr
-from dask.distributed import LocalCluster
+from dask.distributed import Client, LocalCluster, progress
 from tenacity import retry, stop_after_attempt, wait_exponential
 from zarr.storage import FSStore  # type: ignore[import-untyped]
 
@@ -51,7 +49,10 @@ def is_remote(path: str) -> bool:
     return "://" in path
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
+robust = retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
+
+
+@robust
 def robust_open_dataset(target: str, **kwargs) -> xr.Dataset:
     """Open ``target``, retrying transient failures; raise the last error after five tries."""
     if is_remote(target):
@@ -62,30 +63,40 @@ def robust_open_dataset(target: str, **kwargs) -> xr.Dataset:
     return xr.open_dataset(target, **kwargs)
 
 
-def write_store(data: xr.Dataset, dest: str, name: str) -> None:
-    """Write ``data`` to ``<name>.zarr``, with a ``<name>.zarr.partial`` until it is complete.
+@robust
+def robust_load(variable: xr.Variable) -> None:
+    """Read ``variable`` into memory, retrying as ``robust_open_dataset`` does."""
+    variable.load()
 
-    Locally that is the copy itself, renamed at the end. Object stores cannot rename,
-    so there it is an empty marker beside the copy.
+
+def write_store(data: xr.Dataset, target: str, client: Client) -> None:
+    """Write ``data`` to ``target``, trying each failed chunk up to three more times.
+
+    On the local file system the copy is called ``<target>.partial`` until it is complete.
     """
-    target = os.path.join(dest, f"{name}.zarr")
-    partial = f"{target}.partial"
-    if is_remote(dest):
-        fs, marker = fsspec.url_to_fs(partial)
-        fs.pipe_file(marker, b"")
-        data.to_zarr(target, zarr_format=2)
-        fs.rm_file(marker)
-    else:
-        data.to_zarr(partial, mode="w", zarr_format=2)
-        os.rename(partial, target)
+    path = target if is_remote(target) else f"{target}.partial"
+    delayed = data.to_zarr(
+        path, mode=None if path == target else "w", zarr_format=2, compute=False
+    )
+    write = client.compute(delayed, retries=3)
+    progress(write, notebook=False)
+    write.result()
+    if path != target:
+        os.rename(path, target)
 
 
 def main(args: argparse.Namespace) -> None:
     """Clones slice of Samudra data at the `dest_root` directory."""
-    if args.local_cluster:
-        cluster = LocalCluster()
-        client = cluster.get_client()  # noqa: F841
+    # Only the distributed scheduler retries; dask's own ignores ``retries``.
+    with (
+        LocalCluster(processes=args.local_cluster) as cluster,
+        cluster.get_client() as client,
+    ):
+        clone(args, client)
 
+
+def clone(args: argparse.Namespace, client: Client) -> None:
+    """Copy each dataset with ``client``."""
     # Ensure the path/to/dest exists
     if not is_remote(args.dest):
         pathlib.Path(args.dest).mkdir(parents=True, exist_ok=True)
@@ -108,6 +119,10 @@ def main(args: argparse.Namespace) -> None:
         source = source_store(args.source or DEFAULT_DATA_ROOT, name)
         # The store's own chunks, so that only those inside the slice are read.
         data = robust_open_dataset(source, engine="zarr", chunks={})
+        # Scalars have no dask task that could be retried: writing would read them.
+        for variable in data.variables.values():
+            if variable.ndim == 0:
+                robust_load(variable)
         sources[name] = data.isel(time=time_slice) if name == "OM4" else data
 
     for name, data in sources.items():
@@ -116,8 +131,7 @@ def main(args: argparse.Namespace) -> None:
         if name == "OM4":
             data = data.chunk(output_chunks)
 
-        with dask.diagnostics.ProgressBar():
-            write_store(data, args.dest, name)
+        write_store(data, os.path.join(args.dest, f"{name}.zarr"), client)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,9 @@ uv run pytest experiments/delta-norm-2to2/test_configs.py
 
 ## Library gaps this experiment shows
 
+Rechecked against the 0.6 API: all of these are still open. The first is the cheapest to fix: reject
+`preemptible` with `finetune` when the config validates, or let a fine-tune resume from its own checkpoint.
+
 - **Fine-tunes can't be preempted and resumed.** `preemptible` defaults to `true`, and with `finetune: true` it fails
   at job start on a bare `assert`, not at config validation. A fine-tune that restarts begins again from the base
   weights.

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798871937071,
+  "lastUpdate": 1798873031324,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16863,6 +16863,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.37726782705023265",
             "extra": "mean: 17.78612298139999 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "c7d867142835a09287802608caea5a7d9447a7d1",
+          "message": "!include names a bundled preset when no file is at its path (#1190)\n\n`!include` now falls back to a bundled preset when no file exists at the\npath, the same way the config argument already does. A config outside\nthe package can then write `data: !include data/om4.yaml`, without\nreaching into `../../../src/samudra/configs/` or copying the block.\nThree of the experiment ports did one or the other. Written by Claude\n(Opus 5.5) in Claude Code. Stacked on #1189, which also changes\n`config_base.py` and `docs/config.md`.\n\n<details>\n<summary>Details</summary>\n\n- `src/samudra/config_base.py`: the include constructor first resolves\nthe path relative to the including file, as before. If no file exists\nthere, it tries `samudra/configs/<path>` in the installed package. If\nneither exists, it raises `FileNotFoundError` naming the including file,\nthe path, and where it looked.\n- A file beside the config always wins, so existing configs load\nunchanged.\n- Bundled presets include each other by relative paths that exist, so\nthey never reach the fallback.\n- `docs/config.md`: the overview says how `!include` resolves.\n- `tests/test_config.py`: one test covers three cases:\n  - an include with no local file loads the bundled preset;\n  - a local file at the same path wins;\n  - a missing path raises.\n- Config preset and include tests: 18 passed, not counting the\nCUDA-marked ones.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T06:30:08Z",
+          "tree_id": "f4bc929d1b32a4c6b71caaa2298ee8152588c08e",
+          "url": "https://github.com/m2lines/Samudra/commit/c7d867142835a09287802608caea5a7d9447a7d1"
+        },
+        "date": 1798873028434,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0122737673988287,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005998526271165336",
+            "extra": "mean: 987.8750514000103 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3322564261969891,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0022034684999663805",
+            "extra": "mean: 3.0097235784000076 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05707212882374765,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04487859590314179",
+            "extra": "mean: 17.521687391199976 sec\nrounds: 5"
           }
         ]
       }

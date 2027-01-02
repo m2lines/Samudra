@@ -353,10 +353,12 @@ class Denoising(sam.Objective):
 
 **1.4 An objective sees the curriculum and its progress.**
 
-- `ObjectiveConfig.check(curriculum, model)` runs when the train config is validated, so a rollout
-  length, schedule or model that can't work fails before any job starts. It receives the two things
-  an objective depends on, rather than the whole run's config; the model is there because, for
-  example, a prior over the initial state needs an initializer that returns a distribution.
+- `ObjectiveConfig.build(loss, data, spec)` receives a `sam.ObjectiveSpec` with the run's curriculum and seed,
+  so a rollout length that can't work fails when the trainer is built, before the first epoch. The spec gains
+  fields with defaults, as `NetworkSpec` does, so adding the model config later (a prior over the initial state
+  needs an initializer that returns a distribution) won't break objectives. *Landed in place of the
+  `ObjectiveConfig.check(curriculum, model)` first proposed here, which would run when the config is validated;
+  such a check can still be added, compatibly.*
 - A loss that reweights its channels implements a small protocol (`update`, `raw_loss`,
   `loss_scale_per_channel`), and the config validator, `Rollout.after_batch` and the `LossScales`
   callback test for the protocol instead of the `DynamicLoss` class, so a loss that wraps it works
@@ -364,7 +366,7 @@ class Denoising(sam.Objective):
 - `after_batch` receives the same `TrainBatchProgress` that callbacks already get, extended with the
   epoch. Its `optimizer_stepped` says whether the batch ended in an update, so JEPA's
   teacher update runs once per update and works with gradient accumulation. The run's seed reaches an objective through its
-  config's `build`, like any other setting.
+  config's `build`, in the spec.
 - Objective state is saved and restored per rank when an objective asks for it (replay's
   buffers).
 - `samudra` exports `ModelBatch` and `TrainBatchOutput` (it already exports `RolloutStep` and

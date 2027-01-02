@@ -40,6 +40,7 @@ from samudra.emulator import Emulator
 from samudra.objective import (
     Objective,
     ObjectiveLoss,
+    ObjectiveSpec,
     TrainBatchOutput,
     Validates,
     Window,
@@ -874,7 +875,12 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
 
     emulator = cfg.model.build(data)
     loss_fn = cfg.loss.build(data, cfg.model, device)
-    objective = cfg.objective.build(loss_fn, data)
+    curriculum = cfg.curriculum()
+    objective = cfg.objective.build(
+        loss_fn,
+        data,
+        ObjectiveSpec(curriculum=curriculum, seed=cfg.experiment.rand_seed),
+    )
 
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
@@ -969,7 +975,6 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
         cfg.profiler.build(cfg.experiment.output_dir, device),
     ]
 
-    curriculum = cfg.curriculum()
     max_train_batches = DEBUG_TRAIN_BATCHES if cfg.debug else None
     schedule: ScheduleFactory | None = None
     if (scheduler := cfg.scheduler) is not None:

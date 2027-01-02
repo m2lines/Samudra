@@ -10,7 +10,7 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 import torch
 from typing_extensions import TypeVar
 
-from samudra.curriculum import TrainStage
+from samudra.curriculum import Curriculum, TrainStage
 from samudra.datasets import ModelBatch, TrainBatch
 from samudra.emulator import Emulator
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
@@ -18,6 +18,7 @@ from samudra.utils.train_progress import TrainBatchProgress
 
 __all__ = [
     "Objective",
+    "ObjectiveSpec",
     "reports_loss_per_channel",
     "ReportsMetrics",
     "Rollout",
@@ -25,6 +26,27 @@ __all__ = [
     "Validates",
     "Window",
 ]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ObjectiveSpec:
+    """What an objective is built for, besides its loss and data: the run's
+    curriculum and seed.
+
+    An objective config's ``build(loss, data, spec)`` receives one, so it can
+    check its settings against every stage's rollout length
+    (``spec.curriculum.stages``) before training starts, rather than at the
+    first ``window(stage)`` that can't meet them, and seed randomness of its
+    own from the run's ``seed``. Each rank gets the same seed; an objective
+    that wants a stream per rank combines it with the rank.
+
+    Read its fields by name. It gains fields as objectives need more of the
+    run, and every field added later has a default, so code that reads the
+    fields it needs, or builds a spec by hand, keeps working.
+    """
+
+    curriculum: Curriculum
+    seed: int
 
 
 @dataclasses.dataclass(frozen=True)

@@ -46,7 +46,7 @@ schedule or callback, and a config picks it by name with `type:`:
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
 | `model.pad` | `sam.register_padding` | `PaddingConfig` | the network's `sam.NetworkSpec` | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
-| `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
+| `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss, the data, and a `sam.ObjectiveSpec` (the curriculum and the run's seed) | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
 | `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the schedule's length in its `interval` (epochs, or optimizer updates) | the schedule |
 | `callbacks`, a list | `sam.register_callback` | `CallbackConfig` | the data and the run's output directory | the callback |

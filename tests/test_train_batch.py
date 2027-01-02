@@ -453,7 +453,7 @@ class RolloutOfDoubler:
 class _BuildsRolloutOfDoubler(ObjectiveConfig):
     # Never built: a registered objective's config may build an objective
     # that names the emulator it needs.
-    def build(self, loss: Any, data: Any) -> RolloutOfDoubler:
+    def build(self, loss: Any, data: Any, spec: Any) -> RolloutOfDoubler:
         return RolloutOfDoubler()
 
 

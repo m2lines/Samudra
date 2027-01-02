@@ -4,6 +4,7 @@
 
 import argparse
 import importlib.resources
+import logging
 import os
 import sys
 import textwrap
@@ -24,6 +25,8 @@ from pydantic_settings import (
     YamlConfigSettingsSource,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def register_include_constructor():
     """Set up yaml.safe_load to include other yaml files via !include."""
@@ -36,6 +39,17 @@ def register_include_constructor():
                 "To support includes, you must load a file object, not a string"
             )
         filename = os.path.normpath(os.path.join(os.path.dirname(name), node.value))
+        if not os.path.exists(filename):
+            # Like the config argument: a bundled preset by name, so a config
+            # outside the package can include one (`!include data/om4.yaml`).
+            bundled = importlib.resources.files("samudra") / "configs" / node.value
+            if not bundled.is_file():
+                raise FileNotFoundError(
+                    f"{name} includes {node.value}, which is neither at "
+                    f"{filename} nor a bundled preset"
+                )
+            filename = str(bundled)
+            logger.info(f"{name} includes the bundled preset {filename}")
         with open(filename) as f:
             return yaml.safe_load(f)
 

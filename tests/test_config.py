@@ -1027,3 +1027,21 @@ def test_validation_every_updates_loads_from_yaml_and_the_command_line(
     cfg = TrainConfig.from_yaml_and_cli([str(path), *args])
 
     assert (cfg.validation_every.epochs, cfg.validation_every.updates) == (None, 10)
+
+
+def test_an_include_names_a_bundled_preset_unless_a_file_is_there(tmp_path):
+    config = tmp_path / "train.yaml"
+    config.write_text("data: !include data/om4.yaml\n")
+    bundled = pathlib.Path(__file__).parents[1] / "src/samudra/configs/data/om4.yaml"
+
+    def load() -> object:
+        with open(config) as f:
+            return yaml.safe_load(f)["data"]
+
+    assert load() == yaml.safe_load(bundled.read_text())
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/om4.yaml").write_text("local: true\n")
+    assert load() == {"local": True}
+    config.write_text("data: !include data/missing.yaml\n")
+    with pytest.raises(FileNotFoundError, match="data/missing.yaml"):
+        load()

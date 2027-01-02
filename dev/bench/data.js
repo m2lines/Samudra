@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798869298789,
+  "lastUpdate": 1798869302987,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -33465,6 +33465,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.028181375850182572",
             "extra": "mean: 12.160897631600005 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "1499afc90245f149b4d6ef9749c10534f464cf3a",
+          "message": "Objective configs build with an ObjectiveSpec: the curriculum and the seed (#1188)\n\nAn objective config's `build` now receives a third argument,\n`sam.ObjectiveSpec`, holding the run's curriculum and seed. Before, an\nobjective whose settings couldn't meet a stage's rollout length failed\nonly at that stage's first `window(stage)`. Objectives with randomness\nof their own also had to carry a seed setting of their own. This changes\nthe signature every objective plugin implements, so it belongs before\nthe 0.6 freeze. Stacked on #1185. Written by Claude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n**API.**\n\n```python\n@dataclasses.dataclass(frozen=True, kw_only=True)\nclass ObjectiveSpec:          # samudra.objective, exported as sam.ObjectiveSpec\n    curriculum: Curriculum\n    seed: int\n\nclass ObjectiveConfig:\n    def build(self, loss, data, spec: ObjectiveSpec) -> Objective[ModelBatch, Any]: ...\n```\n\nLike `NetworkSpec`, it is read by field name and gains fields with\ndefaults, so adding one later (the model config, say) is compatible.\n`build_trainer` passes `cfg.curriculum()`, the same curriculum the\ntrainer uses, and `experiment.rand_seed`.\n\n**Why these two fields.** From the experiment ports:\n- Replay checks its lead caps against the stages and seeds its buffer.\n- Diffusion's one-step objective fails late on `steps: 4`.\n- EP snap-back's labels do nothing when no stage rolls out past one\nstep.\n\nThe model config (for an obs-task prior that needs a Gaussian\ninitializer) isn't exercised yet, so it's left for later. So is the\nrank: objective state per rank is a separate change.\n\n**Relation to the design doc.** `docs/design/extending-samudra.md` 1.4\nproposed `ObjectiveConfig.check(curriculum, model)`, run when the config\nis validated. The spec on `build` is the part that fixes the contract\nnow. A validation-time check can still be added later without breaking\nanything. The doc now says so.\n\n**Migration.** Every `ObjectiveConfig.build(self, loss, data)` gains\n`spec`. In the repo: the rollout objective, two tests, and the\nrollout-recipe doc. The experiment branches will follow once this lands.\n\n**Test.** `test_registered_types_build_the_trainer_s_parts` records the\nspec a registered objective receives and checks it equals\n`ObjectiveSpec(curriculum=cfg.curriculum(),\nseed=cfg.experiment.rand_seed)`.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T05:29:46Z",
+          "tree_id": "01cc15977d311489cca03ff25d30201288398bb5",
+          "url": "https://github.com/m2lines/Samudra/commit/1499afc90245f149b4d6ef9749c10534f464cf3a"
+        },
+        "date": 1798869302579,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9843914216946077,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01263398187518036",
+            "extra": "mean: 1.0158560689999945 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33541975289470044,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003914323218866021",
+            "extra": "mean: 2.9813390277999927 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08041168811979456,
+            "unit": "iter/sec",
+            "range": "stddev: 0.130288734146355",
+            "extra": "mean: 12.436003065999989 sec\nrounds: 5"
           }
         ]
       }

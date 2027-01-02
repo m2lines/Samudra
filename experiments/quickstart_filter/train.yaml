@@ -10,7 +10,7 @@ debug: false
 disk_mode: true
 save_freq: 1
 # Set by the launcher from the preflight's timing (--epochs).
-epochs: 30
+epochs: 40
 # Batch 8 keeps this quickstart comfortable on a free-tier Colab GPU.
 batch_size: 8
 learning_rate: 0.0006
@@ -47,7 +47,7 @@ data:
     type: cpu
     pin_mem: true
     concurrent_compute: true
-    num_workers: 8
+    num_workers: 14
     persistent_workers: true
   sources:
     - type: om4

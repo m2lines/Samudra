@@ -24,11 +24,19 @@ from samudra.objective import ReportsMetrics
 @dataclasses.dataclass(frozen=True)
 class DeclaredMetrics:
     """An objective's metric names: at least one, each non-empty, without
-    ``/``, and none repeated. Constructing one checks this, so every instance
-    holds valid names.
+    ``/``, and none repeated; and which of them are ``optional``, a batch
+    reporting them only when it has them. Constructing one checks this, so
+    every instance holds valid names.
+
+    Values are reduced as sums with counts, a ``(2, len(names))`` tensor of
+    each metric's summed values and the number of batches that reported it,
+    so a metric's mean is over the batches (on every rank) that reported it.
+    A required metric is reported by every batch, so its mean is the plain
+    mean.
     """
 
     names: tuple[str, ...]
+    optional: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         names = self.names
@@ -43,43 +51,61 @@ class DeclaredMetrics:
             )
         if len(set(names)) != len(names):
             raise ValueError(f"metric_names repeats a name: {names!r}")
+        if not isinstance(self.optional, tuple) or not set(self.optional) <= set(names):
+            raise ValueError(
+                f"optional_metric_names must be a tuple of metric_names, got "
+                f"{self.optional!r} for metric_names {names!r}"
+            )
 
     def stack(
         self, reported: Mapping[str, torch.Tensor], device: torch.device | str
     ) -> torch.Tensor:
-        """The reported values, in the order of ``names``, as one float32
-        tensor on ``device``.
+        """One batch's values as sums with counts: a float32 ``(2,
+        len(names))`` tensor on ``device``, in the order of ``names``, whose
+        first row is the reported values (0 for an optional metric the batch
+        left out) and whose second is 1 where reported.
 
         Every rank stacks the same names in the same order, so one collective
-        reduces them all. An objective may report its metrics on any device (a
-        constant is often a CPU tensor); they move to the trainer's, where the
-        collective and the running sums are. A name missing from ``reported``,
-        an undeclared key, or a value that isn't a 0-d tensor is an error.
+        (a sum) reduces them all. An objective may report its metrics on any
+        device (a constant is often a CPU tensor); they move to the trainer's,
+        where the collective and the running sums are. A required name missing
+        from ``reported``, an undeclared key, or a value that isn't a 0-d
+        tensor is an error.
         """
-        if (keys := set(reported)) != set(self.names):
+        keys = set(reported)
+        missing = set(self.names) - set(self.optional) - keys
+        if missing or keys - set(self.names):
             raise ValueError(
-                f"An objective must report exactly its metric_names {self.names} "
-                f"on every batch; missing {sorted(set(self.names) - keys)}, "
-                f"undeclared {sorted(keys - set(self.names))}"
+                f"An objective must report its metric_names {self.names} on every "
+                f"batch, except optional ones {self.optional}; missing "
+                f"{sorted(missing)}, undeclared {sorted(keys - set(self.names))}"
             )
-        if shaped := {
-            n: tuple(reported[n].shape) for n in self.names if reported[n].dim()
-        }:
+        if shaped := {n: tuple(v.shape) for n, v in reported.items() if v.dim()}:
             raise ValueError(f"Metrics must be 0-d tensors, got shapes {shaped}")
-        return torch.stack(
-            [reported[n].detach().to(device, torch.float32) for n in self.names]
+        zero = torch.zeros((), device=device)
+        values = torch.stack(
+            [
+                reported[n].detach().to(device, torch.float32) if n in keys else zero
+                for n in self.names
+            ]
         )
+        counts = torch.tensor([float(n in keys) for n in self.names], device=device)
+        return torch.stack([values, counts])
 
-    def log(self, logs: dict[str, Any], prefix: str, values: torch.Tensor) -> None:
-        """Add ``values``, stacked in the order of ``names``, to ``logs`` as
-        ``<prefix>/<name>``, as floats. A key already in ``logs`` is an error
-        rather than overwritten.
+    def log(self, logs: dict[str, Any], prefix: str, totals: torch.Tensor) -> None:
+        """Add each metric's mean, from ``totals`` (summed ``stack``s), to
+        ``logs`` as ``<prefix>/<name>``, as a float. A metric no batch
+        reported is left out. A key already in ``logs`` is an error rather
+        than overwritten.
         """
-        for name, value in zip(self.names, values.tolist(), strict=True):
+        sums, counts = totals.tolist()
+        for name, total, count in zip(self.names, sums, counts, strict=True):
+            if count == 0:
+                continue
             key = f"{prefix}/{name}"
             if key in logs:
                 raise ValueError(f"Metric {name!r} would overwrite the log {key!r}")
-            logs[key] = value
+            logs[key] = total / count
 
 
 def declare(objective: object) -> DeclaredMetrics | None:
@@ -92,6 +118,6 @@ def declare(objective: object) -> DeclaredMetrics | None:
     if names == ():
         return None
     try:
-        return DeclaredMetrics(names)
+        return DeclaredMetrics(names, getattr(objective, "optional_metric_names", ()))
     except ValueError as error:
         raise ValueError(f"{type(objective).__name__}: {error}") from None

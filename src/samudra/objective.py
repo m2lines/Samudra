@@ -189,10 +189,13 @@ class ReportsMetrics(Protocol):
 
     ``metric_names`` is a tuple of names without ``/``, and ``loss`` returns a
     0-d tensor for every one of them on every batch, in
-    ``TrainBatchOutput.metrics``. A missing, undeclared or non-scalar metric
-    is an error. Like the loss, a metric is averaged over ranks and then over
-    batches, and logged as ``train/batch/<name>`` and, over the epoch, as
-    ``train/mean/<name>``. Declare it as a plain class attribute,
+    ``TrainBatchOutput.metrics``, except those also named in an optional
+    ``optional_metric_names``, which a batch reports only when it has them (a
+    reconstruction term that only some sources' batches have, say). A missing
+    required, undeclared or non-scalar metric is an error. A metric is
+    averaged over the batches, on every rank, that reported it, and logged as
+    ``train/batch/<name>`` and, over the epoch, as ``train/mean/<name>``; one
+    that no batch reported isn't logged. Declare it as a plain class attribute,
     ``metric_names = ("skill",)``: the protocol reads it as a property, so a
     type checker accepts the narrower tuple type. The trainer checks the
     declaration once, when it is built.

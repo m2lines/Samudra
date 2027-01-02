@@ -9,5 +9,5 @@ target: { type: increments, scale: increment_rms }
 checkpointing: all
 last_kernel_size: 3
 pad: "circular"
-use_bfloat16: false
+precision: fp32
 unet: !include unet.yaml

@@ -53,7 +53,9 @@ import samudra as sam
 from samudra.config import SamudraConfig
 from samudra.constants import CP_SW, RHO_0, is_rectilinear
 from samudra.datasets import encode_times
+from samudra.targets import Target
 from samudra.utils.data import CanonicalSource, XarrayCanonicalReader
+from samudra.variables import VariableView
 
 RHO0_CP = RHO_0 * CP_SW  # J m^-3 K^-1, MOM6's, so heat matches hfds
 SECONDS_PER_YEAR = 365.25 * 86400.0
@@ -309,13 +311,10 @@ class HeatClosedEmulator(sam.Emulator):
     # target in float32.
     inputs: ClassVar[tuple[str, ...]] = ("time",)
 
-    def __init__(self, inner: sam.Emulator, closure: HeatBudgetClosure) -> None:
-        super().__init__(
-            inner.network,
-            out_channels=inner.out_channels,
-            input_steps=inner.input_steps,
-            target=inner.target,
-        )
+    def __init__(
+        self, network: torch.nn.Module, *, closure: HeatBudgetClosure, **kwargs: Any
+    ) -> None:
+        super().__init__(network, **kwargs)
         self.closure = closure
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -417,8 +416,21 @@ class HeatClosedConfig(SamudraConfig):
             raise ValueError("level_shares goes with, and only with, 'level_shares'")
         return self
 
-    def build(self, data: sam.OceanData) -> sam.Emulator:
-        return HeatClosedEmulator(super().build(data), self.build_closure(data))
+    def build_emulator(
+        self, network: torch.nn.Module, *, data: sam.OceanData, target: Target
+    ) -> HeatClosedEmulator:
+        # Library gap: Emulator.for_data can't pass a subclass's own settings
+        # (the closure) until #1185, so this repeats what it reads from data.
+        target.check_land(data)
+        return HeatClosedEmulator(
+            network,
+            closure=self.build_closure(data),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
+            target=target,
+            precision=self.precision,
+        )
 
     def build_closure(self, data: sam.OceanData) -> HeatBudgetClosure:
         """The closure for ``data``'s channels, statistics and grid."""
@@ -432,17 +444,17 @@ class HeatClosedConfig(SamudraConfig):
             raise ValueError("The closure counts heat on one training source's grid")
         source = data.primary_source
         names = list(data.layout.prognostic_var_names)
-        levels = {}
-        for index, name in enumerate(names):
-            var, _, suffix = name.rpartition("_")
-            if var == self.temperature_variable and suffix.isdigit():
-                levels[int(suffix)] = index
-        if not levels or sorted(levels) != list(range(len(levels))):
+        view = VariableView.of(names, steps=1)
+        levels = view.levels_of(self.temperature_variable)
+        if sorted(levels) != list(range(len(levels))):
             raise ValueError(
                 f"Need every level of {self.temperature_variable!r} from the surface "
                 f"down among the prognostic channels, got levels {sorted(levels)}"
             )
-        channels = [levels[k] for k in range(len(levels))]
+        channels = [
+            view.index(self.temperature_variable, depth_level=k)
+            for k in range(len(levels))
+        ]
         boundary = list(data.layout.boundary_var_names)
         if self.flux_variable not in boundary:
             raise ValueError(f"{self.flux_variable!r} isn't a boundary channel")

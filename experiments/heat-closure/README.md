@@ -139,14 +139,15 @@ which one float32 forecast step's heat change, computed from the store itself, m
 
 ## Library gaps this experiment shows
 
-Each is marked `# Library gap:` in `heat_closure.py`.
+Each is marked `# Library gap:` in `heat_closure.py`. Rechecked against the 0.6 API: all are still open, and one is new.
 
 - **No hook after the target that sees the forcing.** `Target.decode` gets the history and the output, not the
   forcing, so a constraint on states overrides `Emulator.predict`, decodes, closes and re-encodes (a float32 round
   trip; measured error 1e-8 of the budget).
-- **The data carry no cell measures.** `CanonicalSource` and `OceanData` expose masks, statistics and 1-D axes but
-  not `areacello`, `ocean_fraction` or `dz`. `to_xarray_dataset` drops every field with a depth axis, so the plugin
-  reads the xarray reader's dataset, which the Rust loader doesn't have.
+- **The data carry no cell measures from the store.** The step context's `ctx.geometry` now has cell areas and level
+  thicknesses, but it computes the areas from the grid's axes and takes the thicknesses from the fixed table below, not
+  the store's `areacello`, `ocean_fraction` and `dz`. The closure needs the store's, which `to_xarray_dataset` drops
+  (every field with a depth axis), so the plugin reads the xarray reader's dataset, which the Rust loader doesn't have.
 - **`DataLayout.dz` is a fixed table.** It's a constant per layout, not the store's `dz`, and neither knows about
   partial bottom cells (#973).
 - **A model's `build` gets no paths.** A geometry file can't resolve against `experiment.data_root`, so it's given
@@ -155,14 +156,17 @@ Each is marked `# Library gap:` in `heat_closure.py`.
   module to a base model needs the plugin's own `from_unclosed_checkpoint` flag, set on the command line.
 - **A step gets the time it predicts but not its length.** The plugin rebuilds step lengths from every split's time
   axis to budget six-day steps correctly.
+- **Typing: `Emulator.for_data` can't pass a subclass's own settings** (here the closure), so `build_emulator`
+  repeats what it reads from the data. #1185 fixes this.
 - **A command-line object merges into the config's.** `--model @file` can add a type's fields but not remove them,
   so `train.yaml` defaults to the control and the closure arms merge over it.
 
 ## What went well
 
 - **No library changes.** #1084 changed five library files (663 lines in `src/`) to wire the closure into
-  `BaseModel`, `Trainer`, `Eval`, `TrainConfig` and checkpoint loading. Here it's one registered model type and one
-  `predict` override, with the same checks.
+  `BaseModel`, `Trainer`, `Eval`, `TrainConfig` and checkpoint loading. Here it's one registered model type, whose
+  `build_emulator` returns the closed emulator around the control's network, and one `predict` override, with the same
+  checks. It finds the temperature channels with `VariableView` rather than parsing channel names.
 - **One seam covers every path.** Training, validation, rollout validation, forecasts and eval all call
   `Emulator.step`, so nothing else needed touching.
 - **`OceanData` has what validation needs.** Strides, output steps, sources, statistics and masks are all there

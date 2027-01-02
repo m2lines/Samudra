@@ -174,9 +174,12 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     class MarkedRollout(Rollout):
         pass
 
+    specs: list[sam.ObjectiveSpec] = []
+
     @sam.register_objective("marked_rollout")
     class MarkedRolloutConfig(RolloutObjectiveConfig):
-        def build(self, loss, data):
+        def build(self, loss, data, spec):
+            specs.append(spec)
             return MarkedRollout(loss, detach_every=self.detach_every)
 
     class Writes(Callback):
@@ -227,6 +230,10 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     assert type(trainer.model.target) is MarkedStates
     assert type(trainer.objective) is MarkedRollout
     assert trainer.objective.detach_every == 2
+    assert specs == [
+        sam.ObjectiveSpec(curriculum=cfg.curriculum(), seed=cfg.experiment.rand_seed)
+    ]
+    assert specs[0].curriculum is trainer.curriculum  # the one the trainer follows
     (writes,) = [c for c in trainer.callbacks if isinstance(c, Writes)]
     assert writes.output_dir == cfg.experiment.output_dir
     # The checkpoint and the logger see the metrics a config's callbacks add.

@@ -197,7 +197,7 @@ from samudra.config import RolloutObjectiveConfig
 class ScheduledSamplingConfig(RolloutObjectiveConfig):
     p_truth: float = 0.5
 
-    def build(self, loss, data):
+    def build(self, loss, data, spec):
         return ScheduledSampling(
             loss,
             p_truth=self.p_truth,

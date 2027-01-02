@@ -5,7 +5,6 @@
 import datetime
 import logging
 import time
-from collections import OrderedDict
 
 import torch
 
@@ -14,7 +13,6 @@ from samudra.backend import init_eval_backend
 from samudra.config import EvalConfig, ObsMetricsConfig
 from samudra.constants import BoundaryVarNames, Grid, PrognosticVarNames
 from samudra.datasets import InferenceDataset
-from samudra.emulator import migrate_checkpoint
 from samudra.metrics.run import open_predictions, run_observation_metrics
 from samudra.stepper import run_rollout
 from samudra.utils.data import BatchPreprocessor, get_inference_steps
@@ -102,7 +100,7 @@ class Eval:
             raise ValueError(
                 "ckpt_path must be set; try --ckpt_path=path/to/checkpoint"
             )
-        self.load_checkpoint(cfg.ckpt_path)
+        self.model.load_checkpoint(cfg.ckpt_path)
 
         # Initialize WandB
         self.wandb_logger = WandBLogger.init_instance()
@@ -127,17 +125,6 @@ class Eval:
         self.resolved_data_root = cfg.experiment.resolved_data_root
         self.experiment_name = cfg.experiment.name
         self.init_inference_store()
-
-    def load_checkpoint(self, ckpt_path: str):
-        checkpoint = migrate_checkpoint(
-            torch.load(ckpt_path, map_location=torch.device(self.device))
-        )
-        model_state_dict = checkpoint["model"]
-        new_state_dict = OrderedDict()
-        for k, v in model_state_dict.items():
-            name = k.removeprefix("module.")
-            new_state_dict[name] = v
-        self.model.load_state_dict(new_state_dict)
 
     def init_inference_store(self):
         self.num_time_steps = get_inference_steps(

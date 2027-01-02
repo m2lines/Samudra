@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798870845047,
+  "lastUpdate": 1798871930786,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16818,6 +16818,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.8809499300306672",
             "extra": "mean: 18.368363633399987 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "bbd9874381ba8b95735e62e1f50bfb5c5152d9ff",
+          "message": "plugins: takes a .py file relative to the config, and --plugins adds more (#1189)\n\nA config's `plugins:` can now list a `.py` file, resolved relative to\nthat config, and `--plugins` adds plugins from the command line. Until\nnow, an experiment whose plugin sits in a script beside its configs\nneeded `PYTHONPATH`. A control config also had to list the plugin its\narm's model came from. Four of the experiment ports hit this. Written by\nClaude (Opus 5.5) in Claude Code. Stacked on #1188 (#1187, which changed\nthe same `from_yaml_and_cli`, has merged).\n\n<details>\n<summary>Details</summary>\n\n**Rule**\n- In a config, an entry of `plugins:` that ends in `.py` is a file path,\nrelative to the config file that lists it. On the command line, it's\nrelative to the working directory, like the config argument itself. Any\nother entry is a module name, as before.\n- A file imports as the module its file name gives. Its directory goes\nfirst on `sys.path`, as Python does for a script. The plugin can then\nimport the modules beside it, and processes spawned later find it by\nname: spawn passes `sys.path` along.\n- If that name is already a module from another file, the import raises\nand says to rename the file. For example, a plugin called `json.py`\ncan't load.\n- `_load_yaml` makes file entries absolute, so the config a run saves\nnames the file wherever it's read from.\n- `--plugins` can be repeated or take a comma-separated list. It adds to\nthe config's plugins and doesn't replace them. `from_yaml_and_cli` reads\nit before building the parser, because plugins register the types the\nparser offers. `--plugin_sources` is still refused.\n\n**Code**\n- `src/samudra/registry.py`: `import_plugins` accepts files, through\n`_plugin_module`.\n- `src/samudra/config_base.py`:\n  - `_plugin_paths`: makes file entries absolute.\n  - `_plugins_argument`: takes `--plugins` out of the arguments.\n- The `plugins` field's description and the `--help` epilog describe\nboth.\n\n**Tests** (`tests/test_registry.py`)\n- A config in `configs/` lists `../exp/plugin.py`, and the working\ndirectory is elsewhere. The plugin imports the module beside it. The\nsaved config holds the absolute path, and it loads.\n- A control config without plugins takes `--plugins plugin.py\n--model.type=...`.\n- A file named like an imported module fails.\n- The existing test that `--plugins` is refused now checks that\n`--plugin_sources` is.\n- Registry, config and CLI tests: 159 passed, not counting the\nCUDA-marked ones.\n\n**Docs**: `docs/config.md` describes files and `--plugins`, with an\nexample.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T06:05:17Z",
+          "tree_id": "3db2dac3a2ab6b6a78f7881c189c0534a51d0058",
+          "url": "https://github.com/m2lines/Samudra/commit/bbd9874381ba8b95735e62e1f50bfb5c5152d9ff"
+        },
+        "date": 1798871927937,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9961086309096342,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004046317172746548",
+            "extra": "mean: 1.0039065710000046 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.33247252136953126,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004884638337354987",
+            "extra": "mean: 3.0077673663999915 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05622360764320362,
+            "unit": "iter/sec",
+            "range": "stddev: 0.37726782705023265",
+            "extra": "mean: 17.78612298139999 sec\nrounds: 5"
           }
         ]
       }

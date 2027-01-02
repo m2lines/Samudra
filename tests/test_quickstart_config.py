@@ -12,7 +12,12 @@ import nbformat
 import torch
 
 import samudra as sam
-from samudra.config import Om4DataSourceConfig, SamudraConfig, TrainConfig
+from samudra.config import (
+    IncrementsConfig,
+    Om4DataSourceConfig,
+    SamudraConfig,
+    TrainConfig,
+)
 from samudra.utils.location import S3Location
 from scripts.build_quickstart_notebook import (
     MODEL_PY,
@@ -66,7 +71,7 @@ def test_quickstart_yaml_config_validates(tmp_path):
     assert cfg.backend == "cuda"
     assert cfg.validation_score == "one_step_rmse"
     assert isinstance(cfg.model, SamudraConfig)
-    assert cfg.model.target.scale == "increment_rms"
+    assert cfg.model.target == IncrementsConfig(scale="increment_rms")
     assert cfg.model.unet.dilation == [1, 2, 4, 8]
     assert cfg.model.unet.ch_width == [280, 380, 480, 520]
     assert cfg.data.input_steps == 1

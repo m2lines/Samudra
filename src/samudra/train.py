@@ -882,16 +882,14 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     # What a fine-tune starts from; its checkpoints record it.
     finetuned_from = cfg.resume_ckpt_path if cfg.finetune else None
     finetune = cfg.finetune
+    # Kept out of cfg, so the config can build again unchanged.
+    resume_path = cfg.resume_ckpt_path
     if cfg.preemptible and os.path.isfile(ckpt_paths.latest_checkpoint_path):
         # A requeued run resumes from its own latest checkpoint. For a
         # fine-tune that is a resume, not a second fine-tune from the base.
-        cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
+        resume_path = str(ckpt_paths.latest_checkpoint_path)
         finetune = False
-    saved = (
-        Checkpoint.read(cfg.resume_ckpt_path, device)
-        if cfg.resume_ckpt_path is not None
-        else None
-    )
+    saved = Checkpoint.read(resume_path, device) if resume_path is not None else None
     if cfg.finetune and not finetune:
         assert saved is not None
         if saved.get("finetuned_from") != finetuned_from:
@@ -904,7 +902,7 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
                 "run's directory away."
             )
     wandb_id, wandb_name = wandb_logger.setup_run(
-        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=finetune
+        resume_path, cfg, data_bundle=bundle, finetune=finetune
     )
     if saved is not None and not finetune:
         # A resumed run keeps writing its checkpoint's W&B run, even with W&B off.

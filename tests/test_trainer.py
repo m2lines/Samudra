@@ -516,11 +516,11 @@ def test_a_requeued_finetune_resumes_from_its_own_checkpoint(train_config):
         finetune = build_trainer(train_config)
         assert int(finetune._ema.num_updates) == 0  # from the base's weights
         finetune.fit(train_config.epochs)
-    with MultitonScope():
-        requeued = build_trainer(train_config)
-
-    assert requeued.start_epoch == 2
-    assert requeued._ema == finetune._ema
+    for _ in range(2):  # a requeue leaves the config as it was
+        with MultitonScope():
+            requeued = build_trainer(train_config)
+        assert requeued.start_epoch == 2
+        assert requeued._ema == finetune._ema
 
 
 @pytest.mark.parametrize(

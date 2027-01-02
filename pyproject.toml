@@ -56,6 +56,10 @@ dependencies = [
 optional-dependencies.cuda = [
   "torchvision>=0.24.0a0",
 ]
+optional-dependencies.hf = [
+  "huggingface-hub>=0.34", # from_pretrained and push_to_hub (samudra.hub)
+  "safetensors>=0.4.3",
+]
 optional-dependencies.rust = [
   "samudra-rust-loader==0.1",
 ]
@@ -76,6 +80,7 @@ dev = [
   "beartype>=0.20",
   "coiled>=1.99",
   "fsspec>=2025.3",
+  "huggingface-hub>=0.34",            # the hf extra, so CI tests samudra.hub
   "hypothesis[numpy]>=6.127.2",
   "ipykernel>=6.29.5",
   "jupyter>=1.1.1",
@@ -89,6 +94,7 @@ dev = [
   "pytest-profiling>=1.8.1",
   "pytest-xdist[psutil]>=3.6.1",
   "s3fs>=2025.3",
+  "safetensors>=0.4.3",
   "samudra-verification",
   "scalene>=1.5.51",
   "snakeviz>=2.2.2",

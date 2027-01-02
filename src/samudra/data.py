@@ -177,6 +177,33 @@ class OceanData:
     normalize_before_mask: bool = True
     masked_fill_value: float = 0.0
 
+    @classmethod
+    def from_pretrained(
+        cls,
+        name_or_path: str | os.PathLike[str],
+        *,
+        revision: str | None = None,
+        token: str | None = None,
+        trust_remote_code: bool = False,
+        data_root: str | os.PathLike[str] | None = None,
+    ) -> "OceanData":
+        """The data a pretrained emulator was built for, from a Hugging Face Hub
+        repo or a local directory: its variables, statistics, masks and splits.
+
+        Its locations are read as the repo's config writes them, relative ones
+        against ``data_root`` (the working directory by default). Needs
+        ``pip install "samudra[hf]"``; see ``samudra.hub``.
+        """
+        from samudra.hub import load_data
+
+        return load_data(
+            name_or_path,
+            revision=revision,
+            token=token,
+            trust_remote_code=trust_remote_code,
+            data_root=data_root,
+        )
+
     def __post_init__(self) -> None:
         if not self.strides:
             raise ValueError("need at least one stride")

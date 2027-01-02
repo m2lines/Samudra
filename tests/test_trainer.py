@@ -496,7 +496,7 @@ def test_finetune_starts_fresh_ema_with_config_decay(train_config):
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
-def test_a_requeued_finetune_resumes_from_its_own_checkpoint(train_config):
+def test_a_requeued_finetune_resumes_from_its_own_checkpoint(train_config, tmp_path):
     train_config.epochs = 1
     train_config.save_freq = 1
     with MultitonScope():
@@ -510,7 +510,7 @@ def test_a_requeued_finetune_resumes_from_its_own_checkpoint(train_config):
     train_config.preemptible = True
     train_config.experiment = type(train_config.experiment).model_validate(
         train_config.experiment.model_dump()
-        | {"name": f"{train_config.experiment.name}_finetune"}
+        | {"name": "finetune", "base_output_dir": str(tmp_path)}
     )
     with MultitonScope():
         finetune = build_trainer(train_config)
@@ -545,6 +545,10 @@ def test_a_finetune_in_its_base_run_s_directory_refuses_to_resume_the_base(
     train_config.finetune = True
     train_config.preemptible = True
     with MultitonScope(), pytest.raises(ValueError, match="experiment.name"):
+        build_trainer(train_config)
+    # Nor does a fine-tune that names nothing to fine-tune.
+    train_config.resume_ckpt_path = None
+    with MultitonScope(), pytest.raises(ValueError, match="needs resume_ckpt_path"):
         build_trainer(train_config)
 
 

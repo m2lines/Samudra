@@ -880,6 +880,10 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
     ckpt_paths = CheckpointPaths(cfg.experiment.nets_dir)
+    if cfg.finetune and cfg.resume_ckpt_path is None:
+        raise ValueError(
+            "finetune: true needs resume_ckpt_path, the checkpoint to fine-tune"
+        )
     # What a fine-tune starts from; its checkpoints record it.
     finetuned_from = cfg.resume_ckpt_path if cfg.finetune else None
     finetune = cfg.finetune

@@ -125,14 +125,14 @@ common grid, daily shards, monthly samples and a separate normalization artifact
 
 ```bash
 python data/prepare_observation_baseline.py grid \
-  --om4 /data/om4_onedeg_v3/OM4.zarr --output /data/obs/grid.npz
+  --om4 /data/om4_onedeg/OM4.zarr --output /data/obs/grid.npz
 python data/prepare_observation_baseline.py daily \
   --source /data/products --grid /data/obs/grid.npz --output /data/obs/daily \
   --product sst --year 1993
 # Repeat for sst, adt, era5 and iap, for every year the observation splits need.
 python data/prepare_observation_baseline.py months --root /data/obs
 python data/prepare_observation_normalization.py /data/obs \
-  --om4 /data/om4_onedeg_v3
+  --om4 /data/om4_onedeg
 ```
 
 [archive.py](archive.py) defines the splits. Keep the daily shards after building
@@ -240,9 +240,9 @@ selected by `shared_era5.required_indices`; the cache builder rejects missing
 support. Then prepare the exact-interval caches:
 
 ```bash
-PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg_v3 /data/obs/era5-cache
+PYTHONPATH=src python data/prepare_observation_era5.py /data/obs /data/obs/daily /data/om4_onedeg /data/obs/era5-cache
 PYTHONPATH=src python data/prepare_observation_native.py /data/obs/daily /data/obs/native-observations-v1
-PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg_v3 /data/obs/grid.npz /data/obs/native-om4-v1
+PYTHONPATH=src python data/prepare_observation_om4_native.py /data/om4_onedeg /data/obs/grid.npz /data/obs/native-om4-v1
 ```
 
 The ERA5 cache must cover all OM4 training intervals as well as observation

@@ -197,6 +197,13 @@ class ModelMonths:
                 [z[f"mask_{i}"][:] for i in range(MODEL_DEPTHS)] * len(MODEL_VARIABLES)
                 + [z["mask_0"][:]]
             ).astype(bool)
+            # grid.npz is exported from an OM4 store (export_grid). Coordinates
+            # alone don't tell releases on the same grid apart; masks may.
+            if not np.array_equal(self.mask, np.asarray(reference["mask"], bool)):
+                raise ValueError(
+                    f"{path}'s wet mask differs from grid.npz's: prepare the "
+                    "observation archive from this OM4 store"
+                )
             labels = cftime.num2date(
                 z["time"][:],
                 z["time"].attrs["units"],

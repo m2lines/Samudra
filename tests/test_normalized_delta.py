@@ -22,18 +22,21 @@ import xarray as xr
 import yaml
 from pydantic import ValidationError
 
+from samudra.callbacks import Callback
 from samudra.config import IncrementsConfig, LlcDataSourceConfig, TrainConfig
+from samudra.data import OceanData
 from samudra.datasets import ModelBatch
-from samudra.emulator import Emulator, migrate_checkpoint
+from samudra.emulator import Emulator, RolloutState, migrate_checkpoint
 from samudra.objective import Rollout
 from samudra.stepper import validate_batch
 from samudra.targets import Increments, ResidualScale
 from samudra.train import build_trainer
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
 from samudra.utils.data import ChannelStatistics
 from samudra.utils.location import LocalLocation, sibling_location
 from samudra.utils.loss import loss_fn_from_metric
 from samudra.utils.multiton import MultitonScope
+from tests.conftest import make_step_context
 
 TEST_CONFIGS_DIR = pathlib.Path(__file__).parent / "configs"
 B, H, W = 3, 6, 8
@@ -75,6 +78,7 @@ def residual_model(
         ConstantNetwork(output),
         out_channels=output_steps * n_channels,
         input_steps=2,
+        output_steps=output_steps,
         target=residual,
     )
 
@@ -97,9 +101,9 @@ def reference_loss(anchor, d, label, wet, q):
     return wet_mse(d, target, wet)
 
 
-def grid(wet: torch.Tensor) -> BatchGrid:
+def grid(wet: torch.Tensor) -> StepContext:
     lat, lon = torch.linspace(-80, 80, H), torch.linspace(0, 359, W)
-    return BatchGrid(wet, (lat, lon), (lat, lon))
+    return make_step_context(wet, (lat, lon), (lat, lon))
 
 
 def test_matches_the_reference_normalized_delta_objective():
@@ -114,7 +118,9 @@ def test_matches_the_reference_normalized_delta_objective():
     prognostic = torch.cat((prev, anchor), dim=1)
     # The emulator zeroes land before assembly.
     pred = head(model).decode(prognostic, torch.where(wet, d_ours, 0.0))
-    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet))
+    ours = mse(
+        *model.loss_coordinates(RolloutState(prognostic), pred, label, grid(wet))
+    )
     ours.sum().backward()
 
     d_ref = raw.clone().requires_grad_()
@@ -141,7 +147,9 @@ def test_chained_two_heads_match_the_two_head_objective():
     d_ours = raw.clone().requires_grad_()
     prognostic = torch.cat((prev, anchor), dim=1)
     pred = head(model).decode(prognostic, torch.where(wet2, d_ours, 0.0))
-    ours = mse(*model.loss_coordinates(prognostic, pred, label), grid(wet2))
+    ours = mse(
+        *model.loss_coordinates(RolloutState(prognostic), pred, label, grid(wet2))
+    )
     ours.sum().backward()
 
     # The second head's target is measured from the first head's prediction.
@@ -194,7 +202,7 @@ def test_an_unscaled_head_trains_any_loss_as_on_states():
     mae = loss_fn_from_metric("mae")
     wet2 = grid(torch.cat((wet, wet)))
     torch.testing.assert_close(
-        mae(*model.loss_coordinates(prognostic, pred, label), wet2),
+        mae(*model.loss_coordinates(RolloutState(prognostic), pred, label, wet2)),
         mae(pred, label, wet2),
     )
 
@@ -344,6 +352,7 @@ def scaled_head_config(
     train_config.data.loading.num_workers = 0
     with MultitonScope():
         probe = build_trainer(train_config)
+        assert isinstance(probe.data, OceanData)
         channels = probe.data.layout.prognostic_var_names
         stds = probe.data.primary_source.statistics(channels).std
     tau = np.linspace(0.01, 0.1, len(channels))
@@ -356,6 +365,14 @@ def scaled_head_config(
     source.data_increment_rms_location = LocalLocation(path=tmp_path / "rms.zarr")
     train_config.model.target = IncrementsConfig(scale="increment_rms")
     return channels, torch.tensor(tau / stds, dtype=torch.float32)
+
+
+class Recorder(Callback):
+    def __init__(self, batch_logs: list[dict]) -> None:
+        self.batch_logs = batch_logs
+
+    def on_batch_end(self, trainer, end):
+        self.batch_logs.append(dict(end.logs))
 
 
 @CPU_BACKEND
@@ -371,9 +388,12 @@ def test_trainer_takes_the_scale_from_the_source_and_trains(
         assert isinstance(residual, Increments)
         torch.testing.assert_close(residual.scale, q)
         assert residual.output_steps == output_steps
+        batch_logs: list[dict] = []
+        trainer.callbacks.append(Recorder(batch_logs))
         trainer.init_data_loaders(train_config.stage_at(1))
-        logs = trainer.train_one_epoch(epoch=1)
+        trainer.train_one_epoch(epoch=1)
 
+    logs = batch_logs[-1]
     channel_losses = [v for k, v in logs.items() if k.startswith("train/loss/channel/")]
     assert len(channel_losses) == len(channels)
     assert np.isfinite(np.array(channel_losses, dtype=float)).all()

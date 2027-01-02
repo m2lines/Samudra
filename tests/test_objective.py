@@ -2,22 +2,25 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from samudra.datasets import ModelBatch
 from samudra.emulator import Emulator, RolloutState
 from samudra.objective import Rollout
 from samudra.targets import Increments
-from samudra.utils.ctx import BatchGrid
+from samudra.utils.ctx import StepContext
+from samudra.utils.metrics import DeclaredMetrics, declare
+from tests.conftest import make_step_context
 
 
 def squared_error(prediction, label, ctx):
     return ((prediction - label) ** 2).mean(dim=(0, 2, 3))
 
 
-def one_cell_grid() -> BatchGrid:
+def one_cell_grid() -> StepContext:
     coordinate = torch.zeros(1)
-    return BatchGrid(
+    return make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (coordinate, coordinate),
         (coordinate, coordinate),
@@ -55,11 +58,13 @@ def test_two_input_one_output_rollout_feeds_predictions_into_the_history():
         PlusOne(),
         out_channels=1,
         input_steps=2,
+        output_steps=1,
         target=Increments(scale=torch.ones(1), output_steps=1),
     )
 
     output = Rollout(squared_error).loss(emulator, batch)
 
+    assert output.loss_per_channel is not None
     assert output.loss_per_channel.tolist() == [0.0]
 
 
@@ -69,7 +74,7 @@ def test_detach_every_step_leaves_only_the_first_step_on_the_initial_state():
         batch = ModelBatch(one_cell_grid())
         for _ in range(steps):
             batch.append(initial, torch.zeros((1, 1, 1, 1)), torch.zeros(1, 1, 1, 1))
-        emulator = Emulator(Scale(), out_channels=1, input_steps=1)
+        emulator = Emulator(Scale(), out_channels=1, input_steps=1, output_steps=1)
         Rollout(squared_error, detach_every=detach_every).loss(
             emulator, batch
         ).loss.backward()
@@ -94,7 +99,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
         seen.append(grid)
         return (pred - target).square().mean(dim=(0, 2, 3))
 
-    ctx = BatchGrid(
+    ctx = make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (torch.zeros(1), torch.zeros(1)),
         (torch.zeros(1), torch.zeros(1)),
@@ -103,7 +108,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
     batch.append(
         torch.zeros(1, 1, 1, 1), torch.zeros(1, 0, 1, 1), torch.ones(1, 1, 1, 1)
     )
-    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1)
+    emulator = Emulator(PlusOne(), out_channels=1, input_steps=1, output_steps=1)
 
     Rollout(loss).loss(emulator, batch)
 
@@ -111,7 +116,7 @@ def test_rollout_passes_the_context_positionally_as_validation_does():
 
 
 def _batch(steps: int, inputs=None) -> ModelBatch:
-    ctx = BatchGrid(
+    ctx = make_step_context(
         torch.ones((1, 1, 1), dtype=torch.bool),
         (torch.zeros(1), torch.zeros(1)),
         (torch.zeros(1), torch.zeros(1)),
@@ -131,9 +136,11 @@ class Counter(Emulator):
     """Carries a count in memory and predicts it, so each step shows the last."""
 
     def __init__(self):
-        super().__init__(torch.nn.Identity(), out_channels=1, input_steps=1)
+        super().__init__(
+            torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+        )
 
-    def start(self, history, ctx):
+    def start(self, history, ctx, **inputs):
         return RolloutState(history, memory={"count": torch.zeros(())})
 
     def predict(self, state, forcing, ctx, **inputs):
@@ -163,7 +170,81 @@ def test_rollout_passes_each_step_its_own_inputs():
         def predict(self, state, forcing, ctx, **inputs):
             return torch.full_like(state.history, float(inputs["time"])), state.memory
 
-    emulator = ShowsTime(torch.nn.Identity(), out_channels=1, input_steps=1)
+    emulator = ShowsTime(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
     batch = _batch(3, inputs=lambda step: {"time": torch.tensor(10.0 + step)})
 
     assert _predictions_seen(emulator, batch) == [10.0, 11.0, 12.0]
+
+
+class StartsFromSST(Emulator):
+    """Starts from an observed field, not the history, and persists it."""
+
+    start_inputs = ("sst",)
+
+    def start(self, history, ctx, **inputs):
+        return RolloutState(inputs["sst"])
+
+    def predict(self, state, forcing, ctx, **inputs):
+        return state.history, state.memory
+
+
+def test_rollout_starts_from_the_batch_s_start_inputs():
+    emulator = StartsFromSST(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
+    batch = _batch(2)
+    batch.start_inputs = {"sst": torch.full((1, 1, 1, 1), 7.0)}
+
+    assert _predictions_seen(emulator, batch) == [7.0, 7.0]
+
+
+def test_the_default_start_refuses_a_missing_history():
+    emulator = Emulator(
+        torch.nn.Identity(), out_channels=1, input_steps=1, output_steps=1
+    )
+    with pytest.raises(ValueError, match="got None"):
+        emulator.start(None, one_cell_grid())
+
+
+def test_declaring_start_inputs_needs_a_start_that_reads_them():
+    with pytest.raises(TypeError, match="doesn't override start"):
+
+        class Forgets(Emulator):
+            start_inputs = ("sst",)
+
+
+@pytest.mark.parametrize(
+    "metrics,problem",
+    [
+        ({"a": torch.tensor(1.0)}, "missing \\['b'\\]"),
+        (
+            {"a": torch.tensor(1.0), "b": torch.tensor(1.0), "c": torch.tensor(1.0)},
+            "undeclared \\['c'\\]",
+        ),
+        ({"a": torch.tensor(1.0), "b": torch.ones(2)}, "0-d"),
+    ],
+)
+def test_an_objective_reports_exactly_its_declared_scalars(metrics, problem):
+    with pytest.raises(ValueError, match=problem):
+        DeclaredMetrics(("a", "b")).stack(metrics, "cpu")
+
+
+def test_metrics_move_to_the_trainer_s_device():
+    # An objective may report a CPU constant while training runs elsewhere;
+    # "meta" stands in for the trainer's GPU.
+    metrics = {"a": torch.tensor(1.0), "b": torch.tensor(2, dtype=torch.int64)}
+    stacked = DeclaredMetrics(("a", "b")).stack(metrics, "meta")
+    assert stacked.device.type == "meta" and stacked.dtype == torch.float32
+
+
+@pytest.mark.parametrize("names", [("a", "a"), ("a/b",), ("",), ["a"]])
+def test_declared_metrics_hold_only_valid_names(names):
+    with pytest.raises(ValueError):
+        DeclaredMetrics(names)
+
+
+def test_an_objective_without_metrics_declares_none():
+    # None is what keeps the default objective's loop free of a collective.
+    assert declare(Rollout(lambda *_: torch.zeros(1))) is None

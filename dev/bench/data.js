@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798870838320,
+  "lastUpdate": 1798870845047,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -33645,6 +33645,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.048920098516384646",
             "extra": "mean: 12.230717313599985 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "717f53e924cc407612eb8f9ee02270cb4b097d78",
+          "message": "Let the Rust loader read anomaly channels stored in the dataset (#1064)\n\nMain's Rust data loader rejects every `*_anomalies` boundary channel.\nThat includes `hfds_anomalies`, which the Samudra 2 presets'\n`tau_hfds_hfds_anom` set and the Δ-norm runs use, so they can only train\nwith the CPU loader. The CPU loader takes about 26 s per 1° batch,\nagainst 2.5 s of GPU time per step. This PR lets the Rust loader read\nthe channel once it's stored in the data and statistics stores, and adds\na `data/` command that stores it. Written by Claude Opus 5.5 (Claude\nCode).\n\n<details>\n<summary>Details</summary>\n\n### Why\n\nThe Python reader computes `hfds_anomalies` (`hfds` minus its\nday-of-year climatology) when it opens a dataset. The Rust loader reads\nstored arrays only, so `NativeOm4SourceBackend.validate_source` rejected\nthe channel outright. In November the Δ-norm experiments (#984 and its\nfollow-ups) got around this with a patch from #969 and a staging script\non experiment branches. This brings both to main.\n\nI measured the loaders on main @ 24092e36 with a 1-GPU preflight of\n#984's Δ-norm recipe (Torch job 25704272):\n- The CPU loader takes about 26 s to load each batch, against about 2.5\ns of GPU time per step. That's the same as the 24 s that starved the\nGPUs in November, so #1034 didn't change this case.\n- Torch's scheduler cancels jobs whose GPU use stays low for two hours.\n\n### What changed\n\n- **`src/samudra/data_backend.py`:** an anomaly channel passes\nvalidation only when all three stores (data, means and stds) hold it as\na Zarr array. The check reads only the filesystem, so validation still\nhappens before any dataset is opened. A channel missing from any of the\nthree stores is still rejected, and the error now names the fix.\n- **`python -m ocean_preprocessing.stored_anomalies SOURCE_DIR\nOUTPUT_DIR`** (`data/ocean_preprocessing/stored_anomalies.py`),\nfollowing the data project's conventions (argparse entry point, Zarr v2\nwith Blosc Zstd, `m2lines/*` provenance, documented in\n`data/README.md`):\n- It computes the channels with `samudra.utils.data.compute_anomalies`,\nthe same function the Python reader uses.\n- It writes them into a copy of the three stores whose other arrays are\nsymlinks back to the source, and links every other entry of\n`SOURCE_DIR`, such as `OM4_increment_rms.zarr`.\n- It checks the written values against the computed ones, and refuses a\nstore that already holds the channel.\n- At 1° the copy adds about 1 GiB before compression. It refuses an\noutput inside the source.\n- **`docs/rust-data-loader.md`:** documents the requirement and the\nscript.\n\n### Equivalence\n\nThe Python reader skips a channel that is already stored\n(`compute_anomalies` only derives missing ones). So on a staged copy,\nboth loaders read the same stored values, and those values are exactly\nwhat the Python reader derives from the source. The new test checks both\nhalves.\n\nThe November staging script, which this one generalizes, also compared\nthe Rust and Python readers on the real 1° store. They returned\nidentical arrays and statistics for all channels at four training\nindices.\n\n### Tests\n\n-\n`tests/test_config.py::test_rust_loading_reads_derived_channels_stored_in_every_store`:\nrejected when the stds store lacks the channel, accepted when all three\nhold it. I mutation-checked it: with the new condition removed, it\nfails.\n-\n`tests/test_config.py::test_rust_loading_rejects_derived_channels_before_opening_data`\n(existing): updated to the new error message.\n- `data/tests/test_stored_anomalies.py`: a staged copy holds what\n`compute_anomalies` derives from the source; re-deriving from the staged\ncopy changes nothing; the other entries are linked; the source is\nuntouched; staging a store that already holds the channel fails.\n\n### Not in scope\n\n- Computing anomalies in Rust.\n- Staging data on OSN; the Rust loader needs local data anyway.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkxtY1ezR6h1ZHw7JS\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T05:54:12Z",
+          "tree_id": "d324f0c0f9dea7136775782c656d3fb8ecb2dd27",
+          "url": "https://github.com/m2lines/Samudra/commit/717f53e924cc407612eb8f9ee02270cb4b097d78"
+        },
+        "date": 1798870844667,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9886439523145568,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0014214055765887183",
+            "extra": "mean: 1.0114864887999944 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3362695443006659,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007704934378675685",
+            "extra": "mean: 2.9738048447999743 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08229350383959991,
+            "unit": "iter/sec",
+            "range": "stddev: 0.047820741622221295",
+            "extra": "mean: 12.151627447400006 sec\nrounds: 5"
           }
         ]
       }

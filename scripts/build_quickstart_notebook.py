@@ -69,14 +69,14 @@ matches Colab's, no restart happens.
 SAMUDRA_RELEASE = "0.6.0rc1"
 """The release the notebook installs: update it when a release changes the API."""
 
-INSTALL_PY = """\
-!pip install --quiet "samudra[cuda]==RELEASE"
+INSTALL_PY = f"""\
+!pip install --quiet "samudra[cuda]=={SAMUDRA_RELEASE}"
 
 import importlib.metadata, os, numpy
 if numpy.__version__ != importlib.metadata.version("numpy"):
     print("Restarting to load the newly installed NumPy. Then choose Runtime → Run all again.")
     os.kill(os.getpid(), 9)
-""".replace("RELEASE", SAMUDRA_RELEASE)
+"""
 
 CONFIG_MD = """\
 ## Steps
@@ -178,6 +178,12 @@ data:
         path: Samudra/v2026-09/om4_twodeg/OM4_stds.zarr
 
 model:
+  # The network predicts the change since the last state, which is added to
+  # that state, so a forecast starts near persistence and learns from there.
+  # increment_rms scales each variable's change by its typical 5-day change,
+  # read from OM4_increment_rms.zarr beside the data. `type: states` predicts
+  # each next state outright.
+  target: {type: increments, scale: increment_rms}
   # Recompute U-Net layers during backpropagation to reduce GPU memory use.
   checkpointing: all
   last_kernel_size: 3
@@ -345,10 +351,11 @@ The maps show sea-surface height (`zos`, in metres) on the last forecast day.
 The line plot scores every day with the area-weighted root-mean-square error
 (RMSE) against *persistence*, a forecast that the ocean stays as it was on the
 first day. Beating persistence is the first bar for any forecast, and it is a
-high bar for sea-surface height, which changes little in a month. After one
-epoch on 16 samples Samudra 2 has barely begun to learn: expect a forecast
-close to a flat field, far worse than persistence. Train longer (step 2's
-`epochs` and date windows) to see it improve.
+high bar for sea-surface height, which changes little in a month. Samudra 2
+predicts *increments*, changes to add to the last state, so its forecast starts
+near persistence. After one epoch on 16 samples it has barely begun to learn
+which changes to make: train longer (step 2's `epochs` and date windows) to see
+it improve.
 """
 
 FORECAST_PY = """\
@@ -393,8 +400,10 @@ last = {
     "Forecast": forecast.isel(time=-1),
     "Bias (forecast − truth)": forecast.isel(time=-1) - truth.isel(time=-1),
 }
-state_limit = float(max(abs(last["Ground truth"]).max(), abs(last["Forecast"]).max()))
-bias_limit = float(abs(last["Bias (forecast − truth)"]).max())
+# Shared color limits from the truth, so one extreme forecast cell can't wash
+# out the maps; the bias uses its 99th percentile.
+state_limit = float(abs(last["Ground truth"]).max())
+bias_limit = float(abs(last["Bias (forecast − truth)"]).quantile(0.99))
 fig, axes = plt.subplots(1, 3, figsize=(14, 3.5), constrained_layout=True)
 for ax, (title, field) in zip(axes, last.items(), strict=True):
     limit = bias_limit if title.startswith("Bias") else state_limit
@@ -418,13 +427,14 @@ it. Registering the config class with `sam.register_model` gives it a name that
 YAML and command-line overrides can select. The network below is two
 convolutions: it reads the current state and forcing and returns the next
 state's channels. Samudra wraps it in an emulator that masks land, applies the
-*target* (here `increments`, so the network predicts the change since the last
-state), and feeds predictions back in for forecasts.
+*target* from the YAML (scaled increments, as for Samudra 2), and feeds
+predictions back in for forecasts.
 
 The next cell trains it with the same YAML, overriding only the model and the
 run's name. Samudra warns that `tiny_conv` doesn't take the U-Net's settings
-and drops them. Then it adds your model's forecast to the scores. Change the
-network, its `width`, or the target and run both cells again.
+and drops them; the settings every model shares, such as the target, carry
+over. Then it adds your model's forecast to the scores. Change the network or
+its `width` and run both cells again.
 """
 
 MODEL_PY = """\
@@ -457,19 +467,20 @@ class TinyConvConfig(sam.config.BaseModelConfig):
 MY_MODEL_ARGS = (
     "--model.type=tiny_conv",
     "--model.width=64",
-    "--model.target.type=increments",
     "--experiment.name=my_model",
 )
 
-MY_MODEL_TRAIN_PY = """\
+_MY_MODEL_ARG_LINES = "\n".join(f'    "{arg}",' for arg in MY_MODEL_ARGS)
+
+MY_MODEL_TRAIN_PY = f"""\
 my_cfg = sam.config.TrainConfig.from_yaml_and_cli([
     str(CONFIG_PATH),
-ARGS
+{_MY_MODEL_ARG_LINES}
 ])
 my_trainer = train(my_cfg)
 scores["Your model"] = rmse_by_day(zos_forecast(my_trainer))
 plot_scores(scores)
-""".replace("ARGS", "\n".join(f'    "{arg}",' for arg in MY_MODEL_ARGS))
+"""
 
 NEXT_MD = """\
 ## Next steps

@@ -27,7 +27,9 @@ from samudra.utils.output import ModelInferenceOutput
 from samudra.utils.writer import predictions_dataset, unnormalized_predictions
 
 if TYPE_CHECKING:
+    from samudra.config import EvalConfig, PretrainedConfig, TrainConfig
     from samudra.data import OceanData
+
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +219,92 @@ class Emulator(torch.nn.Module):
             target=target,
             precision=precision,
             **settings,
+        )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        name_or_path: str | os.PathLike[str],
+        *,
+        data: "OceanData | None" = None,
+        revision: str | None = None,
+        token: str | None = None,
+        trust_remote_code: bool = False,
+        data_root: str | os.PathLike[str] | None = None,
+    ) -> "Emulator":
+        """A pretrained emulator from a Hugging Face Hub repo or a local directory.
+
+        It is built from the repo's config for its data, holds the repo's
+        weights, and is in eval mode. Pass ``data`` (from
+        ``OceanData.from_pretrained``) to reuse data already built. A repo whose
+        types come from plugin files loads only with ``trust_remote_code=True``,
+        since they are code. Needs ``pip install "samudra[hf]"``; see
+        ``samudra.hub``.
+        """
+        from samudra.hub import load_emulator
+
+        emulator = load_emulator(
+            name_or_path,
+            data=data,
+            revision=revision,
+            token=token,
+            trust_remote_code=trust_remote_code,
+            data_root=data_root,
+        )
+        if not isinstance(emulator, cls):
+            raise TypeError(
+                f"{name_or_path} builds a {type(emulator).__name__}, not a {cls.__name__}"
+            )
+        return emulator
+
+    def save_pretrained(
+        self,
+        directory: str | os.PathLike[str],
+        *,
+        config: "TrainConfig | EvalConfig | PretrainedConfig",
+    ) -> None:
+        """Write this emulator to ``directory`` so ``from_pretrained`` can load it.
+
+        ``config`` is the config it was built from (a training, eval or
+        pretrained config): its ``data`` and ``model`` sections are saved with
+        the weights, and the plugin files its types come from are copied. Needs
+        ``pip install "samudra[hf]"``; see ``samudra.hub``.
+        """
+        from samudra.hub import save_pretrained
+
+        save_pretrained(self, directory, data=config.data, model=config.model)
+
+    def push_to_hub(
+        self,
+        repo_id: str,
+        *,
+        config: "TrainConfig | EvalConfig | PretrainedConfig",
+        private: bool | None = None,
+        token: str | None = None,
+        revision: str | None = None,
+        commit_message: str = "Upload emulator",
+        model_card: str | None = None,
+    ) -> str:
+        """Upload this emulator to the Hugging Face Hub model repo ``repo_id``.
+
+        It saves as ``save_pretrained`` does, with a model card (``model_card``,
+        or a short one naming the model and how to load it). The repo is
+        created if needed, with ``private`` applying only then. Returns the
+        commit's URL. Needs ``pip install "samudra[hf]"`` and a Hub login
+        (``hf auth login``) or ``token``.
+        """
+        from samudra.hub import push_to_hub
+
+        return push_to_hub(
+            self,
+            repo_id,
+            data=config.data,
+            model=config.model,
+            private=private,
+            token=token,
+            revision=revision,
+            commit_message=commit_message,
+            model_card=model_card,
         )
 
     def load_checkpoint(self, path: str | os.PathLike[str]) -> Self:

@@ -186,6 +186,7 @@ __all__ = [
     "PerceiverConfig",
     "PerceiverImpl",
     "PostTrainEvalCliConfig",
+    "PretrainedConfig",
     "PostTrainEvalConfig",
     "ProfilerConfig",
     "register_callback",
@@ -3166,6 +3167,29 @@ class EvalConfig(TopLevelConfig):
 
     def prepare_output_dirs(self) -> None:
         self.experiment.output_dir.mkdir(parents=True, exist_ok=True)
+
+
+class PretrainedConfig(TopLevelConfig):
+    """What rebuilds a pretrained emulator (``samudra.hub``): the data and model
+    sections of the config it was built from, and where their types come from.
+    """
+
+    data: DataConfig
+    model: ModelSlot
+    plugins: list[str] = Field(
+        default_factory=list,
+        description="Plugin files in the directory, relative to it, imported before the rest is read.",
+    )
+    requires: list[str] = Field(
+        default_factory=list,
+        description="Installed packages the types come from, as name==version.",
+    )
+    samudra_version: str
+
+    @pydantic.model_validator(mode="after")
+    def _target_fits_the_data(self) -> Self:
+        self.model.target.configure_data(self.data)
+        return self
 
 
 AnyTopLevelConfig = TrainConfig | EvalConfig

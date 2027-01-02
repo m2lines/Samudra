@@ -9,7 +9,7 @@ OMP_NUM_THREADS=2 uv run pytest experiments/otter -m "not cuda and not manual"
 
 import os
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import torch
@@ -26,11 +26,11 @@ from otter import (
 )
 
 import samudra as sam
+from samudra import ModelBatch
 from samudra.config import SamudraConfig, TrainConfig
-from samudra.datasets import ModelBatch
+from samudra.models import NetworkSpec
 from samudra.targets import Increments
 from samudra.train import build_trainer
-from samudra.utils.ctx import BatchGrid
 from samudra.utils.multiton import MultitonScope
 
 ROOT = Path(__file__).parents[2]
@@ -53,21 +53,46 @@ GRID = (12, 48)
 DAY = 86_400
 
 
+def spec(grid: tuple[int, int]) -> NetworkSpec:
+    return NetworkSpec(
+        history_channels=PROG,
+        forcing_channels=FORCING,
+        out_channels=OUT,
+        input_steps=2,
+        output_steps=1,
+        grid_shapes=(grid,),
+        grid_type="gaussian",
+    )
+
+
 def network(grid=GRID, **overrides: Any) -> SwinUNet:
     torch.manual_seed(0)
     config = OtterConfig.model_validate({**TINY, **overrides})
-    return config.build_network(PROG, FORCING, OUT, 2, [grid]).eval()
+    return config.build_network(spec(grid)).eval()
 
 
-def context(wet: torch.Tensor) -> BatchGrid:
+def context(wet: torch.Tensor) -> sam.StepContext:
+    """A global 1-level grid with ``wet`` as its mask; every channel surface."""
     h, w = wet.shape
-    return BatchGrid(
-        label_mask=wet.expand(OUT, h, w),
-        input_resolution_cpu=(
-            torch.linspace(-90 + 90 / h, 90 - 90 / h, h),
-            torch.linspace(180 / w, 360 - 180 / w, w),
+    axes = (
+        torch.linspace(-90 + 90 / h, 90 - 90 / h, h),
+        torch.linspace(180 / w, 360 - 180 / w, w),
+    )
+    return sam.StepContext(
+        geometry=sam.Geometry.from_grid(
+            lat=axes[0],
+            lon=axes[1],
+            wet=wet[None],
+            thickness=[1.0],
+            grid_type="gaussian",
         ),
-        output_resolution_cpu=(torch.zeros(h), torch.zeros(w)),
+        variables=sam.Variables.of(
+            prognostic=[f"x{k}" for k in range(OUT)],
+            forcing=[f"f{k}" for k in range(FORCING // 2)],
+            input_steps=2,
+            output_steps=1,
+        ),
+        grid=sam.BatchGrid(axes, axes),
     )
 
 
@@ -152,7 +177,9 @@ def test_a_zero_head_forecasts_persistence_through_scaled_increments():
         net.head.bias.zero_()
     scale = torch.rand(OUT, generator=torch.Generator().manual_seed(4)) + 0.5
     target = Increments(scale=scale, output_steps=1, scale_kind="increment_rms")
-    emulator = DatedEmulator(net, out_channels=OUT, input_steps=2, target=target)
+    emulator = DatedEmulator(
+        net, out_channels=OUT, input_steps=2, output_steps=1, target=target
+    )
     prognostic, forcing, time = inputs()
     ctx = context(coast())
     with torch.no_grad():
@@ -178,7 +205,9 @@ def test_the_experts_load_balancing_loss_joins_the_training_loss():
         moe = {"type": "moe", "experts": 4, "k": 2, "w_importance": w, "w_load": w}
         net = network(feedforward=moe).train()
         target = Increments(scale=torch.ones(OUT), output_steps=1)
-        emulator = DatedEmulator(net, out_channels=OUT, input_steps=2, target=target)
+        emulator = DatedEmulator(
+            net, out_channels=OUT, input_steps=2, output_steps=1, target=target
+        )
         prognostic, forcing, time = inputs()
         wet = coast()
         batch = ModelBatch(context(wet))
@@ -188,6 +217,9 @@ def test_the_experts_load_balancing_loss_joins_the_training_loss():
     with_aux = RolloutWithAux(sam.losses.mse)
     balanced = batch_loss(1.0, with_aux)
     assert balanced.loss > balanced.loss_per_channel.mean()
+    assert torch.equal(
+        balanced.loss, balanced.loss_per_channel.mean() + balanced.metrics["aux"]
+    )
     unweighted = batch_loss(0.0, with_aux)
     assert torch.equal(unweighted.loss, unweighted.loss_per_channel.mean())
     # The stock objective would drop the loss: training refuses.
@@ -206,7 +238,7 @@ TINY_UNET = {
 def test_the_swin_unet_computes_what_the_control_does_at_initialization():
     def unet_network(config):
         torch.manual_seed(0)
-        return config.build_network(PROG, FORCING, OUT, 2, [(12, 24)]).eval()
+        return config.build_network(spec((12, 24))).eval()
 
     common = {"checkpointing": None, "unet": TINY_UNET}
     control = unet_network(SamudraConfig.model_validate(common))
@@ -218,7 +250,7 @@ def test_the_swin_unet_computes_what_the_control_does_at_initialization():
     # Levels 1 and 2, and the upward levels at their resolutions.
     assert sum(isinstance(m, SwinStage) for m in arm.modules()) == 4
     prognostic, forcing, _ = inputs((12, 24))
-    ctx = cast(Any, None)  # Samudra reads the context only for 3-D coordinates.
+    ctx = context(torch.ones(12, 24, dtype=torch.bool))
     with torch.no_grad():
         assert torch.equal(
             arm(prognostic, forcing, ctx), control(prognostic, forcing, ctx)

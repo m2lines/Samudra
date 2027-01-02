@@ -35,9 +35,10 @@ Cristiana Diaconu, under the MIT License (LICENSES/MIT.txt). Every piece the
 library should arguably provide is marked ``# Library gap:``.
 """
 
+import dataclasses
 import math
 import sys
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import pydantic
 import torch
@@ -48,8 +49,9 @@ from torch import nn
 import samudra as sam
 from samudra.config import BaseModelConfig, RolloutObjectiveConfig, SamudraConfig
 from samudra.constants import Boundary, GridSize, Prognostic
+from samudra.models import NetworkSpec
 from samudra.objective import TrainBatchOutput
-from samudra.utils.ctx import BatchGrid
+from samudra.targets import Target
 
 SECONDS_PER_DAY = 86_400.0
 
@@ -458,8 +460,9 @@ class TokenPositions(nn.Module):
     projected to the token width and added to the tokens.
 
     Adapted from otter/models/architectures/embeddings.py (SpatialEmbedding),
-    which spaces latitudes evenly from pole to pole; this reads the grid's
-    coordinates from the step context and averages them over each patch.
+    which spaces latitudes evenly from pole to pole; this reads each cell's
+    center from the step's geometry, so it is right on a curved grid too, and
+    averages them over each patch.
     """
 
     def __init__(self, scales: int, dim: int, patch: int) -> None:
@@ -471,26 +474,22 @@ class TokenPositions(nn.Module):
         )
         self.linear = nn.Linear(4 * (scales // 2), dim)
 
-    def forward(self, ctx: BatchGrid) -> torch.Tensor:
-        # Library gap: the step context carries only 1-D latitude and longitude
-        # axes (BatchGrid.input_resolution_cpu), so a curvilinear grid's 2-D
-        # coordinates can't reach a network; this embedding, like Otter's, is
-        # right only for rectilinear grids.
-        # The coordinates live on the CPU; the periods, on the model's device.
-        lat, lon = (
-            torch.as_tensor(c, dtype=torch.float64, device=self.periods.device)
-            for c in ctx.input_resolution_cpu
-        )
-        lat = lat.reshape(-1, self.patch).mean(1)
-        radians = torch.deg2rad(lon.reshape(-1, self.patch))
+    def forward(self, ctx: sam.StepContext) -> torch.Tensor:
+        """The embedding of each token, ``(1|B, H, W, dim)``."""
+        lat, lon = ctx.geometry.lat, ctx.geometry.lon
+        if lat is None or lon is None:
+            raise ValueError("the position embedding needs the grid's cell centers")
+        lat = lat.to(self.periods.device, torch.float64)[:, None]
+        radians = torch.deg2rad(lon.to(self.periods.device, torch.float64))[:, None]
+        lat = F.avg_pool2d(lat, self.patch)[:, 0]
         # A circular mean, in [0, 360) as Otter's longitudes are.
-        mean = torch.atan2(radians.sin().mean(1), radians.cos().mean(1))
+        mean = torch.atan2(
+            F.avg_pool2d(radians.sin(), self.patch),
+            F.avg_pool2d(radians.cos(), self.patch),
+        )[:, 0]
         lon = torch.rad2deg(mean) % 360
-        lat_features = fourier(lat, self.periods)[:, None, :]
-        lon_features = fourier(lon, self.periods)[None, :, :]
-        h, w = lat_features.shape[0], lon_features.shape[1]
         features = torch.cat(
-            (lat_features.expand(h, w, -1), lon_features.expand(h, w, -1)), dim=-1
+            (fourier(lat, self.periods), fourier(lon, self.periods)), dim=-1
         )
         return self.linear(features.to(self.linear.weight))
 
@@ -589,13 +588,15 @@ class SwinUNet(nn.Module):
         # memory, and an objective sees only predictions, so an auxiliary loss
         # made inside the network (the experts' load balancing) reaches the
         # objective through this list, which `RolloutWithAux` sets and reads.
+        # The objective can report it as a metric; what's missing is a way
+        # for a network to hand it over.
         self.aux_sink: list[torch.Tensor] | None = None
 
     def forward(
         self,
         prognostic: Prognostic,
         boundary: Boundary,
-        ctx: BatchGrid,
+        ctx: sam.StepContext,
         time: torch.Tensor | None = None,
     ) -> Prognostic:
         x = torch.cat((prognostic, boundary), dim=1)
@@ -643,13 +644,16 @@ class SwinUNet(nn.Module):
             )
         return self.head(tokens.permute(0, 3, 1, 2))
 
-    def _wet_tokens(self, ctx: BatchGrid, stages: int) -> list[torch.Tensor | None]:
+    def _wet_tokens(
+        self, ctx: sam.StepContext, stages: int
+    ) -> list[torch.Tensor | None]:
         """Each stage's tokens that hold any ocean cell, (H, W), or ``None``s."""
         if not self.land_mask:
             return [None] * stages
-        # Masks nest with depth, so a cell wet in any output channel is wet at
-        # the surface.
-        wet = ctx.label_mask.any(dim=0)[None, None].float()
+        # Masks nest with depth, so the surface's is every level's union.
+        wet = ctx.geometry.wet[:, :1].float()
+        if wet.shape[0] != 1:
+            raise ValueError("the land mask masks windows of one whole grid")
         return [
             F.max_pool2d(wet, self.patch * 2**s)[0, 0].bool() for s in range(stages)
         ]
@@ -687,8 +691,8 @@ class DatedEmulator(sam.Emulator):
     # Library gap: what a step needs besides history and forcing is the
     # emulator's class attribute `inputs`, not something a network declares,
     # so a network that reads the date needs an emulator subclass for this one
-    # line, and its config must override `build` as well as `build_network`.
-    inputs = ("time",)
+    # line, and its config overrides `build_emulator` to pick it.
+    inputs: ClassVar[tuple[str, ...]] = ("time",)
 
 
 @sam.register_model("otter")
@@ -737,6 +741,9 @@ class OtterConfig(BaseModelConfig):
     dropout: float = pydantic.Field(default=0.1, ge=0, lt=1)
     attn_dropout: float = pydantic.Field(default=0.0, ge=0, lt=1)
     drop_path: float = pydantic.Field(default=0.1, ge=0, lt=1)
+    checkpointing: Literal["all"] | None = pydantic.Field(
+        default=None, description="'all' recomputes each Swin block in the backward."
+    )
 
     @pydantic.model_validator(mode="after")
     def _check(self) -> "OtterConfig":
@@ -745,56 +752,17 @@ class OtterConfig(BaseModelConfig):
                 f"heads ({self.heads}) must divide dim ({self.dim}) into head "
                 "widths divisible by 4, for 2-D RoPE"
             )
-        # Library gap: BaseModelConfig carries the U-Net's settings, which
-        # every model inherits whether or not it has a U-Net.
-        if (
-            self.add_3d_coordinates
-            or self.last_kernel_size != 3
-            or self.pad != "circular"
-        ):
-            raise ValueError(
-                "type: otter has no use for add_3d_coordinates, last_kernel_size "
-                "or pad; leave them at their defaults"
-            )
-        if self.checkpointing == "simple":
-            raise ValueError(
-                "type: otter checkpoints each Swin block: use 'all' or null"
-            )
         return self
 
-    def build(self, data: "sam.OceanData") -> sam.Emulator:
-        layout = data.layout
-        network = self.build_network(
-            prog_channels=data.input_steps * len(layout.prognostic_var_names),
-            boundary_channels=data.input_steps * len(layout.boundary_var_names),
-            out_channels=data.out_channels,
-            input_steps=data.input_steps,
-            grid_sizes=[source.grid_size for source in data.train_sources],
-        )
-        emulator = DatedEmulator if self.time_scales > 0 else sam.Emulator
-        return emulator(
-            network,
-            out_channels=data.out_channels,
-            input_steps=data.input_steps,
-            target=self.target.build(data),
-        )
-
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> SwinUNet:
-        if len(grid_sizes) != 1:
+    def build_network(self, spec: NetworkSpec) -> SwinUNet:
+        if len(spec.grid_shapes) != 1:
             raise ValueError(
                 "type: otter trains on one grid: configure one data source"
             )
-        self.check_grid(grid_sizes[0])
+        self.check_grid(spec.grid_shapes[0])
         return SwinUNet(
-            prog_channels + boundary_channels,
-            out_channels,
+            spec.history_channels + spec.forcing_channels,
+            spec.out_channels,
             patch=self.patch_size,
             dim=self.dim,
             heads=self.heads,
@@ -812,6 +780,12 @@ class OtterConfig(BaseModelConfig):
             drop_path=self.drop_path,
             checkpoint=self.checkpointing == "all",
         )
+
+    def build_emulator(
+        self, network: nn.Module, *, data: "sam.OceanData", target: Target
+    ) -> sam.Emulator:
+        emulator = DatedEmulator if self.time_scales > 0 else sam.Emulator
+        return emulator.for_data(network, data, target=target, precision=self.precision)
 
     def check_grid(self, grid: GridSize) -> None:
         """Raise unless every stage's token grid is whole windows, unpadded.
@@ -894,19 +868,11 @@ class SwinSamudraConfig(SamudraConfig):
     )
     pole_mask: bool = True
 
-    def build_network(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-    ) -> sam.models.Samudra:
-        network = super().build_network(
-            prog_channels, boundary_channels, out_channels, input_steps, grid_sizes
-        )
+    def build_network(self, spec: NetworkSpec) -> sam.models.Samudra:
+        network = super().build_network(spec)
+        assert isinstance(network, sam.models.Samudra)
         unet = network.unet
-        (h, w), n = grid_sizes[0], unet.num_steps
+        (h, w), n = spec.grid_shapes[0], unet.num_steps
         for i in self.swin_levels:
             if not 0 <= i < n:
                 raise ValueError(
@@ -942,6 +908,9 @@ class RolloutWithAux(sam.objective.Rollout):
     as Otter does (otter/models/losses/loss_fn.py, gather_load_balancing_losses).
     """
 
+    #: The auxiliary (load-balancing) loss, averaged over the rollout's steps.
+    metric_names: ClassVar[tuple[str, ...]] = ("aux",)
+
     def loss(self, emulator: sam.Emulator, batch: Any) -> TrainBatchOutput:
         network = emulator.network
         if not isinstance(network, SwinUNet):
@@ -952,10 +921,13 @@ class RolloutWithAux(sam.objective.Rollout):
             aux = torch.stack(network.aux_sink).mean()
         finally:
             network.aux_sink = None
-        # Library gap: TrainBatchOutput has one loss and a per-channel
-        # breakdown, so the auxiliary term is neither logged apart nor shown
-        # to the dynamic loss; it only joins the total.
-        return TrainBatchOutput(output.loss + aux, output.loss_per_channel)
+        # The auxiliary term joins the total and is logged apart; the dynamic
+        # loss, which weights the per-channel breakdown, doesn't see it.
+        return TrainBatchOutput(
+            output.loss + aux,
+            loss_per_channel=output.loss_per_channel,
+            metrics={"aux": aux.detach()},
+        )
 
 
 @sam.register_objective("rollout_with_aux")
@@ -980,27 +952,40 @@ def describe(model: BaseModelConfig, grid: GridSize = (180, 360)) -> str:
     from torch.utils.flop_counter import FlopCounterMode
 
     prog, boundary, out = 2 * 77, 2 * 4, 77
+    spec = NetworkSpec(
+        history_channels=prog,
+        forcing_channels=boundary,
+        out_channels=out,
+        input_steps=2,
+        output_steps=1,
+        grid_shapes=(grid,),
+        grid_type="gaussian",
+    )
     with torch.device("meta"):
-        network: nn.Module = model.build_network(
-            prog_channels=prog,
-            boundary_channels=boundary,
-            out_channels=out,
-            input_steps=2,
-            grid_sizes=[grid],
-        ).eval()
+        network: nn.Module = model.build_network(spec).eval()
     params = sum(p.numel() for p in network.parameters())
     if isinstance(model, OtterConfig) and model.feedforward.type == "moe":
         # Routing depends on the data, which meta tensors don't hold.
         return f"{params / 1e6:.2f} M parameters (FLOPs depend on the routing)"
+    axes = (torch.linspace(-89.5, 89.5, grid[0]), torch.linspace(0.5, 359.5, grid[1]))
+    ctx = sam.StepContext(
+        geometry=sam.Geometry.from_grid(
+            lat=axes[0],
+            lon=axes[1],
+            wet=torch.ones(1, *grid, dtype=torch.bool),
+            thickness=[1.0],
+            grid_type="gaussian",
+        ),
+        variables=sam.Variables.of(
+            prognostic=[f"x_{k}" for k in range(out)],
+            forcing=[f"f_{k}" for k in range(boundary // 2)],
+            input_steps=2,
+            output_steps=1,
+        ),
+        grid=sam.BatchGrid(axes, axes),
+    )
+    ctx = dataclasses.replace(ctx, geometry=ctx.geometry.to(torch.device("meta")))
     with torch.device("meta"):
-        ctx = BatchGrid(
-            label_mask=torch.ones(out, *grid, dtype=torch.bool),
-            input_resolution_cpu=(
-                torch.linspace(-89.5, 89.5, grid[0], device="cpu"),
-                torch.linspace(0.5, 359.5, grid[1], device="cpu"),
-            ),
-            output_resolution_cpu=(torch.zeros(grid[0]), torch.zeros(grid[1])),
-        )
         inputs = (torch.zeros(1, prog, *grid), torch.zeros(1, boundary, *grid), ctx)
         time = {"time": torch.zeros(1, 1, dtype=torch.long)}
         counter = FlopCounterMode(display=False)

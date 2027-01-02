@@ -204,7 +204,8 @@ the control does (`torch.equal`). The limits:
 Through a side channel. `predict` returns the output and the memory, and `TrainBatchOutput` holds one loss and its
 per-channel breakdown. So the network appends each call's summed expert losses to a list (`SwinUNet.aux_sink`), and
 a registered objective, `rollout_with_aux`, sets the list, runs the stock rollout, and adds the steps' mean to the
-loss, as Otter averages over lead times. The term isn't logged on its own, and the dynamic loss doesn't see it. With
+loss, as Otter averages over lead times. It reports the term as a declared metric (`train/batch/aux`); the dynamic
+loss doesn't see it. With
 the stock objective, a mixture of experts that trains with gradients raises rather than silently dropping its loss.
 
 Two more costs. Experts that receive no tokens in a batch get no gradient, and the trainer builds DDP without
@@ -238,31 +239,39 @@ s per batch at 1°, and the Rust loader can't read the derived `hfds_anomalies` 
 
 ## Library gaps this experiment shows
 
+Updated for the 0.6 API.
+
+Still open:
+
 - **Step inputs belong to the emulator class.** A network that reads the date needs an `Emulator` subclass for
-  one line (`inputs = ("time",)`), and its config must override `build` as well as `build_network`.
-- **No path for auxiliary losses.** `predict` returns output and memory, and `TrainBatchOutput` one loss, so a
-  loss made inside the network reaches the objective through a mutable list, and isn't logged apart.
+  one line (`inputs = ("time",)`), and its config overrides `build_emulator` to pick it.
+- **No path for a network's auxiliary losses.** `predict` returns output and memory, so a loss made inside the network
+  reaches the objective through a mutable list. The objective now logs it as a metric; handing it over is the gap.
 - **U-Net blocks see only features.** One tensor in and one out: no land mask, no coordinates, no auxiliary loss.
 - **U-Net stages don't report their grid sizes**, so code that inserts a size-constrained block repeats the
   pooling arithmetic.
-- **The step context carries 1-D coordinates only.** `BatchGrid.input_resolution_cpu` holds latitude and longitude
-  axes, so a curvilinear grid's 2-D coordinates can't reach a network, and Otter's position embedding is right only
-  on rectilinear grids. It holds no cell areas either, so Otter's latitude-weighted loss would have to assume a
-  rectilinear grid too.
-- **`BaseModelConfig` carries U-Net settings.** Every model inherits `last_kernel_size`, `pad` and
-  `add_3d_coordinates`; `type: otter` rejects non-default values rather than ignoring them.
 - **A command-line model merges into the YAML's.** `--model=@arm.yaml` updates the YAML's model field by field, so
   an arm of another type inherits the control's U-Net fields and fails validation. The train and eval YAMLs here
   therefore have no model.
 - **DDP can't skip parameters.** The trainer builds DDP without `find_unused_parameters`, so drop-path that skips
   blocks and experts that get no tokens fail on more than one GPU.
-- **Mixed precision is a model field.** `use_bfloat16` belongs to `type: samudra`, so a new network runs in fp32
-  unless it reimplements autocast. Otter trains in fp16; these arms run in fp32, as the control does.
 - **Warmup counts epochs.** `cosine_with_warmup` warms up over whole epochs, where Otter warms up over 500
   optimizer steps.
+- **No fp16.** `model.precision` offers fp32 and bf16. Otter trains in fp16; these arms run in fp32, as the control does.
 - Also seen in earlier ports: a stage can replace its block but not append to it (parameters gain `.0.`); plugins
   load only by module name (`PYTHONPATH`); `!include` can't name bundled presets; the mock OM4 data isn't public;
   the Rust loader can't read derived anomalies.
+
+Resolved by the 0.6 API:
+
+- *The step context carried 1-D coordinates only.* The position embedding now averages each cell's center from
+  `ctx.geometry.lat` and `.lon` over its patch, so it is right on a curved grid, and the land mask comes from
+  `ctx.geometry.wet`. The geometry has cell areas too, for a latitude-weighted loss on any grid.
+- *`BaseModelConfig` carried U-Net settings.* They live on `SamudraConfig` now, so `type: otter` declares only what it
+  uses (its own `checkpointing`).
+- *Mixed precision was a model field of `type: samudra`.* Precision is the emulator's, so `model.precision: bf16`
+  applies to any network.
+- *The auxiliary loss wasn't logged apart.* `rollout_with_aux` declares it as the metric `aux`.
 
 ## What went well
 

@@ -12,7 +12,7 @@ checkpointing: all
 target: { type: increments, scale: increment_rms }
 last_kernel_size: 3
 pad: "circular"
-use_bfloat16: false
+precision: fp32
 unet: !include ../unet.yaml
 swin_levels: [1, 2]
 swin_blocks: 1

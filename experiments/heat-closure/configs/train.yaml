@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Long-rollout fine-tune with a heat budget closure: the "EP → snap back"
+# recipe of the closure fine-tunes, on main. It starts from the 1° Δ-norm 2→1
+# model trained 70 epochs with error-persistence labels (run
+# 2026-12-09-rollout-ep-onedeg-2to1), given at submission with
+# --resume_ckpt_path, and grades every rollout step on landing on the data
+# (main's default label). Rollouts lengthen from 12 to 64 five-day calls at a
+# constant learning rate of 1e-5:
+#
+#   epochs  1- 6   12 calls  ( 60 days)
+#   epochs  7-12   16 calls  ( 80 days)
+#   epochs 13-18   24 calls  (120 days)
+#   epochs 19-24   32 calls  (160 days)
+#   epochs 25-30   48 calls  (240 days)
+#   epochs 31-36   64 calls  (320 days)
+#
+# Batch 1 per GPU, 8 GPUs x accumulation 4: a global batch of 32.
+# As written it fine-tunes the control. A closure arm merges its model over
+# the control's from the command line (an object given with @ merges into the
+# config's, so it can add the closure's fields but not take them away):
+#   --model @configs/model_closure_uniform.yaml --model.from_unclosed_checkpoint true
+# The flag lets the closure start from the base, which has none.
+plugins: [heat_closure]
+debug: false
+disk_mode: true
+save_freq: 6
+rollout_validation:
+  days: [360]
+  frequency: 1
+  steps_forward: 1
+validation_score: rollout_rmse
+epochs: 36
+batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-5
+scheduler: { type: cosine_with_tail, tail_lr: 1.0e-5, tail_epochs: 30 }
+ema_decay: 0.99
+faster_decay_at_start: false
+test_using_ema: true
+loss: legacy_mse
+finetune: true
+resume_ckpt_path: null
+steps:
+  - { length: 12, from_epoch: 1 }
+  - { length: 16, from_epoch: 7 }
+  - { length: 24, from_epoch: 13 }
+  - { length: 32, from_epoch: 19 }
+  - { length: 48, from_epoch: 25 }
+  - { length: 64, from_epoch: 31 }
+preemptible: false
+backend: auto
+
+experiment:
+  name: heat_closure_finetune
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model_control.yaml

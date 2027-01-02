@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The eight-year rollout from 2014-10 that the base runs were scored with, so
+# the scores compare directly. Give the fine-tune's checkpoint with --ckpt_path
+# and, for a closure arm, its model with --model @configs/model_closure_<arm>.yaml.
+# A checkpoint without a closure refuses to load into a closure model.
+plugins: [heat_closure]
+debug: false
+save_zarr: true
+disk_mode: true
+num_model_steps_forward: 25
+
+experiment:
+  name: heat_closure_finetune_eval
+  rand_seed: 15
+  base_output_dir: .LOCAL
+  wandb:
+    mode: disabled
+    project: default
+data: !include data.yaml
+model: !include model_control.yaml
+# The published observation products (as src/samudra/configs/data/obs.yaml),
+# with the base runs' baselines and bootstrap.
+observations:
+  duacs_location: &obs_s3
+    type: s3
+    bucket: m2lines-pubs
+    path: Samudra/v2026-07/obs/duacs.zarr
+    endpoint_url: https://nyu1.osn.mghpcc.org
+    anon: true
+  oisst_location:
+    <<: *obs_s3
+    path: Samudra/v2026-07/obs/oisst.zarr
+  argo_iap_location:
+    <<: *obs_s3
+    path: Samudra/v2026-07/obs/argo-iap.zarr
+  baselines: [om4]
+  bootstrap_samples: 10000
+  rmse_start: "2015-01-01"
+  rmse_end: "2022-12-31"
+  velocity_kind: absolute

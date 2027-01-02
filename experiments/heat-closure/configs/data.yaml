@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Official OM4 v2026-09 at 1° (docs/data.md), two input states and one five-day
+# output per call, as the Δ-norm 2→1 runs. Paths resolve against
+# experiment.data_root: a copy of
+# https://nyu1.osn.mghpcc.org/m2lines-pubs/Samudra/v2026-09/om4_onedeg/ with its
+# OM4_increment_rms.zarr. The Python loader derives hfds_anomalies, and is the
+# one that can read the store's areacello, ocean_fraction and dz.
+sources:
+  - type: om4
+    prognostic_vars_key: thermo_dynamic_all
+    boundary_vars_key: tau_hfds_hfds_anom
+    train_time:
+      start: "1975-01-03"
+      end: "2013-09-30"
+    val_time:
+      start: "2013-10-05"
+      end: "2014-10-05"
+    inference_time:
+      start: "2014-10-10"
+      end: "2022-12-24"
+    data_location: OM4.zarr
+    data_means_location: OM4_means.zarr
+    data_stds_location: OM4_stds.zarr
+loading:
+  type: cpu
+  concurrent_compute: true
+input_steps: 2
+output_steps: 1

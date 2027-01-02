@@ -879,19 +879,21 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
     ckpt_paths = CheckpointPaths(cfg.experiment.nets_dir)
-    if cfg.preemptible:
-        assert not cfg.finetune, "Finetune is not supported with preemptible"
-        if os.path.isfile(ckpt_paths.latest_checkpoint_path):
-            cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
+    finetune = cfg.finetune
+    if cfg.preemptible and os.path.isfile(ckpt_paths.latest_checkpoint_path):
+        # A requeued run resumes from its own latest checkpoint. For a
+        # fine-tune that is a resume, not a second fine-tune from the base.
+        cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
+        finetune = False
     wandb_id, wandb_name = wandb_logger.setup_run(
-        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=cfg.finetune
+        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=finetune
     )
     saved = (
         Checkpoint.read(cfg.resume_ckpt_path, device)
         if cfg.resume_ckpt_path is not None
         else None
     )
-    if saved is not None and not cfg.finetune:
+    if saved is not None and not finetune:
         # A resumed run keeps writing its checkpoint's W&B run, even with W&B off.
         wandb_id, wandb_name = saved.get("wandb_id"), saved.get("wandb_name")
         logger.info(f"Wandb id: {wandb_id}")
@@ -1014,8 +1016,8 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     )
     trainer.epochs = cfg.epochs
     if saved is not None:
-        trainer.load_state_dict(saved, finetune=cfg.finetune)
-        if not cfg.finetune:
+        trainer.load_state_dict(saved, finetune=finetune)
+        if not finetune:
             checkpoint.restore(saved)
     return trainer
 

@@ -118,7 +118,9 @@ Key behavior:
   `${OUTPUT_BASE}/${NAME}/nsys/`.
 
 When `preemptible: true`, training detects the latest checkpoint in an existing
-run directory and resumes from it after a Slurm requeue. The requeue hook does
+run directory and resumes from it after a Slurm requeue. A fine-tune
+(`finetune: true`) resumes the same way once it has saved a checkpoint of its
+own; until then it starts from `resume_ckpt_path`, the base run's checkpoint. The requeue hook does
 not create a checkpoint at signal time, so checkpoint frequently enough that
 restarting from the most recent completed epoch is acceptable.
 

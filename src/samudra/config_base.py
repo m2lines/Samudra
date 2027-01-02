@@ -78,14 +78,15 @@ class TopLevelConfig(BaseSettings):
 
     model_config = SettingsConfigDict(nested_model_default_partial_update=True)
 
-    # Plugins load before the command line is parsed, so it can't set them
-    # (from_yaml_and_cli rejects them); CliSuppress keeps them out of --help.
+    # Plugins load before the command line is parsed, so from_yaml_and_cli
+    # reads --plugins itself; CliSuppress keeps them out of the parser.
     plugins: CliSuppress[list[str]] = Field(
         default=[],
         description=(
             "Modules to import before the rest of the config is validated, so the "
             "types they register (``samudra.register_model`` and the like) can be "
-            "used. Installed packages can provide types through the "
+            "used. An entry ending in ``.py`` is a file, relative to the config "
+            "that lists it. Installed packages can provide types through the "
             "``samudra.plugins`` entry-point group instead."
         ),
     )
@@ -137,7 +138,12 @@ class TopLevelConfig(BaseSettings):
             raise FileNotFoundError(
                 f"Config file `{config_path}` (full path: {resolved_path}) not found"
             )
-        return YamlConfigSettingsSource(cls, yaml_file=resolved_path)()
+        values = YamlConfigSettingsSource(cls, yaml_file=resolved_path)()
+        if isinstance(values.get("plugins"), list):
+            # Saved with the run, so a file plugin needs a path that works
+            # from anywhere.
+            values["plugins"] = _plugin_paths(values["plugins"], resolved_path.parent)
+        return values
 
     @classmethod
     def from_yaml_and_cli(
@@ -158,7 +164,9 @@ class TopLevelConfig(BaseSettings):
                 eg `--some_param=@../data/om4.yaml`. An object given on the
                 command line merges into the config's; if it names another
                 `type`, as `--model=@arm.yaml` might, the config's fields that
-                type doesn't declare are dropped first.
+                type doesn't declare are dropped first. `--plugins` adds plugins
+                to the config's: module names or `.py` files, repeated or
+                comma-separated, as in `--plugins=lstm.py`.
                 """
             ),
         )
@@ -171,37 +179,42 @@ class TopLevelConfig(BaseSettings):
         # Plugins register types, and the parser offers each type's fields as
         # options, so plugins load before the parser is built.
         argv = sys.argv[1:] if args_to_parse is None else args_to_parse
-        for name in ("--plugins", "--plugin_sources"):
-            if any(arg.partition("=")[0] == name for arg in argv):
-                raise ValueError(
-                    f"{name} can't be set on the command line: plugins load "
-                    "before it is parsed. List them under `plugins:` in the config."
-                )
+        if any(arg.partition("=")[0] == "--plugin_sources" for arg in argv):
+            raise ValueError(
+                "--plugin_sources can't be set on the command line: a run writes it."
+            )
+        cli_plugins, argv = _plugins_argument(argv)
         config_path = _config_argument(argv)
+
+        def with_cli_plugins(values: dict[str, Any]) -> dict[str, Any]:
+            plugins = list(values.get("plugins", []))
+            plugins += [p for p in cli_plugins if p not in plugins]
+            return values | {"plugins": plugins} if plugins else values
+
         # Installed plugins load even without a config, so --help lists their
         # fields; a config's own plugins load with it.
         cls._load_plugins(
-            cls._load_yaml(config_path) if config_path is not None else {}
+            with_cli_plugins(
+                cls._load_yaml(config_path) if config_path is not None else {}
+            )
         )
 
         cli_source = IncludeYamlCliSettingsSource(
-            cls,
-            root_parser=parser,
-            # If args_to_parse is None, we parse argv, which is what `True` does
-            cli_parse_args=args_to_parse if args_to_parse is not None else True,
+            cls, root_parser=parser, cli_parse_args=argv
         )
 
         # We do this after creating CliSettingsSource (which populates the parser)
         # so the help is complete on error.
-        args = parser.parse_args(args_to_parse)
+        args = parser.parse_args(argv)
 
         from samudra.registry import without_retyped
 
         # An object the command line gives another type keeps only the YAML's
         # fields that type declares (`--model=@arm.yaml` of another type).
+        values = with_cli_plugins(cls._load_yaml(args.config))
         return cls(
             _cli_settings_source=cli_source,
-            **without_retyped(cls, cls._load_yaml(args.config), cli_source()),
+            **without_retyped(cls, values, cli_source()),
         )
 
     def save_yaml(self, save_path: Path) -> None:
@@ -259,6 +272,39 @@ def configs_in(value: Any) -> Iterator[BaseModel]:
     elif isinstance(value, dict):
         for item in value.values():
             yield from configs_in(item)
+
+
+def _plugin_paths(plugins: list[Any], directory: Path) -> list[Any]:
+    """``plugins`` with each ``.py`` file made absolute from ``directory``."""
+    return [
+        str((directory / p).resolve())
+        if isinstance(p, str) and p.endswith(".py")
+        else p
+        for p in plugins
+    ]
+
+
+def _plugins_argument(args: list[str]) -> tuple[list[str], list[str]]:
+    """The plugins ``--plugins`` names among command-line arguments, files
+    made absolute from the working directory, and the other arguments.
+    """
+    plugins: list[str] = []
+    rest: list[str] = []
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            rest += [token, *tokens]
+            break
+        name, equals, value = token.partition("=")
+        if name != "--plugins":
+            rest.append(token)
+            continue
+        if not equals:
+            value = next(tokens, "")
+        if not value:
+            raise ValueError("--plugins needs a module name or a .py file")
+        plugins += [p for p in value.split(",") if p]
+    return _plugin_paths(plugins, Path.cwd()), rest
 
 
 def _config_argument(args: list[str]) -> str | None:

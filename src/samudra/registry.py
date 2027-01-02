@@ -63,8 +63,9 @@ A registration runs when its module is imported, which happens in one of three
 ways:
 
 - a script imports the module before it builds a config;
-- a config lists the module under ``plugins:``, and ``from_yaml`` and the
-  ``samudra`` commands import it before validating the rest;
+- a config lists the module, or its ``.py`` file, under ``plugins:`` (or a
+  command passes ``--plugins``), and ``from_yaml`` and the ``samudra``
+  commands import it before validating the rest;
 - an installed package names a module as an entry point in the
   ``samudra.plugins`` group, which ``from_yaml`` and the ``samudra`` commands
   load. ``import samudra`` loads none.
@@ -85,6 +86,7 @@ import types
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
+from pathlib import Path
 from typing import Annotated, Any, Generic, Literal, TypeVar, Union, cast
 
 import pydantic
@@ -538,11 +540,37 @@ def open_registries() -> None:
     _rebuild_configs()
 
 
-def import_plugins(modules: Iterable[str]) -> None:
-    """Import each module, so its registrations run (a config's ``plugins:``)."""
-    for module in modules:
+def import_plugins(plugins: Iterable[str]) -> None:
+    """Import each plugin, so its registrations run (a config's ``plugins:``).
+
+    A plugin is a module name or the path of a ``.py`` file, relative to the
+    working directory. A file imports as the module its name gives, with its
+    directory put first on ``sys.path``, as Python does for a script, so it can
+    import the modules beside it and processes spawned later find it.
+    """
+    for plugin in plugins:
+        module = _plugin_module(plugin)
         with _loading_from(_module_source(module)):
-            importlib.import_module(module)
+            imported = importlib.import_module(module)
+        if plugin.endswith(".py"):
+            path = Path(plugin).resolve()
+            if Path(str(imported.__file__)).resolve() != path:
+                raise ImportError(
+                    f"Plugin {plugin} would import as module `{module}`, but "
+                    f"that name is {imported.__file__}. Rename the file."
+                )
+
+
+def _plugin_module(plugin: str) -> str:
+    """The module a plugin imports as: itself, or a ``.py`` file's name."""
+    if not plugin.endswith(".py"):
+        return plugin
+    path = Path(plugin).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Plugin file {plugin} (full path: {path}) not found")
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))
+    return path.stem
 
 
 def load_entry_points() -> None:

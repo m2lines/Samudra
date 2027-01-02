@@ -380,9 +380,10 @@ class Denoising(sam.Objective):
 class JEPAConfig(sam.ObjectiveConfig):
     min_steps: int = 2
 
-    def check(self, curriculum, model):            # runs when the config loads, not at epoch 1
-        if any(stage.length < self.min_steps for stage in curriculum.stages):
+    def build(self, loss, data, spec):            # runs when the trainer is built, not at epoch 1
+        if any(stage.length < self.min_steps for stage in spec.curriculum.stages):
             raise ValueError(f"JEPA needs rollouts of at least {self.min_steps} steps")
+        return JEPA(loss, min_steps=self.min_steps)
 
 
 class JEPA(sam.Objective):

@@ -37,8 +37,9 @@ class ObjectiveSpec:
     check its settings against every stage's rollout length
     (``spec.curriculum.stages``) before training starts, rather than at the
     first ``window(stage)`` that can't meet them, and seed randomness of its
-    own from the run's ``seed``. Each rank gets the same seed; an objective
-    that wants a stream per rank combines it with the rank.
+    own from the run's ``seed``. The curriculum holds every configured stage,
+    including any that start after the run's last epoch. Every rank gets the
+    same spec.
 
     Read its fields by name. It gains fields as objectives need more of the
     run, and every field added later has a default, so code that reads the

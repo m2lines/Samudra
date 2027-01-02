@@ -7,7 +7,7 @@
 checkpointing: all
 last_kernel_size: 3
 pad: "circular"
-use_bfloat16: true
+precision: bf16
 
 unet:
   ch_width: [280, 380, 480, 520]

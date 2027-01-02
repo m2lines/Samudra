@@ -3794,6 +3794,7 @@ dependencies = [
     { name = "cmocean" },
     { name = "dask" },
     { name = "einops" },
+    { name = "filelock" },
     { name = "fsspec" },
     { name = "jaxtyping" },
     { name = "matplotlib" },
@@ -3832,7 +3833,6 @@ sky = [
 dev = [
     { name = "beartype" },
     { name = "coiled" },
-    { name = "filelock" },
     { name = "fsspec" },
     { name = "hypothesis", extra = ["numpy"] },
     { name = "ipykernel" },
@@ -3868,6 +3868,7 @@ requires-dist = [
     { name = "cmocean", specifier = ">=4.0.3" },
     { name = "dask", specifier = ">=2025.2" },
     { name = "einops", specifier = ">=0.7" },
+    { name = "filelock", specifier = ">=3.17" },
     { name = "fsspec", specifier = ">=2025.3" },
     { name = "jaxtyping", specifier = ">=0.3" },
     { name = "matplotlib", specifier = ">=3.10.1" },
@@ -3899,7 +3900,6 @@ provides-extras = ["cuda", "rust", "sky"]
 dev = [
     { name = "beartype", specifier = ">=0.20" },
     { name = "coiled", specifier = ">=1.99" },
-    { name = "filelock", specifier = ">=3.17" },
     { name = "fsspec", specifier = ">=2025.3" },
     { name = "hypothesis", extras = ["numpy"], specifier = ">=6.127.2" },
     { name = "ipykernel", specifier = ">=6.29.5" },

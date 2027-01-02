@@ -55,6 +55,7 @@ nav:
       - Architecture Search: search.md
   - Development:
       - Contributing: contributing.md
+      - Testing Plugins: testing.md
       - Releasing: releasing.md
       - Rust data loader: rust-data-loader.md
   - API Reference:

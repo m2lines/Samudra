@@ -255,23 +255,8 @@ Pass `replace=True` to replace a type defined elsewhere on purpose, including on
 A type a notebook registers is used from a YAML config in the same process like any other: register it in a cell, then
 load the config with `TrainConfig.from_yaml(path)` or `TrainConfig.from_yaml_and_cli([path, ...])`.
 
-`sam.registry.isolated()` undoes every registration and registry made inside its block, and forgets the modules that
-made them, so importing them again registers them again. Use it in a plugin's tests, so one test's types don't leak
-into the next:
-
-```python
-import samudra as sam
-
-
-def test_sgd_loads_from_yaml(tmp_path):
-    with sam.registry.isolated():
-        import my_project.optimizers  # registers "sgd"; imported again by the next test that needs it
-
-        ...
-```
-
-Registries belong to the process, so `isolated()` isn't thread-safe. Under pytest-xdist each worker is its own
-process, so it's safe there.
+`sam.registry.isolated()` undoes every registration and registry made inside its block. Use it in a plugin's tests;
+[Testing code built on Samudra](testing.md) shows how, with the mock data and config Samudra's own tests use.
 
 Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
 `add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written

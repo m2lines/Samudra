@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The Colab quickstart's config (notebooks/samudra-quickstart.ipynb), trained on
+# the full 2° training split and validated on the standard validation year.
+# Only the data windows, epochs, loading and outputs differ from the notebook.
+# The test period (2014-10-10 to 2022-12-24) is read only by score.py.
+debug: false
+disk_mode: true
+save_freq: 1
+# Set by the launcher from the preflight's timing (--epochs).
+epochs: 30
+# Batch 8 keeps this quickstart comfortable on a free-tier Colab GPU.
+batch_size: 8
+learning_rate: 0.0006
+gradient_accumulation_steps: 1
+scheduler: {type: cosine}
+# Evaluate the directly trained weights after this one-epoch quickstart.
+test_using_ema: false
+validation_score: one_step_rmse
+loss:
+  type: dynamic
+  metric: mse
+finetune: false
+resume_ckpt_path: null
+# Autoregressive forecast steps per training rollout. A curriculum lists stages,
+# for example: steps: [{length: 1}, {length: 4, from_epoch: 20}].
+steps: 1
+preemptible: false
+backend: cuda
+
+experiment:
+  name: samudra_quickstart
+  rand_seed: 15
+  base_output_dir: /ddn/scratch/nyu/amerose/runs/quickstart-filter
+  wandb:
+    mode: disabled
+    project: samudra_quickstart
+
+data:
+  # Number of raw ocean states supplied to each model call.
+  input_steps: 1
+  # Number of future raw ocean states emitted by each model call.
+  output_steps: 1
+  loading:
+    type: cpu
+    pin_mem: true
+    concurrent_compute: true
+    num_workers: 8
+    persistent_workers: true
+  sources:
+    - type: om4
+      # This is the bundled data/om4_demo.yaml source narrowed for the quickstart.
+      # Five upper-ocean levels keep the free-tier run compact.
+      prognostic_vars_key: thermo_dynamic_5
+      boundary_vars_key: tau_hfds
+      # The standard OM4 splits (src/samudra/configs/data/om4.yaml).
+      train_time:
+        start: "1975-01-03"
+        end: "2013-09-30"
+      val_time:
+        start: "2013-10-05"
+        end: "2014-10-05"
+      inference_time: null
+      # Public, anonymous 2° OM4 stores on OSN.
+      data_location:
+        type: s3
+        endpoint_url: "https://nyu1.osn.mghpcc.org"
+        anon: true
+        bucket: m2lines-pubs
+        path: Samudra/v2026-09/om4_twodeg/OM4.zarr
+      data_means_location:
+        type: s3
+        endpoint_url: "https://nyu1.osn.mghpcc.org"
+        anon: true
+        bucket: m2lines-pubs
+        path: Samudra/v2026-09/om4_twodeg/OM4_means.zarr
+      data_stds_location:
+        type: s3
+        endpoint_url: "https://nyu1.osn.mghpcc.org"
+        anon: true
+        bucket: m2lines-pubs
+        path: Samudra/v2026-09/om4_twodeg/OM4_stds.zarr
+
+model:
+  # The network predicts the change since the last state, which is added to
+  # that state, so a forecast starts near persistence and learns from there.
+  # increment_rms scales each variable's change by its typical 5-day change,
+  # read from OM4_increment_rms.zarr beside the data. `type: states` predicts
+  # each next state outright.
+  target: {type: increments, scale: increment_rms}
+  # Recompute U-Net layers during backpropagation to reduce GPU memory use.
+  checkpointing: all
+  last_kernel_size: 3
+  # Longitude is periodic, so circular padding avoids a seam at 0°/360°.
+  pad: circular
+  unet:
+    # Each list entry describes one U-Net resolution stage.
+    # Channels per stage control model capacity.
+    ch_width: [280, 380, 480, 520]
+    # Wider sampling gaps give deeper stages broader spatial context.
+    dilation: [1, 2, 4, 8]
+    # ConvNeXt blocks per stage control depth.
+    n_layers: [1, 1, 1, 1]
+    core_block:
+      block_type: conv_next_block
+      kernel_size: 3
+      activation: capped_gelu
+      upscale_factor: 2
+      norm: batch
+    # Average pooling reduces the spatial grid between encoder stages.
+    down_sampling_block: avg_pool
+    # Periodic upsampling reconstructs the grid without a longitude seam.
+    up_sampling_block: zonally_periodic_upsample

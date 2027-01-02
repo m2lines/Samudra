@@ -222,8 +222,9 @@ class Emulator(torch.nn.Module):
     def load_checkpoint(self, path: str | os.PathLike[str]) -> Self:
         """Load the weights a training run saved at ``path``, and return self.
 
-        A run's ``ckpt.pt`` holds its trained weights, and ``ema_ckpt.pt``
-        their moving average. Build the emulator from the run's config and
+        It loads the checkpoint's model weights: a run's ``ckpt.pt`` holds
+        its trained weights (and, apart, the EMA's, which this ignores), and
+        ``ema_ckpt.pt`` holds the EMA's as the model's. Build the emulator from the run's config and
         data first (``cfg.model.build(data)``), so its parameters match; a
         mismatch raises, naming the keys. Checkpoints from earlier versions of
         samudra load too. The weights move to wherever the emulator is.

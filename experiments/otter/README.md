@@ -208,9 +208,9 @@ loss, as Otter averages over lead times. It reports the term as a declared metri
 loss doesn't see it. With
 the stock objective, a mixture of experts that trains with gradients raises rather than silently dropping its loss.
 
-Two more costs. Experts that receive no tokens in a batch get no gradient, and the trainer builds DDP without
-`find_unused_parameters`, so the mixture of experts runs on one GPU only. Otter's drop-path, which skips a whole block
-for the batch, has the same problem, so the arms set drop-path to 0. And at Otter's expert sizes (ten experts with
+Two more costs. Experts that receive no tokens in a batch get no gradient, as does a block Otter's drop-path skips,
+so on more than one GPU these arms need `ddp.find_unused_parameters: true` (#1152), which costs a pass over the
+autograd graph each step. The arms set drop-path to 0. And at Otter's expert sizes (ten experts with
 two hidden layers each, 16/9 of the width) the mixture of experts multiplies the parameters by more than five.
 
 ### What does it cost?
@@ -253,10 +253,6 @@ Still open:
 - **A command-line model merges into the YAML's.** `--model=@arm.yaml` updates the YAML's model field by field, so
   an arm of another type inherits the control's U-Net fields and fails validation. The train and eval YAMLs here
   therefore have no model.
-- **DDP can't skip parameters.** The trainer builds DDP without `find_unused_parameters`, so drop-path that skips
-  blocks and experts that get no tokens fail on more than one GPU.
-- **Warmup counts epochs.** `cosine_with_warmup` warms up over whole epochs, where Otter warms up over 500
-  optimizer steps.
 - **No fp16.** `model.precision` offers fp32 and bf16. Otter trains in fp16; these arms run in fp32, as the control does.
 - Also seen in earlier ports: a stage can replace its block but not append to it (parameters gain `.0.`); plugins
   load only by module name (`PYTHONPATH`); `!include` can't name bundled presets; the mock OM4 data isn't public;
@@ -272,6 +268,9 @@ Resolved by the 0.6 API:
 - *Mixed precision was a model field of `type: samudra`.* Precision is the emulator's, so `model.precision: bf16`
   applies to any network.
 - *The auxiliary loss wasn't logged apart.* `rollout_with_aux` declares it as the metric `aux`.
+- *DDP couldn't skip parameters, and warmup counted epochs.* #1152 added `ddp.find_unused_parameters` and a
+  schedule `interval: step`, so `cosine_with_warmup` can warm up over `warmup_steps: 500` optimizer updates as Otter
+  does. The arms' configs still use the control's schedule.
 
 ## What went well
 

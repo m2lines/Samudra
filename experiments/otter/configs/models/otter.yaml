@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Otter's Swin U-Net at Otter's patch size, 2: 2x2-cell tokens on a 90x180 grid
+# (6x12 windows of 15x15 tokens, each 30° square), one downward stage to the
+# 45x90 bottom (3x6 windows). Otter's second downward stage would run at
+# 22.5x45, which no window divides, so this arm stops one stage short and
+# moves Otter's deep stage to the bottom: 1, 4 and 1 Swin blocks (each two
+# attention layers) rather than Otter's 1, 4, 1, 4, 1. Width 720, 12 heads of
+# 60, sized near the control's parameters. Dropout and drop-path 0.1, as Otter.
+type: otter
+checkpointing: all
+target: { type: increments, scale: increment_rms }
+patch_size: 2
+dim: 720
+heads: 12
+window: 15
+blocks_per_stage: [1]
+bottom_blocks: 4
+feedforward: { type: swiglu }
+time_scales: 16
+time_periods_days: [10.0, 365.25]
+position_scales: 128
+pole_mask: true
+land_mask: true
+dropout: 0.1
+attn_dropout: 0.0
+drop_path: 0.0

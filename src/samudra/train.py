@@ -886,19 +886,36 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     wandb_logger = WandBLogger.init_instance()
     wandb_logger.configure(cfg.experiment.wandb.mode == "online", is_main_process())
     ckpt_paths = CheckpointPaths(cfg.experiment.nets_dir)
-    if cfg.preemptible:
-        assert not cfg.finetune, "Finetune is not supported with preemptible"
-        if os.path.isfile(ckpt_paths.latest_checkpoint_path):
-            cfg.resume_ckpt_path = str(ckpt_paths.latest_checkpoint_path)
+    if cfg.finetune and cfg.resume_ckpt_path is None:
+        raise ValueError(
+            "finetune: true needs resume_ckpt_path, the checkpoint to fine-tune"
+        )
+    # What a fine-tune starts from; its checkpoints record it.
+    finetuned_from = cfg.resume_ckpt_path if cfg.finetune else None
+    finetune = cfg.finetune
+    # Kept out of cfg, so the config can build again unchanged.
+    resume_path = cfg.resume_ckpt_path
+    if cfg.preemptible and os.path.isfile(ckpt_paths.latest_checkpoint_path):
+        # A requeued run resumes from its own latest checkpoint. For a
+        # fine-tune that is a resume, not a second fine-tune from the base.
+        resume_path = str(ckpt_paths.latest_checkpoint_path)
+        finetune = False
+    saved = Checkpoint.read(resume_path, device) if resume_path is not None else None
+    if cfg.finetune and not finetune:
+        assert saved is not None
+        if saved.get("finetuned_from") != finetuned_from:
+            # The run directory holds another run's checkpoint: the base's,
+            # if the fine-tune kept its name, or an older run's.
+            raise ValueError(
+                f"{ckpt_paths.latest_checkpoint_path} isn't a checkpoint of this "
+                f"fine-tune from {finetuned_from}, so it can't resume from it. "
+                "Give the fine-tune its own experiment.name, or move the old "
+                "run's directory away."
+            )
     wandb_id, wandb_name = wandb_logger.setup_run(
-        cfg.resume_ckpt_path, cfg, data_bundle=bundle, finetune=cfg.finetune
+        resume_path, cfg, data_bundle=bundle, finetune=finetune
     )
-    saved = (
-        Checkpoint.read(cfg.resume_ckpt_path, device)
-        if cfg.resume_ckpt_path is not None
-        else None
-    )
-    if saved is not None and not cfg.finetune:
+    if saved is not None and not finetune:
         # A resumed run keeps writing its checkpoint's W&B run, even with W&B off.
         wandb_id, wandb_name = saved.get("wandb_id"), saved.get("wandb_name")
         logger.info(f"Wandb id: {wandb_id}")
@@ -929,7 +946,11 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
         monitor_every=monitor.every,
         mode=monitor.mode,
         save_every=cfg.save_freq,
-        extra={"wandb_id": wandb_id, "wandb_name": wandb_name},
+        extra={
+            "wandb_id": wandb_id,
+            "wandb_name": wandb_name,
+            **({"finetuned_from": finetuned_from} if cfg.finetune else {}),
+        },
     )
     # The per-channel loss logs come first, so the loss's own callbacks, the
     # checkpoint and the loggers see them.
@@ -1020,8 +1041,8 @@ def build_trainer(cfg: TrainConfig) -> Trainer[ModelBatch]:
     )
     trainer.epochs = cfg.epochs
     if saved is not None:
-        trainer.load_state_dict(saved, finetune=cfg.finetune)
-        if not cfg.finetune:
+        trainer.load_state_dict(saved, finetune=finetune)
+        if not finetune:
             checkpoint.restore(saved)
     return trainer
 

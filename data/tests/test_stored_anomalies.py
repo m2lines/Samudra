@@ -2,15 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import argparse
-
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from ocean_preprocessing.stored_anomalies import main
 
 from samudra.utils.data import compute_anomalies
-from scripts.stage_stored_anomalies import main
 
 
 def write_source(root):
@@ -39,19 +37,15 @@ def test_staged_stores_hold_what_the_python_reader_derives(tmp_path):
     source.mkdir()
     write_source(source)
 
-    main(
-        argparse.Namespace(
-            source_dir=source,
-            output_dir=output,
-            stem="OM4",
-            variables=["hfds_anomalies"],
-        )
-    )
+    main(source, output)
 
     expected = compute_anomalies(*stores(source), anomalies_vars=("hfds_anomalies",))
     staged = stores(output)
     for want, got in zip(expected, staged, strict=True):
-        xr.testing.assert_identical(got["hfds_anomalies"], want["hfds_anomalies"])
+        np.testing.assert_array_equal(
+            got["hfds_anomalies"].values, want["hfds_anomalies"].values
+        )
+        assert got["hfds_anomalies"].attrs["m2lines/derived_from"] == str(source)
     # The Python reader leaves a stored channel alone, so both loaders agree.
     rederived = compute_anomalies(*staged, anomalies_vars=("hfds_anomalies",))
     for want, got in zip(staged, rederived, strict=True):
@@ -67,20 +61,8 @@ def test_staging_refuses_a_store_that_already_holds_the_channel(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     write_source(source)
-    main(
-        argparse.Namespace(
-            source_dir=source,
-            output_dir=tmp_path / "once",
-            stem="OM4",
-            variables=["hfds_anomalies"],
-        )
-    )
+    main(source, tmp_path / "once")
     with pytest.raises(FileExistsError, match="already stores"):
-        main(
-            argparse.Namespace(
-                source_dir=tmp_path / "once",
-                output_dir=tmp_path / "twice",
-                stem="OM4",
-                variables=["hfds_anomalies"],
-            )
-        )
+        main(tmp_path / "once", tmp_path / "twice")
+    with pytest.raises(ValueError, match="stage it elsewhere"):
+        main(source, source / "staged")

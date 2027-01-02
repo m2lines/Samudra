@@ -92,9 +92,9 @@ class NativeOm4SourceBackend:
                     f"but {field_name} resolved to {location}"
                 )
         # An anomaly channel is derived on the fly by the Python reader, which
-        # Rust can't do. It can read one already stored, as
-        # scripts/stage_stored_anomalies.py writes it, in the data and both
-        # statistics stores.
+        # Rust can't do. It can read one stored in the data and both statistics
+        # stores, as `python -m ocean_preprocessing.stored_anomalies` (in the
+        # data/ project) writes it.
         derived = [
             name
             for name in data_layout.boundary_var_names
@@ -109,8 +109,9 @@ class NativeOm4SourceBackend:
             raise ValueError(
                 f"loading.type={self._name!r} reads derived boundary variables "
                 f"{derived} only when stored in the data, means and stds Zarr "
-                "stores (scripts/stage_stored_anomalies.py writes them); select "
-                "physical boundary variables or use loading.type='cpu'"
+                "stores (`python -m ocean_preprocessing.stored_anomalies`, in "
+                "data/, writes them); select physical boundary variables or use "
+                "loading.type='cpu'"
             )
 
     def build_reader(

@@ -23,10 +23,10 @@ INTRO_MD = """\
 
 ## Goal
 
-Configure, train, validate, and visualize a Samudra 2 ocean emulator on public
-2° OM4 data using a free-tier Google Colab GPU. The notebook demonstrates the
-complete YAML-driven workflow and leaves you with an editable configuration
-and checkpoint for follow-up experiments.
+Configure, train, and validate a Samudra 2 ocean emulator on public 2° OM4 data
+using a free-tier Google Colab GPU, then forecast with it and train a model of
+your own. The notebook demonstrates the YAML-driven workflow and leaves you
+with an editable configuration and checkpoints for follow-up experiments.
 
 Samudra installs from PyPI and streams the selected samples directly from
 public S3 storage. The workflow runs entirely in Colab, with experiment
@@ -41,8 +41,10 @@ By the end of this notebook, you will be able to:
 1. Read and edit the YAML controls for a Samudra training run.
 2. Select and inspect public 2° OM4 data without downloading a local copy.
 3. Train and validate Samudra 2, then locate the saved checkpoint.
-4. Compare a held-out prediction with ground truth and interpret its bias.
-5. Identify the controls to extend the run with more data, epochs, or variables.
+4. Forecast 30 days ahead, compare it with ground truth, and interpret its
+   bias and its skill against persistence.
+5. Register a model of your own and train it with the same configuration.
+6. Identify the controls to extend the run with more data, epochs, or variables.
 """
 
 SETUP_MD = """\
@@ -53,9 +55,9 @@ SETUP_MD = """\
 First choose **Runtime → Change runtime type** and set the hardware accelerator
 to **T4 GPU**.
 
-Then run the cell below. It installs the latest stable `samudra` release from
-PyPI; the `cuda` extra adds torchvision, and PyTorch supplies the GPU attention
-kernels.
+Then run the cell below. It installs the `samudra` release this notebook is
+written for from PyPI; the `cuda` extra adds torchvision, and PyTorch supplies
+the GPU attention kernels.
 
 Colab starts with NumPy already loaded. If installing Samudra changes the NumPy
 version, the cell restarts the Python kernel once so the new version takes
@@ -64,8 +66,11 @@ is then a no-op and the notebook runs through. When Samudra's NumPy requirement
 matches Colab's, no restart happens.
 """
 
-INSTALL_PY = """\
-!pip install --quiet "samudra[cuda]"
+SAMUDRA_RELEASE = "0.6.0rc1"
+"""The release the notebook installs: update it when a release changes the API."""
+
+INSTALL_PY = f"""\
+!pip install --quiet "samudra[cuda]=={SAMUDRA_RELEASE}"
 
 import importlib.metadata, os, numpy
 if numpy.__version__ != importlib.metadata.version("numpy"):
@@ -173,6 +178,12 @@ data:
         path: Samudra/v2026-09/om4_twodeg/OM4_stds.zarr
 
 model:
+  # The network predicts the change since the last state, which is added to
+  # that state, so a forecast starts near persistence and learns from there.
+  # increment_rms scales each variable's change by its typical 5-day change,
+  # read from OM4_increment_rms.zarr beside the data. `type: states` predicts
+  # each next state outright.
+  target: {type: increments, scale: increment_rms}
   # Recompute U-Net layers during backpropagation to reduce GPU memory use.
   checkpointing: all
   last_kernel_size: 3
@@ -210,11 +221,11 @@ CONFIG_YAML_CELL = "%%writefile /content/samudra_quickstart.yaml\n" + QUICKSTART
 CONFIG_LOAD_PY = """\
 from pathlib import Path
 
+import samudra as sam
 from IPython.display import Markdown, display
-from samudra.config import TrainConfig
 
 CONFIG_PATH = Path("/content/samudra_quickstart.yaml")
-cfg = TrainConfig.from_yaml_and_cli([str(CONFIG_PATH)])
+cfg = sam.config.TrainConfig.from_yaml_and_cli([str(CONFIG_PATH)])
 
 display(Markdown(
     "#### Loaded training configuration\\n\\n"
@@ -295,163 +306,180 @@ ds.close()
 TRAIN_MD = """\
 ### 4. Train and validate Samudra 2
 
-`Trainer.from_config` builds the normal `Trainer` from the config: normalization,
-masking, dynamic variance-weighted loss, validation, and checkpointing. Two
-small callbacks below add one `tqdm` bar for the training batches and another
-for the validation batches. Each completed bar shows its final loss and elapsed
-time while keeping the output focused on progress, warnings, and errors.
-
-Warnings and errors remain visible. The final table presents the run settings,
-losses, and saved checkpoint separately.
+`sam.Trainer.from_config` builds the trainer the config describes:
+normalization, masking, the dynamic variance-weighted loss, validation, and
+checkpointing. The cell adds Samudra's `ProgressBar` callback, which shows each
+batch's loss and, when the epoch ends, the training and validation losses.
+`train` is a function because step 6 trains a second model the same way.
+Warnings and errors remain visible.
 """
 
 TRAIN_PY = """\
 import logging
 
-from IPython.display import Markdown, display
-from samudra.callbacks import Callback, Validation
-from samudra.train import Trainer
 from samudra.utils.multiton import MultitonScope
 from samudra.utils.train import CheckpointPaths
-from tqdm.auto import tqdm
 
-samudra_logger = logging.getLogger("samudra")
-for handler in tuple(samudra_logger.handlers):
-    if handler.get_name() == "samudra-colab-progress":
-        samudra_logger.removeHandler(handler)
-        handler.close()
-samudra_logger.setLevel(logging.WARNING)
+logging.getLogger("samudra").setLevel(logging.WARNING)
 
 
-# Draws a progress bar over each epoch's training batches.
-class TrainingProgress(Callback):
-    def on_epoch_start(self, trainer, epoch):
-        self.progress = tqdm(
-            total=len(trainer.train_loader),
-            desc=f"Training epoch {epoch}/{trainer.epochs}",
-            unit="batch",
-            dynamic_ncols=True,
-            leave=True,
-        )
-
-    def on_batch_end(self, trainer, end):
-        self.progress.update()
-
-    def on_epoch_end(self, trainer, end):
-        self.loss = float(end.train_logs["train/mean/loss"])
-        self.progress.set_postfix(loss=f"{self.loss:.4f}")
-        self.progress.close()
+def train(cfg):
+    \"\"\"Build the trainer a config describes, with a progress bar, and train it.\"\"\"
+    with MultitonScope():
+        trainer = sam.Trainer.from_config(cfg)
+        # After validation, so the bar shows the validation loss too.
+        trainer.callbacks.append(sam.callbacks.ProgressBar())
+        trainer.fit(cfg.epochs)
+    return trainer
 
 
-# Runs the trainer's validation callback with a progress bar over its batches.
-class ValidationProgress(Callback):
-    def __init__(self, validation):
-        self.validation = validation
-
-    def on_epoch_end(self, trainer, end):
-        original_loader = trainer.val_loader
-        try:
-            with tqdm(
-                original_loader,
-                total=len(original_loader),
-                desc=f"Validating epoch {end.epoch}/{trainer.epochs}",
-                unit="batch",
-                dynamic_ncols=True,
-                leave=True,
-            ) as progress:
-                trainer.val_loader = progress
-                self.validation.on_epoch_end(trainer, end)
-                self.loss = float(end.logs["val/mean/loss"])
-                progress.set_postfix(loss=f"{self.loss:.4f}")
-        finally:
-            trainer.val_loader = original_loader
-
-
-with MultitonScope():
-    trainer = Trainer.from_config(cfg)
-    training_progress = TrainingProgress()
-    # The training bar closes before validation starts, so it comes first.
-    trainer.callbacks = [training_progress] + [
-        ValidationProgress(callback) if isinstance(callback, Validation) else callback
-        for callback in trainer.callbacks
-    ]
-    validation_progress = next(
-        callback
-        for callback in trainer.callbacks
-        if isinstance(callback, ValidationProgress)
-    )
-    trainer.fit(cfg.epochs)
-
-display(Markdown(
-    "### Training complete\\n\\n"
-    "| Epochs | Batch size | Train loss | Validation loss |\\n"
-    "|---:|---:|---:|---:|\\n"
-    f"| {cfg.epochs} | {cfg.batch_size} | "
-    f"{training_progress.loss:.4f} | "
-    f"{validation_progress.loss:.4f} |\\n\\n"
-    "#### Latest checkpoint\\n\\n"
-    f"`{CheckpointPaths(cfg.experiment.nets_dir).latest_checkpoint_path}`"
-))
+trainer = train(cfg)
+print("Latest checkpoint:", CheckpointPaths(cfg.experiment.nets_dir).latest_checkpoint_path)
 """
 
-PREDICTION_MD = """\
+FORECAST_MD = """\
 ## Checks
 
-### 5. Compare one prediction with ground truth
+### 5. Forecast 30 days and compare with ground truth
 
-The final cell runs the trained model on one held-out validation batch and
-plots normalized sea-surface height (`zos`). Ground truth, prediction, and
-prediction-minus-truth bias share consistent color scales for direct visual
-comparison.
+`forecast` runs the emulator freely through the validation window: each
+prediction becomes the next input, and the forcing is read from the data. It
+returns an `xarray.Dataset` in physical units, laid out like the source data,
+so it lines up with the truth.
+
+The maps show sea-surface height (`zos`, in metres) on the last forecast day.
+The line plot scores every day with the area-weighted root-mean-square error
+(RMSE) against *persistence*, a forecast that the ocean stays as it was on the
+first day. Beating persistence is the first bar for any forecast, and it is a
+high bar for sea-surface height, which changes little in a month. Samudra 2
+predicts *increments*, changes to add to the last state, so its forecast starts
+near persistence. After one epoch on 16 samples it has barely begun to learn
+which changes to make: train longer (step 2's `epochs` and date windows) to see
+it improve.
 """
 
-PREDICTION_PY = """\
+FORECAST_PY = """\
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 
-batch = next(iter(trainer.val_loader))
-first = batch[0]
-trainer.model.eval()
-with torch.no_grad():
-    state = trainer.model.start(first.prognostic, batch.ctx)
-    prediction, _ = trainer.model.step(state, first.forcing, batch.ctx)
+source = cfg.data.sources[0]
+truth_data = source.data_location.open()
+area = truth_data["areacello"].fillna(0)
+observed = truth_data["zos"].sel(time=source.val_time.time_slice)
+# The forecast starts from the validation window's first state.
+persistence = observed.isel(time=0, drop=True)
 
-prognostic_names = trainer.data.layout.prognostic_var_names
-zos_index = prognostic_names.index("zos")
-zos_mask = trainer.data.primary_source.masks.prognostic[zos_index].cpu().numpy()
-predicted_zos = np.where(
-    zos_mask, prediction[0, zos_index].detach().cpu().numpy(), np.nan
-)
-target_zos = np.where(
-    zos_mask, first.label[0, zos_index].detach().cpu().numpy(), np.nan
-)
-bias_zos = predicted_zos - target_zos
 
-state_limit = max(
-    float(np.nanmax(np.abs(target_zos))),
-    float(np.nanmax(np.abs(predicted_zos))),
-)
-bias_limit = float(np.nanmax(np.abs(bias_zos)))
+def zos_forecast(trainer, steps=6):
+    \"\"\"A forecast of sea-surface height from a trainer's emulator, in metres.\"\"\"
+    return trainer.model.forecast(trainer.data, steps=steps)["zos"]
 
+
+def rmse_by_day(zos):
+    \"\"\"The area-weighted RMSE of a forecast against the truth, at each forecast time.\"\"\"
+    truth = observed.sel(time=zos.time)
+    horizontal = [dim for dim in truth.dims if dim != "time"]
+    return np.sqrt(((zos - truth) ** 2).weighted(area).mean(horizontal))
+
+
+def plot_scores(scores):
+    \"\"\"Each forecast's RMSE, day by day.\"\"\"
+    fig, ax = plt.subplots(figsize=(6, 3.5), constrained_layout=True)
+    for name, rmse in scores.items():
+        days = 5 * np.arange(1, rmse.sizes["time"] + 1)
+        ax.plot(days, rmse.values, marker="o", linewidth=2, label=name)
+    ax.set(xlabel="Forecast day", ylabel="zos RMSE (m)", ylim=(0, None))
+    ax.legend(frameon=False)
+    plt.show()
+
+
+forecast = zos_forecast(trainer)
+truth = observed.sel(time=forecast.time).load()
+last = {
+    "Ground truth": truth.isel(time=-1),
+    "Forecast": forecast.isel(time=-1),
+    "Bias (forecast − truth)": forecast.isel(time=-1) - truth.isel(time=-1),
+}
+# Shared color limits from the truth, so one extreme forecast cell can't wash
+# out the maps; the bias uses its 99th percentile.
+state_limit = float(abs(last["Ground truth"]).max())
+bias_limit = float(abs(last["Bias (forecast − truth)"]).quantile(0.99))
 fig, axes = plt.subplots(1, 3, figsize=(14, 3.5), constrained_layout=True)
-fields = [target_zos, predicted_zos, bias_zos]
-titles = ["Ground truth", "Prediction", "Bias (prediction − truth)"]
-for column, (field, title) in enumerate(zip(fields, titles, strict=True)):
-    limit = bias_limit if column == 2 else state_limit
-    image = axes[column].imshow(
-        field,
-        origin="lower",
-        cmap="RdBu_r",
-        vmin=-limit,
-        vmax=limit,
-    )
-    axes[column].set_title(f"{title}\\n(normalized zos)")
-    axes[column].set_xticks([])
-    axes[column].set_yticks([])
-    fig.colorbar(image, ax=axes[column], fraction=0.025)
-
+for ax, (title, field) in zip(axes, last.items(), strict=True):
+    limit = bias_limit if title.startswith("Bias") else state_limit
+    image = ax.imshow(field.values, origin="lower", cmap="RdBu_r", vmin=-limit, vmax=limit)
+    ax.set_title(f"{title}, day {5 * forecast.sizes['time']}")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.colorbar(image, ax=ax, fraction=0.025, label="zos (m)")
 plt.show()
+
+persistence_forecast = persistence.expand_dims(time=truth.time)
+scores = {"Samudra 2": rmse_by_day(forecast), "Persistence": rmse_by_day(persistence_forecast)}
+plot_scores(scores)
+"""
+
+MODEL_MD = """\
+### 6. Make it yours: train a model of your own
+
+A model is a `torch.nn.Module`, the *network*, and a config class that builds
+it. Registering the config class with `sam.register_model` gives it a name that
+YAML and command-line overrides can select. The network below is two
+convolutions: it reads the current state and forcing and returns the next
+state's channels. Samudra wraps it in an emulator that masks land, applies the
+*target* from the YAML (scaled increments, as for Samudra 2), and feeds
+predictions back in for forecasts.
+
+The next cell trains it with the same YAML, overriding only the model and the
+run's name. Samudra warns that `tiny_conv` doesn't take the U-Net's settings
+and drops them; the settings every model shares, such as the target, carry
+over. Then it adds your model's forecast to the scores. Change the network or
+its `width` and run both cells again.
+"""
+
+MODEL_PY = """\
+import torch
+from torch import nn
+
+
+class TinyConv(nn.Module):
+    def __init__(self, in_channels, out_channels, width):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, width, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(width, out_channels, 3, padding=1),
+        )
+
+    def forward(self, history, forcing, ctx):
+        return self.net(torch.cat([history, forcing], dim=1))
+
+
+@sam.register_model("tiny_conv")
+class TinyConvConfig(sam.config.BaseModelConfig):
+    width: int = 64
+
+    def build_network(self, spec):
+        # spec describes the data: channel counts, grid shapes, and grid type.
+        return TinyConv(spec.history_channels + spec.forcing_channels, spec.out_channels, self.width)
+"""
+
+MY_MODEL_ARGS = (
+    "--model.type=tiny_conv",
+    "--model.width=64",
+    "--experiment.name=my_model",
+)
+
+_MY_MODEL_ARG_LINES = "\n".join(f'    "{arg}",' for arg in MY_MODEL_ARGS)
+
+MY_MODEL_TRAIN_PY = f"""\
+my_cfg = sam.config.TrainConfig.from_yaml_and_cli([
+    str(CONFIG_PATH),
+{_MY_MODEL_ARG_LINES}
+])
+my_trainer = train(my_cfg)
+scores["Your model"] = rmse_by_day(zos_forecast(my_trainer))
+plot_scores(scores)
 """
 
 NEXT_MD = """\
@@ -463,8 +491,15 @@ NEXT_MD = """\
   the full-depth bundled demo.
 - Use `samudra eval ...` for long autoregressive rollouts and physical-space
   metrics.
-- Explore the bundled `samudra_multi_om4` preset for multi-resolution
-  training.
+- Move your model into a `.py` file and list it under `plugins:` in a YAML
+  config, so `samudra train` can use it:
+  [Extending Samudra](https://m2lines.github.io/Samudra/docs/config/#extending-samudra).
+  [Testing code built on Samudra](https://m2lines.github.io/Samudra/docs/testing/)
+  shows how to test it on small mock data.
+- Compare several variants on a budget with
+  [architecture search](https://m2lines.github.io/Samudra/docs/search/).
+- Build data, models, and trainers in Python instead of YAML with the
+  [Python Quickstart](https://m2lines.github.io/Samudra/docs/getting-started/python-quickstart/).
 - Browse [good first issues](https://github.com/m2lines/Samudra/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22)
   for approachable contributions.
 - Read the [Samudra documentation](https://m2lines.github.io/Samudra/docs/).
@@ -504,8 +539,11 @@ def build_notebook() -> nbf.NotebookNode:
         _code_cell(DATA_CHECK_PY, "data-check-code"),
         _markdown_cell(TRAIN_MD, "train"),
         _code_cell(TRAIN_PY, "train-code"),
-        _markdown_cell(PREDICTION_MD, "prediction"),
-        _code_cell(PREDICTION_PY, "prediction-code"),
+        _markdown_cell(FORECAST_MD, "forecast"),
+        _code_cell(FORECAST_PY, "forecast-code"),
+        _markdown_cell(MODEL_MD, "my-model"),
+        _code_cell(MODEL_PY, "my-model-code"),
+        _code_cell(MY_MODEL_TRAIN_PY, "my-model-train-code"),
         _markdown_cell(NEXT_MD, "next"),
     ]
     notebook.metadata = {

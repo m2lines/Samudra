@@ -98,3 +98,10 @@ git push origin v0.0.1
 The tag push runs `resolve → test → build → publish`, uploading `samudra 0.0.1`
 to PyPI. To dry-run first, use **Actions → Release → Run workflow → mode: smoke**;
 that builds and runs `twine check` without publishing.
+
+The [Colab quickstart](https://github.com/m2lines/Samudra/blob/main/notebooks/samudra-quickstart.ipynb) installs one release,
+`SAMUDRA_RELEASE` in `scripts/build_quickstart_notebook.py`, because its cells use
+that release's API. When a release changes an API the notebook uses, set it to
+the new release, regenerate the notebook
+(`uv run python scripts/build_quickstart_notebook.py`), and merge that before
+announcing the release.

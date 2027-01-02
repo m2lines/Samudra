@@ -14,14 +14,13 @@ A config loads it with ``plugins: [axial_attention]``, when this directory is on
 the import path (``PYTHONPATH=experiments/axial-attention``).
 """
 
-from typing import Any
-
 import pydantic
 import torch
 from torch import nn
 
 import samudra as sam
 from samudra.config import SamudraConfig
+from samudra.models import NetworkSpec
 
 
 class AxialAttention(nn.Module):
@@ -116,10 +115,11 @@ class AxialSamudraConfig(SamudraConfig):
             )
         return self
 
-    def build_network(self, *args: Any, **kwargs: Any) -> sam.models.Samudra:
-        # The data's sizes, forwarded unchanged: build Samudra's network, then
-        # change its U-Net through the stages.
-        network = super().build_network(*args, **kwargs)
+    def build_network(self, spec: NetworkSpec) -> sam.models.Samudra:
+        # Samudra's network for the data's channels, with its U-Net changed
+        # through the stages.
+        network = super().build_network(spec)
+        assert isinstance(network, sam.models.Samudra)
         unet = network.unet
         n = self.attention_levels
         if n > unet.num_steps:

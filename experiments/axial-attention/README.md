@@ -91,6 +91,9 @@ identity.
 
 ## Library gaps this experiment shows
 
+Rechecked against the 0.6 API: all are still open. The port itself only moved `build_network` to take a
+`NetworkSpec` and the configs to `model.precision`.
+
 - **A stage can replace its block but not append to it.** Wrapping the block in `nn.Sequential` renames its
   parameters (`unet.layers.4.*` becomes `unet.layers.4.0.*`).
 - **No warm start across architectures.** `finetune` loads checkpoints strictly, so an arm can't start from the

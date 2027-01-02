@@ -17,6 +17,7 @@ import yaml
 from axial_attention import AxialAttention, AxialSamudraConfig
 
 from samudra.config import SamudraConfig, TrainConfig
+from samudra.models import NetworkSpec
 from samudra.train import build_trainer
 from samudra.utils.multiton import MultitonScope
 
@@ -45,8 +46,16 @@ def test_the_block_commutes_with_longitude_rolls():
 def test_an_arm_computes_what_the_control_does_at_initialization():
     def network(config):
         torch.manual_seed(0)
-        sizes = {"prog_channels": 6, "boundary_channels": 4, "out_channels": 3}
-        net = config.build_network(**sizes, input_steps=2, grid_sizes=[(16, 32)])
+        spec = NetworkSpec(
+            history_channels=6,
+            forcing_channels=4,
+            out_channels=3,
+            input_steps=2,
+            output_steps=1,
+            grid_shapes=((16, 32),),
+            grid_type="gaussian",
+        )
+        net = config.build_network(spec)
         return net.eval()
 
     common = {"checkpointing": None, "unet": TINY_UNET}

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The official v2026-09 1° OM4 store and its splits, as the bundled preset
+# src/samudra/configs/data/om4.yaml has them. It is copied rather than included
+# because `!include` takes a whole file, and each arm needs its own
+# output_steps beside these sources. The increment RMS (q's tau) is read by the
+# naming convention from OM4_increment_rms.zarr beside the data, the published
+# full-record statistic Δ-norm 2→1 used on main.
+- type: om4
+  prognostic_vars_key: thermo_dynamic_all
+  boundary_vars_key: tau_hfds_hfds_anom
+  train_time:
+    start: "1975-01-03"
+    end: "2013-09-30"
+  val_time:
+    start: "2013-10-05"
+    end: "2014-10-05"
+  inference_time:
+    start: "2014-10-10"
+    end: "2022-12-24"
+  data_location: OM4.zarr
+  data_means_location: OM4_means.zarr
+  data_stds_location: OM4_stds.zarr

@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Samudra Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Δ-norm 2→2: two input states, two chained five-day outputs per model call.
+# Identical to data_2to1.yaml except output_steps.
+sources: !include sources.yaml
+loading:
+  type: cpu
+  concurrent_compute: true
+input_steps: 2
+output_steps: 2

@@ -4,6 +4,7 @@
 
 import argparse
 import importlib.resources
+import logging
 import os
 import sys
 import textwrap
@@ -23,6 +24,8 @@ from pydantic_settings import (
     SettingsConfigDict,
     YamlConfigSettingsSource,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def register_include_constructor():
@@ -46,6 +49,7 @@ def register_include_constructor():
                     f"{filename} nor a bundled preset"
                 )
             filename = str(bundled)
+            logger.info(f"{name} includes the bundled preset {filename}")
         with open(filename) as f:
             return yaml.safe_load(f)
 

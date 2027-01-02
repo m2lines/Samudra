@@ -8,6 +8,7 @@ import contextlib
 import dataclasses
 import itertools
 import logging
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, final, get_args
 
@@ -213,6 +214,22 @@ class Emulator(torch.nn.Module):
             target=target,
             precision=precision,
         )
+
+    def load_checkpoint(self, path: str | os.PathLike[str]) -> Self:
+        """Load the weights a training run saved at ``path``, and return self.
+
+        A run's ``ckpt.pt`` holds its trained weights, and ``ema_ckpt.pt``
+        their moving average. Build the emulator from the run's config and
+        data first (``cfg.model.build(data)``), so its parameters match; a
+        mismatch raises, naming the keys. Checkpoints from earlier versions of
+        samudra load too. The weights move to wherever the emulator is.
+        """
+        checkpoint = migrate_checkpoint(torch.load(path, map_location="cpu"))
+        # Checkpoints saved under DDP by older versions name its wrapper.
+        self.load_state_dict(
+            {k.removeprefix("module."): v for k, v in checkpoint["model"].items()}
+        )
+        return self
 
     @property
     def device(self) -> torch.device:

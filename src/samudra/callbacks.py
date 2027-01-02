@@ -44,7 +44,7 @@ from samudra.datasets import TrainBatch
 from samudra.emulator import CHECKPOINT_FORMAT, migrate_checkpoint
 from samudra.objective import TrainBatchOutput
 from samudra.stepper import validate_batch, validate_rollout
-from samudra.utils.distributed import all_reduce_mean, is_main_process, seeded_rng
+from samudra.utils.distributed import all_reduce_sum, is_main_process, seeded_rng
 from samudra.utils.logging import MetricLogger
 from samudra.utils.loss import DynamicLoss, LossFnWithContext
 from samudra.utils.rollout_validation import (
@@ -435,9 +435,11 @@ class Validation(Callback):
         # The trainer checked these once: an objective that validates has
         # declared metrics.
         validates, declared = trainer.validates, trainer.metrics
-        # The objective's metrics, summed over this rank's batches.
-        metric_sums = torch.zeros(len(declared.names) if declared else 0, device=device)
-        metric_batches = 0
+        # The objective's metrics, summed over this rank's batches, with the
+        # number of batches that reported each.
+        metric_sums = torch.zeros(
+            2, len(declared.names) if declared else 0, device=device
+        )
 
         # Seeded, so a stochastic network draws the same noise each validation.
         with (
@@ -457,14 +459,12 @@ class Validation(Callback):
                     metric_sums += declared.stack(
                         validates.validate(trainer.model, batch), device
                     )
-                    metric_batches += 1
 
         logger.info("Aggregating validation logs")
         logs = dict(aggregator.get_logs(label="val"))
         if validates is not None and declared is not None:
-            # Like the loss, a mean over batches, then over ranks.
-            means = all_reduce_mean(metric_sums / metric_batches)
-            declared.log(logs, "val", means)
+            # A mean over the batches, on every rank, that reported each.
+            declared.log(logs, "val", all_reduce_sum(metric_sums))
         return logs
 
 

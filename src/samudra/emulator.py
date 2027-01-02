@@ -192,7 +192,8 @@ class Emulator(torch.nn.Module):
         *,
         target: Target | None = None,
         precision: Precision = "fp32",
-    ) -> "Emulator":
+        **settings: Any,
+    ) -> Self:
         """An emulator of ``network`` that fits ``data``'s variables and steps.
 
         It reads the channel counts and steps from ``data``; the
@@ -200,8 +201,10 @@ class Emulator(torch.nn.Module):
         ``data.out_channels``. ``target`` says what the network predicts:
         states by default, or ``Increments.for_data(data)`` for increments on
         the newest input. ``precision`` is ``"fp32"`` or ``"bf16"``; see
-        ``autocast``. The emulator doesn't keep ``data``. It fails if the
-        target doesn't suit the data's land values (``Target.check_land``).
+        ``autocast``. A subclass's own keyword arguments (a sampler's step
+        count, say) pass through ``settings`` to its constructor. The emulator
+        doesn't keep ``data``. It fails if the target doesn't suit the data's
+        land values (``Target.check_land``).
         """
         target = States() if target is None else target
         target.check_land(data)
@@ -212,6 +215,7 @@ class Emulator(torch.nn.Module):
             output_steps=data.output_steps,
             target=target,
             precision=precision,
+            **settings,
         )
 
     @property

@@ -47,6 +47,7 @@ from samudra.objective import (
 )
 from samudra.utils.distributed import (
     all_reduce_mean,
+    all_reduce_sum,
     get_world_size,
     is_main_process,
     require_same_on_every_rank,
@@ -502,11 +503,11 @@ class Trainer[B: TrainBatch]:
         # accidentally accumulate leftovers from checkpoint/loading.
         self.optimizer.zero_grad()
 
-        # The objective's metrics, averaged over ranks, summed over batches,
-        # and the number of batches.
+        # The objective's metrics, summed over ranks and batches, with the
+        # number of batches that reported each (DeclaredMetrics.stack).
         declared = self.metrics
         epoch_metrics = torch.zeros(
-            len(declared.names) if declared else 0, device=self.device
+            2, len(declared.names) if declared else 0, device=self.device
         )
         epoch_batches = 0
 
@@ -624,7 +625,7 @@ class Trainer[B: TrainBatch]:
 
             # The default objective declares none, so its loop adds no collective.
             if declared is not None:
-                batch_metrics = all_reduce_mean(
+                batch_metrics = all_reduce_sum(
                     declared.stack(batch_output.metrics, self.device)
                 )
                 epoch_metrics += batch_metrics
@@ -662,7 +663,7 @@ class Trainer[B: TrainBatch]:
         mean_loss = all_reduce_mean(epoch_loss / epoch_batches)
         logs: dict[str, Any] = {"train/mean/loss": float(mean_loss.cpu().numpy())}
         if declared is not None:
-            declared.log(logs, "train/mean", epoch_metrics / epoch_batches)
+            declared.log(logs, "train/mean", epoch_metrics)
         return logs
 
     def _check_loss_per_channel(self, output: TrainBatchOutput) -> None:

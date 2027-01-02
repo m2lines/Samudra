@@ -155,7 +155,10 @@ class TopLevelConfig(BaseSettings):
                 as in `data: !include ../data/om4.yaml` (resolved relative to the
                 including file). You can also replace any JSON argument listed above
                 with a YAML file by specifying it with an @ symbol,
-                eg `--some_param=@../data/om4.yaml`.
+                eg `--some_param=@../data/om4.yaml`. An object given on the
+                command line merges into the config's; if it names another
+                `type`, as `--model=@arm.yaml` might, the config's fields that
+                type doesn't declare are dropped first.
                 """
             ),
         )
@@ -192,9 +195,13 @@ class TopLevelConfig(BaseSettings):
         # so the help is complete on error.
         args = parser.parse_args(args_to_parse)
 
+        from samudra.registry import without_retyped
+
+        # An object the command line gives another type keeps only the YAML's
+        # fields that type declares (`--model=@arm.yaml` of another type).
         return cls(
             _cli_settings_source=cli_source,
-            **cls._load_yaml(args.config),
+            **without_retyped(cls, cls._load_yaml(args.config), cli_source()),
         )
 
     def save_yaml(self, save_path: Path) -> None:

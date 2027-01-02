@@ -5,8 +5,9 @@
 import torch
 
 from samudra.config import SamudraConfig, UNetBackboneConfig
-from samudra.utils.ctx import BatchGrid
+from samudra.models import NetworkSpec, Samudra
 from samudra.utils.data import CanonicalSource
+from tests.conftest import make_step_context
 
 
 def test_positional_parameters_update(dummy_source: CanonicalSource):
@@ -24,13 +25,18 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
         ),
         pos_channels=1,
     )
-    model = config.build(
-        prog_channels=1,
-        boundary_channels=1,
-        out_channels=1,
-        input_steps=1,
-        grid_sizes=[source.grid_size],
+    model = config.build_network(
+        NetworkSpec(
+            history_channels=1,
+            forcing_channels=1,
+            out_channels=1,
+            input_steps=1,
+            output_steps=1,
+            grid_shapes=(source.grid_size,),
+            grid_type="gaussian",
+        )
     )
+    assert isinstance(model, Samudra)
 
     # Verify we have created the positional embeddings
     assert model.positional_params is not None
@@ -45,10 +51,10 @@ def test_positional_parameters_update(dummy_source: CanonicalSource):
     prog = torch.randn(1, 1, h, w)
     boundary = torch.randn(1, 1, h, w)
     optimizer.zero_grad()
-    out = model.forward_once(
+    out = model(
         prog,
         boundary,
-        BatchGrid(masks.prognostic, source.resolution, source.resolution),
+        make_step_context(masks.prognostic, source.resolution, source.resolution),
     )
     loss = out.sum()
     loss.backward()

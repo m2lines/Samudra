@@ -1,18 +1,26 @@
 # SPDX-FileCopyrightText: 2026 Samudra Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 import torch
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
-from samudra.config import DynamicLossConfig, Loss, build_loss_fn
-from samudra.utils.ctx import BatchGrid
+from samudra.config import (
+    LOSSES,
+    BaseModelConfig,
+    DynamicLossConfig,
+    GradientLossConfig,
+)
 from samudra.utils.loss import loss_fn_from_metric
+from tests.conftest import make_step_context
 
 
 def grid(mask):
     coords = (torch.arange(mask.shape[-2]), torch.arange(mask.shape[-1]))
-    return BatchGrid(mask, coords, coords)
+    return make_step_context(mask, coords, coords)
 
 
 def test_mse_equal_errors_have_equal_weight_despite_wet_fraction():
@@ -87,11 +95,30 @@ def test_large_grid_and_history_channels(dtype):
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_config_builds_plain_and_dynamic_variants(metric, dynamic):
     value = dict(type="dynamic", metric=metric, limit=20) if dynamic else metric
-    config: Loss = TypeAdapter(Loss).validate_python(value)
-    fn = build_loss_fn(config, torch.device("cpu"), 2, "constant")
+    config = TypeAdapter(LOSSES.annotation()).validate_python(value)
+    data = SimpleNamespace(layout=SimpleNamespace(prognostic_var_names=("a", "b")))
+    model = SimpleNamespace(pad="constant")
+    fn = config.build(data, model, torch.device("cpu"))
     mask = torch.tensor([[[True, True]], [[True, False]]])
     pred = torch.full((1, 2, 1, 2), 2.0)
     actual = fn(pred, torch.zeros_like(pred), grid(mask))
     expected = torch.tensor([4.0, 4.0 if metric == "mse" else 2.0])
     torch.testing.assert_close(actual, expected)
     assert DynamicLossConfig().metric == "mse"
+
+
+def test_gradient_loss_wraps_longitude_as_a_model_s_own_pad_mode_says():
+    class OwnPad(BaseModelConfig):
+        pad: str = "constant"
+
+    data: Any = SimpleNamespace(layout=SimpleNamespace(prognostic_var_names=("a",)))
+    config = GradientLossConfig(alpha=1.0)
+    fn = config.build(data, OwnPad(), torch.device("cpu"))
+    pred = torch.ones(1, 1, 1, 2)
+    # MAE 1, plus the x-gradient's L1 at the zero-padded east edge: (0 + 1/2) / 2.
+    actual = fn(
+        pred, torch.zeros_like(pred), grid(torch.ones(1, 1, 2, dtype=torch.bool))
+    )
+    torch.testing.assert_close(actual, torch.tensor([1.25]))
+    with pytest.raises(ValidationError, match="circular"):
+        config.build(data, OwnPad(pad="circulr"), torch.device("cpu"))

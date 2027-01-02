@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
-import enum
 import logging
-from typing import Literal, NamedTuple, Self
+from collections.abc import Mapping
+from typing import Literal, Self
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +38,42 @@ TimeIndices = Int[np.ndarray, "*sample"]
 CanonicalPlanes = Float[np.ndarray, "*sample channel lat lon"]
 
 
-class RolloutStep(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class RolloutStep:
+    """One model call's worth of a training sample.
+
+    Every tensor is normalized, with the samples on the leading batch axis and
+    the grid on the last two.
+
+    - ``prognostic`` is the data's input history before this step:
+      ``input_steps`` true states stacked by time into channels, oldest first,
+      ``(batch, input_steps * channels, lat, lon)``, as a ``RolloutState``'s
+      history is. A rollout starts from the first step's and feeds its own
+      predictions back after that; a later step's is the truth to compare
+      the rollout's state with, or to feed back in its place.
+    - ``forcing`` is the forcing this step predicts under: the boundary
+      variables at each input time, ``(batch, input_steps * forcing
+      channels, lat, lon)``.
+    - ``label`` is the true states this step should predict, ``(batch,
+      output_steps * channels, lat, lon)``: the states
+      ``Emulator.advance_history`` appends to ``prognostic`` to make the next
+      step's.
+    - ``inputs`` holds any other data the emulator declared it needs at each
+      step (``Emulator.inputs``), by name; rollouts pass them to
+      ``Emulator.step`` as keyword arguments.
+
+    Fields are named, not positional, so a new kind of input doesn't break
+    code that reads a step.
+    """
+
     prognostic: Prognostic
-    boundary: Boundary
+    forcing: Boundary
     label: Prognostic
+    inputs: Mapping[str, Tensor] = dataclasses.field(default_factory=dict)
+
+    def tensors(self) -> list[Tensor]:
+        """Every tensor the step holds, in field order."""
+        return [self.prognostic, self.forcing, self.label, *self.inputs.values()]
 
 
 GridMask = Bool[Tensor, "lat lon"]
@@ -69,6 +101,8 @@ MAX_TRAIN_MODEL_STEPS_FORWARD = 200
 #     poles over land so the Arctic is not a hole in the model.
 #   "llc" is MITgcm's lat-lon-cap: 13 faces, regular within each face but not across
 #     them. See https://gmd.copernicus.org/articles/16/7143/2023/ section 2.2.
+#     LLC4320 data is read from stores already coarsened onto a Gaussian grid, so
+#     those sources report "gaussian"; "llc" names the native faces.
 #
 # Downstream code depends on the rectilinear/curvilinear split rather than on which
 # curvilinear grid it is, so branch with `is_rectilinear` and not on the name.
@@ -544,7 +578,3 @@ def construct_metadata(
                 }
 
     return metadata
-
-
-class LoaderVersion(enum.Enum):
-    OM4_TORCH = "om4-torch"

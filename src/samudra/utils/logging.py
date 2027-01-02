@@ -11,12 +11,12 @@ import time
 import traceback
 import warnings
 from collections import defaultdict, deque
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from torch.nn.parallel import DistributedDataParallel
 from torchinfo import summary
 
 from samudra.constants import Boundary, Prognostic
@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
 _SAMUDRA_HANDLER = "_samudra_managed_handler"
 
 if TYPE_CHECKING:
-    from samudra.datasets import ModelBatch, TrainBatchLoader
-    from samudra.models.base import BaseModel
-    from samudra.utils.ctx import BatchGrid
+    from samudra.datasets import ModelBatch, TrainBatch, TrainBatchLoader
+    from samudra.emulator import Emulator
+    from samudra.utils.ctx import StepContext
 
 
 def handle_logging(debug: bool, output_dir: Path):
@@ -164,18 +164,21 @@ class MetricLogger:
     def __str__(self):
         loss_str = []
         for name, meter in self.meters.items():
-            loss_str.append(f"{name}: {str(meter)}")
+            # A meter with no values yet, such as the load time of batches that
+            # don't know it, has nothing to show.
+            if meter.count:
+                loss_str.append(f"{name}: {str(meter)}")
         return self.delimiter.join(loss_str)
 
     def add_meter(self, name, meter):
         self.meters[name] = meter
 
-    def log_every(
+    def log_every[B: "TrainBatch"](
         self,
-        data_loader: "TrainBatchLoader",
+        data_loader: "TrainBatchLoader[B]",
         print_freq,
         header=None,
-    ):
+    ) -> Iterator[B]:
         i = 0
         if not header:
             header = ""
@@ -235,25 +238,32 @@ class MetricLogger:
         )
 
 
-class _ForwardOnceWrapper(torch.nn.Module):
-    """Wrapper that redirects forward() to forward_once() for torchinfo summary."""
+class _StepWrapper(torch.nn.Module):
+    """Wrapper that redirects forward() to the emulator's step for torchinfo summary."""
 
     def __init__(
         self,
-        model: "BaseModel | DistributedDataParallel",
-        ctx: "BatchGrid",
+        model: "Emulator",
+        ctx: "StepContext",
+        inputs: Mapping[str, torch.Tensor],
+        start_inputs: Mapping[str, torch.Tensor],
     ) -> None:
         super().__init__()
-        self._underlying: BaseModel = getattr(model, "module", model)  # type: ignore
+        self._underlying = model
         self._ctx = ctx
+        self._inputs = inputs
+        self._start_inputs = start_inputs
 
     def forward(self, prognostic: Prognostic, boundary: Boundary) -> torch.Tensor:
-        # Get the underlying model (handles DDP wrapping)
-        return self._underlying.forward_once(prognostic, boundary, self._ctx)
+        state = self._underlying.start(prognostic, self._ctx, **self._start_inputs)
+        prediction, _ = self._underlying.step(
+            state, boundary, self._ctx, **self._inputs
+        )
+        return prediction
 
 
 def get_model_summary(
-    model: "BaseModel | DistributedDataParallel",
+    model: "Emulator",
     batch: "ModelBatch | None",
     debug: bool,
 ) -> None:
@@ -265,9 +275,9 @@ def get_model_summary(
     if batch is not None:
         # ModelBatch is a complex wrapper that torchinfo cannot traverse.
         # Extract the initial prognostic + boundary and wrap the model to
-        # use forward_once.
+        # use the emulator's step.
         prog_tensor, boundary_tensor = batch.get_initial_input()
-        wrapper = _ForwardOnceWrapper(model, batch.ctx)
+        wrapper = _StepWrapper(model, batch.ctx, batch[0].inputs, batch.start_inputs)
         logger.info(
             summary(
                 wrapper,

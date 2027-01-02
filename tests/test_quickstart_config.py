@@ -10,7 +10,7 @@ from pathlib import Path
 
 import nbformat
 
-from samudra.config import SamudraConfig, TrainConfig
+from samudra.config import Om4DataSourceConfig, SamudraConfig, TrainConfig
 from samudra.utils.location import S3Location
 from scripts.build_quickstart_notebook import render_quickstart_yaml
 
@@ -63,8 +63,8 @@ def test_quickstart_notebook_is_valid_and_current():
     for removed_cell in ("runtime-code", "restart-code"):
         assert removed_cell not in cells_by_id
     assert "SUPPORTED_PYTHON" not in sources
-    # Samudra requires Python 3.12; Colab's newer runtimes use 3.13.
-    assert "**Runtime version:** 2026.07" in cells_by_id["setup"].source
+    # Colab's default runtime works, so the setup doesn't pin an older one.
+    assert "Runtime version" not in cells_by_id["setup"].source
     assert "is_flash_attention_available" not in sources
     assert "runtime.restart_session()" not in sources
     assert "subprocess" not in sources
@@ -80,23 +80,24 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "Samudra presets commonly use" in sources
     assert "70 epochs" in sources
     assert "Autoregressive forecast steps" in sources
-    assert "steps: [1, 4]" in sources
+    assert "steps: [{length: 1}, {length: 4, from_epoch: 20}]" in sources
     assert "Number of raw ocean states supplied" in sources
     assert "Number of future raw ocean states emitted" in sources
     assert "Channels per stage control model capacity" in sources
     assert "broader spatial context" in sources
     assert "backend: cuda" in sources
     assert "Bias (prediction − truth)" in sources
-    assert "class ColabTrainer(Trainer)" in sources
+    assert "trainer.model.step(state, first.forcing, batch.ctx)" in sources
+    assert "trainer = Trainer.from_config(cfg)" in sources
+    assert "class TrainingProgress(Callback)" in sources
     assert "from tqdm.auto import tqdm" in sources
     assert "Epoch progress" not in sources
     assert "self.epoch_progress" not in sources
-    assert 'desc=f"Training epoch {epoch}/{self.epochs}"' in sources
-    assert 'desc=f"Validating epoch {epoch}/{self.epochs}"' in sources
+    assert 'desc=f"Training epoch {epoch}/{trainer.epochs}"' in sources
+    assert 'desc=f"Validating epoch {end.epoch}/{trainer.epochs}"' in sources
     assert "progress.set_postfix" in sources
     assert "leave=True" in sources
     assert "with tqdm(" in sources
-    assert "progress.close()" not in sources
     assert "### Training complete" in sources
     assert "Latest checkpoint" in sources
     assert "good first issues" in sources
@@ -108,8 +109,8 @@ def test_quickstart_notebook_is_valid_and_current():
     assert "data_layout = build_om4_layout(" in sources
     assert "source.data_layout" not in sources
     assert "cfg.data.sources[0].data_layout" not in sources
-    assert "prognostic_names = trainer.data_layout.prognostic_var_names" in sources
-    assert "trainer.primary_source.masks.prognostic" in sources
+    assert "prognostic_names = trainer.data.layout.prognostic_var_names" in sources
+    assert "trainer.data.primary_source.masks.prognostic" in sources
     assert "trainer.primary_src" not in sources
     for location_field in (
         "data_location",
@@ -175,6 +176,7 @@ def test_quickstart_yaml_config_validates(tmp_path):
     assert cfg.model.unet.ch_width == [280, 380, 480, 520]
     assert cfg.data.input_steps == 1
     assert cfg.data.output_steps == 1
+    assert isinstance(cfg.data.sources[0], Om4DataSourceConfig)
     assert cfg.data.sources[0].prognostic_vars_key == "thermo_dynamic_5"
     data_location = cfg.data.sources[0].data_location
     assert isinstance(data_location, S3Location)

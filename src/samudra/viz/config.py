@@ -125,8 +125,7 @@ class VizTemplateConfig(TopLevelConfig):
         """Grid geometry named by the data source, if there is one."""
         if self.data is None:
             return None
-        source = self.data.sources[0]
-        return source.grid_type
+        return self.data.sources[0].build_layout().grid_type
 
     def _grid_type(self, groundtruth: xr.Dataset) -> GridType:
         """Horizontal grid geometry for this run.
@@ -210,9 +209,8 @@ logger = logging.getLogger(__name__)
 def run_steps(viz: Viz, steps: list[VizStep]) -> None:
     logger.info(f"Running steps: {', '.join(steps)}")
 
-    # TODO(jder): could use a ProcessPoolExecutor here, but steps currently
-    # are not exactly independent (some write to pred_dict which others read,
-    # there's some appending to a metrics file.)
+    # Steps run in order: some write to pred_dict that later steps read, and
+    # some append to a shared metrics file.
     for step in steps:
         _run_step(viz, step)
 

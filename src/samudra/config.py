@@ -3,11 +3,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
+import dataclasses
 import datetime
-from collections.abc import Sequence
+import re
+import warnings
+from collections.abc import Callable, Iterable
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Self,
+    TypeVar,
+    assert_never,
+)
 
 import cftime
 import numpy as np
@@ -21,20 +33,21 @@ from pydantic import (
     WithJsonSchema,
     model_validator,
 )
+from pydantic_settings import CliSuppress
 from torch import nn
 from torch.nn import GELU
 
 from samudra.config_base import BaseConfig, TopLevelConfig
 from samudra.constants import (
     DataLayout,
-    GridSize,
     GridType,
-    LoaderVersion,
     build_llc_layout,
     build_om4_layout,
+    is_rectilinear,
 )
-from samudra.models import Samudra, SamudraMini, SamudraMulti
-from samudra.models.base import BaseModel
+from samudra.curriculum import Curriculum, TrainStage
+from samudra.emulator import Emulator, Precision
+from samudra.models import NetworkSpec, Samudra, SamudraMini, SamudraMulti
 from samudra.models.modules import (
     AvgPool,
     BilinearUpsample,
@@ -59,12 +72,14 @@ from samudra.models.modules.augment_input import (
 )
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
-from samudra.models.residual import ResidualHead, ResidualScale
+from samudra.models.modules.padding import GlobePadding, Padding
+from samudra.objective import Objective, Rollout
 from samudra.post_train_eval import CheckpointSweep
+from samudra.registry import infer_from_fields, new_registry, open_registries
+from samudra.targets import Increments, ResidualScale, States, Target
 from samudra.utils.data import (
     CanonicalReader,
     CanonicalSource,
-    ChannelStatistics,
     DataBundle,
     SourceSplits,
     SourceTree,
@@ -82,6 +97,7 @@ from samudra.utils.location import (
     LocalLocation,
     Location,
     ResolvedLocation,
+    S3Location,
     UnresolvedLocation,
     sibling_location,
 )
@@ -92,14 +108,126 @@ from samudra.utils.loss import (
     LossMetric,
     loss_fn_from_metric,
 )
-from samudra.utils.profiler import Profiler
-from samudra.utils.schedule import SchedulerConfig
+from samudra.utils.rollout_validation import should_run_on_epoch_freq
+from samudra.utils.schedule import ScheduleConfig, ScheduleSlot, register_schedule
+from samudra.utils.score import ScoreMode, TargetMode, describe_mode
 from samudra.utils.train import CheckpointPaths
 
 if TYPE_CHECKING:
+    from samudra.callbacks import Callback
+    from samudra.data import OceanData
     from samudra.data_backend import TrainingSourceBackend
-    from samudra.datasets import TrainBatchLoader, TrainingWindows
+    from samudra.datasets import ModelBatch, TrainBatchLoader, TrainingWindows
+    from samudra.utils.profiler import Profiler
     from samudra.utils.samplers import BatchSchedule
+
+__all__ = [
+    "ActivationType",
+    "AdamConfig",
+    "AdamWConfig",
+    "AnyTopLevelConfig",
+    "BaseConfig",
+    "BaseDataSourceConfig",
+    "BaseModelConfig",
+    "BlockConfig",
+    "BlockType",
+    "CallbackConfig",
+    "CallbackSlot",
+    "Checkpointing",
+    "Cm4DataSourceConfig",
+    "Cm4TimeConfig",
+    "CpuDataLoadingConfig",
+    "DataConfig",
+    "DataLoadingConfig",
+    "DataSourceConfig",
+    "DDPConfig",
+    "DecoderConfig",
+    "DistributedConfig",
+    "DownSamplingBlocks",
+    "DynamicLossConfig",
+    "EncoderConfig",
+    "EvalBackendConfig",
+    "EvalConfig",
+    "ExperimentConfig",
+    "GlobePaddingConfig",
+    "GpuDataLoadingConfig",
+    "GradientLossConfig",
+    "IncrementsConfig",
+    "InferenceDataLoadingConfig",
+    "JulianDate",
+    "JulianDateConfig",
+    "LegacyMSELossConfig",
+    "LlcDataSourceConfig",
+    "LlcDatetimeConfig",
+    "LlcTimeConfig",
+    "LocalLocation",
+    "Location",
+    "LossConfig",
+    "LossSlot",
+    "MAELossConfig",
+    "MetricLossConfig",
+    "ModelSlot",
+    "MSEDiffWeightedLossConfig",
+    "MSELossConfig",
+    "MSEMAELossConfig",
+    "NoLeapDate",
+    "NoLeapDateConfig",
+    "NormType",
+    "ObjectiveConfig",
+    "ObjectiveSlot",
+    "ObsMetricsConfig",
+    "Om4DataSourceConfig",
+    "Om4FamilyDataSourceConfig",
+    "Om4TimeConfig",
+    "OptimizerConfig",
+    "OptimizerSlot",
+    "PaddingConfig",
+    "PaddingSlot",
+    "PerceiverConfig",
+    "PerceiverImpl",
+    "PostTrainEvalCliConfig",
+    "PostTrainEvalConfig",
+    "ProfilerConfig",
+    "register_callback",
+    "register_data_source",
+    "register_loss",
+    "register_model",
+    "register_objective",
+    "register_optimizer",
+    "register_padding",
+    "register_schedule",
+    "register_target",
+    "ResolvedLocation",
+    "RolloutCurriculum",
+    "RolloutObjectiveConfig",
+    "RolloutStage",
+    "RolloutValidationConfig",
+    "RustDataLoadingConfig",
+    "S3Location",
+    "SamudraConfig",
+    "SamudraMiniConfig",
+    "SamudraMultiConfig",
+    "ScheduleConfig",
+    "ScheduleSlot",
+    "ScoreMode",
+    "ScoreMonitor",
+    "SearchRunConfig",
+    "StatesConfig",
+    "TargetConfig",
+    "TargetMode",
+    "TargetSlot",
+    "TimeConfig",
+    "TopLevelConfig",
+    "TrainBackendConfig",
+    "TrainConfig",
+    "UNetBackboneConfig",
+    "UnresolvedLocation",
+    "UpSamplingBlocks",
+    "ValidationEvery",
+    "ValidationScoreConfig",
+    "ValidationScoreName",
+    "WandBConfig",
+]
 
 
 class WandBConfig(BaseConfig):
@@ -274,11 +402,19 @@ LOCATION_DOCS = (
 )
 
 
-type DataSourceType = Literal["om4", "cm4", "llc"]
-
-
 class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
-    type: DataSourceType
+    """A data source: a store of one simulation's or product's data, its
+    statistics, and its time splits.
+
+    Each source registers under a name (``samudra.register_data_source``),
+    which ``data.sources[].type`` picks. A source subclasses this and says how
+    to read its store into canonical channels.
+    """
+
+    # Whether the Rust loader can read the store: OM4-family stores only.
+    native_readable: ClassVar[bool] = False
+
+    type: str = Field(default="", description="The data source type.")
     train_time: SourceTimeConfigT = Field(frozen=True)
     val_time: SourceTimeConfigT = Field(frozen=True)
     inference_time: SourceTimeConfigT | None = Field(default=None, frozen=True)
@@ -308,7 +444,7 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             "written with the means and stds by "
             "``ocean_preprocessing.make_norm_datasets``. Read only when set. A "
             "training or eval config whose model needs it "
-            "(``model.residual.scale: increment_rms``) sets it by the naming "
+            "(``model.target: {type: increments, scale: increment_rms}``) sets it by the naming "
             "convention when unset: for OM4 and CM4, "
             "``<stem>_increment_rms.zarr`` beside the data; " + LOCATION_DOCS
         ),
@@ -360,27 +496,23 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
         self,
         data_root: ResolvedLocation,
         *,
-        use_dask: bool,
         is_primary: bool,
         include_inference: bool,
         source_backend: "TrainingSourceBackend",
     ) -> SourceSplits:
         source = self._build_source(
             data_root,
-            turn_on_dask=use_dask,
+            turn_on_dask=False,
             source_backend=source_backend,
         )
         inference_source = None
         if include_inference and is_primary and self.inference_time is not None:
-            if use_dask:
-                full_inference_source = source
-            else:
-                full_inference_source = self._build_source(
-                    data_root,
-                    turn_on_dask=True,
-                    source_backend=source_backend,
-                )
-            inference_source = full_inference_source.slice_time(self.inference_time)
+            # Inference reads lazily through dask and keeps the xarray reader.
+            inference_source = self._build_source(
+                data_root,
+                turn_on_dask=True,
+                source_backend=source_backend,
+            ).slice_time(self.inference_time)
 
         return SourceSplits(
             train=source.slice_time(self.train_time),
@@ -406,6 +538,7 @@ class BaseDataSourceConfig[SourceTimeConfigT: TimeConfig](BaseConfig, abc.ABC):
             means_location=resolved_statistics["means"],
             stds_location=resolved_statistics["stds"],
             source_type=self.type,
+            native_readable=self.native_readable,
             data_layout=self.build_layout(),
         )
         chunks: dict[str, int] | None = {} if turn_on_dask else None
@@ -484,7 +617,7 @@ class CpuDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.train_data_loader import build_torch_batch_loader
 
         return build_torch_batch_loader(
@@ -518,7 +651,7 @@ class GpuDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.train_data_loader import build_torch_batch_loader
 
         return build_torch_batch_loader(
@@ -562,9 +695,14 @@ class RustDataLoadingConfig(BaseConfig):
         device: torch.device,
         *,
         seed: int,
-    ) -> "TrainBatchLoader":
+    ) -> "TrainBatchLoader[ModelBatch]":
         from samudra.native_loader import CudaPrefetch, HostPrefetch, NativeBatchLoader
 
+        if requested := sorted({name for w in windows for name in w.inputs}):
+            raise ValueError(
+                f"the Rust loader can't supply step inputs ({requested}) yet; "
+                "load with the Torch backend"
+            )
         prefetch = (
             CudaPrefetch()
             if device.type == "cuda" and self.prefetch_to_device
@@ -592,9 +730,31 @@ class InferenceDataLoadingConfig(BaseConfig):
     persistent_workers: bool = True
 
 
+SOURCES = new_registry(
+    "data source",
+    BaseDataSourceConfig,
+    decorator="samudra.register_data_source",
+)
+DS = TypeVar("DS", bound=BaseDataSourceConfig)
+
+
+def register_data_source(
+    name: str, *, replace: bool = False
+) -> Callable[[type[DS]], type[DS]]:
+    """Register a data source config under ``name``, which a source's
+    ``type`` then picks. The class subclasses ``BaseDataSourceConfig``. The
+    Python loaders (``loading.type`` ``cpu`` and ``gpu``) read any source; the
+    Rust loader reads only sources whose class sets ``native_readable``. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return SOURCES.register(name, replace=replace)
+
+
 class Om4FamilyDataSourceConfig[Om4FamilyTimeConfigT: Om4TimeConfig | Cm4TimeConfig](
     BaseDataSourceConfig[Om4FamilyTimeConfigT]
 ):
+    native_readable: ClassVar[bool] = True
+
     """Shared physical channels and layouts for the OM4 and CM4 oceans."""
 
     prognostic_vars_key: str = "thermo_dynamic_all"
@@ -652,12 +812,13 @@ class Om4FamilyDataSourceConfig[Om4FamilyTimeConfigT: Om4TimeConfig | Cm4TimeCon
         return canonical, data_layout
 
 
+@register_data_source("om4")
 class Om4DataSourceConfig(Om4FamilyDataSourceConfig[Om4TimeConfig]):
-    type: Literal["om4"] = "om4"
+    pass
 
 
+@register_data_source("cm4")
 class Cm4DataSourceConfig(Om4FamilyDataSourceConfig[Cm4TimeConfig]):
-    type: Literal["cm4"] = "cm4"
     boundary_vars_key: str = "tau_hfds_wfo"
 
     def canonicalize_datasets(
@@ -671,8 +832,8 @@ class Cm4DataSourceConfig(Om4FamilyDataSourceConfig[Cm4TimeConfig]):
         return super().canonicalize_datasets(source)
 
 
+@register_data_source("llc")
 class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
-    type: Literal["llc"] = "llc"
     prognostic_vars_key: str = "all"
     boundary_vars_key: str = "all"
 
@@ -714,10 +875,7 @@ class LlcDataSourceConfig(BaseDataSourceConfig[LlcTimeConfig]):
         return SourceTree.from_datasets(data, means=means, stds=stds), layout
 
 
-DataSourceConfig = Annotated[
-    Om4DataSourceConfig | Cm4DataSourceConfig | LlcDataSourceConfig,
-    Field(discriminator="type"),
-]
+DataSourceConfig = Annotated[BaseDataSourceConfig, SOURCES.slot]
 
 
 class DataConfig(BaseConfig):
@@ -743,9 +901,59 @@ class DataConfig(BaseConfig):
         ge=1,
         description="Number of future raw timesteps emitted by each model call.",
     )
-    loader_version: str = str(LoaderVersion.OM4_TORCH.value)
-    normalize_before_mask: bool = True
-    masked_fill_value: float = 0.0
+    strides: list[int] = Field(
+        default=[1],
+        min_length=1,
+        description=(
+            "Spacings, in stored time steps, between the states of a window. "
+            "Training and one-step validation sample windows at every stride; "
+            "validation and inference rollouts use the stored spacing."
+        ),
+    )
+    normalize_before_mask: bool = Field(
+        default=True,
+        description=(
+            "Fill land with masked_fill_value after normalizing, rather than "
+            "before. A model that predicts states (model.target: states) needs "
+            "true: it writes 0 on land in normalized units."
+        ),
+    )
+    masked_fill_value: float = Field(
+        default=0.0,
+        description=(
+            "The value land cells take in the inputs and labels. A model that "
+            "predicts states (model.target: states) needs 0, the value it "
+            "writes on land."
+        ),
+    )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def drop_loader_version(cls, data: Any) -> Any:
+        """Accept ``loader_version`` from saved run configs, at its only value.
+
+        ``om4-torch`` was the only loader version, so the setting chose nothing.
+        Any other value names a loader that doesn't exist.
+        """
+        if not isinstance(data, dict) or "loader_version" not in data:
+            return data
+        if data["loader_version"] != "om4-torch":
+            raise ValueError(
+                f"data.loader_version {data['loader_version']!r} is not supported; "
+                "remove the setting"
+            )
+        return {k: v for k, v in data.items() if k != "loader_version"}
+
+    @pydantic.model_validator(mode="after")
+    def _loader_reads_the_sources(self) -> Self:
+        if isinstance(self.loading, RustDataLoadingConfig):
+            unreadable = [s.type for s in self.sources if not s.native_readable]
+            if unreadable:
+                raise ValueError(
+                    f"loading.type='rust' reads only OM4-family stores; source "
+                    f"types {unreadable} need loading.type='cpu' or 'gpu'"
+                )
+        return self
 
     @pydantic.model_validator(mode="after")
     def validate_step_configuration(self) -> Self:
@@ -761,15 +969,30 @@ class DataConfig(BaseConfig):
         data_root: ResolvedLocation,
         *,
         include_inference: bool,
-    ) -> DataBundle:
-        loader_version = LoaderVersion(self.loader_version)
-        use_dask = loader_version != LoaderVersion.OM4_TORCH
+    ) -> "OceanData":
+        """The data: its sources, read from ``data_root``, and how to load
+        windows of them. ``include_inference`` also reads the primary source's
+        held-out inference window.
+        """
+        from samudra.data import OceanData
 
+        return OceanData(
+            self._bundle(data_root, include_inference=include_inference),
+            self.loading,
+            input_steps=self.input_steps,
+            output_steps=self.output_steps,
+            strides=self.strides,
+            normalize_before_mask=self.normalize_before_mask,
+            masked_fill_value=self.masked_fill_value,
+        )
+
+    def _bundle(
+        self, data_root: ResolvedLocation, *, include_inference: bool
+    ) -> DataBundle:
         source_backend = self.loading.build_source_backend()
         source_splits = [
             source_cfg.build(
                 data_root,
-                use_dask=use_dask,
                 is_primary=index == 0,
                 include_inference=include_inference,
                 source_backend=source_backend,
@@ -787,7 +1010,6 @@ class DataConfig(BaseConfig):
             train_sources=train_sources,
             val_sources=val_sources,
             inference_source=source_splits[0].inference,
-            loader_version=loader_version,
             data_layout=data_layout,
         )
 
@@ -822,7 +1044,7 @@ class BlockConfig(BaseConfig):
             out_channels: int,
             dilation: int,
             n_layers: int,
-            pad: str,
+            pad: "str | Padding",
             checkpoint_simple: bool,
         ) -> CoreBlock:
             match self.block_type:
@@ -1045,7 +1267,7 @@ class UNetBackboneConfig(BaseConfig):
     def build(
         self,
         in_channels: int,
-        pad: str,
+        pad: "str | Padding",
         checkpointing: Checkpointing | None,
     ) -> UNetBackbone:
         assert len(self.ch_width) == len(self.dilation) == len(self.n_layers), (
@@ -1089,7 +1311,138 @@ class UNetBackboneConfig(BaseConfig):
         )
 
 
-class ResidualConfig(BaseConfig):
+class PaddingConfig(BaseConfig, abc.ABC):
+    """How a model's convolutions pad their input at the edges of the domain.
+
+    Each registers under a name (``samudra.register_padding``), which a model
+    config's ``pad.type`` picks. ``build`` returns the ``Padding`` module every
+    block of the model uses, so a grid's topology (tripolar, say, or a
+    lat-lon-cap face with its neighbours) reaches the whole network. It
+    receives the network's ``NetworkSpec``, whose ``grid_type`` says which
+    grid the data is on.
+    """
+
+    type: str = Field(default="", description="The padding type.")
+
+    @abc.abstractmethod
+    def build(self, spec: NetworkSpec) -> Padding:
+        """The padding module the blocks of a network built for ``spec``
+        share.
+        """
+
+
+PADDINGS = new_registry(
+    "padding",
+    PaddingConfig,
+    # A mapping without a type, such as ``--model.pad.mode reflect`` makes
+    # from the command line, is the globe padding, as a mode alone is.
+    infer_type=lambda padding: "globe",
+    decorator="samudra.register_padding",
+)
+PC = TypeVar("PC", bound=PaddingConfig)
+
+
+def register_padding(
+    name: str, *, replace: bool = False
+) -> Callable[[type[PC]], type[PC]]:
+    """Register a padding config under ``name``, which ``model.pad.type`` then
+    picks. The class subclasses ``PaddingConfig`` and returns a
+    ``samudra.models.Padding`` from ``build(spec)``. See ``samudra.registry`` for
+    how plugins load.
+    """
+    return PADDINGS.register(name, replace=replace)
+
+
+@register_padding("globe")
+class GlobePaddingConfig(PaddingConfig):
+    """A global latitude-longitude grid: ``mode`` in longitude, zeros in
+    latitude (``samudra.models.GlobePadding``). Each mode alone is short for
+    this type with that mode: ``pad: reflect`` is ``pad: {type: globe, mode:
+    reflect}``, and so is ``pad: {mode: reflect}``, without a type.
+    """
+
+    mode: Literal["circular", "constant", "reflect", "replicate"] = Field(
+        default="circular",
+        description=(
+            "How to pad in longitude, as torch.nn.functional.pad does; "
+            "'circular' wraps around the globe."
+        ),
+    )
+
+    def build(self, spec: NetworkSpec) -> Padding:
+        if not is_rectilinear(spec.grid_type):
+            raise ValueError(
+                f"The globe padding wraps a rectilinear grid's longitude; a "
+                f"{spec.grid_type} grid needs a padding registered for it"
+            )
+        return GlobePadding(self.mode)
+
+
+def _padding_mode_shorthand(value: Any) -> Any:
+    """A longitude mode alone (``"circular"``) as the globe padding with it."""
+    if isinstance(value, str) and value in GlobePadding.MODES:
+        return {"type": "globe", "mode": value}
+    return value
+
+
+PaddingSlot = Annotated[
+    PaddingConfig,
+    PADDINGS.slot,
+    pydantic.BeforeValidator(_padding_mode_shorthand),
+]
+
+
+class TargetConfig(BaseConfig, abc.ABC):
+    """What the network predicts, and how that becomes the next states.
+
+    Each registers under a name (``samudra.register_target``), which a model
+    config's ``target.type`` picks.
+    """
+
+    type: str = Field(default="", description="The target type.")
+
+    @abc.abstractmethod
+    def build(self, data: "OceanData") -> Target:
+        """The target for ``data``'s variables and steps."""
+
+    def configure_data(self, data: DataConfig) -> None:
+        """Check the data suits this target, and request the statistics it
+        needs; the training and eval configs call it when they validate.
+        """
+
+
+TARGETS = new_registry(
+    "target",
+    TargetConfig,
+    decorator="samudra.register_target",
+)
+TC = TypeVar("TC", bound=TargetConfig)
+
+
+def register_target(
+    name: str, *, replace: bool = False
+) -> Callable[[type[TC]], type[TC]]:
+    """Register a target config under ``name``, which ``model.target.type``
+    then picks. The class subclasses ``TargetConfig`` and returns its target
+    from ``build(data)``. See ``samudra.registry`` for how plugins load.
+    """
+    return TARGETS.register(name, replace=replace)
+
+
+@register_target("states")
+class StatesConfig(TargetConfig):
+    """The network predicts the next states themselves."""
+
+    def configure_data(self, data: DataConfig) -> None:
+        # When the config loads, before any data is read.
+        States.check_land(data)
+
+    def build(self, data: "OceanData") -> Target:
+        return States()
+
+
+@register_target("increments")
+class IncrementsConfig(TargetConfig):
     """Predict each next state as one-step increments on the input, not the state.
 
     Each output step is the network's output, times a per-variable ``scale``,
@@ -1116,118 +1469,171 @@ class ResidualConfig(BaseConfig):
     def needs_increment_rms(self) -> bool:
         return self.scale == "increment_rms"
 
-    def configure_data(self, data: DataConfig, data_stride: Sequence[int]) -> None:
-        """Check the data suits this head, and request the statistics it needs.
-
-        q is the RMS of one stored step, so with ``increment_rms`` every model
-        step must be one stored step: no stride.
+    def configure_data(self, data: DataConfig) -> None:
+        """Q is the RMS of one stored step, so with ``increment_rms`` every
+        model step must be one stored step: no stride.
         """
         if not self.needs_increment_rms:
             return
-        if any(stride != 1 for stride in data_stride):
+        if any(stride != 1 for stride in data.strides):
             # A stride of s makes each model step span s stored steps.
             raise ValueError(
-                "residual.scale='increment_rms' needs data_stride == [1]; q is the "
-                f"RMS of a single step, got data_stride={list(data_stride)}"
+                "target.scale='increment_rms' needs data.strides == [1]; q is the "
+                f"RMS of a single step, got data.strides={data.strides}"
             )
         if len(data.sources) != 1:
             raise ValueError(
-                "residual.scale='increment_rms' is defined for a single data "
+                "target.scale='increment_rms' is defined for a single data "
                 "source's normalization"
             )
         data.sources[0].require_increment_rms()
 
-    def build(
-        self,
-        *,
-        prog_channels: int,
-        out_channels: int,
-        input_steps: int,
-        statistics: ChannelStatistics | None,
-    ) -> ResidualHead:
-        n_var, remainder = divmod(prog_channels, input_steps)
-        if not n_var or remainder or out_channels % n_var:
-            raise ValueError(
-                f"Got {prog_channels} input and {out_channels} output channels for "
-                f"{input_steps} input steps: not whole steps of the same variables"
-            )
+    def build(self, data: "OceanData") -> Target:
+        names = data.layout.prognostic_var_names
         if not self.needs_increment_rms:
-            scale = torch.ones(n_var)
+            scale = torch.ones(len(names))
         else:
-            if statistics is None:
-                raise ValueError(
-                    "residual.scale='increment_rms' needs the data source's "
-                    "prognostic statistics"
-                )
+            statistics = data.primary_source.statistics(names)
             scale = torch.from_numpy(statistics.normalized_increment_rms()).float()
-            if scale.numel() != n_var:
-                raise ValueError(f"Got {scale.numel()} scales for {n_var} variables")
-        return ResidualHead(
-            scale=scale, output_steps=out_channels // n_var, scale_kind=self.scale
+            if scale.numel() != len(names):
+                raise ValueError(
+                    f"Got {scale.numel()} scales for {len(names)} variables"
+                )
+        return Increments(
+            scale=scale, output_steps=data.output_steps, scale_kind=self.scale
         )
 
 
-def _residual_flag(value: Any) -> Any:
-    """Read ``residual: true`` as the default head and ``false`` as none."""
-    if value is True:
-        return ResidualConfig()
-    if value is False:
-        return None
-    return value
+TargetSlot = Annotated[TargetConfig, TARGETS.slot]
 
 
-# ``model.residual``: a ResidualConfig, ``true`` for its defaults, or
-# ``false``/omitted for no residual head.
-ResidualSetting = Annotated[
-    ResidualConfig | None,
-    pydantic.BeforeValidator(
-        _residual_flag, json_schema_input_type=ResidualConfig | bool | None
-    ),
-]
+def _migrate_residual(residual: Any) -> Any:
+    """The target an old ``model.residual`` setting means: ``true`` or a
+    mapping of its options for increments, and ``false`` or none for states.
+    """
+    if residual is True:
+        return {"type": "increments"}
+    if residual is False or residual is None:
+        return {"type": "states"}
+    if isinstance(residual, dict):
+        return {"type": "increments", **residual}
+    raise ValueError(
+        f"model.residual must be true, false or a mapping, got {residual!r}"
+    )
+
+
+# Settings of Samudra's U-Net that every model config once had, with their
+# defaults then. Each model that reads one declares it; on any other, a config
+# that sets it to that default still loads, without it.
+_UNET_SETTINGS: dict[str, Any] = {
+    "last_kernel_size": 3,
+    "pad": GlobePaddingConfig(),
+    "add_3d_coordinates": False,
+}
+
+
+def _is_old_unet_default(name: str, value: Any) -> bool:
+    """Whether ``value`` is the U-Net setting ``name``'s old default, however
+    it's spelled: ``"3"`` from the command line, or ``{type: globe}``.
+    """
+    default = _UNET_SETTINGS[name]
+    annotation: Any = type(default)
+    if name == "pad":
+        annotation = Annotated[
+            PADDINGS.annotation(), pydantic.BeforeValidator(_padding_mode_shorthand)
+        ]
+    try:
+        return pydantic.TypeAdapter(annotation).validate_python(value) == default
+    except pydantic.ValidationError:
+        return False
 
 
 class BaseModelConfig(BaseConfig, abc.ABC):
-    residual: ResidualSetting = Field(
-        default=None,
+    """A model: the network and how the emulator wraps it.
+
+    Each model registers under a name (``samudra.register_model``), which a
+    config's ``model.type`` picks. ``build`` makes the emulator for the data.
+    It declares only what every model has; a model declares its network's own
+    settings.
+    """
+
+    type: str = Field(default="", description="The model type.")
+    target: TargetSlot = Field(
+        default=StatesConfig(),
         description=(
-            "Predict each next state as an increment on the input. Omit it, or "
-            "set it to false, to predict full states. ``residual: true`` adds "
-            "the unscaled network output to the newest input; a mapping sets "
-            "the ResidualConfig options."
+            "What the network predicts: ``states``, or ``increments`` on the "
+            "input, optionally scaled (``{type: increments, scale: "
+            "increment_rms}``). The old spelling, ``residual: true``, ``false`` "
+            "or a mapping of the increments options, still loads."
+        ),
+    )
+    precision: Precision = Field(
+        default="fp32",
+        description=(
+            "The precision the emulator runs the network in, in training, "
+            "validation and forecasts: ``fp32``, or ``bf16`` for bfloat16 mixed "
+            "precision under autocast. A module can opt out locally, as "
+            "Samudra's float32 output convolution does. Replaces "
+            "``use_bfloat16``, which still loads."
         ),
     )
 
     @pydantic.model_validator(mode="before")
     @classmethod
-    def reject_pred_residuals(cls, data: Any) -> Any:
-        if not isinstance(data, dict) or "pred_residuals" not in data:
+    def _migrate_old_settings(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
             return data
-        # Saved run configs spell out the old default; it means no head.
-        if data["pred_residuals"] is False:
-            return {k: v for k, v in data.items() if k != "pred_residuals"}
-        raise ValueError(
-            "model.pred_residuals was replaced by model.residual: use "
-            "`residual: true` for `pred_residuals: true`"
-        )
-
-    def _build_residual(
-        self,
-        prog_channels: int,
-        out_channels: int,
-        input_steps: int,
-        statistics: ChannelStatistics | None,
-    ) -> ResidualHead | None:
-        if self.residual is None:
-            return None
-        return self.residual.build(
-            prog_channels=prog_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            statistics=statistics,
-        )
-
-    last_kernel_size: int = 3
-    pad: str = "circular"
+        data = dict(data)
+        if "pred_residuals" in data:
+            # Saved run configs spell out the old default; it means states.
+            if data.pop("pred_residuals") is not False:
+                raise ValueError(
+                    "model.pred_residuals was replaced by model.target: use "
+                    "`target: increments` for `pred_residuals: true`"
+                )
+        if "residual" in data:
+            if "target" in data:
+                raise ValueError(
+                    "Set model.target or its old spelling, model.residual, not both"
+                )
+            data["target"] = _migrate_residual(data.pop("residual"))
+        if "use_bfloat16" in data:
+            # Parsed as the old bool field did, so "false" is false and an
+            # unrecognized value is an error.
+            old = pydantic.TypeAdapter(bool).validate_python(data.pop("use_bfloat16"))
+            implied = "bf16" if old else "fp32"
+            if data.setdefault("precision", implied) != implied:
+                raise ValueError(
+                    f"model.precision is {data['precision']!r} but its old "
+                    f"spelling, model.use_bfloat16, says {implied!r}: set "
+                    "model.precision only"
+                )
+            # FutureWarning, not DeprecationWarning: Python shows it to users by
+            # default, once per place it is raised.
+            warnings.warn(
+                "model.use_bfloat16 is deprecated; set model.precision: "
+                f"{implied} instead",
+                FutureWarning,
+                stacklevel=2,
+            )
+        # A training setting the training config reads as objective.detach_every
+        # before the model validates; a config that doesn't train ignores it.
+        data.pop("gradient_detach_interval", None)
+        for name in _UNET_SETTINGS:
+            if name not in data or name in cls.model_fields:
+                continue
+            # Saved run configs and presets spell out the default every model
+            # once had; it means nothing to a model that doesn't read it.
+            if _is_old_unet_default(name, data[name]):
+                del data[name]
+                continue
+            readers = [n for n in MODELS.names() if name in MODELS[n].model_fields]
+            raise ValueError(
+                f"model.{name}={data[name]!r} has no effect on {cls.__name__}, "
+                f"which doesn't read it: remove it, or pick a model that does "
+                f"(type: one of {readers})"
+            )
+        return data
 
     checkpointing: Checkpointing | None = Field(
         default=None,
@@ -1239,80 +1645,133 @@ class BaseModelConfig(BaseConfig, abc.ABC):
         and nonlinearities.""",
     )
 
-    gradient_detach_interval: int = Field(
-        default=0,
-        description="""Interval for detaching gradients in autoregressive training. `0` means no detaching.""",
-    )
+    def build(self, data: "OceanData") -> Emulator:
+        """The emulator this config describes, sized for ``data``: the network
+        from ``build_network``, with ``target``'s target, in the emulator from
+        ``build_emulator``.
 
-    add_3d_coordinates: bool = Field(
-        default=False,
-        description="Add 3d coordinates representing position on the Earth (cartesian coordinates on a unit sphere) to the input channels.",
-    )
+        A model that builds its emulator some other way overrides this instead.
+        """
+        network = self.build_network(NetworkSpec.for_data(data))
+        emulator = self.build_emulator(
+            network, data=data, target=self.target.build(data)
+        )
+        if emulator.precision != self.precision:
+            raise ValueError(
+                f"{type(self).__name__}.build_emulator returned an emulator with "
+                f"precision {emulator.precision!r}, but model.precision is "
+                f"{self.precision!r}: pass precision=self.precision to it"
+            )
+        return emulator
 
-    @abc.abstractmethod
-    def build(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
-    ) -> BaseModel:
-        pass
+    def build_emulator(
+        self, network: torch.nn.Module, *, data: "OceanData", target: Target
+    ) -> Emulator:
+        """The emulator that runs ``network`` with ``target`` on ``data``.
+
+        The stock one is a plain ``Emulator``. A model whose emulator predicts
+        differently (with memory, a sampler or a step input such as the date)
+        overrides this to return its ``Emulator`` subclass, built with
+        ``precision=self.precision``.
+        """
+        return Emulator.for_data(network, data, target=target, precision=self.precision)
+
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
+        """The network alone, for the channels, steps and grid in ``spec``:
+        ``network(history, forcing, ctx)`` returns the next states.
+
+        The stock ``build`` passes it to ``build_emulator``. A model that
+        overrides ``build`` needn't implement it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must override build_network, which the "
+            "stock build calls, or build itself"
+        )
 
 
+MODELS = new_registry(
+    "model",
+    BaseModelConfig,
+    infer_type=lambda model: _model_type(model),
+    decorator="samudra.register_model",
+)
+M = TypeVar("M", bound=BaseModelConfig)
+
+
+def register_model(name: str, *, replace: bool = False) -> Callable[[type[M]], type[M]]:
+    """Register a model config under ``name``, which ``model.type`` then picks.
+
+    The class subclasses ``BaseModelConfig``, or a registered model such as
+    ``SamudraConfig`` to reuse its fields. It implements
+    ``build_network(spec)``, which builds the network for the channels, steps
+    and grid a ``NetworkSpec`` describes. It may override ``build_emulator``
+    to wrap the network in an ``Emulator`` subclass, or ``build(data)`` to
+    make its emulator another way. A name that's taken raises, unless the
+    class is the same definition run again (a notebook cell run twice), which
+    replaces it; ``replace=True`` replaces any, a built-in too. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return MODELS.register(name, replace=replace)
+
+
+_PAD_DESCRIPTION = (
+    "How every convolution pads at the domain's edges: a registered padding "
+    "type (``{type: globe, mode: circular}``), or a longitude mode alone "
+    "(``circular``, ``constant``, ``reflect`` or ``replicate``), short for the "
+    "globe padding with that mode."
+)
+_ADD_3D_COORDINATES_DESCRIPTION = (
+    "Add 3d coordinates representing position on the Earth (cartesian "
+    "coordinates on a unit sphere) to the input channels."
+)
+
+
+@register_model("samudra")
 class SamudraConfig(BaseModelConfig):
     unet: UNetBackboneConfig = UNetBackboneConfig()
+    last_kernel_size: int = Field(
+        default=3,
+        description="Kernel size of the convolution that maps the U-Net's "
+        "features to the output channels; odd.",
+    )
+    pad: PaddingSlot = Field(default=GlobePaddingConfig(), description=_PAD_DESCRIPTION)
+    add_3d_coordinates: bool = Field(
+        default=False, description=_ADD_3D_COORDINATES_DESCRIPTION
+    )
     pos_channels: int = Field(
         default=0,
         description="""Number of channels used for a learned positional embedding""",
     )
-    use_bfloat16: bool = Field(
-        default=False,
-        description="Use bfloat16 for most layers rather than float32.",
-    )
 
-    def build(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
-    ) -> Samudra:
-        if len(grid_sizes) != 1:
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
+        if len(spec.grid_shapes) != 1:
             raise ValueError(
                 "Samudra only supports training at a single scale! Please configure exactly one data source."
             )
-        in_channels = prog_channels + boundary_channels
         total_in_channels = (
-            in_channels + self.pos_channels + (3 if self.add_3d_coordinates else 0)
+            (spec.history_channels + spec.forcing_channels)
+            + self.pos_channels
+            + (3 if self.add_3d_coordinates else 0)
         )
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
+        padding = self.pad.build(spec)
         return Samudra(
             in_channels=total_in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
+            out_channels=spec.out_channels,
             last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
+            pad=padding,
             unet=self.unet.build(
                 in_channels=total_in_channels,
-                pad=self.pad,
+                pad=padding,
                 checkpointing=self.checkpointing,
             ),
             pos_channels=self.pos_channels,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
-            grid_size=grid_sizes[0],
-            gradient_detach_interval=self.gradient_detach_interval,
-            use_bfloat16=self.use_bfloat16,
+            grid_size=spec.grid_shapes[0],
         )
 
 
+@register_model("samudra_multi")
 class SamudraMultiConfig(BaseModelConfig):
     encoder: EncoderConfig = EncoderConfig()
     processor: UNetBackboneConfig = UNetBackboneConfig()
@@ -1329,37 +1788,40 @@ class SamudraMultiConfig(BaseModelConfig):
         "Shared by the encoder and decoder for consistent spatial semantics.",
     )
     embedding_dim: int = 128
-    use_bfloat16: bool = Field(
-        default=True,
-        description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
+    precision: Precision = Field(
+        default="bf16",
+        description=(
+            "The precision the emulator runs the network in; flash attention "
+            "needs ``bf16``. Replaces ``use_bfloat16``, which still loads."
+        ),
+    )
+    pad: PaddingSlot = Field(
+        default=GlobePaddingConfig(),
+        description=f"The processor's padding. {_PAD_DESCRIPTION}",
+    )
+    add_3d_coordinates: bool = Field(
+        default=False, description=_ADD_3D_COORDINATES_DESCRIPTION
     )
 
-    def build(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
-    ) -> SamudraMulti:
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
         assert len(self.patch_extent) == 2, "patch_extent must be a pair of floats."
         extent = self.patch_extent[0], self.patch_extent[1]
 
         max_lat_size, max_lon_size = (
-            max(g[0] for g in grid_sizes),
-            max(g[1] for g in grid_sizes),
+            max(g[0] for g in spec.grid_shapes),
+            max(g[1] for g in spec.grid_shapes),
         )
 
         impl = self.perceiver_implementation
-        if impl == "flash" and not self.use_bfloat16:
+        if impl == "flash" and self.precision != "bf16":
             raise ValueError(
                 "Perceiver implementation resolves to flash attention. "
-                "Please set `use_bfloat16=True` or `perceiver_implementation='naive'`."
+                "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
-        in_channels = prog_channels + boundary_channels
-        total_in_channels = in_channels + (3 if self.add_3d_coordinates else 0)
+        total_in_channels = (spec.history_channels + spec.forcing_channels) + (
+            3 if self.add_3d_coordinates else 0
+        )
 
         encoder = self.encoder.build(
             total_in_channels,
@@ -1369,38 +1831,35 @@ class SamudraMultiConfig(BaseModelConfig):
             max_lon_size,
             impl,
         )
+        if not is_rectilinear(spec.grid_type):
+            # Its processor pads a latent patch grid, which a padding built
+            # for the data's curvilinear grid would misread.
+            raise ValueError(
+                f"samudra_multi supports only rectilinear grids, not {spec.grid_type}"
+            )
         processor = self.processor.build(
             self.embedding_dim,
-            self.pad,
+            self.pad.build(spec),
             self.checkpointing,
         )
         decoder = self.decoder.build(
             processor.out_channels,
-            out_channels,
+            spec.out_channels,
             extent,
             impl,
         )
 
         add_3d_coordinates = Concat3dCoordinates() if self.add_3d_coordinates else None
         return SamudraMulti(
-            in_channels=total_in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
             encoder=encoder,
             processor=processor,
             decoder=decoder,
             add_3d_coordinates=add_3d_coordinates,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
-            use_bfloat16=self.use_bfloat16,
         )
 
 
+@register_model("samudra_mini")
 class SamudraMiniConfig(BaseModelConfig):
     perceiver: PerceiverConfig = PerceiverConfig()
     perceiver_implementation: PerceiverImpl = Field(
@@ -1426,61 +1885,55 @@ class SamudraMiniConfig(BaseModelConfig):
         description="Optional chunk size for query decoding. If set, PerceiverIO is called "
         "over query chunks to reduce memory use.",
     )
-    use_bfloat16: bool = Field(
-        default=True,
-        description="Use bfloat16 for most layers rather than float32. Required for flash attention.",
+    precision: Precision = Field(
+        default="bf16",
+        description=(
+            "The precision the emulator runs the network in; flash attention "
+            "needs ``bf16``. Replaces ``use_bfloat16``, which still loads."
+        ),
     )
 
-    def build(
-        self,
-        prog_channels: int,
-        boundary_channels: int,
-        out_channels: int,
-        input_steps: int,
-        grid_sizes: list[GridSize],
-        statistics: ChannelStatistics | None = None,
-    ) -> SamudraMini:
-        if self.add_3d_coordinates:
-            raise ValueError(
-                "SamudraMini always uses learned Cartesian coordinate embeddings. "
-                "Please set `add_3d_coordinates=False`."
-            )
-
+    def build_network(self, spec: NetworkSpec) -> torch.nn.Module:
         impl = self.perceiver_implementation
-        if impl == "flash" and not self.use_bfloat16:
+        if impl == "flash" and self.precision != "bf16":
             raise ValueError(
                 "Perceiver implementation resolves to flash attention. "
-                "Please set `use_bfloat16=True` or `perceiver_implementation='naive'`."
+                "Please set `precision: bf16` or `perceiver_implementation='naive'`."
             )
 
-        in_channels = prog_channels + boundary_channels
         perceiver_io = self.perceiver.build_io(
             self.embedding_dim,
             self.queries_dim,
-            out_channels,
+            spec.out_channels,
             impl,
         )
         return SamudraMini(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            residual=self._build_residual(
-                prog_channels, out_channels, input_steps, statistics
-            ),
-            last_kernel_size=self.last_kernel_size,
-            pad=self.pad,
+            in_channels=(spec.history_channels + spec.forcing_channels),
             input_embedding_dim=self.embedding_dim,
             coordinate_embedding_dim=self.coordinate_embedding_dim,
             queries_dim=self.queries_dim,
             query_chunk_size=self.query_chunk_size,
             perceiver_io=perceiver_io,
-            input_steps=input_steps,
             checkpointing=self.checkpointing,
-            gradient_detach_interval=self.gradient_detach_interval,
-            use_bfloat16=self.use_bfloat16,
         )
 
 
-AnyModelConfig = SamudraConfig | SamudraMultiConfig | SamudraMiniConfig
+def _model_type(model: dict[str, Any]) -> str:
+    """The type of a model config written before models had ``type:``.
+
+    The U-Net settings every model once had name none of them: a model that
+    doesn't read one rejects it, if it isn't the old default, as it validates.
+    """
+    builtins: dict[str, type[pydantic.BaseModel]] = {
+        "samudra": SamudraConfig,
+        "samudra_multi": SamudraMultiConfig,
+        "samudra_mini": SamudraMiniConfig,
+    }
+    fields = {k: v for k, v in model.items() if k not in _UNET_SETTINGS}
+    return infer_from_fields(fields, builtins, "model")
+
+
+ModelSlot = Annotated[BaseModelConfig, MODELS.slot]
 
 
 class DistributedConfig(BaseConfig):
@@ -1544,12 +1997,15 @@ class ProfilerConfig(BaseConfig):
     # (None = no snapshots)
     cuda_snapshot_frequency: int | None = None
 
-    def build(self, output_dir: Path, device: torch.device) -> Profiler:
+    def build(self, output_dir: Path, device: torch.device) -> "Profiler":
         if self.cuda_snapshot_frequency is not None and device.type != "cuda":
             raise ValueError(
                 "cuda_snapshot_frequency is only supported on CUDA devices, got "
                 f"{device.type}"
             )
+        # Imported here: the profiler is a callback, and callbacks import config.
+        from samudra.utils.profiler import Profiler
+
         return Profiler(output_dir, self.cuda_snapshot_frequency)
 
 
@@ -1570,8 +2026,9 @@ class RolloutValidationConfig(BaseConfig):
         default_factory=list,
         description=(
             "Forecast-day horizons to run over val_time for raw-field rollout "
-            "validation, e.g. [30, 90, 180, 360]. Takes precedence over "
-            "model_steps."
+            "validation, e.g. [30, 90, 180, 360], measured from the newest input "
+            "state. A horizon that is not a whole number of model calls rounds "
+            "down. Takes precedence over model_steps."
         ),
     )
     steps_forward: int = Field(
@@ -1613,12 +2070,252 @@ class RolloutValidationConfig(BaseConfig):
         return days
 
 
+#: The validation scores a name stands for: each is a metric to minimize.
+ValidationScoreName = Literal["validation_loss", "one_step_rmse", "rollout_rmse"]
+
+#: Rollout validation logs its metrics under this prefix.
+ROLLOUT_VALIDATION_PREFIX = "rollout_val/"
+
+
+class ValidationScoreConfig(BaseConfig):
+    """A logged metric that selects the best checkpoint, and which way is better.
+
+    ``metric`` is a key of the epoch's logs, such as ``val/mean/loss``,
+    ``rollout_val/360d/normalized_rmse/channel_mean`` or a metric an objective
+    reports, ``val/<name>``. ``mode`` is ``min``, ``max``, or ``{target: t}``
+    to keep the value nearest ``t``.
+    """
+
+    metric: str = Field(min_length=1)
+    mode: ScoreMode = "min"
+
+
+@dataclasses.dataclass(frozen=True)
+class ScoreMonitor:
+    """What a checkpoint monitors for a ``validation_score``.
+
+    ``metric`` is the log key of the score, ``every`` how often (in epochs) it
+    is logged, or ``None`` when one-step validation logs it every so many
+    optimizer updates instead, ``mode`` which way is better, and ``identity``
+    what a resumed run compares to keep its best score.
+    """
+
+    metric: str
+    every: int | None
+    identity: dict[str, Any]
+    mode: ScoreMode = "min"
+
+    @property
+    def needs_rollout_validation(self) -> bool:
+        """Whether rollout validation logs the score."""
+        return self.metric.startswith(ROLLOUT_VALIDATION_PREFIX)
+
+
+def _rollout_metric_horizon(
+    metric: str, rollout_validation: "RolloutValidationConfig"
+) -> dict[str, Any]:
+    """The horizon a ``rollout_val/`` metric scores, checked against the config.
+
+    With ``days``, rollout validation logs each horizon under
+    ``rollout_val/<days>d/``; otherwise under ``rollout_val/`` alone.
+    """
+    horizon = metric.removeprefix(ROLLOUT_VALIDATION_PREFIX).split("/")[0]
+    if rollout_validation.days:
+        valid = [
+            f"{ROLLOUT_VALIDATION_PREFIX}{days}d/" for days in rollout_validation.days
+        ]
+        days = next(
+            (days for days in rollout_validation.days if horizon == f"{days}d"), None
+        )
+        if days is None or "/" not in metric.removeprefix(ROLLOUT_VALIDATION_PREFIX):
+            raise ValueError(
+                f"validation_score {metric!r} names no configured rollout horizon: "
+                f"with rollout_validation.days, its metrics start with one of {valid}"
+            )
+        # "origin" as the rollout_rmse shorthand records it.
+        return {"days": days, "origin": "newest_input"}
+    if re.fullmatch(r"\d+d", horizon):
+        raise ValueError(
+            f"validation_score {metric!r} names a day horizon, but "
+            "rollout_validation has no days: its metrics start with "
+            f"{ROLLOUT_VALIDATION_PREFIX!r} and no horizon"
+        )
+    return {"model_steps": rollout_validation.model_steps}
+
+
+def checkpoint_monitor(
+    validation_score: ValidationScoreName | ValidationScoreConfig,
+    rollout_validation: "RolloutValidationConfig | None",
+    validation_every: "ValidationEvery | None" = None,
+) -> ScoreMonitor:
+    """What a checkpoint monitors for ``validation_score``.
+
+    The names are shorthands for a metric to minimize. ``rollout_rmse`` is the
+    longest configured rollout horizon's RMSE, and is logged as often as
+    rollout validation runs; so is any metric under ``rollout_val/``. A
+    ``val/`` metric is logged as often as one-step validation runs
+    (``validation_every``, every epoch by default): every so many epochs, or,
+    every so many updates, mid-epoch, where the checkpoint scores it. Other
+    metrics are compared every epoch.
+    """
+    one_step_every = 1 if validation_every is None else validation_every.epochs
+    if isinstance(validation_score, ValidationScoreConfig):
+        metric = validation_score.metric
+        identity = {"metric": metric, "mode": describe_mode(validation_score.mode)}
+        if metric.startswith("train/batch/"):
+            raise ValueError(
+                f"validation_score {metric!r} is logged per batch, and checkpoints "
+                "are chosen once an epoch: use the epoch mean, "
+                f"{'train/mean/' + metric.removeprefix('train/batch/')!r}, or a "
+                "val/ metric"
+            )
+        if metric.startswith("val/"):
+            return ScoreMonitor(metric, one_step_every, identity, validation_score.mode)
+        if not metric.startswith(ROLLOUT_VALIDATION_PREFIX):
+            return ScoreMonitor(metric, 1, identity, validation_score.mode)
+        if rollout_validation is None:
+            raise ValueError(
+                f"validation_score {metric!r} is logged by rollout validation, "
+                "which needs rollout_validation"
+            )
+        identity["horizon"] = _rollout_metric_horizon(metric, rollout_validation)
+        return ScoreMonitor(
+            metric, rollout_validation.frequency, identity, validation_score.mode
+        )
+
+    identity = {"metric": validation_score}
+    match validation_score, rollout_validation:
+        case "validation_loss", _:
+            return ScoreMonitor("val/mean/loss", one_step_every, identity)
+        case "one_step_rmse", _:
+            return ScoreMonitor(
+                "val/reduced/normalized_rmse/channel_mean", one_step_every, identity
+            )
+        case "rollout_rmse", None:
+            raise ValueError(
+                "rollout_rmse checkpoint selection requires rollout_validation"
+            )
+        case "rollout_rmse", RolloutValidationConfig(days=days) if days:
+            label = f"rollout_val/{max(days)}d"
+            # "origin" separates these scores from ones saved when day horizons were
+            # measured from the oldest input state and so covered fewer leads.
+            identity["horizon"] = {"days": max(days), "origin": "newest_input"}
+        case "rollout_rmse", RolloutValidationConfig(model_steps=model_steps):
+            label = "rollout_val"
+            identity["horizon"] = {"model_steps": model_steps}
+        case _:
+            raise ValueError(f"Unknown validation_score {validation_score!r}")
+    return ScoreMonitor(
+        f"{label}/normalized_rmse/channel_mean",
+        rollout_validation.frequency,
+        identity,
+    )
+
+
 # See backend.py for how these are turned into concrete devices
 TrainBackendConfig = Literal["cpu", "cuda", "nccl", "auto"]
 
 
-class DynamicLossConfig(pydantic.BaseModel):
-    type: Literal["dynamic"] = "dynamic"
+class LossConfig(BaseConfig, abc.ABC):
+    """A training loss. Each registers under a name (``samudra.register_loss``),
+    which a config's ``loss.type`` picks; ``loss: mse`` is short for
+    ``loss: {type: mse}``.
+    """
+
+    type: str = Field(default="", description="The loss type.")
+
+    @abc.abstractmethod
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        """The loss function, for ``data`` and the model ``model`` describes."""
+
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
+        """Callbacks the built ``loss`` needs while training on ``data``; none
+        by default.
+        """
+        return []
+
+
+def _loss_type(loss: dict[str, Any]) -> str:
+    """The type of a loss mapping written before losses had ``type:``, as the
+    old union of the dynamic and gradient losses read it.
+    """
+    builtins: dict[str, type[pydantic.BaseModel]] = {
+        "dynamic": DynamicLossConfig,
+        "gradient": GradientLossConfig,
+    }
+    return infer_from_fields(loss, builtins, "loss")
+
+
+LOSSES = new_registry(
+    "loss",
+    LossConfig,
+    infer_type=_loss_type,
+    decorator="samudra.register_loss",
+)
+L = TypeVar("L", bound=LossConfig)
+
+
+def register_loss(name: str, *, replace: bool = False) -> Callable[[type[L]], type[L]]:
+    """Register a loss config under ``name``, which ``loss.type`` then picks.
+
+    The class subclasses ``LossConfig`` and returns its loss function from
+    ``build(data, model, device)``. See ``samudra.registry`` for how plugins load.
+    """
+    return LOSSES.register(name, replace=replace)
+
+
+class MetricLossConfig(LossConfig):
+    """A loss that computes one metric."""
+
+    _metric: ClassVar[LossMetric]
+
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return loss_fn_from_metric(self._metric)
+
+
+@register_loss("mse")
+class MSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error over wet cells."""
+
+    _metric = "mse"
+
+
+@register_loss("legacy_mse")
+class LegacyMSELossConfig(MetricLossConfig):
+    """Per-channel mean squared error with land zeroed, averaged over every cell."""
+
+    _metric = "legacy_mse"
+
+
+@register_loss("mae")
+class MAELossConfig(MetricLossConfig):
+    """Per-channel mean absolute error with land zeroed, averaged over every cell."""
+
+    _metric = "mae"
+
+
+@register_loss("mse_mae")
+class MSEMAELossConfig(MetricLossConfig):
+    """The average of the squared and absolute errors per channel, land zeroed."""
+
+    _metric = "mse_mae"
+
+
+@register_loss("mse_diff_weighted")
+class MSEDiffWeightedLossConfig(MetricLossConfig):
+    """The first channel's squared error, then twice the squared error of each
+    difference between adjacent channels, land zeroed.
+    """
+
+    _metric = "mse_diff_weighted"
+
+
+@register_loss("dynamic")
+class DynamicLossConfig(LossConfig):
     metric: LossMetric = "mse"
     limit: float | None = Field(
         description="The ratio of the largest weight to the smallest weight across all channels which we'll allow. Default of None means no limit.",
@@ -1626,9 +2323,25 @@ class DynamicLossConfig(pydantic.BaseModel):
         ge=1.0,
     )
 
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        return DynamicLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            limit=self.limit,
+            device=device,
+            num_channels=len(data.layout.prognostic_var_names),
+        )
 
-class GradientLossConfig(pydantic.BaseModel):
-    type: Literal["gradient"] = "gradient"
+    def callbacks(self, loss: LossFnWithContext, data: "OceanData") -> list["Callback"]:
+        from samudra.callbacks import LossScales
+
+        assert isinstance(loss, DynamicLoss)
+        return [LossScales(loss, data.layout)]
+
+
+@register_loss("gradient")
+class GradientLossConfig(LossConfig):
     # at the moment this metric is only used for the non-gradient loss
     # (and would take a bit of refactoring to make it work for the gradient loss too)
     # so we fix it to MAE for now until it's clear we what flexibility is needed here.
@@ -1640,36 +2353,361 @@ class GradientLossConfig(pydantic.BaseModel):
         ge=0.0,
     )
 
-
-Loss = LossMetric | DynamicLossConfig | GradientLossConfig
-
-
-def build_loss_fn(
-    loss_cfg: Loss,
-    device: torch.device,
-    num_channels: int,
-    pad_mode: str,
-) -> LossFnWithContext:
-    match loss_cfg:
-        case str():
-            return loss_fn_from_metric(loss_cfg)
-        case DynamicLossConfig(metric=metric, limit=limit):
-            loss_fn = loss_fn_from_metric(metric)
-            return DynamicLoss(
-                loss_fn=loss_fn,
-                limit=limit,
-                device=device,
-                num_channels=num_channels,
+    def build(
+        self, data: "OceanData", model: BaseModelConfig, device: torch.device
+    ) -> LossFnWithContext:
+        # Longitude differences wrap as the model pads. A model without a
+        # padding setting is on the global grid, which every model once
+        # padded circularly by default. A model may declare `pad` as a mode
+        # string of its own, checked as the globe padding checks its mode.
+        pad = getattr(model, "pad", GlobePaddingConfig())
+        if isinstance(pad, str):
+            pad = GlobePaddingConfig.model_validate({"mode": pad})
+        if not isinstance(pad, GlobePaddingConfig):
+            raise ValueError(
+                "The gradient loss takes its longitude padding from a globe "
+                f"padding's mode; model.pad is a {type(pad).__name__}"
             )
-        case GradientLossConfig(metric=metric, alpha=alpha):
-            loss_fn = loss_fn_from_metric(metric)
-            return GradientLoss(
-                loss_fn=loss_fn,
-                gradient_weight=alpha,
-                pad_mode=pad_mode,
+        return GradientLoss(
+            loss_fn=loss_fn_from_metric(self.metric),
+            gradient_weight=self.alpha,
+            pad_mode=pad.mode,
+        )
+
+
+LossSlot = Annotated[LossConfig, LOSSES.slot]
+
+
+class ObjectiveConfig(BaseConfig, abc.ABC):
+    """What training minimizes, from the loss: for example, the loss summed
+    over a rollout. Each registers under a name (``samudra.register_objective``),
+    which a config's ``objective.type`` picks. Without a type, it's ``rollout``.
+    """
+
+    type: str = Field(default="", description="The objective type.")
+
+    @abc.abstractmethod
+    def build(
+        self, loss: LossFnWithContext, data: "OceanData"
+    ) -> "Objective[ModelBatch, Any]":
+        """The objective, from the loss the config's ``loss`` builds.
+
+        It may name the emulator it trains (``Objective[ModelBatch,
+        MyEmulator]``); the trainer checks nothing about that, so pair it with
+        a model config that builds that emulator.
+        """
+
+
+OBJECTIVES = new_registry(
+    "objective",
+    ObjectiveConfig,
+    infer_type=lambda objective: "rollout",
+    decorator="samudra.register_objective",
+)
+OBJ = TypeVar("OBJ", bound=ObjectiveConfig)
+
+
+def register_objective(
+    name: str, *, replace: bool = False
+) -> Callable[[type[OBJ]], type[OBJ]]:
+    """Register an objective config under ``name``, which ``objective.type``
+    then picks. The class subclasses ``ObjectiveConfig`` and returns its
+    objective from ``build(loss, data)``. See ``samudra.registry`` for how
+    plugins load.
+    """
+    return OBJECTIVES.register(name, replace=replace)
+
+
+@register_objective("rollout")
+class RolloutObjectiveConfig(ObjectiveConfig):
+    """The loss summed over an autoregressive rollout's steps."""
+
+    detach_every: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Detach the gradient every this many rollout steps; 0 never does. "
+            "The old spelling is model.gradient_detach_interval."
+        ),
+    )
+    delayed_loss_estimate: bool = Field(
+        default=False,
+        description=(
+            "Estimate each step's loss from the previous batch, so the rollout "
+            "doesn't wait for it. The old spelling is a top-level "
+            "delayed_loss_estimate."
+        ),
+    )
+
+    def build(
+        self, loss: LossFnWithContext, data: "OceanData"
+    ) -> "Objective[ModelBatch]":
+        return Rollout(
+            loss,
+            detach_every=self.detach_every,
+            delayed_loss_estimate=self.delayed_loss_estimate,
+        )
+
+
+ObjectiveSlot = Annotated[ObjectiveConfig, OBJECTIVES.slot]
+
+
+class CallbackConfig(BaseConfig, abc.ABC):
+    """A callback that observes training. Each registers under a name
+    (``samudra.register_callback``), and a config lists the ones to run under
+    ``callbacks``, each picked by ``type``.
+    """
+
+    type: str = Field(default="", description="The callback type.")
+
+    @abc.abstractmethod
+    def build(self, data: "OceanData", output_dir: Path) -> "Callback":
+        """The callback, for the run's data and output directory. Its hooks get
+        the trainer as it runs.
+        """
+
+
+CALLBACKS = new_registry(
+    "callback",
+    CallbackConfig,
+    decorator="samudra.register_callback",
+)
+CB = TypeVar("CB", bound=CallbackConfig)
+
+
+def register_callback(
+    name: str, *, replace: bool = False
+) -> Callable[[type[CB]], type[CB]]:
+    """Register a callback config under ``name``, which an entry of
+    ``callbacks`` then picks with ``type``. The class subclasses
+    ``CallbackConfig`` and returns its callback from ``build(data,
+    output_dir)``. See ``samudra.registry`` for how plugins load.
+    """
+    return CALLBACKS.register(name, replace=replace)
+
+
+CallbackSlot = Annotated[CallbackConfig, CALLBACKS.slot]
+
+
+def _migrate_objective_config(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with the rollout settings training configs once spelled
+    elsewhere (a top-level ``delayed_loss_estimate``, and
+    ``model.gradient_detach_interval``) moved into ``objective``.
+    """
+    old = {}
+    if "delayed_loss_estimate" in data:
+        data = dict(data)
+        old["delayed_loss_estimate"] = data.pop("delayed_loss_estimate")
+    model = data.get("model")
+    if isinstance(model, dict) and "gradient_detach_interval" in model:
+        model = dict(model)
+        old["detach_every"] = model.pop("gradient_detach_interval")
+        data = {**data, "model": model}
+    if not old:
+        return data
+    objective = data.get("objective", {})
+    if isinstance(objective, str):
+        objective = {"type": objective}
+    elif isinstance(objective, pydantic.BaseModel):
+        objective = objective.model_dump()
+    objective = dict(objective)
+    defaults = RolloutObjectiveConfig.model_fields
+    if objective.get("type", "rollout") != "rollout":
+        # Saved configs spell out the defaults, which mean nothing to another
+        # objective; anything else would be lost.
+        changed = {k: v for k, v in old.items() if v != defaults[k].default}
+        if changed:
+            raise ValueError(
+                f"{sorted(changed)} configure the rollout objective, but "
+                f"objective.type is {objective['type']!r}"
             )
-        case _:
-            assert_never(loss_cfg)
+        return data
+    for key, value in old.items():
+        if key in objective and objective[key] != value:
+            raise ValueError(
+                f"objective.{key} is {objective[key]!r} but its old spelling "
+                f"says {value!r}: set only objective.{key}"
+            )
+        objective[key] = value
+    return {**data, "objective": objective}
+
+
+def _as_ints(values: Any) -> Any:
+    """``values`` as a list of ints, as validation will read them; as given if
+    they don't read as ints, for validation to reject.
+    """
+    try:
+        return pydantic.TypeAdapter(list[int]).validate_python(values)
+    except pydantic.ValidationError:
+        return values
+
+
+class RolloutStage(BaseConfig):
+    """One stage of the training rollout curriculum."""
+
+    length: int = Field(
+        ge=1,
+        description="Model calls per training rollout, all backpropagated through.",
+    )
+    from_epoch: int = Field(
+        default=1,
+        ge=1,
+        description="First epoch of this stage (1-based). The stage lasts until the "
+        "next stage's `from_epoch`.",
+    )
+    batch_size: int | None = Field(
+        default=None,
+        ge=1,
+        description="Micro-batch size in this stage; defaults to the top-level "
+        "`batch_size`. Memory grows with rollout length times batch size, so long "
+        "stages can shrink it and raise `gradient_accumulation_steps` to keep the "
+        "effective batch. That keeps the batch each gradient averages over, but not "
+        "per-micro-batch statistics such as BatchNorm's (`norm: batch`).",
+    )
+    gradient_accumulation_steps: int | None = Field(
+        default=None,
+        ge=1,
+        description="Gradient accumulation in this stage; defaults to the top-level "
+        "`gradient_accumulation_steps`.",
+    )
+
+
+class RolloutCurriculum(BaseConfig):
+    """Training rollout lengths over epochs, as a list of stages.
+
+    Written in YAML either as one length (``steps: 4``) or as a list of stages
+    (``steps: [{length: 1}, {length: 4, from_epoch: 30}]``).
+    """
+
+    stages: list[RolloutStage] = Field(min_length=1)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def from_shorthand(cls, data: Any) -> Any:
+        if isinstance(data, int) and not isinstance(data, bool):
+            return {"stages": [{"length": data}]}
+        if isinstance(data, list):
+            return {"stages": data}
+        return data
+
+    @pydantic.model_validator(mode="after")
+    def validate_epochs(self) -> Self:
+        starts = [stage.from_epoch for stage in self.stages]
+        if starts[0] != 1:
+            raise ValueError(
+                f"the first stage must start at epoch 1, got from_epoch={starts[0]}"
+            )
+        if any(b <= a for a, b in zip(starts, starts[1:])):
+            raise ValueError(
+                f"stages' from_epoch must strictly increase, got {starts}; give every "
+                "stage after the first a from_epoch"
+            )
+        return self
+
+
+class OptimizerConfig(BaseConfig, abc.ABC):
+    """The optimizer. The learning rate is the top-level ``learning_rate``.
+
+    Each registers under a name (``samudra.register_optimizer``), which a
+    config's ``optimizer.type`` picks. Without a type, it's ``adam``.
+    """
+
+    type: str = Field(default="", description="The optimizer type.")
+
+    @abc.abstractmethod
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        """A function from parameters to the optimizer this config describes."""
+
+
+OPTIMIZERS = new_registry(
+    "optimizer",
+    OptimizerConfig,
+    infer_type=lambda optimizer: "adam",
+    decorator="samudra.register_optimizer",
+)
+OC = TypeVar("OC", bound=OptimizerConfig)
+
+
+def register_optimizer(
+    name: str, *, replace: bool = False
+) -> Callable[[type[OC]], type[OC]]:
+    """Register an optimizer config under ``name``, which ``optimizer.type``
+    then picks. The class subclasses ``OptimizerConfig`` and returns, from
+    ``build(learning_rate)``, a function from parameters to the optimizer. See
+    ``samudra.registry`` for how plugins load.
+    """
+    return OPTIMIZERS.register(name, replace=replace)
+
+
+@register_optimizer("adam")
+class AdamConfig(OptimizerConfig):
+    """Adam."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.Adam
+    betas: tuple[float, float] = Field(
+        default=(0.9, 0.999),
+        description=(
+            "Decay rates of the moving averages of the gradient and its square. "
+            "A lower second rate (such as 0.95) adapts faster to sudden large "
+            "gradients."
+        ),
+    )
+    eps: float = Field(default=1e-8, gt=0)
+    weight_decay: float = Field(default=0.0, ge=0)
+
+    def build(
+        self, learning_rate: float
+    ) -> Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer]:
+        return partial(
+            self._optimizer,
+            lr=learning_rate,
+            betas=self.betas,
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+        )
+
+
+@register_optimizer("adamw")
+class AdamWConfig(AdamConfig):
+    """AdamW: Adam with decoupled weight decay."""
+
+    _optimizer: ClassVar[Callable[..., torch.optim.Optimizer]] = torch.optim.AdamW
+
+
+OptimizerSlot = Annotated[OptimizerConfig, OPTIMIZERS.slot]
+
+
+class DDPConfig(BaseConfig):
+    """Settings for DistributedDataParallel (DDP), which trains on several GPUs."""
+
+    find_unused_parameters: bool = Field(
+        default=False,
+        description=(
+            "Let some parameters get no gradient on a step, as with drop-path "
+            "(randomly skipped blocks) or idle experts. It costs a pass over "
+            "the autograd graph each step, so it is off by default."
+        ),
+    )
+
+
+class ValidationEvery(BaseConfig):
+    """How often one-step validation runs: every ``epochs`` epochs (1-based,
+    so epochs 1, 1 + N, ...), or every ``updates`` optimizer updates. Set one.
+    """
+
+    epochs: int | None = Field(default=None, ge=1)
+    updates: int | None = Field(default=None, ge=1)
+
+    @pydantic.model_validator(mode="after")
+    def _one_cadence(self) -> Self:
+        if (self.epochs is None) == (self.updates is None):
+            raise ValueError(
+                "validation_every takes one of epochs or updates, as "
+                "{epochs: N} or {updates: N}"
+            )
+        return self
 
 
 class TrainConfig(TopLevelConfig):
@@ -1685,67 +2723,259 @@ class TrainConfig(TopLevelConfig):
         ),
     )
     rollout_validation: RolloutValidationConfig | None = None
-    validation_score: Literal["validation_loss", "one_step_rmse", "rollout_rmse"] = (
-        Field(
-            default="validation_loss",
-            description=(
-                "Score for checkpoint selection and search. one_step_rmse uses normalized, "
-                "area-weighted RMSE averaged over channels and validation samples. "
-                "rollout_rmse uses normalized, "
-                "area-weighted RMSE averaged over channels and time at the longest "
-                "configured rollout horizon. Only rollout epochs can update it."
-            ),
-        )
+    validation_every: ValidationEvery = Field(
+        # A factory, not an instance: the settings loader merges an instance
+        # default into what the user gives, so {updates: N} would gain epochs: 1.
+        default_factory=lambda: ValidationEvery(epochs=1),
+        description=(
+            "How often one-step validation runs: ``{epochs: N}`` (every epoch "
+            "by default) or ``{updates: N}`` optimizer updates, for runs whose "
+            "epochs are long. With updates, validation runs mid-epoch, its "
+            "metrics are logged with that batch, the best checkpoint is "
+            "chosen there, and images are logged every "
+            "``validation_image_log_freq`` validations. Rollout validation "
+            "keeps its own ``rollout_validation.frequency``."
+        ),
+    )
+    validation_score: ValidationScoreName | ValidationScoreConfig = Field(
+        default="validation_loss",
+        description=(
+            "Score for checkpoint selection and search: any logged metric with a "
+            "direction, {metric: <log key>, mode: min | max | {target: <value>}}, "
+            "or a name for a metric to minimize. validation_loss is val/mean/loss. "
+            "one_step_rmse uses normalized, "
+            "area-weighted RMSE averaged over channels and validation samples. "
+            "rollout_rmse uses normalized, "
+            "area-weighted RMSE averaged over channels and time at the longest "
+            "configured rollout horizon. A metric under rollout_val/ is compared "
+            "only on rollout epochs."
+        ),
     )
 
     epochs: int = 120
     preemptible: bool = True
     batch_size: int = 2
     learning_rate: float = 2e-4
+    optimizer: OptimizerSlot = AdamConfig()
+    grad_clip: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            "The largest gradient norm an optimizer step uses; larger gradients "
+            "are scaled down to it. A non-finite norm stops training."
+        ),
+    )
     gradient_accumulation_steps: int = 1
-    scheduler: SchedulerConfig | None = None
-    loss: Loss = "mse"
+    scheduler: ScheduleSlot | None = None
+    ddp: DDPConfig = Field(
+        default=DDPConfig(),
+        description="DistributedDataParallel settings, for training on several GPUs.",
+    )
+    loss: LossSlot = MSELossConfig()
     finetune: bool = False
     resume_ckpt_path: str | None = None
     debug: bool = False
     test_using_ema: bool = True
     ema_decay: float = 0.999
     faster_decay_at_start: bool = True
-    delayed_loss_estimate: bool = False
+    objective: ObjectiveSlot = Field(
+        default=RolloutObjectiveConfig(),
+        description="What training minimizes, from the loss.",
+    )
     backend: TrainBackendConfig = "auto"
 
     # Profiling parameters
     profiler: ProfilerConfig = ProfilerConfig()
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        data = kwargs.get("data")
+        if isinstance(data, DataConfig):
+            # The settings base dumps a config built in code with every field
+            # spelled out, defaults included; pass on only the fields it set,
+            # so the old data_stride can tell a set data.strides from a default.
+            kwargs["data"] = {
+                name: getattr(data, name) for name in data.model_fields_set
+            }
+        super().__init__(*args, **kwargs)
+
+    data_stride: CliSuppress[list[int] | None] = Field(
+        default=None,
+        exclude=True,
+        description="The way to configure data.strides, which has now moved.",
+    )
+
     # Data parameters at root level
-    data_stride: list[int] = [1]
-    steps: list[int] = [4]
-    step_transition: list[int] = []
+    steps: RolloutCurriculum = Field(
+        default=RolloutCurriculum.model_validate(4),
+        description=(
+            "Training rollout length: one number for a fixed length, or a list of "
+            "stages, each with its `length`, `from_epoch` and optionally its own "
+            "`batch_size` and `gradient_accumulation_steps`."
+        ),
+    )
     post_train_eval: "PostTrainEvalConfig | None" = None
 
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
-    model: AnyModelConfig
+    model: ModelSlot
+    callbacks: list[CallbackSlot] = Field(
+        default=[],
+        description=(
+            "Extra callbacks, each picked by ``type``; register one with "
+            "``samudra.register_callback``. They run after Samudra's own "
+            "validation callbacks and before ``Checkpoint`` and ``WandBLogging``, "
+            "so the metrics they add are logged and can select checkpoints; one "
+            "that raises at the end of an epoch stops that epoch's checkpoint."
+        ),
+    )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _migrate_objective(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        return _migrate_objective_config(data)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _migrate_data_stride(cls, data: Any) -> Any:
+        """Move the old top-level ``data_stride`` to ``data.strides``.
+
+        Both set to different strides is a conflict.
+        """
+        if not isinstance(data, dict) or "data_stride" not in data:
+            return data
+        data = dict(data)
+        strides = data.pop("data_stride")
+        if strides is None:
+            return data
+        given = data.get("data")
+        if isinstance(given, DataConfig):
+            # A built config keeps its sources as built.
+            set_strides = given.strides if "strides" in given.model_fields_set else None
+            moved: Any = given.model_copy(update={"strides": list(strides)})
+        else:
+            given = dict(given or {})
+            set_strides = given.get("strides")
+            moved = {**given, "strides": strides}
+        if set_strides is not None and _as_ints(set_strides) != _as_ints(strides):
+            raise ValueError(
+                f"data.strides is {list(set_strides)} but its old spelling, "
+                f"data_stride, says {list(strides)}: set one. To override a "
+                "config that spells it the old way, pass --data_stride"
+            )
+        data["data"] = moved
+        return data
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def from_legacy_steps(cls, data: Any) -> Any:
+        """Read the old parallel lists, ``steps: [1, 4]`` with ``step_transition``.
+
+        ``steps[i]`` trained from epoch ``step_transition[i - 1]``, so the
+        translation to stages is exact.
+        """
+        if not isinstance(data, dict):
+            return data
+        steps = data.get("steps")
+        transitions = data.get("step_transition", [])
+        if not (
+            isinstance(steps, list)
+            and all(isinstance(s, int) and not isinstance(s, bool) for s in steps)
+        ):
+            # New-form steps (for example a CLI `--steps=64` over an old YAML) with
+            # the old default `step_transition: []` mean one stage per entry.
+            if transitions:
+                raise ValueError(
+                    f"step_transition {transitions} only applies to steps written as "
+                    "a list of lengths; give each stage a from_epoch instead"
+                )
+            return {k: v for k, v in data.items() if k != "step_transition"}
+        if len(transitions) != len(steps) - 1:
+            raise ValueError(
+                f"legacy step_transition {transitions} needs one entry fewer than "
+                f"steps {steps}; write steps as a list of stages instead"
+            )
+        # FutureWarning, not DeprecationWarning: Python shows it to users by default.
+        warnings.warn(
+            "steps as a list of lengths with step_transition is deprecated; write "
+            "steps as one length or a list of {length, from_epoch} stages",
+            FutureWarning,
+            stacklevel=2,
+        )
+        starts = [1, *transitions]
+        rest = {k: v for k, v in data.items() if k != "step_transition"}
+        return {
+            **rest,
+            "steps": [
+                {"length": n, "from_epoch": e}
+                for n, e in zip(steps, starts, strict=True)
+            ],
+        }
+
+    @pydantic.model_validator(mode="after")
+    def warn_unreached_stages(self) -> Self:
+        # A warning, not an error: search rungs shorten `epochs` on purpose.
+        unreached = [s.length for s in self.steps.stages if s.from_epoch > self.epochs]
+        if unreached:
+            warnings.warn(
+                f"stages with lengths {unreached} start after the last epoch "
+                f"({self.epochs}) and never run",
+                stacklevel=2,
+            )
+        return self
+
+    def curriculum(self) -> Curriculum:
+        """The curriculum ``steps`` describes, with the batch defaults filled in."""
+        return Curriculum.from_stages(
+            [
+                (
+                    stage.from_epoch,
+                    stage.length,
+                    self.batch_size if stage.batch_size is None else stage.batch_size,
+                    self.gradient_accumulation_steps
+                    if stage.gradient_accumulation_steps is None
+                    else stage.gradient_accumulation_steps,
+                )
+                for stage in self.steps.stages
+            ]
+        )
+
+    def stage_at(self, epoch: int) -> TrainStage:
+        """The curriculum stage that trains ``epoch``, with its batch settings."""
+        return self.curriculum().stage_at(epoch)
 
     @pydantic.model_validator(mode="after")
     def validate_checkpoint_metric(self) -> Self:
-        if self.validation_score == "validation_loss" and isinstance(
+        monitor = checkpoint_monitor(self.validation_score, self.rollout_validation)
+        if monitor.metric == "val/mean/loss" and isinstance(
             self.loss, DynamicLossConfig
         ):
             raise ValueError(
                 "validation_loss scoring cannot use a dynamically weighted loss"
             )
-        if (residual := self.model.residual) is not None:
-            residual.configure_data(self.data, self.data_stride)
-        if self.validation_score == "rollout_rmse":
-            if self.rollout_validation is None:
-                raise ValueError(
-                    "rollout_rmse checkpoint selection requires rollout_validation"
-                )
+        self.model.target.configure_data(self.data)
+        if self.experiment.search is not None and self.validation_every.epochs != 1:
+            raise ValueError(
+                "An architecture search reads one-step validation every epoch: "
+                "leave validation_every at {epochs: 1}"
+            )
+        if monitor.needs_rollout_validation:
+            assert self.rollout_validation is not None, "checkpoint_monitor checks"
             if len(self.data.sources) != 1:
                 raise ValueError(
-                    "rollout_rmse checkpoint selection requires a single data source"
+                    "rollout validation checkpoint selection requires a single "
+                    "data source"
+                )
+            search = self.experiment.search
+            if search is not None and not should_run_on_epoch_freq(
+                search.target_epochs, self.rollout_validation.frequency
+            ):
+                raise ValueError(
+                    "Rollout validation must run at every rung endpoint: epoch "
+                    f"{search.target_epochs} is not a rollout_validation epoch "
+                    f"(every {self.rollout_validation.frequency}, from epoch 1)"
                 )
         return self
 
@@ -1905,7 +3135,7 @@ class EvalConfig(TopLevelConfig):
     # Config components
     experiment: ExperimentConfig
     data: DataConfig
-    model: AnyModelConfig
+    model: ModelSlot
     observations: ObsMetricsConfig | None = Field(
         default=None,
         description=(
@@ -1915,9 +3145,8 @@ class EvalConfig(TopLevelConfig):
     )
 
     @pydantic.model_validator(mode="after")
-    def _residual_head_fits_the_data(self) -> Self:
-        if self.model.residual is not None:
-            self.model.residual.configure_data(self.data, data_stride=(1,))
+    def _target_fits_the_data(self) -> Self:
+        self.model.target.configure_data(self.data)
         return self
 
     @pydantic.model_validator(mode="after")
@@ -1937,3 +3166,5 @@ class EvalConfig(TopLevelConfig):
 
 
 AnyTopLevelConfig = TrainConfig | EvalConfig
+
+open_registries()

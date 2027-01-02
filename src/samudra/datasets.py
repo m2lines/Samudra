@@ -4,7 +4,7 @@
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Protocol, final
@@ -14,17 +14,18 @@ import torch
 import xarray as xr
 from jaxtyping import Int
 from torch.utils.data import Dataset
+from xarray.coding.times import encode_cf_datetime
 
 from samudra.constants import (
     Boundary,
     BoundaryVarNames,
-    LoaderVersion,
     Prognostic,
     PrognosticVarNames,
     RolloutStep,
     TimeIndices,
 )
-from samudra.utils.ctx import BatchGrid
+from samudra.geometry import Geometry
+from samudra.utils.ctx import BatchGrid, StepContext
 from samudra.utils.data import (
     BatchPreprocessor,
     CanonicalReadRequest,
@@ -33,8 +34,63 @@ from samudra.utils.data import (
 )
 from samudra.utils.device import using_gpu
 from samudra.utils.logging import elapsed
+from samudra.utils.train_progress import BatchCounts
+from samudra.variables import Variables, VariableView
 
 logger = logging.getLogger(__name__)
+
+
+def step_context(
+    input_source: CanonicalSource,
+    label_source: CanonicalSource,
+    prognostic_var_names: Sequence[str],
+    boundary_var_names: Sequence[str],
+    *,
+    input_steps: int,
+    output_steps: int,
+) -> StepContext:
+    """The context every step of these sources' batches shares.
+
+    Its geometry is the label source's grid, the grid the emulator predicts
+    on. Each depth level's wet mask is the mask of the prognostic channels on
+    that level, which a source reads from the store's per-level masks. A
+    level that no prognostic channel has (``so_0`` and ``so_2`` without
+    ``so_1``) has no mask to read, and is all dry here; no channel uses it.
+    """
+    variables = Variables.of(
+        prognostic=prognostic_var_names,
+        forcing=boundary_var_names,
+        input_steps=input_steps,
+        output_steps=output_steps,
+    )
+    levels = VariableView.of(prognostic_var_names, steps=1).levels
+    by_level = {level: channel for channel, level in reversed(list(enumerate(levels)))}
+    mask = label_source.masks.prognostic
+    for channel, level in enumerate(levels):
+        if not torch.equal(mask[channel], mask[by_level[level]]):
+            raise ValueError(
+                f"prognostic channels {by_level[level]} and {channel} are both on "
+                f"depth level {level} but have different wet masks"
+            )
+    dry = torch.zeros_like(mask[0])
+    depth = max(levels) + 1
+    wet = torch.stack(
+        [mask[by_level[level]] if level in by_level else dry for level in range(depth)]
+    )
+    layout = label_source.data_layout
+    lat, lon = label_source.resolution
+    geometry = Geometry.from_grid(
+        lat=lat,
+        lon=lon,
+        wet=wet,
+        thickness=layout.depth_thickness[:depth],
+        grid_type=layout.grid_type,
+    )
+    return StepContext(
+        geometry=geometry,
+        variables=variables,
+        grid=BatchGrid(input_source.resolution, label_source.resolution),
+    )
 
 
 class InferenceDataset(Dataset):
@@ -119,8 +175,13 @@ class InferenceDataset(Dataset):
 
         # Inference only currently supports the same output resolution as the input
         # resolution.
-        self.ctx = BatchGrid(
-            self.wet_label, self.input_resolution, self.input_resolution
+        self.ctx = step_context(
+            source,
+            source,
+            self.prognostic_var_names,
+            self.boundary_var_names,
+            input_steps=self.input_steps,
+            output_steps=self.output_steps,
         )
 
     def __len__(self):
@@ -163,6 +224,24 @@ class InferenceDataset(Dataset):
                 start_target_index + num_steps * self.output_steps,
             )
         )
+
+    def step_inputs(self, step: int, names: tuple[str, ...]) -> dict[str, torch.Tensor]:
+        """The inputs ``names`` for model step ``step``, for a batch of one.
+
+        ``time`` is the times of the states the step predicts, ``(1,
+        output_steps)``; see ``SUPPORTED_INPUTS``.
+        """
+        unsupported = sorted(set(names) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        inputs = {}
+        if "time" in names:
+            times = self.get_target_time(step, 1).values
+            inputs["time"] = encode_times(times).unsqueeze(0)
+        return inputs
 
     def get_boundary(self, step: int) -> Boundary:
         """Return boundary at the requested step."""
@@ -252,6 +331,29 @@ class InferenceDataset(Dataset):
         return self._source.coordinates()
 
 
+#: The inputs, beyond history and forcing, that training windows can supply to
+#: each step. ``time`` is the times of the states the step predicts, ``(batch,
+#: output_steps)``, as int64 seconds since 1970-01-01 in the source's own
+#: calendar, so it works for no-leap and other model calendars as well.
+SUPPORTED_INPUTS = ("time",)
+
+
+def encode_times(times: np.ndarray) -> torch.Tensor:
+    """``times`` (datetime64 or cftime) as int64 seconds since 1970-01-01, in
+    their own calendar.
+    """
+    calendar = getattr(np.asarray(times).flat[0], "calendar", None)
+    seconds, _, _ = encode_cf_datetime(
+        np.asarray(times), units="seconds since 1970-01-01", calendar=calendar
+    )
+    return torch.from_numpy(np.asarray(seconds, dtype=np.int64))
+
+
+def step_times(source: CanonicalSource, time_indices: np.ndarray) -> torch.Tensor:
+    """The source's times at ``time_indices``; see ``encode_times``."""
+    return encode_times(np.asarray(source.time.values)[np.asarray(time_indices)])
+
+
 class HostBatch:
     def __init__(self, dataset_id: "TorchTrainDataset.Id"):
         self.dataset_id: TorchTrainDataset.Id = dataset_id
@@ -263,18 +365,20 @@ class HostBatch:
         input_: torch.Tensor,
         boundary: torch.Tensor,
         label: torch.Tensor,
+        inputs: Mapping[str, torch.Tensor] | None = None,
     ):
-        """Add a prognostic input, boundary, and prognostic label as the last step."""
-        self.steps.append(RolloutStep(input_, boundary, label))
+        """Add a prognostic input, forcing, label and other inputs as the last step."""
+        self.steps.append(RolloutStep(input_, boundary, label, dict(inputs or {})))
 
     def pin_memory(self):
         self.steps = [
             RolloutStep(
-                input_.pin_memory(),
-                boundary.pin_memory(),
-                label.pin_memory(),
+                step.prognostic.pin_memory(),
+                step.forcing.pin_memory(),
+                step.label.pin_memory(),
+                {name: value.pin_memory() for name, value in step.inputs.items()},
             )
-            for input_, boundary, label in self.steps
+            for step in self.steps
         ]
         return self
 
@@ -282,35 +386,45 @@ class HostBatch:
 class ModelBatch:
     """A single batch of training data.
 
-    A single batch contains multiple steps worth of ``RolloutStep`` entries, each
-    of which is a ``(prognostic_input, boundary_input, label)`` triple. The
-    prognostic and boundary tensors are carried separately because the
-    samudra-multi model encodes them separately (Samudra just concatenates them later).
+    A batch holds ``steps``, one ``RolloutStep`` per model call of a window,
+    in time order: its input history, forcing, label and any other inputs the
+    emulator declared, by name. ``batch[k]`` is step ``k`` and ``len(batch)``
+    the window's length. ``ctx`` is what stays the same at every step: the
+    grid and masks, passed to the emulator and the loss. ``start_inputs``
+    holds what the emulator's ``start`` declared it needs once per window
+    (``Emulator.start_inputs``), by name, each with a leading batch axis;
+    rollouts pass them to ``start`` as keyword arguments. It is empty unless
+    the emulator declared some.
     """
 
-    def __init__(self, ctx: BatchGrid):
+    def __init__(self, ctx: StepContext):
         self.ctx = ctx
         self.steps: list[RolloutStep] = []
+        self.start_inputs: dict[str, torch.Tensor] = {}
         self.load_stats: LoadStats | None = None
 
     def append(
-        self, prognostic_input: Prognostic, boundary_input: Boundary, label: Prognostic
+        self,
+        prognostic_input: Prognostic,
+        boundary_input: Boundary,
+        label: Prognostic,
+        inputs: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         """Add another RolloutStep as a new step."""
-        self.steps.append(RolloutStep(prognostic_input, boundary_input, label))
+        self.steps.append(
+            RolloutStep(prognostic_input, boundary_input, label, dict(inputs or {}))
+        )
 
     def get_initial_input(self) -> tuple[Prognostic, Boundary]:
         return self.get_input(0)
 
     def get_input(self, step: int) -> tuple[Prognostic, Boundary]:
-        prog, boundary, _ = self.steps[step]
-        return prog, boundary
+        return self.steps[step].prognostic, self.steps[step].forcing
 
     def get_label(self, step: int) -> Prognostic:
-        return self.steps[step][2]
+        return self.steps[step].label
 
     def __getitem__(self, step: int) -> RolloutStep:
-        """Converts index (step) into (prognostic, boundary, label) triple."""
         return self.steps[step]
 
     def __len__(self) -> int:
@@ -319,19 +433,107 @@ class ModelBatch:
     def __iter__(self):
         return iter(self.steps)
 
+    def repeat_interleave(self, repeats: int) -> "ModelBatch":
+        """The batch with each window repeated ``repeats`` times on the batch
+        axis, its copies together: window ``w``'s are rows ``w * repeats`` to
+        ``(w + 1) * repeats - 1`` of every tensor of every step.
+
+        An ensemble objective rolls the repeated batch out as members, and
+        folds a result back with ``x.unflatten(0, (-1, repeats))``. The
+        context is shared, so it must be one every window shares (its
+        tensors' leading axis is 1); ``load_stats`` and ``counts`` stay the
+        loaded batch's concern, not this copy's.
+        """
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+            raise ValueError(f"repeats must be a positive int, got {repeats!r}")
+        if self.ctx.geometry.windows != 1:
+            raise NotImplementedError(
+                "repeating a batch whose context has a row per window (tiles) "
+                "isn't supported yet: the context would need repeating too"
+            )
+
+        def repeat(x: torch.Tensor) -> torch.Tensor:
+            return x.repeat_interleave(repeats, 0)
+
+        repeated = ModelBatch(self.ctx)
+        for step in self.steps:
+            repeated.append(
+                repeat(step.prognostic),
+                repeat(step.forcing),
+                repeat(step.label),
+                {name: repeat(value) for name, value in step.inputs.items()},
+            )
+        repeated.start_inputs = {
+            name: repeat(value) for name, value in self.start_inputs.items()
+        }
+        return repeated
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Keep batch storage alive until work queued on ``stream`` completes."""
-        self.ctx.label_mask.record_stream(stream)
-        for prognostic, boundary, label in self.steps:
-            prognostic.record_stream(stream)
-            boundary.record_stream(stream)
-            label.record_stream(stream)
+        for tensor in self.ctx.tensors():
+            tensor.record_stream(stream)
+        for step in self.steps:
+            for tensor in step.tensors():
+                tensor.record_stream(stream)
+        for tensor in self.start_inputs.values():
+            tensor.record_stream(stream)
+
+    def counts(self, world_size: int) -> BatchCounts:
+        """How much data this batch holds, summed over ``world_size`` ranks.
+
+        Every step's label is one model example for each sample, on the
+        output grid; the input grid is the grid of the steps' inputs.
+        """
+        local_batch_size, output_channels, *output_grid = self.get_label(0).shape
+        sample_windows = local_batch_size * world_size
+        model_examples = sample_windows * len(self)
+        output_grid_cells = model_examples * output_grid[0] * output_grid[1]
+        return BatchCounts(
+            sample_windows=sample_windows,
+            model_examples=model_examples,
+            output_grid_cells=output_grid_cells,
+            target_values=output_grid_cells * output_channels,
+            input_grid=(
+                self.ctx.grid.input_resolution_cpu[0].shape[0],
+                self.ctx.grid.input_resolution_cpu[1].shape[0],
+            ),
+            output_grid=(output_grid[0], output_grid[1]),
+        )
 
 
-class TrainBatchLoader(Protocol):
-    """Training-loop contract shared by Torch and native batch loaders."""
+class TrainBatch(Protocol):
+    """What the trainer needs of a training batch; the objective reads the rest.
 
-    def __iter__(self) -> Iterator[ModelBatch]: ...
+    A ``ModelBatch`` is one. A data loader may yield a batch type of its own
+    when a ``ModelBatch`` can't hold what a step needs (two grids, say), with
+    an objective that reads that type. The trainer passes the batch to the
+    objective and the callbacks as it is, and needs only two things of it:
+
+    - ``load_stats``, how long the batch took to load, or ``None`` if unknown,
+      in which case the batch's logs leave out ``train/batch/data_load_time``;
+    - ``counts(world_size)``, how much data it holds summed over
+      ``world_size`` ranks, for the ``progress/*`` metrics (see
+      ``BatchCounts``).
+
+    It is a protocol: a class with these members is one, without subclassing.
+    """
+
+    @property
+    def load_stats(self) -> LoadStats | None: ...
+
+    def counts(self, world_size: int) -> BatchCounts: ...
+
+
+class TrainBatchLoader[B: TrainBatch](Protocol):
+    """Training-loop contract shared by Torch and native batch loaders: an
+    iterable of batches of type ``B`` with a length, which can be reshuffled for
+    an epoch and closed.
+
+    The library's loaders yield ``ModelBatch``es; a loader of one's own may
+    yield another ``TrainBatch``.
+    """
+
+    def __iter__(self) -> Iterator[B]: ...
 
     def __len__(self) -> int: ...
 
@@ -391,7 +593,15 @@ class TrainingWindows:
         masked_fill_value: float,
         stride: int = 1,
         windows_id: str | None = None,
+        inputs: tuple[str, ...] = (),
     ) -> None:
+        unsupported = sorted(set(inputs) - set(SUPPORTED_INPUTS))
+        if unsupported:
+            raise ValueError(
+                f"the data can't supply inputs named {unsupported}; it supplies "
+                f"{list(SUPPORTED_INPUTS)}"
+            )
+        self.inputs = tuple(inputs)
         self.id = windows_id or f"TrainingWindows_{id(self)}"
         self.input_source = input_source
         self.label_source = label_source or input_source
@@ -424,10 +634,13 @@ class TrainingWindows:
         self.input_prognostic_mask = input_source.masks.prognostic
         self.label_prognostic_mask = self.label_source.masks.prognostic
         self.boundary_mask = input_source.masks.boundary
-        self.ctx = BatchGrid(
-            label_mask=self.label_source.masks.prognostic_for_steps(output_steps),
-            input_resolution_cpu=input_source.resolution,
-            output_resolution_cpu=self.label_source.resolution,
+        self.ctx = step_context(
+            input_source,
+            self.label_source,
+            self.prognostic_var_names,
+            self.boundary_var_names,
+            input_steps=input_steps,
+            output_steps=output_steps,
         )
         self.size = (
             input_source.time.size
@@ -516,17 +729,21 @@ class BatchPreparer:
                 masked_fill_value=windows.masked_fill_value,
             )
         )
-        self._device_ctx: dict[torch.device, BatchGrid] = {}
+        self._device_ctx: dict[torch.device, StepContext] = {}
 
     def prepare_host_batch(
         self, host_batch: HostBatch, device: torch.device
     ) -> ModelBatch:
         model_batch = self.new_model_batch(device)
-        for input_, boundary, label in host_batch.steps:
+        for step in host_batch.steps:
             model_batch.append(
-                self._input.prepare_prognostic(input_, device),
-                self._input.prepare_boundary(boundary, device),
-                self._label.prepare_prognostic(label, device),
+                self._input.prepare_prognostic(step.prognostic, device),
+                self._input.prepare_boundary(step.forcing, device),
+                self._label.prepare_prognostic(step.label, device),
+                {
+                    name: value.to(device, non_blocking=True)
+                    for name, value in step.inputs.items()
+                },
             )
         model_batch.load_stats = host_batch.load_stats
         return model_batch
@@ -563,8 +780,6 @@ class TorchTrainDataset(Dataset[HostBatch]):
     """Adapt training windows to PyTorch's per-sample Dataset interface."""
 
     type Id = str
-
-    FLAG = LoaderVersion.OM4_TORCH
 
     # Shared across all instances within a process. Created lazily on first
     # __getitem__ call so that each DataLoader worker gets its own clean
@@ -651,7 +866,12 @@ class TorchTrainDataset(Dataset[HostBatch]):
                     for use in reads
                 ]
             input_, boundary, label = map(torch.from_numpy, loaded)
-            host_batch.append(input_, boundary, label)
+            inputs = {}
+            if "time" in self.windows.inputs:
+                inputs["time"] = step_times(
+                    step.label.source, step.label.request.time_indices[0]
+                )
+            host_batch.append(input_, boundary, label, inputs)
         host_batch.load_stats = LoadStats(time.perf_counter() - start_time)
 
         return host_batch
@@ -695,7 +915,7 @@ class TorchBatchLoader:
         self._datasets = {dataset.id: dataset for dataset in datasets}
         self._device = device
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[ModelBatch]:
         """Iterate over the dataloader, converting HostBatch to ModelBatch."""
         for host_batch in self._host_loader:
             dataset = self._datasets[host_batch.dataset_id]

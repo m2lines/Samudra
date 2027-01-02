@@ -4,28 +4,36 @@
 
 
 import pathlib
+from typing import ClassVar
 
 import cftime
 import numpy as np
 import pytest
+import torch
 import yaml
 from pydantic import ValidationError
 
 from samudra.config import (
+    AdamConfig,
+    AdamWConfig,
     Cm4DataSourceConfig,
     CpuDataLoadingConfig,
     DataConfig,
     EvalConfig,
+    GlobePaddingConfig,
     GpuDataLoadingConfig,
+    IncrementsConfig,
     JulianDate,
     LlcDataSourceConfig,
     LlcTimeConfig,
     Om4DataSourceConfig,
     Om4TimeConfig,
-    ResidualConfig,
     RolloutValidationConfig,
     RustDataLoadingConfig,
     SamudraConfig,
+    SamudraMiniConfig,
+    SamudraMultiConfig,
+    StatesConfig,
     TrainConfig,
 )
 from samudra.config_schema import get_pydantic_models
@@ -213,6 +221,16 @@ def test_rust_loading_rejects_non_local_locations_before_open(tmp_path):
 
     with pytest.raises(ValueError, match="requires local data"):
         cfg.build(LocalLocation(path=tmp_path), include_inference=False)
+
+
+def test_rust_loading_rejects_a_source_it_cannot_read_when_the_config_loads():
+    class OpaqueConfig(Om4DataSourceConfig):
+        native_readable: ClassVar[bool] = False
+
+    source = OpaqueConfig.model_validate(om4_source_config().model_dump())
+    DataConfig(sources=[source])  # The Python loaders read any source.
+    with pytest.raises(ValidationError, match="reads only OM4-family stores"):
+        DataConfig(sources=[source], loading=RustDataLoadingConfig())
 
 
 def test_data_config_output_steps_default_and_override():
@@ -450,7 +468,7 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
         }
     )
 
-    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True)
+    container = cfg.build(LocalLocation(path=tmp_path), include_inference=True).bundle
     source = container.train_sources[0]
     source_data, _, _ = source._xarray_datasets_for_testing()
 
@@ -469,14 +487,20 @@ def test_data_config_builds_llc_source_from_local_files(tmp_path):
 
     training_container = cfg.build(
         LocalLocation(path=tmp_path), include_inference=False
-    )
+    ).bundle
     assert training_container.inference_source is None
     assert training_container.train_sources[0].time.size == 2
     assert training_container.val_sources[0].time.size == 2
 
-    without_inference = cfg.model_copy(
-        update={"sources": [cfg.sources[0].model_copy(update={"inference_time": None})]}
-    ).build(LocalLocation(path=tmp_path), include_inference=True)
+    without_inference = (
+        cfg.model_copy(
+            update={
+                "sources": [cfg.sources[0].model_copy(update={"inference_time": None})]
+            }
+        )
+        .build(LocalLocation(path=tmp_path), include_inference=True)
+        .bundle
+    )
     assert without_inference.inference_source is None
     assert without_inference.train_sources[0].time.size == 2
     assert without_inference.val_sources[0].time.size == 2
@@ -550,6 +574,40 @@ def test_data_config_accepts_gpu_loading():
     assert isinstance(cfg.loading, GpuDataLoadingConfig)
     assert cfg.loading.kvikio_task_size == 32 * 1024 * 1024
     assert cfg.loading.kvikio_num_threads == 4
+
+
+def test_data_config_accepts_loader_version_from_saved_run_configs():
+    cfg = DataConfig.model_validate(
+        {
+            "sources": [
+                {
+                    "type": "om4",
+                    "train_time": {
+                        "start": "1975-01-03",
+                        "end": "2013-09-30",
+                    },
+                    "val_time": {
+                        "start": "2013-10-05",
+                        "end": "2014-10-05",
+                    },
+                    "data_location": "data.zarr",
+                    "data_means_location": "means.zarr",
+                    "data_stds_location": "stds.zarr",
+                }
+            ],
+            # Saved run configs carry the only loader version there was.
+            "loader_version": "om4-torch",
+        }
+    )
+
+    assert "loader_version" not in cfg.model_dump()
+
+
+def test_data_config_rejects_unknown_loader_version():
+    with pytest.raises(ValueError, match="loader_version"):
+        DataConfig.model_validate(
+            {"sources": [{"data_location": "data.zarr"}], "loader_version": "dask"}
+        )
 
 
 def test_train_config_allows_cli_override_for_cpu_loading_options(tmp_path):
@@ -714,13 +772,257 @@ def test_multi_source_preset_uses_one_step_rmse():
     assert cfg.validation_score == "one_step_rmse"
 
 
-@pytest.mark.parametrize("flag,expected", [(True, ResidualConfig()), (False, None)])
-def test_residual_flag_selects_the_default_head_or_none(flag, expected):
-    assert SamudraConfig.model_validate({"residual": flag}).residual == expected
+def _train_config(**overrides) -> TrainConfig:
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        raw = yaml.safe_load(f)
+    return TrainConfig.model_validate({**raw, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"steps": [{"length": 1, "from_epoch": 2}]},
+        {"steps": [{"length": 1}, {"length": 2}]},
+        {
+            "steps": [
+                {"length": 1},
+                {"length": 2, "from_epoch": 9},
+                {"length": 4, "from_epoch": 9},
+            ]
+        },
+        {"steps": 0},
+        {"steps": [{"length": 1}, {"length": 2, "from_epoch": 3, "batch_size": 0}]},
+        {"steps": [1, 2], "step_transition": []},
+        {"steps": 4, "step_transition": [3]},
+    ],
+    ids=[
+        "first-stage-after-epoch-1",
+        "later-stage-without-from_epoch",
+        "from_epoch-not-increasing",
+        "zero-length",
+        "zero-stage-batch",
+        "legacy-transitions-wrong-count",
+        "transitions-with-new-form-steps",
+    ],
+)
+def test_train_config_rejects_inconsistent_curriculum(overrides):
+    with pytest.raises(ValidationError):
+        _train_config(**overrides)
+
+
+def test_stage_at_follows_from_epoch_and_defaults_to_top_level_batch():
+    cfg = _train_config(
+        epochs=100,
+        batch_size=4,
+        gradient_accumulation_steps=1,
+        steps=[
+            {"length": 1},
+            {"length": 16, "from_epoch": 30, "batch_size": 2},
+            {"length": 32, "from_epoch": 40, "gradient_accumulation_steps": 4},
+        ],
+    )
+
+    def resolved(epoch):
+        stage = cfg.stage_at(epoch)
+        return stage.length, stage.batch_size, stage.gradient_accumulation_steps
+
+    assert resolved(1) == resolved(29) == (1, 4, 1)
+    assert resolved(30) == resolved(39) == (16, 2, 1)
+    assert resolved(40) == resolved(10_000) == (32, 4, 4)
+    with pytest.raises(ValueError, match="1-based"):
+        cfg.stage_at(0)
+
+
+def test_legacy_parallel_lists_mean_the_same_stages():
+    with pytest.warns(FutureWarning, match="step_transition"):
+        legacy = _train_config(epochs=100, steps=[1, 4, 8], step_transition=[20, 30])
+    stages = _train_config(
+        epochs=100,
+        steps=[
+            {"length": 1},
+            {"length": 4, "from_epoch": 20},
+            {"length": 8, "from_epoch": 30},
+        ],
+    )
+    assert legacy.steps == stages.steps
+
+
+@pytest.mark.parametrize(
+    "arg,lengths",
+    [
+        ("--steps=64", [64]),
+        ('--steps=[{"length": 1}, {"length": 4, "from_epoch": 20}]', [1, 4]),
+    ],
+)
+def test_cli_sets_steps_as_a_length_or_stages(arg, lengths):
+    cfg = TrainConfig.from_yaml_and_cli([str(TEST_CONFIGS_DIR / DEFAULT_CONFIG), arg])
+    assert [stage.length for stage in cfg.steps.stages] == lengths
+
+
+def test_new_form_steps_over_an_old_config_drop_its_empty_step_transition():
+    # An old YAML (`steps: [4]`, `step_transition: []`) with a `--steps=64` override.
+    cfg = _train_config(steps=64, step_transition=[])
+    assert [stage.length for stage in cfg.steps.stages] == [64]
+
+
+def test_stage_after_the_last_epoch_warns():
+    with pytest.warns(UserWarning, match="never run"):
+        _train_config(epochs=10, steps=[{"length": 1}, {"length": 4, "from_epoch": 11}])
+
+
+@pytest.mark.parametrize(
+    "residual,expected",
+    [
+        (True, IncrementsConfig()),
+        (False, StatesConfig()),
+        ({"scale": "increment_rms"}, IncrementsConfig(scale="increment_rms")),
+    ],
+)
+def test_the_old_residual_setting_is_the_target_it_meant(residual, expected):
+    assert SamudraConfig.model_validate({"residual": residual}).target == expected
+    with pytest.raises(ValidationError, match="not both"):
+        SamudraConfig.model_validate({"residual": residual, "target": "states"})
 
 
 def test_pred_residuals_true_names_its_replacement_and_false_is_the_default():
-    with pytest.raises(ValidationError, match="replaced by model.residual"):
+    with pytest.raises(ValidationError, match="replaced by model.target"):
         SamudraConfig.model_validate({"pred_residuals": True})
     # Saved run configs spell out the old default.
-    assert SamudraConfig.model_validate({"pred_residuals": False}).residual is None
+    target = SamudraConfig.model_validate({"pred_residuals": False}).target
+    assert target == StatesConfig()
+
+
+@pytest.mark.parametrize(
+    "use_bfloat16,precision",
+    [(True, "bf16"), (False, "fp32"), ("false", "fp32"), ("true", "bf16")],
+)
+def test_use_bfloat16_is_a_deprecated_spelling_of_precision(use_bfloat16, precision):
+    with pytest.warns(FutureWarning, match="model.precision"):
+        config = SamudraConfig.model_validate({"use_bfloat16": use_bfloat16})
+    assert config.precision == precision
+    with pytest.warns(FutureWarning):
+        SamudraConfig.model_validate(
+            {"use_bfloat16": use_bfloat16, "precision": precision}
+        )
+    other = "fp32" if precision == "bf16" else "bf16"
+    with pytest.raises(ValidationError, match="set model.precision only"):
+        SamudraConfig.model_validate({"use_bfloat16": use_bfloat16, "precision": other})
+
+
+@pytest.mark.parametrize(
+    "preset,expected",
+    [
+        ("samudra_mini_om4", SamudraMiniConfig),
+        ("samudra_multi_om4", SamudraMultiConfig),
+    ],
+)
+def test_presets_with_the_old_unet_settings_infer_their_model(preset, expected):
+    # The presets set `last_kernel_size: 3` and `pad: circular`, and no type.
+    cfg = TrainConfig.from_yaml_and_cli([f"{preset}/train.yaml"])
+    assert type(cfg.model) is expected
+
+
+def test_a_unet_setting_a_model_does_not_read_fails_unless_the_old_default():
+    with pytest.raises(ValidationError, match="doesn't read it"):
+        SamudraMiniConfig.model_validate({"last_kernel_size": 5})
+    # The old default however spelled: from the command line, or as saved now.
+    SamudraMiniConfig.model_validate(
+        {
+            "last_kernel_size": "3",
+            "add_3d_coordinates": "false",
+            "pad": {"mode": "circular"},
+        }
+    )
+
+
+@pytest.mark.parametrize("pad", ["reflect", {"mode": "reflect"}])
+def test_a_padding_mode_alone_is_the_globe_padding_with_that_mode(pad):
+    config = SamudraConfig.model_validate({"pad": pad})
+    assert config.pad == GlobePaddingConfig(mode="reflect")
+
+
+@pytest.mark.parametrize("target", ["states", "increments"])
+def test_a_nonzero_land_fill_needs_an_increments_target(target):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    values["data"]["masked_fill_value"] = -1.0
+    values["model"] = {**values["model"], "target": target}
+    if target == "states":
+        with pytest.raises(ValidationError, match="writes 0 on land"):
+            TrainConfig.model_validate(values)
+    else:
+        TrainConfig.model_validate(values)
+
+
+def test_the_old_data_stride_setting_is_data_strides(tmp_path):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    old = TrainConfig.model_validate({**values, "data_stride": [1, 2]})
+    assert old.data.strides == [1, 2]
+    same = {**values, "data_stride": [2], "data": {**values["data"], "strides": ["2"]}}
+    assert TrainConfig.model_validate(same).data.strides == [2]
+    for set_strides, old_strides in (([2], [1]), ([1], [2])):
+        with pytest.raises(ValidationError, match="set one"):
+            TrainConfig.model_validate(
+                {
+                    **values,
+                    "data_stride": old_strides,
+                    "data": {**values["data"], "strides": set_strides},
+                }
+            )
+    # A data config built in code keeps its sources.
+    data = DataConfig.model_validate(values["data"])
+    built = TrainConfig.model_validate({**values, "data": data, "data_stride": [2]})
+    assert built.data.strides == [2] and built.data.sources == data.sources
+    with pytest.raises(ValidationError, match="set one"):
+        TrainConfig.model_validate(
+            {
+                **values,
+                "data": data.model_copy(update={"strides": [1]}),
+                "data_stride": [2],
+            }
+        )
+    # A config that spells it the old way is overridden the old way.
+    path = tmp_path / "old.yaml"
+    path.write_text(yaml.safe_dump({**values, "data_stride": [1]}))
+    cfg = TrainConfig.from_yaml_and_cli([str(path), "--data_stride=[1,2]"])
+    assert cfg.data.strides == [1, 2]
+    with pytest.raises(ValidationError, match="pass --data_stride"):
+        TrainConfig.from_yaml_and_cli([str(path), "--data.strides=[1,2]"])
+
+
+def test_optimizer_config_builds_the_optimizer_it_describes():
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    default = AdamConfig().build(1e-3)([parameter])
+    assert type(default) is torch.optim.Adam
+    assert default.defaults == torch.optim.Adam([parameter], lr=1e-3).defaults
+
+    adamw = AdamWConfig(betas=(0.9, 0.95), weight_decay=0.1)
+    group = adamw.build(2e-4)([parameter]).param_groups[0]
+    assert (group["lr"], group["betas"], group["weight_decay"]) == (
+        2e-4,
+        (0.9, 0.95),
+        0.1,
+    )
+
+
+def test_a_use_bfloat16_that_is_not_a_bool_is_an_error():
+    with pytest.raises(ValidationError, match="bool"):
+        SamudraConfig.model_validate({"use_bfloat16": "nonsense"})
+
+
+@pytest.mark.parametrize("from_cli", [False, True])
+def test_validation_every_updates_loads_from_yaml_and_the_command_line(
+    tmp_path, from_cli
+):
+    with open(TEST_CONFIGS_DIR / DEFAULT_CONFIG) as f:
+        values = yaml.safe_load(f)
+    args = ["--validation_every.updates", "10"] if from_cli else []
+    if not from_cli:
+        values["validation_every"] = {"updates": 10}
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(values))
+
+    cfg = TrainConfig.from_yaml_and_cli([str(path), *args])
+
+    assert (cfg.validation_every.epochs, cfg.validation_every.updates) == (None, 10)

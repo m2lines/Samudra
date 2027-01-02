@@ -7,12 +7,12 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import get_args, get_origin
 
 import pydantic
 import yaml
 
 from samudra.config import EvalConfig, PostTrainEvalCliConfig, TrainConfig
+from samudra.config_base import config_classes
 from samudra.observations.config import ObservationTrainConfig
 from samudra.search.config import SearchConfig
 from samudra.viz import VizConfig, VizTemplateConfig
@@ -20,52 +20,9 @@ from samudra.viz import VizConfig, VizTemplateConfig
 
 def get_pydantic_models(
     model: type[pydantic.BaseModel],
-    models: dict[str, type[pydantic.BaseModel]] | None = None,
-    seen: set[int] | None = None,
 ) -> dict[str, type[pydantic.BaseModel]]:
-    """Recursively find all Pydantic models in a model's fields.
-
-    Args:
-        model: The Pydantic model to start from
-        models: Collected models keyed by model name
-        seen: Visited annotation objects keyed by identity
-
-    Returns:
-        Dictionary of model names to model classes
-    """
-    if models is None:
-        models = {}
-    if seen is None:
-        seen = set()
-
-    _collect_pydantic_models(model, models, seen)
-    return models
-
-
-def _collect_pydantic_models(
-    annotation: object,
-    models: dict[str, type[pydantic.BaseModel]],
-    seen: set[int],
-) -> None:
-    annotation_id = id(annotation)
-    if annotation_id in seen:
-        return
-    seen.add(annotation_id)
-
-    if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
-        models[annotation.__name__] = annotation
-        for field in annotation.model_fields.values():
-            _collect_pydantic_models(field.annotation, models, seen)
-        return
-
-    # We check if this is a parameterized type and recurse if so (eg Union[int, str])
-    # (Union is the origin in that case.)
-    origin = get_origin(annotation)
-    if origin is None:
-        return
-
-    for arg in get_args(annotation):
-        _collect_pydantic_models(arg, models, seen)
+    """Every config class reachable from ``model``'s fields, by class name."""
+    return {cls.__name__: cls for cls in config_classes(model)}
 
 
 def generate_schemas(

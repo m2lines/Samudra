@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 logger = logging.getLogger(__name__)
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import wandb
@@ -189,89 +188,6 @@ class WandBLogger(Multiton):
 
     def Histogram(self, *args, **kwargs):
         return wandb.Histogram(*args, **kwargs)
-
-    def log_inference_metrics(
-        self,
-        loss_value: float,
-        loss_per_channel: torch.Tensor,
-        outputs: list,
-        depth_indices: dict,
-        var_indices: dict,
-        depth_set: list,
-        var_set: list,
-        step: int,
-        predictions: torch.Tensor | None = None,
-        targets: torch.Tensor | None = None,
-        targets_unnormalized: torch.Tensor | None = None,
-        model_pred_unnormalized: torch.Tensor | None = None,
-    ):
-        """Log validation metrics including depth and variable specific metrics."""
-        if not self._enabled:
-            return
-
-        self.log({"eval/total_eval_loss_per_batch": loss_value}, step=step)
-
-        # Loss per channel
-        for i, var in enumerate(outputs):
-            self.log({"eval/per_channel/" + var: loss_per_channel[i].item()}, step=step)
-
-        # Loss per depth
-        if all(x is not None for x in [depth_indices, depth_set]):
-            for d in depth_set:
-                self.log(
-                    {
-                        "eval/depth/depth_" + str(d) + "_loss": torch.mean(
-                            loss_per_channel[depth_indices[d]]
-                        ).item()
-                    },
-                    step=step,
-                )
-
-        # Loss per input variable
-        if all(x is not None for x in [var_indices, var_set]):
-            for k in var_set:
-                self.log(
-                    {
-                        "eval/per_var/" + k + "_loss": torch.mean(
-                            loss_per_channel[var_indices[k]]
-                        ).item()
-                    },
-                    step=step,
-                )
-
-        # Plot predictions vs targets
-        if (
-            predictions is not None
-            and targets is not None
-            and targets_unnormalized is not None
-            and model_pred_unnormalized is not None
-        ):
-            for i, var in enumerate(outputs):
-                fig = plt.figure(figsize=(10, 5))
-                plt.plot(
-                    range(targets.shape[0]),
-                    targets_unnormalized[:, :, :, i].mean(dim=(1, 2)),
-                    label="Target",
-                )
-                min_val, max_val = plt.ylim()
-                plt.plot(
-                    range(predictions.shape[0]),
-                    model_pred_unnormalized[:, :, :, i].mean(dim=(1, 2)),
-                    label="Prediction",
-                )
-
-                # Adjust y-limits based on variable type
-                if "thetao" in var:
-                    plt.ylim(min_val - 0.25, max_val + 0.25)
-                elif "so" in var:
-                    plt.ylim(min_val - 0.2, max_val + 0.2)
-                elif "KE" in var:
-                    plt.ylim(min_val - 0.5, max_val + 0.5)
-
-                plt.title(var)
-                plt.legend()
-                self.log({f"eval/plots/{var}": wandb.Image(fig)}, step=step)
-                plt.close()
 
 
 def scale_image(image_data):

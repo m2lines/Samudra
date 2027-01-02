@@ -21,7 +21,6 @@ from samudra.aggregator.metrics import (
 )
 from samudra.utils.device import get_device
 from samudra.utils.distributed import all_reduce_mean
-from samudra.utils.wandb import Metrics
 
 
 @dataclasses.dataclass
@@ -34,27 +33,8 @@ class _SeriesData:
         return f"{self.metric_name}/{self.var_name}"
 
 
-def get_gen_shape(gen_data: dict[str, torch.Tensor]):
-    for name in gen_data:
-        return gen_data[name].shape
-
-
 class MeanMetric(Protocol):
     def record(self, target: torch.Tensor, gen: torch.Tensor, i_time_start: int):
-        """
-        Update metric for a batch of data.
-        """
-        ...
-
-    def get(self) -> torch.Tensor:
-        """
-        Get the total metric value, not divided by number of recorded batches.
-        """
-        ...
-
-
-class SingleTargetMeanMetric(Protocol):
-    def record(self, tensor: torch.Tensor, i_time_start: int):
         """
         Update metric for a batch of data.
         """
@@ -334,142 +314,3 @@ def data_to_table(data: dict[str, np.ndarray], init_step: int = 0) -> wandb.Tabl
                 row.append(data[key][i])
             table.add_data(*row)
     return table
-
-
-class AreaWeightedSingleTargetReducedMetric:
-    """
-    A wrapper around an area-weighted metric function on a single data source.
-    """
-
-    def __init__(
-        self,
-        device: torch.device,
-        compute_metric: AreaWeightedSingleTargetFunction,
-        n_timesteps: int,
-    ):
-        self._compute_metric = compute_metric
-        self._total: torch.Tensor | None = None
-        self._n_batches = torch.zeros(
-            n_timesteps, dtype=torch.int32, device=get_device()
-        )
-        self._device = device
-        self._n_timesteps = n_timesteps
-
-    def record(self, tensor: torch.Tensor, i_time_start: int):
-        """Add a batch of data to the metric.
-
-        Args:
-            tensor: batch data. Should have shape [batch, time, height, width].
-            i_time_start: The index of the first timestep in the batch.
-        """
-        new_value = self._compute_metric(tensor).mean(dim=0).to(self._device)
-        if self._total is None:
-            self._total = torch.zeros(
-                [self._n_timesteps], dtype=new_value.dtype, device=self._device
-            )
-        time_slice = slice(i_time_start, i_time_start + tensor.shape[1])
-        self._total[time_slice] += new_value
-        self._n_batches[time_slice] += 1
-
-    def get(self) -> torch.Tensor:
-        """Returns the mean metric across recorded batches."""
-        if self._total is None:
-            return torch.tensor(torch.nan)
-        return self._total / self._n_batches
-
-
-class SingleTargetMeanAggregator:
-    def __init__(
-        self,
-        n_timesteps: int,
-        area_weights: torch.Tensor,
-        metadata: dict[str, dict[str, str]] | None = None,
-    ):
-        self._variable_metrics: dict[str, dict[str, SingleTargetMeanMetric]] | None = (
-            None
-        )
-        self._shape_x = None
-        self._shape_y = None
-        self._n_timesteps = n_timesteps
-        self._area_weights = area_weights
-        if metadata is None:
-            self._metadata: dict[str, dict[str, str]] = {}
-        else:
-            self._metadata = metadata
-
-    def _get_variable_metrics(self, gen_data: dict[str, torch.Tensor]):
-        if self._variable_metrics is None:
-            self._variable_metrics = {
-                "weighted_mean_gen": {},
-                "weighted_std_gen": {},
-            }
-
-            device = get_device()
-            self._variable_metrics["weighted_mean_gen"] = defaultdict(
-                lambda: AreaWeightedSingleTargetReducedMetric(
-                    device=device,
-                    compute_metric=lambda x: area_weighted_mean(x, self._area_weights),
-                    n_timesteps=self._n_timesteps,
-                )
-            )
-            self._variable_metrics["weighted_std_gen"] = defaultdict(
-                lambda: AreaWeightedSingleTargetReducedMetric(
-                    device=device,
-                    compute_metric=lambda x: area_weighted_std(x, self._area_weights),
-                    n_timesteps=self._n_timesteps,
-                )
-            )
-
-        return self._variable_metrics
-
-    @torch.no_grad()
-    def record_batch(
-        self,
-        data: dict[str, torch.Tensor],
-        i_time_start: int = 0,
-    ):
-        variable_metrics = self._get_variable_metrics(data)
-        for name in data.keys():
-            for metric in variable_metrics:
-                variable_metrics[metric][name].record(
-                    tensor=data[name],
-                    i_time_start=i_time_start,
-                )
-
-    def _get_series_data(self, step_slice: slice | None = None) -> list[_SeriesData]:
-        """Converts internally stored variable_metrics to a list."""
-        if self._variable_metrics is None:
-            raise ValueError("No batches have been recorded.")
-        data: list[_SeriesData] = []
-        for metric in self._variable_metrics:
-            sorted_keys = sorted(list(self._variable_metrics[metric].keys()))
-            for key in sorted_keys:
-                arr = self._variable_metrics[metric][key].get().detach()
-                if step_slice is not None:
-                    arr = arr[step_slice]
-                datum = _SeriesData(
-                    metric_name=metric,
-                    var_name=key,
-                    data=all_reduce_mean(arr).cpu().numpy(),
-                )
-                data.append(datum)
-        return data
-
-    @torch.no_grad()
-    def get_logs(self, label: str, step_slice: slice | None = None) -> Metrics:
-        """
-        Returns logs as can be reported to WandB.
-
-        Args:
-            label: Label to prepend to all log keys.
-            step_slice: Slice of forecast steps to log.
-        """
-        logs = {}
-        series_data: dict[str, np.ndarray] = {
-            datum.get_wandb_key(): datum.data
-            for datum in self._get_series_data(step_slice)
-        }
-        init_step = 0 if step_slice is None else step_slice.start
-        table = data_to_table(series_data, init_step)
-        logs[f"{label}/series"] = table
-        return logs

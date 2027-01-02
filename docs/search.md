@@ -13,17 +13,26 @@ budget, retain the best fraction, and give progressively larger budgets only to
 the survivors. This is useful for comparing model architectures as well as
 ordinary hyperparameters such as learning rate and batch size.
 
-Search always minimizes `best_validation_score`, the best value observed under
-`validation_score` in each training config. Options are `rollout_rmse` (normalized
-RMSE at the longest configured rollout horizon), `one_step_rmse` (normalized,
-area-weighted one-step RMSE averaged equally over channels and samples), and
-`validation_loss` (the configured training loss on validation data). Dynamic loss
-weighting cannot be used with `validation_loss` scoring.
+Search ranks candidates by `best_validation_score`, the best value observed under
+`validation_score` in each training config. Three names stand for a score to
+minimize: `rollout_rmse` (normalized RMSE at the longest configured rollout
+horizon), `one_step_rmse` (normalized, area-weighted one-step RMSE averaged equally
+over channels and samples), and `validation_loss` (the configured training loss on
+validation data). Any other logged metric can be the score, with the direction
+that is better: `{metric: val/crps, mode: min}`, `mode: max` for a skill score, or
+`mode: {target: 1}` for a value that should be near 1, such as a spread-to-error
+ratio. Search ranks by the same mode. `best_validation_score` keeps the raw value:
+with `mode: max` a higher score ranks first, and with a target the score nearest
+it does. The search's `state.json` records the metric and mode under `score`, and
+the report names them. Dynamic loss weighting cannot be used with
+`validation_loss` scoring, or with `val/mean/loss`, the metric it stands for.
 
 Search rejects competing candidates with different score methods or rollout
 configs before launching training. Use the same validation data and normalization
-for meaningful comparisons. Rollout validation must be scheduled at every rung
-endpoint; choose compatible rung budgets and `rollout_validation.frequency`.
+for meaningful comparisons. When the score is logged by rollout validation
+(`rollout_rmse`, or any metric under `rollout_val/`), rollout validation must be
+scheduled at every rung endpoint; choose compatible rung budgets and
+`rollout_validation.frequency`.
 Promotion resumes from the latest checkpoint. `validation_loss` remains a
 diagnostic, while checkpoint state and search ranking use `best_validation_score`.
 There is no separate search objective or compatibility alias for the best score.

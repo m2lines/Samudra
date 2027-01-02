@@ -88,7 +88,7 @@ def test_cm4_loads_compact_fields_and_slices_native_dates(tmp_path: Path) -> Non
     means.to_zarr(tmp_path / "CM4_means.zarr", consolidated=True)
     stds.to_zarr(tmp_path / "CM4_stds.zarr", consolidated=True)
     cfg = DataConfig.model_validate({"sources": [_config()]})
-    bundle = cfg.build(LocalLocation(path=tmp_path), include_inference=True)
+    bundle = cfg.build(LocalLocation(path=tmp_path), include_inference=True).bundle
     assert bundle.train_sources[0].time.size == 3
     assert bundle.val_sources[0].time.size == 2
     assert bundle.inference_source is not None
@@ -111,6 +111,7 @@ def test_cm4_loads_compact_fields_and_slices_native_dates(tmp_path: Path) -> Non
         means_location=LocalLocation(path=tmp_path / "CM4_means.zarr"),
         stds_location=LocalLocation(path=tmp_path / "CM4_stds.zarr"),
         source_type="cm4",
+        native_readable=cfg.sources[0].native_readable,
         data_layout=cfg.sources[0].build_layout(),
     )
 

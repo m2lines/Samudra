@@ -12,12 +12,9 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from samudra.constants import Boundary, Prognostic
-from samudra.models.base import BaseModel
 from samudra.models.modules import Attention, FeedForward, PerceiverIO
 from samudra.models.modules.augment_input import make_3d_coordinate_grid
-from samudra.models.residual import ResidualHead
-from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import autocast
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -46,7 +43,7 @@ class CoordinateEmbedding(nn.Module):
         return self.net(coords)
 
 
-class SamudraMini(BaseModel):
+class SamudraMini(nn.Module):
     """Single PerceiverIO model using one token per lat/lon pixel.
 
     The input data is flattened to pixel tokens, and both data/query position
@@ -57,29 +54,14 @@ class SamudraMini(BaseModel):
     def __init__(
         self,
         in_channels: int,
-        out_channels: int,
-        last_kernel_size: int,
-        pad: str,
         input_embedding_dim: int,
         coordinate_embedding_dim: int,
         queries_dim: int,
         query_chunk_size: int | None,
         perceiver_io: nn.Module,
-        input_steps: int,
         checkpointing: "Checkpointing | None",
-        gradient_detach_interval: int,
-        use_bfloat16: bool,
-        residual: ResidualHead | None = None,
     ) -> None:
-        super().__init__(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            residual=residual,
-            last_kernel_size=last_kernel_size,
-            pad=pad,
-            gradient_detach_interval=gradient_detach_interval,
-        )
+        super().__init__()
         if query_chunk_size is not None and query_chunk_size <= 0:
             raise ValueError(
                 f"query_chunk_size must be positive when set, got {query_chunk_size}."
@@ -94,7 +76,6 @@ class SamudraMini(BaseModel):
         )
         self.perceiver_io = perceiver_io
         self.query_chunk_size = query_chunk_size
-        self.use_bfloat16 = use_bfloat16
 
         if checkpointing == "all":
             apply_activation_checkpointing(
@@ -118,36 +99,36 @@ class SamudraMini(BaseModel):
             )
         return torch.cat(out_chunks, dim=1)
 
-    def forward_once(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+    def forward(
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> Prognostic:
-        # SamudraMini is a single-scale pixel-token model; fuse prognostic +
-        # boundary into the single channel-stacked input it expects.
-        fts = torch.cat((prognostic, boundary), dim=1)
+        # SamudraMini is a single-scale pixel-token model; fuse the history and
+        # forcing into the single channel-stacked input it expects.
+        fts = torch.cat((history, forcing), dim=1)
         B, _, H, W = fts.shape
-        lat, lon = ctx.input_resolution_cpu
+        lat, lon = ctx.grid.input_resolution_cpu
         if H != len(lat) or W != len(lon):
             raise ValueError(
                 "Input tensor and resolution size mismatch: "
                 f"tensor has {(H, W)} but resolution has {(len(lat), len(lon))}."
             )
 
-        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
-            # Pixel tokens: one token per (lat, lon), channels are token features.
-            tokens = rearrange(fts, "b c h w -> b (h w) c")
+        # Pixel tokens: one token per (lat, lon), channels are token features.
+        tokens = rearrange(fts, "b c h w -> b (h w) c")
 
-            coords = make_3d_coordinate_grid(lat, lon).to(
-                device=fts.device, dtype=fts.dtype
-            )
-            coords = rearrange(coords, "d h w -> (h w) d")
+        coords = make_3d_coordinate_grid(lat, lon).to(
+            device=fts.device, dtype=fts.dtype
+        )
+        coords = rearrange(coords, "d h w -> (h w) d")
 
-            data_tokens = self.input_embed(tokens) + self.data_coordinate_embed(
-                coords
-            ).unsqueeze(0).expand(B, -1, -1)
-            query_tokens = self.query_coordinate_embed(coords)
+        data_tokens = self.input_embed(tokens) + self.data_coordinate_embed(
+            coords
+        ).unsqueeze(0).expand(B, -1, -1)
+        query_tokens = self.query_coordinate_embed(coords)
 
-            out = self._decode(data_tokens, query_tokens)
+        out = self._decode(data_tokens, query_tokens)
 
+        # The emulator's autocast (precision: bf16) leaves this in bfloat16.
         out = out.to(torch.float32)
         out = rearrange(out, "b (h w) c -> b c h w", h=H, w=W)
-        return torch.where(ctx.label_mask, out, 0.0)
+        return out

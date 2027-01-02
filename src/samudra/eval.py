@@ -14,10 +14,11 @@ from samudra.backend import init_eval_backend
 from samudra.config import EvalConfig, ObsMetricsConfig
 from samudra.constants import BoundaryVarNames, Grid, PrognosticVarNames
 from samudra.datasets import InferenceDataset
+from samudra.emulator import migrate_checkpoint
 from samudra.metrics.run import open_predictions, run_observation_metrics
 from samudra.stepper import run_rollout
 from samudra.utils.data import BatchPreprocessor, get_inference_steps
-from samudra.utils.distributed import is_main_process, set_seed
+from samudra.utils.distributed import is_main_process, seeded_rng, set_seed
 from samudra.utils.logging import get_model_summary, handle_logging, handle_warnings
 from samudra.utils.wandb import MetricsDict, WandBLogger
 
@@ -38,12 +39,11 @@ class Eval:
 
         # Set seeds
         set_seed(cfg.experiment.rand_seed)
+        self.seed = cfg.experiment.rand_seed
 
         logger.info("Loading data")
-        self.data_bundle = cfg.data.build(
-            cfg.experiment.resolved_data_root,
-            include_inference=True,
-        )
+        data = cfg.data.build(cfg.experiment.resolved_data_root, include_inference=True)
+        self.data_bundle = data.bundle
 
         # Getting prognostic and boundary variables
         self.data_layout = self.data_bundle.data_layout
@@ -92,15 +92,9 @@ class Eval:
             boundary_var_names=self.boundary_var_names,
         )
 
-        # Model
-        self.model = cfg.model.build(
-            prog_channels=self.num_prog_in,
-            boundary_channels=self.num_boundary_in,
-            out_channels=self.num_out,
-            input_steps=self.input_steps,
-            grid_sizes=[source.grid_size for source in self.data_bundle.train_sources],
-            statistics=self.source.statistics(self.prognostic_var_names),
-        ).to(self.device)
+        # Model: built for the data as training built it, from the same
+        # sources and their statistics.
+        self.model = cfg.model.build(data).to(self.device)
 
         get_model_summary(self.model, None, cfg.debug)
 
@@ -109,8 +103,6 @@ class Eval:
                 "ckpt_path must be set; try --ckpt_path=path/to/checkpoint"
             )
         self.load_checkpoint(cfg.ckpt_path)
-
-        self.network = self.model.__class__.__name__
 
         # Initialize WandB
         self.wandb_logger = WandBLogger.init_instance()
@@ -137,7 +129,9 @@ class Eval:
         self.init_inference_store()
 
     def load_checkpoint(self, ckpt_path: str):
-        checkpoint = torch.load(ckpt_path, map_location=torch.device(self.device))
+        checkpoint = migrate_checkpoint(
+            torch.load(ckpt_path, map_location=torch.device(self.device))
+        )
         model_state_dict = checkpoint["model"]
         new_state_dict = OrderedDict()
         for k, v in model_state_dict.items():
@@ -231,18 +225,20 @@ class Eval:
             self.prognostic_var_names,
         )
 
-        run_rollout(
-            model=self.model,
-            dataset=self.inference_dataset,
-            inf_aggregator=inf_aggregator,
-            epoch=0,
-            output_dir=self.output_dir,
-            model_path=self.model_path,
-            num_model_steps_forward=self.num_model_steps_forward,
-            save_zarr=self.save_zarr,
-            data_layout=self.data_layout,
-            preprocessor=self.preprocessor,
-        )
+        # Seeded, so a stochastic network's forecast repeats.
+        with seeded_rng(self.seed, self.device):
+            run_rollout(
+                model=self.model,
+                dataset=self.inference_dataset,
+                inf_aggregator=inf_aggregator,
+                epoch=0,
+                output_dir=self.output_dir,
+                model_path=self.model_path,
+                num_model_steps_forward=self.num_model_steps_forward,
+                save_zarr=self.save_zarr,
+                data_layout=self.data_layout,
+                preprocessor=self.preprocessor,
+            )
         logs = inf_aggregator.get_summary_logs()
         return {f"inference/{k}": v for k, v in logs.items()}
 

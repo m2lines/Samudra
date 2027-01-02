@@ -37,7 +37,7 @@ def main() -> None:
 
     data_container: DataBundle = cfg.data.build(
         cfg.experiment.resolved_data_root, include_inference=True
-    )
+    ).bundle
     src = data_container.inference_source
     if src is None:
         raise ValueError("Inference time is not configured for the first data source")

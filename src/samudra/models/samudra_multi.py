@@ -11,7 +11,6 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from samudra.constants import Boundary, Prognostic
-from samudra.models.base import BaseModel
 from samudra.models.modules import (
     Attention,
     FeedForward,
@@ -20,9 +19,7 @@ from samudra.models.modules import (
     PerceiverEncoder,
 )
 from samudra.models.modules.unet_backbone import UNetBackbone
-from samudra.models.residual import ResidualHead
-from samudra.utils.ctx import BatchGrid
-from samudra.utils.device import autocast
+from samudra.utils.ctx import StepContext
 
 if TYPE_CHECKING:
     from samudra.config import Checkpointing
@@ -39,7 +36,7 @@ _checkpoint_types: tuple[type, ...] = (
 )
 
 
-class SamudraMulti(BaseModel):
+class SamudraMulti(nn.Module):
     """Multi-resolution encoder-processor-decoder model.
 
     Currently, this model is used only as a physical ocean emulator.
@@ -47,35 +44,18 @@ class SamudraMulti(BaseModel):
 
     def __init__(
         self,
-        in_channels: int,
-        out_channels: int,
-        last_kernel_size: int,
-        pad: str,
         add_3d_coordinates: nn.Module | None,
         encoder: PerceiverEncoder,
         processor: UNetBackbone,
         decoder: PerceiverDecoder,
-        input_steps: int,
         checkpointing: "Checkpointing | None",
-        gradient_detach_interval: int,
-        use_bfloat16: bool,
-        residual: ResidualHead | None = None,
     ):
-        super().__init__(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            input_steps=input_steps,
-            residual=residual,
-            last_kernel_size=last_kernel_size,
-            pad=pad,
-            gradient_detach_interval=gradient_detach_interval,
-        )
+        super().__init__()
 
         self.maybe_add_3d_coordinates = add_3d_coordinates
         self.encoder = encoder
         self.processor = processor
         self.decoder = decoder
-        self.use_bfloat16 = use_bfloat16
 
         if checkpointing == "all":
             apply_activation_checkpointing(
@@ -83,24 +63,21 @@ class SamudraMulti(BaseModel):
                 check_fn=lambda m: isinstance(m, _checkpoint_types),
             )
 
-    def forward_once(
-        self, prognostic: Prognostic, boundary: Boundary, ctx: BatchGrid
+    def forward(
+        self, history: Prognostic, forcing: Boundary, ctx: StepContext
     ) -> Prognostic:
-        # Prognostic and boundary are carried as separate tensors through the
+        # The history and forcing are carried as separate tensors through the
         # data pipeline, but this encoder still expects a single concatenated
         # input.  The dual-perceiver encoder that fuses them at the token level
         # (enabling cross-resolution) lands in a follow-up PR.
-        fts = torch.cat((prognostic, boundary), dim=1)
-        with autocast(enabled=self.use_bfloat16, dtype=torch.bfloat16):
-            if self.maybe_add_3d_coordinates is not None:
-                fts = self.maybe_add_3d_coordinates(fts, ctx.input_resolution_cpu)
-            fts = self.encoder(fts, ctx.input_resolution_cpu)
-            fts = self.processor(fts)
+        fts = torch.cat((history, forcing), dim=1)
+        if self.maybe_add_3d_coordinates is not None:
+            fts = self.maybe_add_3d_coordinates(fts, ctx.grid.input_resolution_cpu)
+        fts = self.encoder(fts, ctx.grid.input_resolution_cpu)
+        fts = self.processor(fts)
+        fts = self.decoder(fts, ctx.grid.output_resolution_cpu)
 
-            fts = self.decoder(fts, ctx.output_resolution_cpu)
-
-        # Convert back to float32
-        # TODO(alxmrs): We actually only support float16 when turned on; this kind of tricks us.
+        # The emulator's autocast (precision: bf16) leaves this in bfloat16.
         fts = fts.to(torch.float32)
 
-        return torch.where(ctx.label_mask, fts, 0.0)
+        return fts

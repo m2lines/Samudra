@@ -33,6 +33,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+import dataclasses
 from collections.abc import Iterable
 
 import torch
@@ -230,3 +231,21 @@ class EMATracker:
             )
             ema._ema_params = ema_params
         return ema
+
+
+@dataclasses.dataclass(frozen=True)
+class EMA:
+    """How the trainer averages the weights: the settings of an ``EMATracker``.
+
+    The trainer starts a tracker on its emulator's weights, and a fine-tune
+    starts a fresh one on the loaded weights.
+    """
+
+    decay: float = 0.999
+    faster_decay_at_start: bool = True
+
+    def build(self, model: torch.nn.Module) -> EMATracker:
+        """A tracker that starts from ``model``'s current weights."""
+        return EMATracker(
+            model, decay=self.decay, faster_decay_at_start=self.faster_decay_at_start
+        )

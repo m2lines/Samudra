@@ -147,7 +147,7 @@ def test_shared_pipeline_accepts_an_independent_bulk_reader(
                 actual.steps, expected.steps, strict=True
             ):
                 for actual_tensor, expected_tensor in zip(
-                    actual_step, expected_step, strict=True
+                    actual_step.tensors(), expected_step.tensors(), strict=True
                 ):
                     assert actual_tensor.device.type == device_type
                     torch.testing.assert_close(

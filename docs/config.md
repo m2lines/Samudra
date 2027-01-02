@@ -33,6 +33,13 @@ You can override arbitrary keys on the command line — see `--help` for details
 an object (as opposed to a single scalar value) via the command line, you can either supply JSON
 like `--data '{"key": "value"}'` or a YAML file with a leading `@` symbol: `--data @src/samudra/configs/data/file.yaml`.
 
+An object from the command line merges into the config's, key by key, so `--model.last_kernel_size=5` changes one
+field and keeps the rest. An object of another registered type merges only into the fields that type also declares:
+with `--model=@arm.yaml`, where `arm.yaml` says `type: otter`, the config's U-Net settings are dropped (and logged),
+since Otter doesn't take them, while `--optimizer.type=adamw` keeps an Adam config's `weight_decay`. The same holds at
+any depth (`--model.pad.type=open` changes only the padding). A config object without `type:` is compared as the type
+its fields imply.
+
 Training runs create a YAML file in the checkpoint directory with the final configuration used which
 you can use to reproduce the run by passing to train e.g. `uv run -m samudra.train path/to/config.yaml`.
 
@@ -48,7 +55,7 @@ schedule or callback, and a config picks it by name with `type:`:
 | `model.target` | `sam.register_target` | `TargetConfig` | the data | the target |
 | `model.pad` | `sam.register_padding` | `PaddingConfig` | the network's `sam.NetworkSpec` | the `Padding` every block uses |
 | `loss` | `sam.register_loss` | `LossConfig` | the data, the model config and the device | the loss function |
-| `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss and the data | the objective |
+| `objective` | `sam.register_objective` | `ObjectiveConfig` | the loss, the data, and a `sam.ObjectiveSpec` (the curriculum and the run's seed) | the objective |
 | `optimizer` | `sam.register_optimizer` | `OptimizerConfig` | the learning rate | a function from parameters to the optimizer |
 | `scheduler` | `sam.register_schedule` | `ScheduleConfig` | the optimizer and the schedule's length in its `interval` (epochs, or optimizer updates) | the schedule |
 | `callbacks`, a list | `sam.register_callback` | `CallbackConfig` | the data and the run's output directory | the callback |
@@ -209,6 +216,21 @@ The decorator runs when its module is imported, in one of three ways:
   plugins: [my_project.models]
   model:
     type: gained
+  ```
+
+  An entry ending in `.py` is a file, relative to the config that lists it, so a script beside the config needs no
+  `PYTHONPATH`. It imports as the module its file name gives, with its directory first on `sys.path`, so it can import
+  the modules beside it. A run saves its config with the file's absolute path.
+
+  ```yaml
+  plugins: [../experiments/gained/gained.py]
+  ```
+
+  `--plugins` adds plugins on the command line, as module names or files relative to the working directory, repeated
+  or comma-separated. A control config then needn't list the plugin an arm's model comes from:
+
+  ```bash
+  samudra train control.yaml --plugins=gained.py --model=@gained_arm.yaml
   ```
 
 - An installed package names the module as an entry point in the `samudra.plugins` group. The `samudra` commands,

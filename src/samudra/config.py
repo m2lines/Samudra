@@ -73,7 +73,7 @@ from samudra.models.modules.augment_input import (
 from samudra.models.modules.blocks import ZonallyPeriodicBilinearUpsample
 from samudra.models.modules.encoder import patch_from
 from samudra.models.modules.padding import GlobePadding, Padding
-from samudra.objective import Objective, Rollout
+from samudra.objective import Objective, ObjectiveSpec, Rollout
 from samudra.post_train_eval import CheckpointSweep
 from samudra.registry import infer_from_fields, new_registry, open_registries
 from samudra.targets import Increments, ResidualScale, States, Target
@@ -2388,9 +2388,17 @@ class ObjectiveConfig(BaseConfig, abc.ABC):
 
     @abc.abstractmethod
     def build(
-        self, loss: LossFnWithContext, data: "OceanData"
-    ) -> "Objective[ModelBatch]":
-        """The objective, from the loss the config's ``loss`` builds."""
+        self, loss: LossFnWithContext, data: "OceanData", spec: ObjectiveSpec
+    ) -> "Objective[ModelBatch, Any]":
+        """The objective, from the loss the config's ``loss`` builds. ``spec``
+        has the run's curriculum and seed: check settings that depend on the
+        rollout lengths against ``spec.curriculum`` here, so a config that
+        can't train fails before training starts.
+
+        It may name the emulator it trains (``Objective[ModelBatch,
+        MyEmulator]``); the trainer checks nothing about that, so pair it with
+        a model config that builds that emulator.
+        """
 
 
 OBJECTIVES = new_registry(
@@ -2407,7 +2415,7 @@ def register_objective(
 ) -> Callable[[type[OBJ]], type[OBJ]]:
     """Register an objective config under ``name``, which ``objective.type``
     then picks. The class subclasses ``ObjectiveConfig`` and returns its
-    objective from ``build(loss, data)``. See ``samudra.registry`` for how
+    objective from ``build(loss, data, spec)``. See ``samudra.registry`` for how
     plugins load.
     """
     return OBJECTIVES.register(name, replace=replace)
@@ -2435,7 +2443,7 @@ class RolloutObjectiveConfig(ObjectiveConfig):
     )
 
     def build(
-        self, loss: LossFnWithContext, data: "OceanData"
+        self, loss: LossFnWithContext, data: "OceanData", spec: ObjectiveSpec
     ) -> "Objective[ModelBatch]":
         return Rollout(
             loss,

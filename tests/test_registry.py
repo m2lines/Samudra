@@ -174,9 +174,12 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     class MarkedRollout(Rollout):
         pass
 
+    specs: list[sam.ObjectiveSpec] = []
+
     @sam.register_objective("marked_rollout")
     class MarkedRolloutConfig(RolloutObjectiveConfig):
-        def build(self, loss, data):
+        def build(self, loss, data, spec):
+            specs.append(spec)
             return MarkedRollout(loss, detach_every=self.detach_every)
 
     class Writes(Callback):
@@ -227,6 +230,10 @@ def test_registered_types_build_the_trainer_s_parts(train_config):
     assert type(trainer.model.target) is MarkedStates
     assert type(trainer.objective) is MarkedRollout
     assert trainer.objective.detach_every == 2
+    assert specs == [
+        sam.ObjectiveSpec(curriculum=cfg.curriculum(), seed=cfg.experiment.rand_seed)
+    ]
+    assert specs[0].curriculum is trainer.curriculum  # the one the trainer follows
     (writes,) = [c for c in trainer.callbacks if isinstance(c, Writes)]
     assert writes.output_dir == cfg.experiment.output_dir
     # The checkpoint and the logger see the metrics a config's callbacks add.
@@ -553,9 +560,60 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
     assert "listed" in TrainConfig.from_yaml_and_cli(["--", path]).model.type
     cfg = TrainConfig.from_yaml_and_cli([path, "--model.carry=false"])
     assert cast(Any, cfg.model).carry is False
-    # They load before the command line is parsed, so it can't name them.
-    with pytest.raises(ValueError, match="--plugins can't be set"):
-        TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
+
+
+def test_a_plugin_file_loads_from_a_path_relative_to_the_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "exp").mkdir()
+    # The plugin imports a module beside it, as a script would.
+    (tmp_path / "exp/samudra_test_beside.py").write_text("")
+    (tmp_path / "exp/samudra_test_by_path.py").write_text(
+        "import samudra_test_beside  # noqa: F401\n"
+        + textwrap.dedent(PLUGIN.format(name="by_path"))
+    )
+    (tmp_path / "configs").mkdir()
+    path = write_config(tmp_path / "configs")
+    path = write_config(
+        tmp_path / "configs",
+        plugins=["../exp/samudra_test_by_path.py"],
+        model={**model_of(path), "type": "by_path"},
+    )
+    monkeypatch.chdir(tmp_path / "exp")
+
+    cfg = TrainConfig.from_yaml_and_cli([path])
+    assert cfg.model.type == "by_path"
+    # The saved config names the file wherever it is read from.
+    cfg.save_yaml(tmp_path / "saved.yaml")
+    assert TrainConfig.from_yaml(tmp_path / "saved.yaml").plugins == [
+        str(tmp_path / "exp/samudra_test_by_path.py")
+    ]
+
+
+def test_the_command_line_adds_plugins_relative_to_the_working_directory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "samudra_test_from_cli.py").write_text(
+        textwrap.dedent(PLUGIN.format(name="from_cli"))
+    )
+    path = write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    # A control config needn't list the plugin its arm's model comes from.
+    cfg = TrainConfig.from_yaml_and_cli(
+        [path, "--plugins", "samudra_test_from_cli.py", "--model.type=from_cli"]
+    )
+    assert cfg.model.type == "from_cli"
+    assert cfg.plugins == [str(tmp_path / "samudra_test_from_cli.py")]
+    with pytest.raises(ValueError, match="--plugin_sources can't be set"):
+        TrainConfig.from_yaml_and_cli([path, "--plugin_sources={}"])
+
+
+def test_a_plugin_file_named_like_an_imported_module_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "json.py").write_text("")
+    with pytest.raises(ImportError, match="Rename the file"):
+        registry.import_plugins([str(tmp_path / "json.py")])
 
 
 def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):
@@ -929,6 +987,51 @@ def test_a_registered_padding_is_built_for_the_network_s_grid_and_reaches_every_
     paddings = [m for m in network.modules() if isinstance(m, Padding)]
     assert paddings and all(isinstance(m, OpenBoundaries) for m in paddings)
     assert SamudraConfig.model_validate(config.model_dump()) == config
+
+
+def register_open_padding() -> None:
+    @sam.register_padding("open")
+    class OpenConfig(PaddingConfig):
+        def build(self, spec):
+            raise NotImplementedError
+
+
+def test_a_command_line_object_of_another_type_replaces_the_config_s(tmp_path):
+    register_open_padding()
+    # A model and a padding without `type:`, as the presets write them; their
+    # fields would fail another type's validation if they merged into it.
+    model = model_of(write_config(tmp_path)) | {"pad": {"mode": "reflect"}}
+    path = write_config(tmp_path, model=model)
+    arm = tmp_path / "arm.yaml"
+    arm.write_text(yaml.safe_dump({"type": "samudra_mini"}))
+
+    assert type(TrainConfig.from_yaml_and_cli([path, f"--model=@{arm}"]).model) is (
+        SamudraMiniConfig
+    )
+    cfg = TrainConfig.from_yaml_and_cli([path, "--model.pad.type=open"])
+    assert cast(Any, cfg.model).pad.type == "open"
+    assert cast(Any, cfg.model).last_kernel_size == 3  # The model's other fields
+
+
+def test_a_command_line_type_keeps_the_fields_it_shares_with_the_config_s(tmp_path):
+    path = write_config(tmp_path, optimizer={"weight_decay": 0.05})
+
+    cfg = TrainConfig.from_yaml_and_cli([path, "--optimizer.type=adamw"])
+
+    assert type(cfg.optimizer) is AdamWConfig
+    assert cfg.optimizer.weight_decay == 0.05
+
+
+def test_a_command_line_object_of_the_type_a_config_infers_merges_into_it(tmp_path):
+    model = model_of(write_config(tmp_path)) | {"pad": {"mode": "reflect"}}
+    path = write_config(tmp_path, model=model)
+
+    cfg = TrainConfig.from_yaml_and_cli(
+        [path, '--model={"type": "samudra", "last_kernel_size": 5}']
+    )
+
+    assert cast(Any, cfg.model).last_kernel_size == 5
+    assert cast(Any, cfg.model).pad.mode == "reflect"
 
 
 def test_a_slot_keeps_its_field_settings_when_types_are_added():

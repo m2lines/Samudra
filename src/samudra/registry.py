@@ -63,8 +63,9 @@ A registration runs when its module is imported, which happens in one of three
 ways:
 
 - a script imports the module before it builds a config;
-- a config lists the module under ``plugins:``, and ``from_yaml`` and the
-  ``samudra`` commands import it before validating the rest;
+- a config lists the module, or its ``.py`` file, under ``plugins:`` (or a
+  command passes ``--plugins``), and ``from_yaml`` and the ``samudra``
+  commands import it before validating the rest;
 - an installed package names a module as an entry point in the
   ``samudra.plugins`` group, which ``from_yaml`` and the ``samudra`` commands
   load. ``import samudra`` loads none.
@@ -85,6 +86,7 @@ import types
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
+from pathlib import Path
 from typing import Annotated, Any, Generic, Literal, TypeVar, Union, cast
 
 import pydantic
@@ -263,6 +265,14 @@ class Registry(Generic[C]):
 
     def source(self, name: str) -> Source:
         return self._entries[name][1]
+
+    def type_of(self, value: dict[str, Any]) -> str | None:
+        """The type a mapping names, or the one the registry infers for it;
+        ``None`` if it names none and the registry infers none.
+        """
+        if "type" in value:
+            return value["type"]
+        return self._infer_type(value) if self._infer_type is not None else None
 
     def annotation(self, *, optional: bool = False, extra: tuple[Any, ...] = ()) -> Any:
         """The type a slot takes: the union of the registered classes, picked
@@ -530,11 +540,37 @@ def open_registries() -> None:
     _rebuild_configs()
 
 
-def import_plugins(modules: Iterable[str]) -> None:
-    """Import each module, so its registrations run (a config's ``plugins:``)."""
-    for module in modules:
+def import_plugins(plugins: Iterable[str]) -> None:
+    """Import each plugin, so its registrations run (a config's ``plugins:``).
+
+    A plugin is a module name or the path of a ``.py`` file, relative to the
+    working directory. A file imports as the module its name gives, with its
+    directory put first on ``sys.path``, as Python does for a script, so it can
+    import the modules beside it and processes spawned later find it.
+    """
+    for plugin in plugins:
+        module = _plugin_module(plugin)
         with _loading_from(_module_source(module)):
-            importlib.import_module(module)
+            imported = importlib.import_module(module)
+        if plugin.endswith(".py"):
+            path = Path(plugin).resolve()
+            if Path(str(imported.__file__)).resolve() != path:
+                raise ImportError(
+                    f"Plugin {plugin} would import as module `{module}`, but "
+                    f"that name is {imported.__file__}. Rename the file."
+                )
+
+
+def _plugin_module(plugin: str) -> str:
+    """The module a plugin imports as: itself, or a ``.py`` file's name."""
+    if not plugin.endswith(".py"):
+        return plugin
+    path = Path(plugin).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Plugin file {plugin} (full path: {path}) not found")
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))
+    return path.stem
 
 
 def load_entry_points() -> None:
@@ -837,3 +873,65 @@ def _widen_annotation(annotation: Any) -> Any:
     if origin in (Union, types.UnionType):
         return Union[widened]  # noqa: UP007
     return origin[widened] if len(widened) > 1 else origin[widened[0]]
+
+
+def without_retyped(
+    config: type[BaseModel], values: dict[str, Any], override: dict[str, Any]
+) -> dict[str, Any]:
+    """``values`` with each registered object to which ``override`` gives
+    another type cut down to the fields that type declares, at any depth.
+
+    Overrides merge into ``values`` field by field. For an object of another
+    type, the old type's own fields would fail the new type's validation, so
+    they're dropped (and logged); fields both types declare (an optimizer's
+    ``weight_decay``, a subclass's inherited U-Net settings) are kept. A type
+    is compared as written, or as the registry infers it for a mapping
+    without ``type:``.
+    """
+    out = dict(values)
+    for key, new in override.items():
+        old = values.get(key)
+        field = config.model_fields.get(key)
+        if field is None or not isinstance(old, dict):
+            continue
+        if isinstance(new, str):
+            new = {"type": new}  # A type's shorthand, as a slot accepts it.
+        if not isinstance(new, dict):
+            continue
+        slot = next((m for m in field.metadata if isinstance(m, Slot)), None)
+        if slot is None:
+            inner = [
+                c
+                for c in (field.annotation, *typing.get_args(field.annotation))
+                if isinstance(c, type) and issubclass(c, BaseModel)
+            ]
+            if inner:
+                out[key] = without_retyped(inner[0], old, new)
+            continue
+        registry = slot.registry
+        new_type = new.get("type")
+        old_type = _type_or_none(registry, old)
+        if new_type is not None and new_type != old_type:
+            if new_type not in registry:
+                continue  # Validation names the registered types.
+            declared = registry[new_type].model_fields
+            kept = {k: v for k, v in old.items() if k in declared and k != "type"}
+            if dropped := sorted(set(old) - set(kept) - {"type"}):
+                logger.warning(
+                    f"{key}: type {new_type!r} from the command line replaces "
+                    f"{old_type!r}, and doesn't take its fields {dropped}"
+                )
+            out[key] = without_retyped(registry[new_type], kept, new)
+        elif old_type is not None and old_type in registry:
+            out[key] = without_retyped(registry[old_type], old, new)
+    return out
+
+
+def _type_or_none(registry: Registry[Any], value: dict[str, Any]) -> str | None:
+    """The type ``value`` names or implies, or ``None`` if it can't be told,
+    as when its fields fit no type or several.
+    """
+    try:
+        return registry.type_of(value)
+    except ValueError:
+        return None

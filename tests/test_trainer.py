@@ -450,7 +450,8 @@ def test_an_emulator_built_from_the_config_loads_the_run_s_weights(
             for parameter in trainer.model.parameters():
                 parameter.add_(1.0)
         checkpoint_of(trainer).save(trainer, 1, tmp_path / "ckpt.pt")
-        emulator = train_config.model.build(trainer.data)
+        # The weights load onto the emulator's device, whatever it is.
+        emulator = train_config.model.build(trainer.data).to(trainer.model.device)
 
         assert emulator.load_checkpoint(tmp_path / "ckpt.pt") is emulator
     torch.testing.assert_close(

@@ -2389,8 +2389,13 @@ class ObjectiveConfig(BaseConfig, abc.ABC):
     @abc.abstractmethod
     def build(
         self, loss: LossFnWithContext, data: "OceanData"
-    ) -> "Objective[ModelBatch]":
-        """The objective, from the loss the config's ``loss`` builds."""
+    ) -> "Objective[ModelBatch, Any]":
+        """The objective, from the loss the config's ``loss`` builds.
+
+        It may name the emulator it trains (``Objective[ModelBatch,
+        MyEmulator]``); the trainer checks nothing about that, so pair it with
+        a model config that builds that emulator.
+        """
 
 
 OBJECTIVES = new_registry(

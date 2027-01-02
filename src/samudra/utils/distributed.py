@@ -167,6 +167,13 @@ def all_reduce_mean(x):
     return x
 
 
+def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+    """``x`` summed over ranks, in place; ``x`` itself on one process."""
+    if get_world_size() > 1:
+        dist.all_reduce(x)
+    return x
+
+
 def require_same_on_every_rank(values: dict[str, int], device: torch.device) -> None:
     """Raise on every rank unless every rank has the same ``values``.
 

@@ -23,6 +23,7 @@ from samudra import (
     BatchCounts,
     Callback,
     Emulator,
+    ModelBatch,
     OceanData,
     RolloutState,
     TrainBatchOutput,
@@ -30,7 +31,7 @@ from samudra import (
     Trainer,
 )
 from samudra.callbacks import BatchEnd, EpochEnd, LossScales, PerChannelLoss, Validation
-from samudra.config import CpuDataLoadingConfig, DistributedConfig
+from samudra.config import CpuDataLoadingConfig, DistributedConfig, ObjectiveConfig
 from samudra.curriculum import Curriculum, TrainStage
 from samudra.losses import mse
 from samudra.objective import Rollout, Window
@@ -391,6 +392,41 @@ def test_an_objective_state_a_checkpoint_could_not_load_fails_when_saved():
         trainer.state_dict()
 
 
+class SometimesReconstructs(DoubleOnBothGrids):
+    """Reports ``reconstruction`` on its second batch of each epoch only."""
+
+    metric_names = ("skill", "reconstruction")
+    optional_metric_names = ("reconstruction",)
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    def loss(self, emulator: Emulator, batch: TwoGrids) -> TrainBatchOutput:
+        output = super().loss(emulator, batch)
+        self.batches += 1
+        metrics = {"skill": torch.tensor(float(self.batches))}
+        if self.batches == 2:
+            metrics["reconstruction"] = torch.tensor(5.0)
+        return TrainBatchOutput(output.loss, metrics=metrics)
+
+
+def test_a_batch_may_leave_out_an_optional_metric():
+    logs = Logs()
+    trainer = two_grid_trainer(objective=SometimesReconstructs(), callbacks=[logs])
+
+    trainer.fit(1)
+
+    assert [b.get("train/batch/reconstruction") for b in logs.batches] == [
+        None,
+        5.0,
+        None,
+    ]
+    (epoch,) = logs.epochs
+    # Each metric's mean is over the batches that reported it.
+    assert epoch["train/mean/reconstruction"] == 5.0
+    assert epoch["train/mean/skill"] == 2.0
+
+
 class RecordsWindows(TwoGridData):
     """Records each window the trainer asks for."""
 
@@ -438,6 +474,22 @@ class NeedsDoubler:
     def loss(self, emulator: Doubler, batch: TwoGrids) -> TrainBatchOutput:
         error = emulator.twice(batch.fine) - 4 * batch.fine
         return TrainBatchOutput(torch.mean(error**2))
+
+
+class RolloutOfDoubler:
+    def window(self, stage: TrainStage) -> Window:
+        return Window(steps=stage.length)
+
+    def loss(self, emulator: Doubler, batch: ModelBatch) -> TrainBatchOutput:
+        first = batch[0]
+        return TrainBatchOutput(torch.mean(emulator.twice(first.prognostic) ** 2))
+
+
+class _BuildsRolloutOfDoubler(ObjectiveConfig):
+    # Never built: a registered objective's config may build an objective
+    # that names the emulator it needs.
+    def build(self, loss: Any, data: Any) -> RolloutOfDoubler:
+        return RolloutOfDoubler()
 
 
 def _an_objective_s_emulator_type_is_checked() -> None:

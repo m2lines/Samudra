@@ -521,6 +521,63 @@ def test_finetune_starts_fresh_ema_with_config_decay(train_config):
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
+def test_a_requeued_finetune_resumes_from_its_own_checkpoint(train_config):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    with MultitonScope():
+        base = build_trainer(train_config)
+        base.fit(train_config.epochs)
+
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(base).paths.latest_checkpoint_path
+    )
+    train_config.finetune = True
+    train_config.preemptible = True
+    train_config.experiment = type(train_config.experiment).model_validate(
+        train_config.experiment.model_dump()
+        | {"name": f"{train_config.experiment.name}_finetune"}
+    )
+    with MultitonScope():
+        finetune = build_trainer(train_config)
+        assert int(finetune._ema.num_updates) == 0  # from the base's weights
+        finetune.fit(train_config.epochs)
+    for _ in range(2):  # a requeue leaves the config as it was
+        with MultitonScope():
+            requeued = build_trainer(train_config)
+        assert requeued.start_epoch == 2
+        assert requeued._ema == finetune._ema
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
+def test_a_finetune_in_its_base_run_s_directory_refuses_to_resume_the_base(
+    train_config,
+):
+    train_config.epochs = 1
+    train_config.save_freq = 1
+    with MultitonScope():
+        base = build_trainer(train_config)
+        base.fit(train_config.epochs)
+
+    # The fine-tune keeps the base's experiment.name, so the base's latest
+    # checkpoint is in its run directory.
+    train_config.resume_ckpt_path = str(
+        checkpoint_of(base).paths.latest_checkpoint_path
+    )
+    train_config.finetune = True
+    train_config.preemptible = True
+    with MultitonScope(), pytest.raises(ValueError, match="experiment.name"):
+        build_trainer(train_config)
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
 def test_checkpoint_dynamic_loss_state(train_config, caplog):
     """DynamicLoss has internal rolling state; ensure it round-trips via checkpoints."""
     caplog.set_level(logging.INFO)

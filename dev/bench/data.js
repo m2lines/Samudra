@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798858242222,
+  "lastUpdate": 1798867131698,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -16638,6 +16638,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.10361730964477577",
             "extra": "mean: 17.36510088980001 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b53ecc54cb95ce6125708c8841def262c6a7c341",
+          "message": "A command-line object of another type replaces the config's (#1187)\n\nWhen `--model=@arm.yaml` names another type, the config's model now\nkeeps only the fields that type declares. Before, it merged every field.\nThe merge made an arm of another type inherit the control's U-Net fields\nand fail validation, so the LSTM, heat-closure and Otter experiments\neach kept their train YAMLs model-less or defaulted them to the control.\nWritten by Claude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n**Rule.** Where the command line gives an object of a registered\ncategory (model, padding, loss, objective, optimizer, schedule, …) a\n`type` different from the config's, the config's fields that the new\ntype doesn't declare are dropped, with a log line naming them. The rest\nstill merge. So `--optimizer.type=adamw` keeps an Adam config's\n`weight_decay`, and `--model.type=<a SamudraConfig subclass>` keeps the\nU-Net settings. An Otter arm drops them, because Otter doesn't declare\nthem. This holds at any depth: `--model.pad.type=open` changes only the\npadding. A config object without `type:` is compared as the type the\nregistry infers from its fields, so the presets, which omit `type:`,\nbehave the same; one whose type can't be inferred counts as another\ntype. Objects of the same type, and anything not in a registry slot,\nmerge as before. A type's shorthand (`--objective rollout`) counts as\nnaming it. (The first version dropped the whole object. Review showed\nthat reset shared fields silently.)\n\n**Code.**\n- `registry.without_retyped(config_class, yaml_values, cli_values)`\nwalks the config classes alongside the two mappings, finding slots by\ntheir `Slot` marker.\n- `Registry.type_of(mapping)` returns the type a mapping names or the\nregistry infers.\n- `TopLevelConfig.from_yaml_and_cli` applies it to the YAML values\nbefore pydantic-settings merges in the CLI source.\n\n**Tests** (`tests/test_registry.py`):\n- An arm of another model type replaces the model, and a nested retype\n(`--model.pad.type=open`) replaces only the padding, keeping\n`last_kernel_size` from the YAML. This fails on `main`.\n- Changing the optimizer to `adamw` keeps the YAML's `weight_decay`.\n- Naming the type the YAML's model implies (`samudra`) still merges: the\nYAML's padding survives a CLI change to `last_kernel_size`.\n\n`docs/config.md` and `--help` describe the rule.\n\n**Compatibility.** The only change is for a CLI object that names a type\ndifferent from the config's, which failed validation before unless the\nnew type happened to accept every old field. A same-type override, the\ncommon case, is unchanged.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T04:54:28Z",
+          "tree_id": "d81ddf01ce611ea2cedfa2a37f8e8a2fd5dbead0",
+          "url": "https://github.com/m2lines/Samudra/commit/b53ecc54cb95ce6125708c8841def262c6a7c341"
+        },
+        "date": 1798867128939,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.9990440061986958,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0019691113526357404",
+            "extra": "mean: 1.0009569085999943 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3339213933723705,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006132959384232284",
+            "extra": "mean: 2.994716780199991 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cpu-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.05611620689847103,
+            "unit": "iter/sec",
+            "range": "stddev: 0.029244972750561343",
+            "extra": "mean: 17.820163821999994 sec\nrounds: 5"
           }
         ]
       }

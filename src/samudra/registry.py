@@ -264,6 +264,14 @@ class Registry(Generic[C]):
     def source(self, name: str) -> Source:
         return self._entries[name][1]
 
+    def type_of(self, value: dict[str, Any]) -> str | None:
+        """The type a mapping names, or the one the registry infers for it;
+        ``None`` if it names none and the registry infers none.
+        """
+        if "type" in value:
+            return value["type"]
+        return self._infer_type(value) if self._infer_type is not None else None
+
     def annotation(self, *, optional: bool = False, extra: tuple[Any, ...] = ()) -> Any:
         """The type a slot takes: the union of the registered classes, picked
         by ``type``, with the type inferred where a config predates it, and
@@ -837,3 +845,44 @@ def _widen_annotation(annotation: Any) -> Any:
     if origin in (Union, types.UnionType):
         return Union[widened]  # noqa: UP007
     return origin[widened] if len(widened) > 1 else origin[widened[0]]
+
+
+def without_retyped(
+    config: type[BaseModel], values: dict[str, Any], override: dict[str, Any]
+) -> dict[str, Any]:
+    """``values`` less each registered object to which ``override`` gives
+    another type, at any depth.
+
+    Overrides merge into ``values`` field by field, which is right for fields
+    of the same type but not for an object of another type: its old fields
+    belong to the old type, and the new type rejects them. Dropping the old
+    object lets the override replace it. A type is compared as written, or as
+    the registry infers it for a mapping without ``type:``.
+    """
+    out = dict(values)
+    for key, new in override.items():
+        old = values.get(key)
+        field = config.model_fields.get(key)
+        if field is None or not isinstance(old, dict):
+            continue
+        if isinstance(new, str):
+            new = {"type": new}  # A type's shorthand, as a slot accepts it.
+        if not isinstance(new, dict):
+            continue
+        slot = next((m for m in field.metadata if isinstance(m, Slot)), None)
+        if slot is None:
+            inner = [
+                c
+                for c in (field.annotation, *typing.get_args(field.annotation))
+                if isinstance(c, type) and issubclass(c, BaseModel)
+            ]
+            if inner:
+                out[key] = without_retyped(inner[0], old, new)
+            continue
+        registry = slot.registry
+        old_type = registry.type_of(old)
+        if "type" in new and new["type"] != old_type:
+            del out[key]
+        elif old_type is not None and old_type in registry:
+            out[key] = without_retyped(registry[old_type], old, new)
+    return out

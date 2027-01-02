@@ -931,6 +931,42 @@ def test_a_registered_padding_is_built_for_the_network_s_grid_and_reaches_every_
     assert SamudraConfig.model_validate(config.model_dump()) == config
 
 
+def register_open_padding() -> None:
+    @sam.register_padding("open")
+    class OpenConfig(PaddingConfig):
+        def build(self, spec):
+            raise NotImplementedError
+
+
+def test_a_command_line_object_of_another_type_replaces_the_config_s(tmp_path):
+    register_open_padding()
+    # A model and a padding without `type:`, as the presets write them; their
+    # fields would fail another type's validation if they merged into it.
+    model = model_of(write_config(tmp_path)) | {"pad": {"mode": "reflect"}}
+    path = write_config(tmp_path, model=model)
+    arm = tmp_path / "arm.yaml"
+    arm.write_text(yaml.safe_dump({"type": "samudra_mini"}))
+
+    assert type(TrainConfig.from_yaml_and_cli([path, f"--model=@{arm}"]).model) is (
+        SamudraMiniConfig
+    )
+    cfg = TrainConfig.from_yaml_and_cli([path, "--model.pad.type=open"])
+    assert cast(Any, cfg.model).pad.type == "open"
+    assert cast(Any, cfg.model).last_kernel_size == 3  # The model's other fields
+
+
+def test_a_command_line_object_of_the_type_a_config_infers_merges_into_it(tmp_path):
+    model = model_of(write_config(tmp_path)) | {"pad": {"mode": "reflect"}}
+    path = write_config(tmp_path, model=model)
+
+    cfg = TrainConfig.from_yaml_and_cli(
+        [path, '--model={"type": "samudra", "last_kernel_size": 5}']
+    )
+
+    assert cast(Any, cfg.model).last_kernel_size == 5
+    assert cast(Any, cfg.model).pad.mode == "reflect"
+
+
 def test_a_slot_keeps_its_field_settings_when_types_are_added():
     def gained_by_default(value: Any) -> Any:
         return {"type": "gained", **value} if isinstance(value, dict) else value

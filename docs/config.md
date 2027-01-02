@@ -31,6 +31,12 @@ You can override arbitrary keys on the command line — see `--help` for details
 an object (as opposed to a single scalar value) via the command line, you can either supply JSON
 like `--data '{"key": "value"}'` or a YAML file with a leading `@` symbol: `--data @src/samudra/configs/data/file.yaml`.
 
+An object from the command line merges into the config's, key by key, so `--model.last_kernel_size=5` changes one
+field and keeps the rest. The exception is an object of another registered type: `--model=@arm.yaml`, where
+`arm.yaml` says `type: otter`, replaces the config's model rather than merging into it, because the old model's fields
+belong to its type. The same holds at any depth (`--model.pad.type=open` replaces only the padding). A config object
+without `type:` is compared as the type its fields imply.
+
 Training runs create a YAML file in the checkpoint directory with the final configuration used which
 you can use to reproduce the run by passing to train e.g. `uv run -m samudra.train path/to/config.yaml`.
 

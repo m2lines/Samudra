@@ -5,6 +5,7 @@
 """Tests for the script that copies the OM4 datasets."""
 
 import argparse
+import shutil
 import uuid
 
 import fsspec
@@ -97,16 +98,18 @@ def assert_complete(source, dest, steps=slice(None)):
 @pytest.mark.parametrize(
     "chunk", ["OM4.zarr/zos/3.0.0", "OM4.zarr/mask_0/0.0", "OM4_stds.zarr/zos/0"]
 )
-def test_a_read_that_times_out_stops_the_copy(source, reads, tmp_path, chunk):
+@pytest.mark.parametrize("scheme", ["", "file://"])
+def test_a_read_that_times_out_stops_the_copy(source, reads, tmp_path, scheme, chunk):
+    dest = f"{scheme}{tmp_path}"
     reads.failing = (chunk,)
     with pytest.raises(TimeoutError):
-        clone(source, tmp_path)
+        clone(source, dest)
     assert not (tmp_path / chunk.split("/")[0]).exists()
 
     reads.failing = ()
-    for finished in tmp_path.glob("*.zarr"):
-        finished.rename(tmp_path / f"{finished.name}.old")
-    clone(source, tmp_path)
+    for store in tmp_path.iterdir():
+        shutil.rmtree(store)
+    clone(source, dest)
     assert_complete(source, tmp_path)
     assert not list(tmp_path.glob("*.partial"))
 
@@ -150,10 +153,24 @@ def test_a_remote_copy_is_written_under_its_own_name(source, bucket, reads):
     assert_complete(source, f"{bucket}/dest")
 
 
-def test_an_existing_copy_is_refused_before_anything_is_read(source, reads, tmp_path):
-    clone(source, tmp_path)
-    reads.clear()
-    with pytest.raises(FileExistsError, match="OM4.zarr"):
+@pytest.mark.parametrize("name", ["OM4.zarr", "OM4_stds.zarr", "OM4.zarr.partial"])
+def test_an_existing_copy_is_refused_before_anything_is_read(
+    source, reads, tmp_path, name
+):
+    (tmp_path / name).mkdir()
+    with pytest.raises(FileExistsError, match=name):
         clone(source, tmp_path)
     assert not reads
-    assert not list(tmp_path.glob("*.partial"))
+    assert [path.name for path in tmp_path.iterdir()] == [name]
+
+
+def test_two_runs_never_write_the_same_partial_copy(source, tmp_path, monkeypatch):
+    other = tmp_path / "OM4.zarr.partial"
+    # The other run starts to write after this one has looked at the destination.
+    monkeypatch.setattr(
+        clone_data, "robust_load", lambda variable: other.mkdir(exist_ok=True)
+    )
+    with pytest.raises(FileExistsError, match="OM4.zarr.partial"):
+        clone(source, tmp_path)
+    assert other.is_dir()
+    assert not list(other.iterdir())

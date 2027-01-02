@@ -29,6 +29,7 @@ import pathlib
 import fsspec
 import xarray as xr
 from dask.distributed import Client, LocalCluster, progress
+from fsspec.implementations.local import LocalFileSystem
 from tenacity import retry, stop_after_attempt, wait_exponential
 from zarr.storage import FSStore  # type: ignore[import-untyped]
 
@@ -74,15 +75,18 @@ def write_store(data: xr.Dataset, target: str, client: Client) -> None:
 
     On the local file system the copy is called ``<target>.partial`` until it is complete.
     """
-    path = target if is_remote(target) else f"{target}.partial"
-    delayed = data.to_zarr(
-        path, mode=None if path == target else "w", zarr_format=2, compute=False
-    )
+    fs, path = fsspec.url_to_fs(target)
+    is_local = isinstance(fs, LocalFileSystem)
+    if is_local:
+        target = f"{path}.partial"
+        # Fails when another run has made it, so that two runs never share one.
+        os.makedirs(target)
+    delayed = data.to_zarr(target, zarr_format=2, compute=False)
     write = client.compute(delayed, retries=3)
     progress(write, notebook=False)
     write.result()
-    if path != target:
-        os.rename(path, target)
+    if is_local:
+        os.rename(target, path)
 
 
 def main(args: argparse.Namespace) -> None:
@@ -104,10 +108,11 @@ def clone(args: argparse.Namespace, client: Client) -> None:
     names = ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms")
     for name in names:
         fs, target = fsspec.url_to_fs(os.path.join(args.dest, f"{name}.zarr"))
-        if fs.exists(target):
-            raise FileExistsError(
-                f"{target} already exists: delete it to copy it again"
-            )
+        for path in (target, f"{target}.partial"):
+            if fs.exists(path):
+                raise FileExistsError(
+                    f"{path} already exists: delete it to copy it again"
+                )
 
     time_slice = slice(args.time_start, args.time_end)
     output_chunks = dict(time=args.write_time_chunks, lev=19)

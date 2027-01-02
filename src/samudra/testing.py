@@ -6,7 +6,7 @@
 Samudra's own tests train with.
 
 A plugin's tests can train on what Samudra's do, without a checkout or real
-data: see "Extending Samudra" in ``docs/config.md`` for an example.
+data: see ``docs/testing.md`` for an example.
 
 ``mock_om4`` writes about 2 GB, once per directory: share one directory between
 tests. It doesn't notice a newer samudra that builds the data differently, so

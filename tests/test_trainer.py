@@ -441,6 +441,32 @@ def test_checkpoint_resume_matches_continuous_cuda(
     [("mock-om4", "train_default_2step.yaml")],
     indirect=True,
 )
+def test_an_emulator_built_from_the_config_loads_the_run_s_weights(
+    train_config, tmp_path
+):
+    with MultitonScope():
+        trainer = build_trainer(train_config)
+        with torch.no_grad():
+            for parameter in trainer.model.parameters():
+                parameter.add_(1.0)
+        checkpoint_of(trainer).save(trainer, 1, tmp_path / "ckpt.pt")
+        # The weights load onto the emulator's device, whatever it is.
+        emulator = train_config.model.build(trainer.data).to(trainer.model.device)
+
+        assert emulator.load_checkpoint(tmp_path / "ckpt.pt") is emulator
+    torch.testing.assert_close(
+        dict(emulator.named_parameters()),
+        dict(trainer.model.named_parameters()),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "data_source,config_name",
+    [("mock-om4", "train_default_2step.yaml")],
+    indirect=True,
+)
 def test_checkpoint_ema(train_config, caplog):
     caplog.set_level(logging.INFO)
     train_config.epochs = 1

@@ -68,7 +68,12 @@ Each model is a *network* (the architecture, one forward pass) wrapped in an
 `emulator.forecast(data, steps, start=...)` runs a free-running forecast through
 the data's validation split and returns an `xr.Dataset` in physical units, laid
 out like the source (depth-stacked variables, land as NaN, the source's
-coordinates), so it lines up with the truth.
+coordinates), so it lines up with the truth. To forecast with a trained run's
+weights, build the emulator from the run's config and load its checkpoint:
+
+```python
+emulator = cfg.model.build(data).load_checkpoint("RUN/saved_nets/ema_ckpt.pt")
+```
 
 **Samudra** (`samudra.models.samudra`) uses a ConvNeXt U-Net backbone for ocean emulation at 1° resolution.
 

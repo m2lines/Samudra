@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798858235840,
+  "lastUpdate": 1798858242222,
   "repoUrl": "https://github.com/m2lines/Samudra",
   "entries": {
     "Python Benchmark with pytest-benchmark": [
@@ -33285,6 +33285,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0354439517477974",
             "extra": "mean: 12.217654205600024 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "alex@openathena.ai",
+            "name": "Alex Merose",
+            "username": "alxmrs"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "a58755639d1060ff91d73a50f882859867c3e9bb",
+          "message": "Optional metrics: an objective may declare metrics a batch leaves out (#1184)\n\nAn objective can now declare metrics that a batch leaves out when it\ndoesn't have them: `optional_metric_names`, a subset of `metric_names`.\nEach metric's mean is taken over the batches, on every rank, that\nreported it. A metric no batch reported isn't logged. Before, every\nbatch had to report every declared metric. So an objective whose\nreconstruction term exists only for some sources' batches (the\nobservation task's LLC reconstruction) couldn't log it at all. This is\nadditive and doesn't change a contract: it could land after the freeze,\nbut it's ready now. Stacked on #1183, which touches the same files.\nWritten by Claude Code (Opus 5.5).\n\n<details>\n<summary>Details</summary>\n\n### What changes\n\n- `DeclaredMetrics(names, optional=())`. `optional` must be a subset of\n`names`. `declare` reads an objective's `optional_metric_names` (default\n`()`).\n- `DeclaredMetrics.stack` returns a `(2, len(names))` tensor: the values\n(0 where an optional metric is missing) and counts (1 where reported). A\nmissing *required* metric, an undeclared key or a non-scalar value is\nstill an error.\n- `DeclaredMetrics.log` takes summed stacks and logs each metric's `sum\n/ count`, skipping metrics with a zero count.\n- The training loop and one-step validation reduce with `all_reduce_sum`\n(new, in `samudra.utils.distributed`) instead of `all_reduce_mean`. It\nis still one collective per batch, now twice as long.\n- The `ReportsMetrics` docstring states the rule.\n\n### What changes in the numbers\n\n- Training metrics for objectives with only required metrics are\nunchanged. Per batch, the sum over ranks divided by the world size is\nthe rank mean, as before. Per epoch, the pooled mean equals the old mean\nof per-batch rank means, because every batch counts on every rank.\n- One-step validation changes from \"mean over this rank's batches, then\nover ranks\" to a pooled mean over all batches on all ranks. These differ\nonly when ranks hold different numbers of validation batches (uneven\nfinal shares). Pooled is the plain mean over the validation set.\n\n### Performance\n\nThe collective carries 2N floats instead of N, with the same count of\ncollectives, so the cost is negligible next to a step. No change when an\nobjective declares no metrics (the default `Rollout`).\n\n### Tests\n\n- Unit: an optional metric is averaged over the batches that report it,\nand left out where none did (`test_objective.py`). Optional names must\nbe declared names.\n- Trainer: an objective that reports `reconstruction` on one batch of\nthree logs it for that batch only, and its epoch mean is that batch's\nvalue, while `skill` averages over all three (`test_train_batch.py`).\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_0147gmWkChEDSieaezJanLuU\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T02:25:52Z",
+          "tree_id": "4eedbe112b1478407fb65d3bb1899285a45eaec4",
+          "url": "https://github.com/m2lines/Samudra/commit/a58755639d1060ff91d73a50f882859867c3e9bb"
+        },
+        "date": 1798858241838,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "tests/test_datasets.py::test_profile__loader__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 1.0113940964552761,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0023556823433300814",
+            "extra": "mean: 988.7342664000016 msec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_datasets.py::test_profile__inference_dataset__1gb[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.3442796410822815,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006215474537481988",
+            "extra": "mean: 2.90461555280001 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/test_trainer.py::test_trainer__mini_benchmark[cuda-extra_config_args0-mock-train_default.yaml]",
+            "value": 0.08277806513749876,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012583726517398927",
+            "extra": "mean: 12.080494975800013 sec\nrounds: 5"
           }
         ]
       }

@@ -560,9 +560,63 @@ def test_a_config_s_plugins_load_before_it_validates(tmp_path, monkeypatch):
     assert "listed" in TrainConfig.from_yaml_and_cli(["--", path]).model.type
     cfg = TrainConfig.from_yaml_and_cli([path, "--model.carry=false"])
     assert cast(Any, cfg.model).carry is False
-    # They load before the command line is parsed, so it can't name them.
-    with pytest.raises(ValueError, match="--plugins can't be set"):
-        TrainConfig.from_yaml_and_cli([path, "--plugins", "[other]"])
+
+
+def test_a_plugin_file_loads_from_a_path_relative_to_the_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "exp").mkdir()
+    # The plugin imports a module beside it, as a script would.
+    (tmp_path / "exp/samudra_test_beside.py").write_text("")
+    (tmp_path / "exp/samudra_test_by_path.py").write_text(
+        "import samudra_test_beside  # noqa: F401\n"
+        + textwrap.dedent(PLUGIN.format(name="by_path"))
+    )
+    (tmp_path / "configs").mkdir()
+    path = write_config(tmp_path / "configs")
+    path = write_config(
+        tmp_path / "configs",
+        plugins=["../exp/samudra_test_by_path.py"],
+        model={**model_of(path), "type": "by_path"},
+    )
+    monkeypatch.chdir(tmp_path / "exp")
+
+    cfg = TrainConfig.from_yaml_and_cli([path])
+    assert cfg.model.type == "by_path"
+    # The saved config names the file wherever it is read from.
+    cfg.save_yaml(tmp_path / "saved.yaml")
+    assert TrainConfig.from_yaml(tmp_path / "saved.yaml").plugins == [
+        str(tmp_path / "exp/samudra_test_by_path.py")
+    ]
+
+
+def test_the_command_line_adds_plugins_relative_to_the_working_directory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "samudra_test_from_cli.py").write_text(
+        textwrap.dedent(PLUGIN.format(name="from_cli"))
+    )
+    path = write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    # A control config needn't list the plugin its arm's model comes from.
+    cfg = TrainConfig.from_yaml_and_cli(
+        [path, "--plugins", "samudra_test_from_cli.py", "--model.type=from_cli"]
+    )
+    assert cfg.model.type == "from_cli"
+    assert cfg.plugins == [str(tmp_path / "samudra_test_from_cli.py")]
+    with pytest.raises(ValueError, match="--plugin_sources can't be set"):
+        TrainConfig.from_yaml_and_cli([path, "--plugin_sources={}"])
+
+
+def test_a_plugin_file_named_like_an_imported_module_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    (tmp_path / "json.py").write_text("")
+    with pytest.raises(ImportError, match="Rename the file"):
+        registry.import_plugins([str(tmp_path / "json.py")])
+    (tmp_path / "model.v2.py").write_text("")
+    with pytest.raises(ValueError, match="Python identifier"):
+        registry.import_plugins([str(tmp_path / "model.v2.py")])
 
 
 def test_a_plugin_s_own_registry_picks_its_types_by_name(tmp_path, monkeypatch):

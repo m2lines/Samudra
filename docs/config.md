@@ -216,6 +216,22 @@ The decorator runs when its module is imported, in one of three ways:
     type: gained
   ```
 
+  An entry ending in `.py` is a file, relative to the config that lists it, so a script beside the config needs no
+  `PYTHONPATH`. It imports as the module its file name gives, with its directory first on `sys.path`, so it can import
+  the modules beside it. As for a script, the directory stays there, so a file beside the plugin named like a module
+  imported later (`profile.py`, say) shadows that module. A run saves its config with the file's absolute path.
+
+  ```yaml
+  plugins: [../experiments/gained/gained.py]
+  ```
+
+  `--plugins` adds plugins on the command line, as module names or files relative to the working directory, repeated
+  or comma-separated. A control config then needn't list the plugin an arm's model comes from:
+
+  ```bash
+  samudra train control.yaml --plugins=gained.py --model=@gained_arm.yaml
+  ```
+
 - An installed package names the module as an entry point in the `samudra.plugins` group. The `samudra` commands,
   `from_yaml` and `from_yaml_and_cli` load every such module; `import samudra` loads none. In the package's
   `pyproject.toml`:

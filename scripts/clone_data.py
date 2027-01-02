@@ -26,11 +26,12 @@ import argparse
 import os
 import pathlib
 
-import dask
-import dask.diagnostics
+import fsspec
 import xarray as xr
-from dask.distributed import LocalCluster
+from dask.distributed import Client, LocalCluster, progress
+from fsspec.implementations.local import LocalFileSystem
 from tenacity import retry, stop_after_attempt, wait_exponential
+from zarr.storage import FSStore  # type: ignore[import-untyped]
 
 from samudra.utils.data import compact_dataset
 
@@ -44,21 +45,74 @@ def source_store(root: str, name: str) -> str:
     return f"{root.rstrip('/')}/{name}.zarr"
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
+def is_remote(path: str) -> bool:
+    """Return whether ``path`` is a URL rather than a local path."""
+    return "://" in path
+
+
+robust = retry(stop=stop_after_attempt(5), wait=wait_exponential(max=30), reraise=True)
+
+
+@robust
 def robust_open_dataset(target: str, **kwargs) -> xr.Dataset:
     """Open ``target``, retrying transient failures; raise the last error after five tries."""
+    if is_remote(target):
+        # By default zarr takes any OSError, a timeout included, for a chunk that
+        # was never written, and fills it in. Only a missing object is one.
+        store = FSStore(target, mode="r", exceptions=(KeyError,))
+        return xr.open_dataset(store, **kwargs)
     return xr.open_dataset(target, **kwargs)
+
+
+@robust
+def robust_load(variable: xr.Variable) -> None:
+    """Read ``variable`` into memory, retrying as ``robust_open_dataset`` does."""
+    variable.load()
+
+
+def write_store(data: xr.Dataset, target: str, client: Client) -> None:
+    """Write ``data`` to ``target``, trying each failed chunk up to three more times.
+
+    On the local file system the copy is called ``<target>.partial`` until it is complete.
+    """
+    fs, path = fsspec.url_to_fs(target)
+    is_local = isinstance(fs, LocalFileSystem)
+    if is_local:
+        target = f"{path}.partial"
+        # Fails when another run has made it, so that two runs never share one.
+        os.makedirs(target)
+    delayed = data.to_zarr(target, zarr_format=2, compute=False)
+    write = client.compute(delayed, retries=3)
+    progress(write, notebook=False)
+    write.result()
+    if is_local:
+        os.rename(target, path)
 
 
 def main(args: argparse.Namespace) -> None:
     """Clones slice of Samudra data at the `dest_root` directory."""
-    if args.local_cluster:
-        cluster = LocalCluster()
-        client = cluster.get_client()  # noqa: F841
+    # Only the distributed scheduler retries; dask's own ignores ``retries``.
+    with (
+        LocalCluster(processes=args.local_cluster) as cluster,
+        cluster.get_client() as client,
+    ):
+        clone(args, client)
 
+
+def clone(args: argparse.Namespace, client: Client) -> None:
+    """Copy each dataset with ``client``."""
     # Ensure the path/to/dest exists
-    if not args.dest.startswith("gs://") and not args.dest.startswith("s3://"):
+    if not is_remote(args.dest):
         pathlib.Path(args.dest).mkdir(parents=True, exist_ok=True)
+
+    names = ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms")
+    for name in names:
+        fs, target = fsspec.url_to_fs(os.path.join(args.dest, f"{name}.zarr"))
+        for path in (target, f"{target}.partial"):
+            if fs.exists(path):
+                raise FileExistsError(
+                    f"{path} already exists: delete it to copy it again"
+                )
 
     time_slice = slice(args.time_start, args.time_end)
     output_chunks = dict(time=args.write_time_chunks, lev=19)
@@ -66,13 +120,15 @@ def main(args: argparse.Namespace) -> None:
     # Open every store before writing any, so a source that lacks one (e.g. a
     # release from before the increment RMS existed) fails before copying.
     sources = {}
-    for name in ("OM4", "OM4_means", "OM4_stds", "OM4_increment_rms"):
+    for name in names:
         source = source_store(args.source or DEFAULT_DATA_ROOT, name)
-        if name == "OM4":
-            data = robust_open_dataset(source, engine="zarr", chunks={"time": 700})
-            sources[name] = data.isel(time=time_slice)
-        else:
-            sources[name] = robust_open_dataset(source, engine="zarr", chunks={})
+        # The store's own chunks, so that only those inside the slice are read.
+        data = robust_open_dataset(source, engine="zarr", chunks={})
+        # Scalars have no dask task that could be retried: writing would read them.
+        for variable in data.variables.values():
+            if variable.ndim == 0:
+                robust_load(variable)
+        sources[name] = data.isel(time=time_slice) if name == "OM4" else data
 
     for name, data in sources.items():
         if args.compact_variables:
@@ -80,8 +136,7 @@ def main(args: argparse.Namespace) -> None:
         if name == "OM4":
             data = data.chunk(output_chunks)
 
-        with dask.diagnostics.ProgressBar():
-            data.to_zarr(os.path.join(args.dest, f"{name}.zarr"), zarr_format=2)
+        write_store(data, os.path.join(args.dest, f"{name}.zarr"), client)
 
 
 if __name__ == "__main__":

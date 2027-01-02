@@ -255,6 +255,28 @@ def test_sgd_loads_from_yaml(tmp_path):
 Registries belong to the process, so `isolated()` isn't thread-safe. Under pytest-xdist each worker is its own
 process, so it's safe there.
 
+`samudra.testing` gives a plugin's tests the data and config Samudra's own tests train with, so they need neither a
+checkout nor real data. `mock_om4(directory)` writes a small OM4-shaped dataset there once, under a file lock, and
+returns the directory to use as `experiment.data_root`. `mock_train_config(data_root, output_dir, overrides)` is the
+test config (a tiny U-Net for two epochs on the CPU, W&B off), with command-line overrides applied:
+
+```python
+import samudra as sam
+import samudra.testing
+from samudra.train import build_trainer
+
+
+def test_my_model_trains(tmp_path_factory, tmp_path):
+    data_root = samudra.testing.mock_om4(tmp_path_factory.getbasetemp() / "data")
+    with sam.registry.isolated():  # the config loads the plugin
+        cfg = samudra.testing.mock_train_config(
+            data_root, tmp_path, ["--plugins=my_model.py", "--model.type=mine", "--epochs=1"]
+        )
+        build_trainer(cfg).fit(cfg.epochs)
+```
+
+The dataset takes about 2 GB, so share one directory between tests, as above.
+
 Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
 `add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written
 when every model had them still load: a model that doesn't read one ignores it at its old default (`3`, `circular`,

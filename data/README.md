@@ -71,7 +71,7 @@ python -m ocean_preprocessing.make_norm_datasets ./om4_onedeg/OM4.zarr \
 ```
 
 `python -m ocean_preprocessing` provides `om4`, `cm4`, and `basin_masks`
-subcommands. Normalization is a sibling module entrypoint, and virtualization a
+subcommands. Normalization and stored anomaly channels are sibling module entrypoints, and virtualization a
 script with its own environment.
 Inspect their arguments without starting processing:
 
@@ -80,6 +80,7 @@ uv run --script ocean_preprocessing/virtualize_om4.py --help
 python -m ocean_preprocessing om4 -- --help
 python -m ocean_preprocessing cm4 -- --help
 python -m ocean_preprocessing.make_norm_datasets --help
+python -m ocean_preprocessing.stored_anomalies --help
 python -m ocean_preprocessing.obs_preprocessing -- --help
 ```
 
@@ -254,6 +255,27 @@ a five-day increment, which the scaled residual head
 a source needs no extra configuration to use it. The outputs record the source,
 selected time coverage, and reduction method. Omitting `--start` and `--end` uses the entire
 source record, so choose these explicitly when holding out validation/test years.
+
+## Stored anomaly channels
+
+Samudra's Python reader derives `hfds_anomalies` (`hfds` minus its day-of-year climatology) when it opens a dataset.
+Its Rust loader reads only stored arrays, so a run with the `tau_hfds_hfds_anom` boundary set and `loading.type: rust`
+needs the channel stored in the data, means and stds stores:
+
+```bash
+python -m ocean_preprocessing.stored_anomalies ./om4_onedeg ./om4_onedeg_anom
+```
+
+The output is a copy of the source directory that links every source array and every other entry (such as
+`OM4_increment_rms.zarr`), plus the new channel in each of the three stores, compressed like the pipeline's fields and
+carrying the `m2lines/*` provenance attributes. Point `experiment.data_root` at it, and keep the source in place. Both
+must be local, as the Rust loader reads only local stores (see `docs/rust-data-loader.md`).
+
+The values come from `samudra.utils.data.compute_anomalies`, which the Python reader derives them with, so both loaders
+read the same values. That means the climatology and the channel's mean and standard deviation cover the whole record,
+land included, unlike [normalization statistics](#normalization-statistics). The command holds `hfds` and its anomaly
+in memory: about 1 GiB each at 1°, and 16 times that at 1/4°. It refuses a store that already holds the channel and an
+output inside the source.
 
 ## Observation products
 

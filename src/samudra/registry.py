@@ -552,9 +552,12 @@ def import_plugins(plugins: Iterable[str]) -> None:
         module = _plugin_module(plugin)
         with _loading_from(_module_source(module)):
             imported = importlib.import_module(module)
-        if plugin.endswith(".py"):
-            path = Path(plugin).resolve()
-            if Path(str(imported.__file__)).resolve() != path:
+            # Inside the block, so what another module of that name
+            # registered is taken back.
+            if (
+                plugin.endswith(".py")
+                and Path(str(imported.__file__)).resolve() != Path(plugin).resolve()
+            ):
                 raise ImportError(
                     f"Plugin {plugin} would import as module `{module}`, but "
                     f"that name is {imported.__file__}. Rename the file."
@@ -568,6 +571,11 @@ def _plugin_module(plugin: str) -> str:
     path = Path(plugin).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Plugin file {plugin} (full path: {path}) not found")
+    if not path.stem.isidentifier():
+        raise ValueError(
+            f"Plugin file {plugin} can't import as a module: rename it to a "
+            "Python identifier and .py"
+        )
     if str(path.parent) not in sys.path:
         sys.path.insert(0, str(path.parent))
     return path.stem

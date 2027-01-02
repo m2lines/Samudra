@@ -279,21 +279,27 @@ returns the directory to use as `experiment.data_root`. `mock_train_config(data_
 test config (a tiny U-Net for two epochs on the CPU, W&B off), with command-line overrides applied:
 
 ```python
+from pathlib import Path
+
 import samudra as sam
 import samudra.testing
 from samudra.train import build_trainer
 
+PLUGIN = Path(__file__).parent / "my_model.py"
+
 
 def test_my_model_trains(tmp_path_factory, tmp_path):
-    data_root = samudra.testing.mock_om4(tmp_path_factory.getbasetemp() / "data")
+    # Shared by every test, and by every pytest-xdist worker.
+    data_root = samudra.testing.mock_om4(tmp_path_factory.getbasetemp().parent / "data")
     with sam.registry.isolated():  # the config loads the plugin
         cfg = samudra.testing.mock_train_config(
-            data_root, tmp_path, ["--plugins=my_model.py", "--model.type=mine", "--epochs=1"]
+            data_root, tmp_path, [f"--plugins={PLUGIN}", "--model.type=mine", "--epochs=1"]
         )
         build_trainer(cfg).fit(cfg.epochs)
 ```
 
-The dataset takes about 2 GB, so share one directory between tests, as above.
+The dataset takes about 2 GB, so share one directory between tests, as above. It doesn't notice a newer samudra that
+builds it differently, so use a fresh directory after upgrading.
 
 Each model declares only the settings its network reads. Samudra's U-Net settings `last_kernel_size`, `pad` and
 `add_3d_coordinates` belong to `samudra`; `samudra_multi` also reads `pad` and `add_3d_coordinates`. Configs written

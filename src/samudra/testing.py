@@ -9,12 +9,16 @@ A plugin's tests can train on what Samudra's do, without a checkout or real
 data: see "Extending Samudra" in ``docs/config.md`` for an example.
 
 ``mock_om4`` writes about 2 GB, once per directory: share one directory between
-tests (pytest's ``tmp_path_factory`` in a session fixture, say). Everything
-else here is how Samudra's own tests build their data, and may change.
+tests. It doesn't notice a newer samudra that builds the data differently, so
+use a fresh directory after upgrading. Everything else here is how Samudra's
+own tests build their data, and may change (bump the tests' cache version, in
+``tests/conftest.py``, when it does).
 """
 
 import dataclasses
+import importlib.resources
 import pathlib
+import shutil
 from collections.abc import Iterable, Sequence
 from typing import ClassVar, Self
 
@@ -26,7 +30,6 @@ from numpy.typing import ArrayLike, NDArray
 
 import samudra.constants as c
 from samudra.config import Om4DataSourceConfig, TrainConfig
-from samudra.config_base import resolve_config_path
 from samudra.utils.data import CanonicalSource, SourceTree, compact_dataset
 
 __all__ = ["mock_om4", "mock_train_config"]
@@ -56,9 +59,11 @@ def mock_train_config(
     the CPU, with W&B off. ``overrides`` are command-line arguments, such as
     ``--plugins=my_model.py`` or ``--model=@arm.yaml``, applied after those.
     """
+    # The bundled preset itself: a local testing/train.yaml mustn't shadow it.
+    preset = importlib.resources.files("samudra") / "configs/testing/train.yaml"
     return TrainConfig.from_yaml_and_cli(
         [
-            str(resolve_config_path("testing/train.yaml")),
+            str(preset),
             f"--experiment.data_root={data_root}",
             f"--experiment.base_output_dir={output_dir}",
             "--backend=cpu",
@@ -504,23 +509,25 @@ def _maybe_read_cache(
 def _write_cache(cache_root: pathlib.Path, data_source: CanonicalSource) -> None:
     """Write a CanonicalSource to a new cache directory.
 
-    The caller must ensure concurrent processes/threads do not read or write to
-    this cache while this function is running.
+    It is written beside the cache and renamed into place once whole, so an
+    interrupted write leaves no cache that looks complete. The caller must
+    ensure concurrent processes/threads do not read or write to this cache
+    while this function is running.
     """
     cache = cache_root / data_source.name
+    assert not cache.exists(), f"{cache} already exists"
+    partial = cache_root / f"{data_source.name}.partial"
+    shutil.rmtree(partial, ignore_errors=True)  # left by an interrupted write
+    partial.mkdir()
     data, means, stds = data_source._xarray_datasets_for_testing()
-
-    # Turn off compression! Our training datasets currently have compression turned off.
-    #  See https://github.com/m2lines/samudra/blob/main/samudra/__main__.py#L240
-    assert not (dz := cache / "data.zarr").exists(), "Data already exists in cache"
+    # Our training datasets are written uncompressed, too.
     data.to_zarr(
-        dz,
+        partial / "data.zarr",
         encoding={dv: {"compressor": None} for dv in data.data_vars},
     )
-    assert not (dm := cache / "means.nc").exists(), "Means already exists in cache"
-    means.to_netcdf(dm)
-    assert not (ds := cache / "stds.nc").exists(), "Stds already exists in cache"
-    stds.to_netcdf(ds)
+    means.to_netcdf(partial / "means.nc")
+    stds.to_netcdf(partial / "stds.nc")
+    partial.rename(cache)
 
 
 def cached_mock_source(our_cache_dir: pathlib.Path, data_type: str) -> CanonicalSource:

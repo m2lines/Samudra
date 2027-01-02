@@ -850,14 +850,15 @@ def _widen_annotation(annotation: Any) -> Any:
 def without_retyped(
     config: type[BaseModel], values: dict[str, Any], override: dict[str, Any]
 ) -> dict[str, Any]:
-    """``values`` less each registered object to which ``override`` gives
-    another type, at any depth.
+    """``values`` with each registered object to which ``override`` gives
+    another type cut down to the fields that type declares, at any depth.
 
-    Overrides merge into ``values`` field by field, which is right for fields
-    of the same type but not for an object of another type: its old fields
-    belong to the old type, and the new type rejects them. Dropping the old
-    object lets the override replace it. A type is compared as written, or as
-    the registry infers it for a mapping without ``type:``.
+    Overrides merge into ``values`` field by field. For an object of another
+    type, the old type's own fields would fail the new type's validation, so
+    they're dropped (and logged); fields both types declare (an optimizer's
+    ``weight_decay``, a subclass's inherited U-Net settings) are kept. A type
+    is compared as written, or as the registry infers it for a mapping
+    without ``type:``.
     """
     out = dict(values)
     for key, new in override.items():
@@ -880,9 +881,29 @@ def without_retyped(
                 out[key] = without_retyped(inner[0], old, new)
             continue
         registry = slot.registry
-        old_type = registry.type_of(old)
-        if "type" in new and new["type"] != old_type:
-            del out[key]
+        new_type = new.get("type")
+        old_type = _type_or_none(registry, old)
+        if new_type is not None and new_type != old_type:
+            if new_type not in registry:
+                continue  # Validation names the registered types.
+            declared = registry[new_type].model_fields
+            kept = {k: v for k, v in old.items() if k in declared and k != "type"}
+            if dropped := sorted(set(old) - set(kept) - {"type"}):
+                logger.warning(
+                    f"{key}: type {new_type!r} from the command line replaces "
+                    f"{old_type!r}, and doesn't take its fields {dropped}"
+                )
+            out[key] = without_retyped(registry[new_type], kept, new)
         elif old_type is not None and old_type in registry:
             out[key] = without_retyped(registry[old_type], old, new)
     return out
+
+
+def _type_or_none(registry: Registry[Any], value: dict[str, Any]) -> str | None:
+    """The type ``value`` names or implies, or ``None`` if it can't be told,
+    as when its fields fit no type or several.
+    """
+    try:
+        return registry.type_of(value)
+    except ValueError:
+        return None

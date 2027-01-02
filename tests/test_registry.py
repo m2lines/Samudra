@@ -955,6 +955,15 @@ def test_a_command_line_object_of_another_type_replaces_the_config_s(tmp_path):
     assert cast(Any, cfg.model).last_kernel_size == 3  # The model's other fields
 
 
+def test_a_command_line_type_keeps_the_fields_it_shares_with_the_config_s(tmp_path):
+    path = write_config(tmp_path, optimizer={"weight_decay": 0.05})
+
+    cfg = TrainConfig.from_yaml_and_cli([path, "--optimizer.type=adamw"])
+
+    assert type(cfg.optimizer) is AdamWConfig
+    assert cfg.optimizer.weight_decay == 0.05
+
+
 def test_a_command_line_object_of_the_type_a_config_infers_merges_into_it(tmp_path):
     model = model_of(write_config(tmp_path)) | {"pad": {"mode": "reflect"}}
     path = write_config(tmp_path, model=model)

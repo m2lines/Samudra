@@ -156,8 +156,9 @@ class TopLevelConfig(BaseSettings):
                 including file). You can also replace any JSON argument listed above
                 with a YAML file by specifying it with an @ symbol,
                 eg `--some_param=@../data/om4.yaml`. An object given on the
-                command line merges into the config's, unless it names another
-                `type`, as `--model=@arm.yaml` might: then it replaces it.
+                command line merges into the config's; if it names another
+                `type`, as `--model=@arm.yaml` might, the config's fields that
+                type doesn't declare are dropped first.
                 """
             ),
         )
@@ -196,8 +197,8 @@ class TopLevelConfig(BaseSettings):
 
         from samudra.registry import without_retyped
 
-        # An object the command line gives another type replaces the YAML's
-        # rather than merging into it (`--model=@arm.yaml` of another type).
+        # An object the command line gives another type keeps only the YAML's
+        # fields that type declares (`--model=@arm.yaml` of another type).
         return cls(
             _cli_settings_source=cli_source,
             **without_retyped(cls, cls._load_yaml(args.config), cli_source()),

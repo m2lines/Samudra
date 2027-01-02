@@ -95,14 +95,17 @@ class Persistence(sam.Emulator):
 
     def __init__(self, data):
         super().__init__(
-            nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
+            nn.Identity(),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
         )
-        self.output_steps = data.output_steps
 
     def predict(self, state, forcing, ctx, **inputs):
         # Each output step repeats the newest state.
-        newest = state.history[:, -(self.out_channels // self.output_steps) :]
-        return newest.repeat(1, self.output_steps, 1, 1), state.memory
+        newest = self.newest(state.history)
+        states = newest.repeat(1, self.output_steps, 1, 1)
+        return states, state.memory
 
 
 def test_persistence_forecasts_its_initial_state(data):
@@ -128,7 +131,10 @@ class SeasonalCycle(sam.Emulator):
 
     def __init__(self, data):
         super().__init__(
-            nn.Identity(), out_channels=data.out_channels, input_steps=data.input_steps
+            nn.Identity(),
+            out_channels=data.out_channels,
+            input_steps=data.input_steps,
+            output_steps=data.output_steps,
         )
         self.table = nn.Parameter(torch.zeros(self.slots, data.out_channels, 1, 1))
 
@@ -149,13 +155,21 @@ def test_a_climatology_learns_from_the_date_of_each_step(data):
 # --- CRPS ensembles ----------------------------------------------------------
 
 
-def almost_fair_crps(ensemble, label, ctx, alpha=0.95):
+def almost_fair_crps(prediction, label, ctx, members, alpha=0.95):
     """Per-channel almost-fair CRPS (Lang et al. 2024) over wet cells.
 
-    ``ensemble`` is (batch, members, channels, lat, lon). Spread uses the
-    sorted-members identity: sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
+    ``prediction`` and ``label`` are states with a row per member, each
+    window's members together, as a rollout of ``batch.repeat_interleave
+    (members)`` makes them, so the label's rows within a window are equal.
+    Score states, not ``loss_coordinates``: a target like ``Increments``
+    anchors each member on its own history, which would give every member a
+    different label. Spread uses the sorted-members identity:
+    sum_{i<j} |x_i - x_j| = sum_k (2k - M + 1) x_(k).
     """
-    members = ensemble.shape[1]
+    ensemble = prediction.unflatten(0, (-1, members))
+    labels = label.unflatten(0, (-1, members))
+    assert labels.eq(labels[:, :1]).all(), "members must share one label"
+    label = labels[:, 0]
     skill = (ensemble - label[:, None]).abs().mean(dim=1)
     rank = torch.arange(members, device=ensemble.device, dtype=ensemble.dtype)
     weights = (2 * rank - members + 1).view(1, members, 1, 1, 1)
@@ -167,66 +181,71 @@ def almost_fair_crps(ensemble, label, ctx, alpha=0.95):
     ).clamp_min(1)
 
 
-class NoisyConv(TinyConv):
+class NoisyConv(nn.Module):
     """A network that turns a noise field into spread.
 
-    The noise arrives as a keyword input to ``step``. A forecast passes none,
-    so the network draws its own; ``forecast(members=)`` would key it instead.
+    It draws the noise from torch's random state, as dropout does, so the
+    library's own rollouts, which seed that state, repeat.
     """
 
     def __init__(self, in_channels, out_channels, noise_channels=2):
-        super().__init__(in_channels + noise_channels, out_channels)
+        super().__init__()
+        self.conv = TinyConv(in_channels + noise_channels, out_channels)
         self.noise_channels = noise_channels
 
-    def forward(self, prognostic, boundary, ctx, *, noise=None):
-        if noise is None:
-            b, _, h, w = prognostic.shape
-            noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device)
-        return super().forward(torch.cat([prognostic, noise], 1), boundary, ctx)
+    def forward(self, prognostic, boundary, ctx):
+        b, _, h, w = prognostic.shape
+        noise = torch.randn(b, self.noise_channels, h, w, device=prognostic.device).to(
+            prognostic.dtype
+        )
+        return self.conv(torch.cat([prognostic, noise], 1), boundary, ctx)
 
 
 class EnsembleCRPS:
     """Roll out ``members`` members per sample and score them with CRPS."""
 
-    def __init__(self, members=4, noise_channels=2):
+    reports_loss_per_channel = True
+
+    def __init__(self, members=4):
         self.members = members
-        self.noise_channels = noise_channels
 
     def window(self, stage):
         return sam.objective.Window(steps=stage.length)
 
     def loss(self, emulator, batch):
-        def members(x):
-            return x.repeat_interleave(self.members, 0)
-
-        state = emulator.start(members(batch[0].prognostic), batch.ctx)
+        # The members are copies of each window on the batch axis; the
+        # emulator sees an ordinary batch.
+        batch = batch.repeat_interleave(self.members)
+        state = emulator.start(batch[0].prognostic, batch.ctx, **batch.start_inputs)
         per_step = []
         for step in batch.steps:
-            b, _, h, w = state.history.shape
-            noise = torch.randn(
-                b, self.noise_channels, h, w, device=noise_device(state)
-            )
-            inputs = {name: members(value) for name, value in step.inputs.items()}
-            y, state = emulator.step(
-                state, members(step.forcing), batch.ctx, noise=noise, **inputs
-            )
-            ensemble = y.unflatten(0, (-1, self.members))
-            per_step.append(almost_fair_crps(ensemble, step.label, batch.ctx))
+            y, next_state = emulator.step(state, step.forcing, batch.ctx, **step.inputs)
+            per_step.append(almost_fair_crps(y, step.label, batch.ctx, self.members))
+            state = next_state
         total = torch.stack(per_step).sum(dim=0)
-        return sam.objective.TrainBatchOutput(total.mean(), total)
+        return sam.objective.TrainBatchOutput(total.mean(), loss_per_channel=total)
 
 
-def noise_device(state):
-    return state.history.device
-
-
-def test_crps_ensemble_trains_and_its_members_differ(data):
+@pytest.mark.parametrize("increments", [False, True], ids=["states", "increments"])
+def test_crps_ensemble_trains_and_a_seed_repeats_its_forecast(data, increments):
+    target = sam.targets.Increments.for_data(data) if increments else None
     emulator = sam.Emulator.for_data(
-        NoisyConv(data.in_channels, data.out_channels), data
+        NoisyConv(data.in_channels, data.out_channels), data, target=target
     )
-    fit(emulator, EnsembleCRPS(members=4), data)
-    members = [emulator.forecast(data, steps=1) for _ in range(2)]
-    assert not members[0].thetao.equals(members[1].thetao)
+    # The library's own validation rolls the noisy network out too.
+    validation = [
+        sam.callbacks.Validation(data, sam.losses.mse, max_batches=1),
+        sam.callbacks.RolloutValidation(data, model_steps=1),
+    ]
+    # Two steps, so members' histories diverge before the second is scored.
+    fit(emulator, EnsembleCRPS(members=4), data, length=2, callbacks=validation)
+
+    def forecast(seed):
+        torch.manual_seed(seed)
+        return emulator.forecast(data, steps=1).thetao
+
+    assert forecast(0).equals(forecast(0))
+    assert not forecast(0).equals(forecast(1))
 
 
 # --- Flow matching -----------------------------------------------------------
@@ -268,6 +287,8 @@ class FlowEmulator(sam.Emulator):
 class FlowMatching:
     """Regress the velocity on ``target - noise`` at a random flow time."""
 
+    reports_loss_per_channel = True
+
     def window(self, stage):
         return sam.objective.Window(steps=1)
 
@@ -279,7 +300,9 @@ class FlowMatching:
         x_t = torch.lerp(noise, target, t.view(-1, 1, 1, 1))
         v = emulator.velocity(x_t, t, first.prognostic, first.forcing, batch.ctx)
         per_channel = sam.losses.mse(v, target - noise, batch.ctx)
-        return sam.objective.TrainBatchOutput(per_channel.mean(), per_channel)
+        return sam.objective.TrainBatchOutput(
+            per_channel.mean(), loss_per_channel=per_channel
+        )
 
 
 def test_flow_matching_trains_and_samples_increments(data):
@@ -305,7 +328,7 @@ class RecurrentEmulator(sam.Emulator):
     training detaches it with the history and forecasts thread it through.
     """
 
-    def start(self, history, ctx):
+    def start(self, history, ctx, **inputs):
         # Emulator.network is typed as any nn.Module, so reach its method by cast.
         network = cast(Any, self.network)
         return sam.RolloutState(history, network.initial_memory(history, ctx))
@@ -390,7 +413,7 @@ class ConservativeColumn(nn.Module):
         c = f.sigmoid() * c + i.sigmoid() * g.tanh()
         h = o.sigmoid() * c.tanh()
 
-        wet = ctx.label_mask[self.heat].unsqueeze(0)  # (1, levels, lat, lon)
+        wet = ctx.label_mask[:, self.heat]  # (1, levels, lat, lon)
         heat = self.weights * history[:, self.heat] * wet
         # mix[:, i, j]: the share of level j's heat that moves to level i, over
         # wet levels i only, so each column of the matrix sums to 1. Dry levels
@@ -415,7 +438,9 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     emulator = RecurrentEmulator.for_data(network, data)
     loaders = data.loaders(
         sam.objective.Window(steps=1),
-        batch_size=2,
+        stage=sam.TrainStage(
+            index=0, length=1, batch_size=2, gradient_accumulation_steps=1
+        ),
         val_batch_size=2,
         device=torch.device("cpu"),
         seed=0,
@@ -424,15 +449,15 @@ def test_a_conservative_column_changes_heat_by_exactly_the_surface_flux(data):
     def check_column_heat(batch):
         first = batch[0]
 
-        state = emulator.start(first.prognostic, batch.ctx)
+        state = emulator.start(first.prognostic, batch.ctx, **batch.start_inputs)
         prediction, _ = emulator.step(state, first.forcing, batch.ctx)
 
         def column_heat(x):
-            wet = batch.ctx.label_mask[network.heat]
+            wet = batch.ctx.label_mask[0, network.heat]
             return (network.weights * x[:, network.heat] * wet).sum(dim=1)
 
         flux = network.surface_flux(first.forcing)[:, 0]
-        wet_columns = batch.ctx.label_mask[network.heat].any(dim=0)
+        wet_columns = batch.ctx.label_mask[0, network.heat].any(dim=0)
         gained = column_heat(prediction) - column_heat(first.prognostic)
         torch.testing.assert_close(
             gained[:, wet_columns], flux[:, wet_columns], rtol=1e-5, atol=1e-4

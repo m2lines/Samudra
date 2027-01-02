@@ -289,4 +289,13 @@ class IncludeYamlCliSettingsSource(CliSettingsSource):
             # works without a checkout).
             with open(resolve_config_path(value[1:])) as f:
                 return yaml.safe_load(f)
-        return super().decode_complex_value(field_name, field, value)
+        try:
+            return super().decode_complex_value(field_name, field, value)
+        except ValueError:
+            if isinstance(value, str) and value.isidentifier():
+                # A name alone, as a registered type's shorthand (``--objective
+                # rollout``): validation accepts it or says what it expected.
+                # pydantic-settings allows this for a field with several types,
+                # but not for one with a single registered type.
+                return value
+            raise

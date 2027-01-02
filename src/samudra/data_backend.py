@@ -91,15 +91,26 @@ class NativeOm4SourceBackend:
                     f"loading.type={self._name!r} currently requires local data, "
                     f"but {field_name} resolved to {location}"
                 )
+        # An anomaly channel is derived on the fly by the Python reader, which
+        # Rust can't do. It can read one stored in the data and both statistics
+        # stores, as `python -m ocean_preprocessing.stored_anomalies` (in the
+        # data/ project) writes it.
         derived = [
             name
             for name in data_layout.boundary_var_names
             if name.endswith("_anomalies")
+            and not all(
+                isinstance(location, LocalLocation)
+                and (location.path / name / ".zarray").is_file()
+                for location in (data_location, means_location, stds_location)
+            )
         ]
         if derived:
             raise ValueError(
-                f"loading.type={self._name!r} does not yet support derived boundary "
-                f"variables {derived}; select physical boundary variables or use "
+                f"loading.type={self._name!r} reads derived boundary variables "
+                f"{derived} only when stored in the data, means and stds Zarr "
+                "stores (`python -m ocean_preprocessing.stored_anomalies`, in "
+                "data/, writes them); select physical boundary variables or use "
                 "loading.type='cpu'"
             )
 

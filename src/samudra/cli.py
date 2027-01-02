@@ -66,7 +66,9 @@ def main() -> None:
                 "loading installed packages' plugins and the modules named."
             ),
         )
-        parser.add_argument("modules", nargs="*", help="Plugin modules to load too")
+        parser.add_argument(
+            "modules", nargs="*", help="Plugin modules, or .py files, to load too"
+        )
         sys.stdout.write(_plugins(parser.parse_args(rest).modules))
         return
     # The config loaders parse sys.argv directly, so strip the subcommand token
